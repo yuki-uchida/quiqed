@@ -1,0 +1,362 @@
+#![dialect(Rust)]
+mod core;
+mod params;
+
+use crate::core::MAX_VARINT;
+use crate::params::{decode, encode, ParamError, Params};
+
+fn bytes(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        out.push(data[i]);
+        i += 1;
+    }
+    out
+}
+
+fn append_varint(out: &mut Vec<u8>, value: u64) {
+    let mut buf = [0u8; 8];
+    let used = crate::core::encode(value, &mut buf).unwrap();
+    let mut i = 0;
+    while i < used {
+        out.push(buf[i]);
+        i += 1;
+    }
+}
+
+fn append_param(out: &mut Vec<u8>, id: u64, value: &[u8]) {
+    append_varint(out, id);
+    append_varint(out, value.len() as u64);
+    let mut i = 0;
+    while i < value.len() {
+        out.push(value[i]);
+        i += 1;
+    }
+}
+
+fn append_int(out: &mut Vec<u8>, id: u64, value: u64) {
+    let mut buf = [0u8; 8];
+    let used = crate::core::encode(value, &mut buf).unwrap();
+    append_param(out, id, &buf[..used]);
+}
+
+fn one_int(id: u64, value: u64) -> Vec<u8> {
+    let mut wire = Vec::new();
+    append_int(&mut wire, id, value);
+    wire
+}
+
+fn one_param(id: u64, value: &[u8]) -> Vec<u8> {
+    let mut wire = Vec::new();
+    append_param(&mut wire, id, value);
+    wire
+}
+
+fn int_ok(id: u64, value: u64) -> Params {
+    let wire = one_int(id, value);
+    decode(&wire[..], false).unwrap()
+}
+
+fn int_err(id: u64, value: u64, expected: ParamError) {
+    let wire = one_int(id, value);
+    assert!(decode(&wire[..], false).err() == Some(expected));
+}
+
+fn cid_value(len: usize) -> Vec<u8> {
+    let mut cid = Vec::new();
+    let mut i = 0;
+    while i < len {
+        cid.push((i + 1) as u8);
+        i += 1;
+    }
+    cid
+}
+
+fn main() {
+    // RFC defaults, and an empty encoding means every default value.
+    let base = Params::new();
+    assert!(base.original_dcid == None);
+    assert!(base.max_idle_timeout == 0);
+    assert!(base.stateless_reset_token == None);
+    assert!(base.max_udp_payload_size == 65527);
+    assert!(base.initial_max_data == 0);
+    assert!(base.initial_max_stream_data_bidi_local == 0);
+    assert!(base.initial_max_stream_data_bidi_remote == 0);
+    assert!(base.initial_max_stream_data_uni == 0);
+    assert!(base.initial_max_streams_bidi == 0);
+    assert!(base.initial_max_streams_uni == 0);
+    assert!(base.ack_delay_exponent == 3);
+    assert!(base.max_ack_delay == 25);
+    assert!(!base.disable_active_migration);
+    assert!(base.active_connection_id_limit == 2);
+    assert!(base.initial_source_cid == None);
+    assert!(base.retry_source_cid == None);
+    assert!(base.max_datagram_frame_size == 0);
+    assert!(base.initial_max_path_id == None);
+    assert!(encode(&base).len() == 0);
+    assert!(decode(&[], false).unwrap() == base);
+    assert!(decode(&[], true).unwrap() == base);
+
+    // Every field non-default, including every server-only field.
+    let token = [
+        1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+    ];
+    let full = Params {
+        original_dcid: Some(bytes(b"original")),
+        max_idle_timeout: 30000,
+        stateless_reset_token: Some(token),
+        max_udp_payload_size: 1452,
+        initial_max_data: 1000000,
+        initial_max_stream_data_bidi_local: 100001,
+        initial_max_stream_data_bidi_remote: 100002,
+        initial_max_stream_data_uni: 100003,
+        initial_max_streams_bidi: 100,
+        initial_max_streams_uni: 200,
+        ack_delay_exponent: 10,
+        max_ack_delay: 1234,
+        disable_active_migration: true,
+        active_connection_id_limit: 8,
+        initial_source_cid: Some(bytes(b"client")),
+        retry_source_cid: Some(bytes(b"retry")),
+        max_datagram_frame_size: 1200,
+        initial_max_path_id: Some(3),
+    };
+    let wire = encode(&full);
+    assert!(wire.len() > 0);
+    assert!(decode(&wire[..], false).unwrap() == full);
+
+    // The same values plus a client-only view (no server-only fields).
+    let mut client = full.clone();
+    client.original_dcid = None;
+    client.stateless_reset_token = None;
+    client.retry_source_cid = None;
+    let client_wire = encode(&client);
+    assert!(decode(&client_wire[..], true).unwrap() == client);
+    assert!(decode(&client_wire[..], false).unwrap() == client);
+
+    // Some(empty) connection IDs must be encoded and stay Some(empty).
+    let mut empty_origin = Params::new();
+    empty_origin.original_dcid = Some(bytes(&[]));
+    let empty_wire = encode(&empty_origin);
+    assert!(empty_wire.len() == 2 && empty_wire[0] == 0x00 && empty_wire[1] == 0x00);
+    assert!(decode(&empty_wire[..], false).unwrap() == empty_origin);
+    assert!(decode(&empty_wire[..], true).err() == Some(ParamError::ServerOnly));
+
+    // initial_max_path_id: Some(0) is not None and must be encoded.
+    let mut path_zero = Params::new();
+    path_zero.initial_max_path_id = Some(0);
+    let path_wire = encode(&path_zero);
+    assert!(path_wire.len() == 3);
+    assert!(path_wire[0] == 0x3e && path_wire[1] == 0x01 && path_wire[2] == 0x00);
+    assert!(decode(&path_wire[..], false).unwrap() == path_zero);
+
+    // Hand-written initial_max_path_id encodings, including non-minimal varints.
+    assert!(decode(&[0x3e, 0x02, 0x40, 0x01], false).unwrap().initial_max_path_id == Some(1));
+    assert!(decode(&[0x3e, 0x04, 0x80, 0x00, 0x00, 0x2a], false).unwrap().initial_max_path_id == Some(42));
+    assert!(decode(&[0x3e, 0x08, 0xc0, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff], false).unwrap().initial_max_path_id == Some(4294967295));
+    assert!(decode(&[0x3e, 0x08, 0xc0, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00], false).err() == Some(ParamError::Invalid));
+    assert!(decode(&[0x3e, 0x00], false).err() == Some(ParamError::Invalid));
+    assert!(decode(&[0x3e, 0x01, 0x40], false).err() == Some(ParamError::Invalid));
+    assert!(decode(&[0x3e], false).err() == Some(ParamError::Truncated));
+    assert!(decode(&[0x3e, 0x01], false).err() == Some(ParamError::Truncated));
+    assert!(decode(&[0x3e, 0x02, 0x40], false).err() == Some(ParamError::Truncated));
+    assert!(decode(&[0x3e, 0x01, 0x3f], false).unwrap().initial_max_path_id == Some(63));
+
+    // Integer limits, each just inside and outside the valid range.
+    assert!(int_ok(0x01, MAX_VARINT).max_idle_timeout == MAX_VARINT);
+    assert!(int_ok(0x04, MAX_VARINT).initial_max_data == MAX_VARINT);
+    assert!(int_ok(0x20, MAX_VARINT).max_datagram_frame_size == MAX_VARINT);
+
+    assert!(int_ok(0x03, 65527).max_udp_payload_size == 65527);
+    assert!(int_ok(0x03, 1200).max_udp_payload_size == 1200);
+    assert!(int_ok(0x03, 65528).max_udp_payload_size == 65528);
+    int_err(0x03, 1199, ParamError::Invalid);
+    int_err(0x03, 0, ParamError::Invalid);
+
+    assert!(int_ok(0x08, 0).initial_max_streams_bidi == 0);
+    assert!(int_ok(0x08, 1u64 << 60).initial_max_streams_bidi == 1u64 << 60);
+    int_err(0x08, (1u64 << 60) + 1, ParamError::Invalid);
+    assert!(int_ok(0x09, 0).initial_max_streams_uni == 0);
+    assert!(int_ok(0x09, 1u64 << 60).initial_max_streams_uni == 1u64 << 60);
+    int_err(0x09, (1u64 << 60) + 1, ParamError::Invalid);
+
+    assert!(int_ok(0x0a, 0).ack_delay_exponent == 0);
+    assert!(int_ok(0x0a, 20).ack_delay_exponent == 20);
+    int_err(0x0a, 21, ParamError::Invalid);
+    int_err(0x0a, 255, ParamError::Invalid);
+
+    assert!(int_ok(0x0b, 0).max_ack_delay == 0);
+    assert!(int_ok(0x0b, 16383).max_ack_delay == 16383);
+    int_err(0x0b, 16384, ParamError::Invalid);
+    int_err(0x0b, 16385, ParamError::Invalid);
+
+    int_err(0x0e, 0, ParamError::Invalid);
+    int_err(0x0e, 1, ParamError::Invalid);
+    assert!(int_ok(0x0e, 2).active_connection_id_limit == 2);
+    assert!(int_ok(0x0e, 3).active_connection_id_limit == 3);
+
+    assert!(int_ok(0x3e, 0).initial_max_path_id == Some(0));
+    assert!(int_ok(0x3e, 4294967295).initial_max_path_id == Some(4294967295));
+    int_err(0x3e, 4294967296, ParamError::Invalid);
+
+    // Connection IDs: 0 and 20 bytes are valid, 21 bytes is invalid.
+    let cid20 = cid_value(20);
+    let cid21 = cid_value(21);
+
+    let w = one_param(0x00, &[]);
+    assert!(decode(&w[..], false).unwrap().original_dcid == Some(bytes(&[])));
+    let w = one_param(0x00, &cid20[..]);
+    assert!(decode(&w[..], false).unwrap().original_dcid == Some(cid_value(20)));
+    let w = one_param(0x00, &cid21[..]);
+    assert!(decode(&w[..], false).err() == Some(ParamError::Invalid));
+
+    let w = one_param(0x0f, &[]);
+    assert!(decode(&w[..], true).unwrap().initial_source_cid == Some(bytes(&[])));
+    let w = one_param(0x0f, &cid20[..]);
+    assert!(decode(&w[..], true).unwrap().initial_source_cid == Some(cid_value(20)));
+    assert!(decode(&w[..], false).unwrap().initial_source_cid == Some(cid_value(20)));
+    let w = one_param(0x0f, &cid21[..]);
+    assert!(decode(&w[..], true).err() == Some(ParamError::Invalid));
+    assert!(decode(&w[..], false).err() == Some(ParamError::Invalid));
+
+    let w = one_param(0x10, &[]);
+    assert!(decode(&w[..], false).unwrap().retry_source_cid == Some(bytes(&[])));
+    let w = one_param(0x10, &cid20[..]);
+    assert!(decode(&w[..], false).unwrap().retry_source_cid == Some(cid_value(20)));
+    let w = one_param(0x10, &cid21[..]);
+    assert!(decode(&w[..], false).err() == Some(ParamError::Invalid));
+    assert!(decode(&w[..], true).err() == Some(ParamError::ServerOnly));
+
+    // A framed but incomplete value is Truncated, even when the declared
+    // length would also be semantically invalid for the parameter.
+    let w = one_param(0x0f, &cid20[..]);
+    let mut short = Vec::new();
+    let mut i = 0;
+    while i < w.len() - 1 {
+        short.push(w[i]);
+        i += 1;
+    }
+    assert!(decode(&short[..], false).err() == Some(ParamError::Truncated));
+    let mut short_token = Vec::new();
+    append_varint(&mut short_token, 0x02);
+    append_varint(&mut short_token, 17);
+    i = 0;
+    while i < token.len() {
+        short_token.push(token[i]);
+        i += 1;
+    }
+    assert!(decode(&short_token[..], false).err() == Some(ParamError::Truncated));
+
+    // stateless_reset_token is exactly 16 bytes.
+    let w = one_param(0x02, &token[..]);
+    assert!(decode(&w[..], false).unwrap().stateless_reset_token == Some(token));
+    let w = one_param(0x02, &token[..15]);
+    assert!(decode(&w[..], false).err() == Some(ParamError::Invalid));
+    let seventeen = [0u8; 17];
+    let w = one_param(0x02, &seventeen[..]);
+    assert!(decode(&w[..], false).err() == Some(ParamError::Invalid));
+    let w = one_param(0x02, &[]);
+    assert!(decode(&w[..], false).err() == Some(ParamError::Invalid));
+    let w = one_param(0x02, &token[..]);
+    assert!(decode(&w[..], true).err() == Some(ParamError::ServerOnly));
+
+    // disable_active_migration must have a zero-length value.
+    assert!(decode(&[0x0c, 0x00], false).unwrap().disable_active_migration);
+    assert!(decode(&[0x0c, 0x00], true).unwrap().disable_active_migration);
+    assert!(decode(&[0x0c, 0x01, 0x00], false).err() == Some(ParamError::Invalid));
+    assert!(decode(&[0x0c], false).err() == Some(ParamError::Truncated));
+    assert!(decode(&[0x0c, 0x00, 0x0c, 0x00], false).err() == Some(ParamError::Duplicate));
+
+    // Integer values must be one varint filling the declared length exactly.
+    assert!(decode(&[0x04, 0x00], false).err() == Some(ParamError::Invalid));
+    assert!(decode(&[0x04, 0x02, 0x40, 0x01], false).unwrap().initial_max_data == 1);
+    assert!(decode(&[0x04, 0x02, 0x01, 0x02], false).err() == Some(ParamError::Invalid));
+    assert!(decode(&[0x04, 0x01, 0x40], false).err() == Some(ParamError::Invalid));
+    assert!(decode(&[0x04, 0x02, 0x01], false).err() == Some(ParamError::Truncated));
+    assert!(decode(&[0x04, 0x09, 0xc0, 0, 0, 0, 0, 0, 0, 1, 0], false).err() == Some(ParamError::Invalid));
+
+    // Server-only parameters from a client, and the same bytes from a server.
+    assert!(decode(&[0x00, 0x00], true).err() == Some(ParamError::ServerOnly));
+    assert!(decode(&[0x00, 0x00], false).unwrap().original_dcid == Some(bytes(&[])));
+    assert!(decode(&[0x02, 0x00], true).err() == Some(ParamError::ServerOnly));
+    assert!(decode(&[0x0d, 0x03, 1, 2, 3], true).err() == Some(ParamError::ServerOnly));
+    assert!(decode(&[0x0d, 0x03, 1, 2, 3], false).unwrap() == base);
+    assert!(decode(&[0x10, 0x00], true).err() == Some(ParamError::ServerOnly));
+    assert!(decode(&[0x10, 0x00], false).unwrap().retry_source_cid == Some(bytes(&[])));
+
+    // Unknown ids, including preferred_address (0x0d), are skipped when allowed.
+    let mut skipped = Vec::new();
+    append_param(&mut skipped, 0x0d, &[1, 2, 3]);
+    append_param(&mut skipped, 0x21, &[4, 5]);
+    append_int(&mut skipped, 0x04, 9);
+    let mut expected = Params::new();
+    expected.initial_max_data = 9;
+    assert!(decode(&skipped[..], false).unwrap() == expected);
+    assert!(decode(&skipped[..], true).err() == Some(ParamError::ServerOnly));
+
+    // Duplicates: known, unknown, zero-length, and preferred_address.
+    let mut dup = Vec::new();
+    append_int(&mut dup, 0x04, 1);
+    append_int(&mut dup, 0x04, 2);
+    assert!(decode(&dup[..], false).err() == Some(ParamError::Duplicate));
+    assert!(decode(&dup[..], true).err() == Some(ParamError::Duplicate));
+
+    let mut dup = Vec::new();
+    append_param(&mut dup, 0x21, &[1]);
+    append_param(&mut dup, 0x21, &[2]);
+    assert!(decode(&dup[..], false).err() == Some(ParamError::Duplicate));
+    assert!(decode(&dup[..], true).err() == Some(ParamError::Duplicate));
+
+    let mut dup = Vec::new();
+    append_param(&mut dup, 0x0d, &[1]);
+    append_param(&mut dup, 0x0d, &[2]);
+    assert!(decode(&dup[..], false).err() == Some(ParamError::Duplicate));
+
+    let mut dup = Vec::new();
+    append_int(&mut dup, 0x03, 1200);
+    append_int(&mut dup, 0x03, 1201);
+    assert!(decode(&dup[..], false).err() == Some(ParamError::Duplicate));
+
+    // 65535 bytes are accepted, one more is not. Thousands of distinct unknown
+    // ids must stay cheap, and a repeated one among them is still found.
+    let mut big = Vec::new();
+    let mut id = 0x4000;
+    while big.len() + 5 <= 65535 {
+        append_param(&mut big, id, &[]);
+        id += 1;
+    }
+    assert!(decode(&big[..], true).unwrap() == base);
+    let last = big.len() - 5;
+    let mut repeated = big[..last].to_vec();
+    append_param(&mut repeated, 0x4000, &[]);
+    assert!(decode(&repeated[..], true).err() == Some(ParamError::Duplicate));
+    big.resize(65536, 0);
+    assert!(decode(&big[..], true).err() == Some(ParamError::Invalid));
+
+    // Every prefix of the full encodings decodes without panicking; any prefix
+    // that is not a complete parameter sequence is Truncated.
+    let mut size = 0;
+    while size < wire.len() {
+        match decode(&wire[..size], false) {
+            Ok(_) => {}
+            Err(ParamError::Truncated) => {}
+            Err(_) => assert!(false),
+        }
+        size += 1;
+    }
+    assert!(decode(&wire[..], false).unwrap() == full);
+
+    let mut size = 0;
+    while size < client_wire.len() {
+        match decode(&client_wire[..size], true) {
+            Ok(_) => {}
+            Err(ParamError::Truncated) => {}
+            Err(_) => assert!(false),
+        }
+        size += 1;
+    }
+    assert!(decode(&client_wire[..], true).unwrap() == client);
+
+    println!("params ok");
+}
