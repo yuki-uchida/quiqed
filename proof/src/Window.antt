@@ -1,0 +1,837 @@
+-- Window: the receive-side packet-number window with bounded memory.
+-- One packet number space keeps its floor, the finite list of remembered
+-- numbers, and a ghost list of every number whose packet was processed (one
+-- entry per processing). The ghost list is only read by the theorems below:
+-- `fresh` and the floor and remembered fields of `step` do not depend on it.
+from std.Bool use Bool, false, true, false≢true, true≢false, cond, not, ◌&&◌, ◌||◌, and-false
+from std.Nat use ℕ, suc, zero, one, ◌≤◌, ◌<◌, zero-le, suc-le-suc, le_refl, le_trans, le_of_suc-le-suc, not-suc-le-zero, lt_of_not-le, lt_of_lt_of_le, not-le_of_lt, max, le-max_left
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A finite list of packet numbers, newest first.
+data Seen : Type 0 where
+  none : Seen
+  more : ℕ → Seen → Seen
+
+-- Structural equality test for natural numbers.
+equal : ℕ → ℕ → Bool
+equal zero zero = true
+equal zero (suc b) = false
+equal (suc a) zero = false
+equal (suc a) (suc b) = equal a b
+
+-- Whether n occurs in a finite list.
+seen : ℕ → Seen → Bool
+seen n none = false
+seen n (more x xs) = equal n x || seen n xs
+
+-- How many times n occurs in a finite list.
+count : ℕ → Seen → ℕ
+count n none = zero
+count n (more x xs) = cond (equal n x) (suc (count n xs)) (count n xs)
+
+-- Boolean test for a ≤ b.
+leB : ℕ → ℕ → Bool
+leB zero m = true
+leB (suc n) zero = false
+leB (suc n) (suc m) = leB n m
+
+-- A receiver state: the floor, the remembered numbers, and the ghost list of
+-- processed numbers.
+data State : Type 0 where
+  state : ℕ → Seen → Seen → State
+
+floorOf : State → ℕ
+floorOf (state f r g) = f
+
+remOf : State → Seen
+remOf (state f r g) = r
+
+ghostOf : State → Seen
+ghostOf (state f r g) = g
+
+-- Whether n may be accepted: n is not below the floor and is not remembered.
+fresh : ℕ → State → Bool
+fresh n s = leB (floorOf s) n && not (seen n (remOf s))
+
+-- Drop every remembered number below the given floor.
+dropBelow : ℕ → Seen → Seen
+dropBelow f none = none
+dropBelow f (more x xs) =
+  cond (leB f x) (more x (dropBelow f xs)) (dropBelow f xs)
+
+-- An event: receive a packet number, or forget below a new floor.
+data Event : Type 0 where
+  receive : ℕ → Event
+  forget : ℕ → Event
+
+-- Apply one event. Receiving a fresh number remembers it and appends it to the
+-- ghost list; a duplicate changes nothing. Forgetting raises the floor to the
+-- larger of the two and drops remembered numbers below it.
+step : Event → State → State
+step (receive n) (state f r g) =
+  cond (fresh n (state f r g))
+    (state f (more n r) (more n g))
+    (state f r g)
+step (forget a) (state f r g) =
+  state (max f a) (dropBelow (max f a) r) g
+
+-- State fields of a conditional state reduce branchwise.
+floorOf-cond : (b : Bool) → (x y : State) →
+    floorOf (cond b x y) ≡ cond b (floorOf x) (floorOf y)
+floorOf-cond true x y = refl
+floorOf-cond false x y = refl
+
+remOf-cond : (b : Bool) → (x y : State) →
+    remOf (cond b x y) ≡ cond b (remOf x) (remOf y)
+remOf-cond true x y = refl
+remOf-cond false x y = refl
+
+ghostOf-cond : (b : Bool) → (x y : State) →
+    ghostOf (cond b x y) ≡ cond b (ghostOf x) (ghostOf y)
+ghostOf-cond true x y = refl
+ghostOf-cond false x y = refl
+
+-- A finite sequence of events.
+data EventList : Type 0 where
+  finish : EventList
+  later : Event → EventList → EventList
+
+-- Run a finite sequence of events from a state.
+run : EventList → State → State
+run finish s = s
+run (later e es) s = run es (step e s)
+
+-- The empty state: floor zero, nothing remembered, nothing processed.
+initial : State
+initial = state zero none none
+
+-- Basic Boolean facts.
+
+-- x || false is x.
+or-right-false : (x : Bool) → (x || false) ≡ x
+or-right-false true = refl
+or-right-false false = refl
+
+-- A true right operand makes a disjunction true.
+or-true-right : (a b : Bool) → b ≡ true → (a || b) ≡ true
+or-true-right true b h = refl
+or-true-right false b h = h
+
+-- A true left operand makes a disjunction true.
+or-true-left : (a b : Bool) → a ≡ true → (a || b) ≡ true
+or-true-left true b h = refl
+or-true-left false b h = absurd (false≢true h)
+
+-- A false disjunction has a false left operand.
+or-false-left : (a b : Bool) → (a || b) ≡ false → a ≡ false
+or-false-left true b h = absurd (true≢false h)
+or-false-left false b h = refl
+
+-- A false disjunction has a false right operand.
+or-false-right : (a b : Bool) → (a || b) ≡ false → b ≡ false
+or-false-right true b h = absurd (true≢false h)
+or-false-right false b h = h
+
+-- A true disjunction with a false left operand has a true right operand.
+or-false-left-true : (a b : Bool) → a ≡ false → (a || b) ≡ true → b ≡ true
+or-false-left-true true b h hh = absurd (true≢false h)
+or-false-left-true false b h hh = hh
+
+-- A true disjunction with a false right operand has a true left operand.
+or-true-right-false : (a b : Bool) → b ≡ false → (a || b) ≡ true → a ≡ true
+or-true-right-false true true h hh = absurd (true≢false h)
+or-true-right-false true false h hh = refl
+or-true-right-false false true h hh = absurd (true≢false h)
+or-true-right-false false false h hh = absurd (false≢true hh)
+
+-- A true conjunction has a true left operand.
+and-true-left : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and-true-left true b h = refl
+and-true-left false b h = absurd (false≢true h)
+
+-- A true conjunction has a true right operand.
+and-true-right : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and-true-right true b h = h
+and-true-right false b h = absurd (false≢true h)
+
+-- A false conjunction with a true left operand has a false right operand.
+and-true-left-false : (a b : Bool) → a ≡ true → (a && b) ≡ false → b ≡ false
+and-true-left-false true b h hh = hh
+and-true-left-false false b h hh = absurd (false≢true h)
+
+-- A negation is false exactly when its operand is true.
+not-false-is-true : (b : Bool) → not b ≡ false → b ≡ true
+not-false-is-true true h = refl
+not-false-is-true false h = absurd (true≢false h)
+
+-- A negation is true exactly when its operand is false.
+not-true-is-false : (b : Bool) → not b ≡ true → b ≡ false
+not-true-is-false true h = absurd (false≢true h)
+not-true-is-false false h = refl
+
+-- A Boolean that is not true is false.
+not-true-is-false-b : (b : Bool) → (b ≡ true → ⊥) → b ≡ false
+not-true-is-false-b true h = absurd (h refl)
+not-true-is-false-b false h = refl
+
+-- Structural equality on naturals is reflexive.
+equal-refl : (n : ℕ) → equal n n ≡ true
+unfolding equal
+equal-refl zero = refl
+equal-refl (suc n) = equal-refl n
+
+-- Structural equality on naturals is sound.
+equal-sound : (m n : ℕ) → equal m n ≡ true → m ≡ n
+unfolding equal
+equal-sound zero zero h = refl
+equal-sound zero (suc n) h = absurd (false≢true h)
+equal-sound (suc m) zero h = absurd (false≢true h)
+equal-sound (suc m) (suc n) h = ap suc (equal-sound m n h)
+
+-- leB is sound for ≤.
+leB-sound : (a b : ℕ) → leB a b ≡ true → a ≤ b
+unfolding leB
+leB-sound zero b h = zero-le
+leB-sound (suc a) zero h = absurd (false≢true h)
+leB-sound (suc a) (suc b) h = suc-le-suc (leB-sound a b h)
+
+-- leB is complete for ≤.
+leB-complete : (a b : ℕ) → a ≤ b → leB a b ≡ true
+unfolding leB
+leB-complete zero b h = refl
+leB-complete (suc a) zero h = absurd (not-suc-le-zero h)
+leB-complete (suc a) (suc b) h =
+  leB-complete a b (le_of_suc-le-suc h)
+
+-- A false leB means the second number is below the first.
+leB-false : (a b : ℕ) → leB a b ≡ false → b < a
+leB-false a b h =
+  lt_of_not-le (λ hab. true≢false (sym (leB-complete a b hab) ∙ h))
+
+-- A number below another has a false leB.
+leB-false-of-lt : (a b : ℕ) → b < a → leB a b ≡ false
+leB-false-of-lt a b h =
+  not-true-is-false-b (leB a b) (λ e. not-le_of_lt h (leB-sound a b e))
+
+-- Raising the floor keeps a false leB false.
+leB-false-mono : (f g n : ℕ) → f ≤ g → leB f n ≡ false → leB g n ≡ false
+leB-false-mono f g n hfg hf =
+  leB-false-of-lt g n (lt_of_lt_of_le (leB-false f n hf) hfg)
+
+-- Seen-list membership.
+
+-- Consing n onto a list makes n seen.
+seen-self : (n : ℕ) → (s : Seen) → seen n (more n s) ≡ true
+unfolding seen
+seen-self n s =
+  subst (λ b. (b || seen n s) ≡ true) (sym (equal-refl n)) refl
+
+-- A seen number stays seen when another number is consed onto the list.
+seen-weaken : (n m : ℕ) → (s : Seen) → seen n s ≡ true → seen n (more m s) ≡ true
+unfolding seen
+seen-weaken n m s h = or-true-right (equal n m) (seen n s) h
+
+-- An unequal head does not affect whether n is seen.
+seen-more-false : (n x : ℕ) → (xs : Seen) → equal n x ≡ false →
+    seen n (more x xs) ≡ seen n xs
+unfolding seen
+seen-more-false n x xs h =
+  subst (λ b. (b || seen n xs) ≡ seen n xs) (sym h) refl
+
+-- A matching head makes n seen.
+seen-more-true : (n x : ℕ) → (xs : Seen) → equal n x ≡ true →
+    seen n (more x xs) ≡ true
+unfolding seen
+seen-more-true n x xs h =
+  subst (λ b. (b || seen n xs) ≡ true) (sym h) refl
+
+-- Count of an absent number is zero.
+count-zero-unseen : (n : ℕ) → (s : Seen) → seen n s ≡ false → count n s ≡ zero
+unfolding seen count
+count-zero-unseen n none h = refl
+count-zero-unseen n (more x xs) h =
+  subst (λ b. cond b (suc (count n xs)) (count n xs) ≡ zero)
+    (sym (or-false-left (equal n x) (seen n xs) h))
+    (count-zero-unseen n xs (or-false-right (equal n x) (seen n xs) h))
+
+-- Count after a matching head is the successor.
+
+count-more-true : (n x : ℕ) → (xs : Seen) → equal n x ≡ true →
+    count n (more x xs) ≡ suc (count n xs)
+unfolding count
+count-more-true n x xs h =
+  subst (λ b. cond b (suc (count n xs)) (count n xs) ≡ suc (count n xs)) (sym h) refl
+
+-- Count after a non-matching head is unchanged.
+count-more-false : (n x : ℕ) → (xs : Seen) → equal n x ≡ false →
+    count n (more x xs) ≡ count n xs
+unfolding count
+count-more-false n x xs h =
+  subst (λ b. cond b (suc (count n xs)) (count n xs) ≡ count n xs) (sym h) refl
+
+-- A seen number stays seen in a conditional cons whose kept branch is a cons.
+seen-cond-cons : (b : Bool) → (n x : ℕ) → (d : Seen) → seen n d ≡ true →
+    seen n (cond b (more x d) d) ≡ true
+unfolding seen
+seen-cond-cons true n x d h =
+  or-true-right (equal n x) (seen n d) h
+seen-cond-cons false n x d h = h
+
+-- A non-matching cons can be dropped from a conditional cons.
+seen-cond-cons-drop : (b : Bool) → (n x : ℕ) → (d : Seen) →
+    equal n x ≡ false → seen n (cond b (more x d) d) ≡ true →
+    seen n d ≡ true
+unfolding seen
+seen-cond-cons-drop true n x d hEq h =
+  or-false-left-true (equal n x) (seen n d) hEq h
+seen-cond-cons-drop false n x d hEq h = h
+
+seen-dropBelow-drop-more :
+    (n x f : ℕ) → (xs : Seen) →
+    (seen n (dropBelow f xs) ≡ true → seen n xs ≡ true) →
+    (beq : Bool) → beq ≡ equal n x →
+    seen n (dropBelow f (more x xs)) ≡ true →
+    seen n (more x xs) ≡ true
+unfolding dropBelow seen equal
+seen-dropBelow-drop-more n x f xs ih true hbeq h =
+  or-true-left (equal n x) (seen n xs) (sym hbeq)
+seen-dropBelow-drop-more n x f xs ih false hbeq h =
+  or-true-right (equal n x) (seen n xs)
+    (ih (seen-cond-cons-drop (leB f x) n x (dropBelow f xs) (sym hbeq) h))
+
+-- Dropping below a floor cannot create a remembered number.
+seen-dropBelow-drop : (n f : ℕ) → (r : Seen) →
+    seen n (dropBelow f r) ≡ true → seen n r ≡ true
+unfolding dropBelow seen
+seen-dropBelow-drop n f none h = absurd (false≢true h)
+seen-dropBelow-drop n f (more x xs) h =
+  seen-dropBelow-drop-more n x f xs (seen-dropBelow-drop n f xs)
+    (equal n x) refl h
+
+seen-dropBelow-keep-more :
+    (n x f : ℕ) → (xs : Seen) →
+    (leB f n ≡ true → seen n xs ≡ true →
+      seen n (dropBelow f xs) ≡ true) →
+    (beq : Bool) → beq ≡ equal n x →
+    seen n (more x xs) ≡ true → leB f n ≡ true →
+    seen n (dropBelow f (more x xs)) ≡ true
+unfolding dropBelow seen equal
+seen-dropBelow-keep-more n x f xs ih true hbeq hs hf =
+  subst (λ b.
+      seen n (cond b (more x (dropBelow f xs)) (dropBelow f xs)) ≡ true)
+    (sym hfx)
+    (or-true-left (equal n x) (seen n (dropBelow f xs)) (sym hbeq))
+  where
+    e : n ≡ x
+    e = equal-sound n x (sym hbeq)
+    hfx : leB f x ≡ true
+    hfx = subst (λ k. leB f k ≡ true) e hf
+seen-dropBelow-keep-more n x f xs ih false hbeq hs hf =
+  seen-cond-cons (leB f x) n x (dropBelow f xs)
+    (ih hf (or-false-left-true (equal n x) (seen n xs) (sym hbeq) hs))
+
+-- Dropping below a floor keeps every remembered number at or above it.
+seen-dropBelow-keep : (n f : ℕ) → (r : Seen) → leB f n ≡ true →
+    seen n r ≡ true → seen n (dropBelow f r) ≡ true
+unfolding dropBelow seen
+seen-dropBelow-keep n f none hf hs = absurd (false≢true hs)
+seen-dropBelow-keep n f (more x xs) hf hs =
+  seen-dropBelow-keep-more n x f xs (seen-dropBelow-keep n f xs)
+    (equal n x) refl hs hf
+
+-- Package-Support: Boolean behaviour of a fresh receive.
+
+-- A fresh number is at or above the floor.
+fresh-floor : (n : ℕ) → (s : State) → fresh n s ≡ true → leB (floorOf s) n ≡ true
+unfolding leB fresh
+fresh-floor n s h =
+  and-true-left (leB (floorOf s) n) (not (seen n (remOf s))) h
+
+-- A fresh number is not remembered.
+fresh-unseen : (n : ℕ) → (s : State) → fresh n s ≡ true → seen n (remOf s) ≡ false
+unfolding leB fresh
+fresh-unseen n s h =
+  not-true-is-false (seen n (remOf s))
+    (and-true-right (leB (floorOf s) n) (not (seen n (remOf s))) h)
+
+-- A remembered number stays seen when an event adds another or drops below a floor.
+
+-- A seen number stays seen when another number is consed onto the list, in the form used below.
+seen-cons-cond : (b : Bool) → (n m : ℕ) → (r : Seen) → seen n r ≡ true →
+    seen n (cond b (more m r) r) ≡ true
+unfolding seen
+seen-cons-cond true n m r h = seen-weaken n m r h
+seen-cons-cond false n m r h = h
+
+-- Adding a matching head makes n seen.
+seen-cons-eq : (n m : ℕ) → (r : Seen) → equal n m ≡ true →
+    seen n (more m r) ≡ true
+unfolding seen
+seen-cons-eq n m r h = or-true-left (equal n m) (seen n r) h
+
+-- A non-matching head can be ignored in a seen test.
+seen-cons-ne : (n m : ℕ) → (r : Seen) → equal n m ≡ false →
+    seen n (more m r) ≡ true → seen n r ≡ true
+unfolding seen
+seen-cons-ne n m r h hseen = or-false-left-true (equal n m) (seen n r) h hseen
+
+-- Invariants of the ghost history.
+
+-- Every number occurs in the ghost list at most once.
+ghost-once : State → Type 0
+ghost-once s = (n : ℕ) → count n (ghostOf s) ≤ one
+
+-- Every ghost number at or above the floor is still remembered.
+ghost-covered : State → Type 0
+ghost-covered s =
+  (n : ℕ) → seen n (ghostOf s) ≡ true → leB (floorOf s) n ≡ true →
+    seen n (remOf s) ≡ true
+
+-- Every remembered number occurs in the ghost list.
+ghost-sound : State → Type 0
+ghost-sound s = (n : ℕ) → seen n (remOf s) ≡ true → seen n (ghostOf s) ≡ true
+
+-- The three invariants together.
+good : State → Type 0
+good s = ghost-once s × ghost-covered s × ghost-sound s
+
+-- Initial state satisfies the invariants.
+once-initial : ghost-once initial
+unfolding ghost-once ghostOf initial count
+once-initial n = zero-le
+
+covered-initial : ghost-covered initial
+unfolding ghost-covered ghostOf floorOf initial seen
+covered-initial n h hf = absurd (false≢true h)
+
+sound-initial : ghost-sound initial
+unfolding ghost-sound ghostOf remOf initial seen
+sound-initial n h = absurd (false≢true h)
+
+good-initial : good initial
+unfolding good
+good-initial = (once-initial, covered-initial, sound-initial)
+
+-- A fresh number does not occur in the ghost list.
+fresh-ghost-unseen : (m : ℕ) → (s : State) → ghost-covered s →
+    fresh m s ≡ true → seen m (ghostOf s) ≡ false
+unfolding ghost-covered
+fresh-ghost-unseen m s cov h =
+  not-true-is-false-b (seen m (ghostOf s)) (λ hg.
+    true≢false (sym (cov m hg (fresh-floor m s h)) ∙ fresh-unseen m s h))
+
+once-cons-helper :
+    (beq : Bool) → (n m : ℕ) → (g : Seen) → beq ≡ equal n m →
+    count m g ≡ zero → count n g ≤ one → count n (more m g) ≤ one
+unfolding count
+once-cons-helper true n m g hbeq hzero hle =
+  subst (λ x. x ≤ one)
+    (sym eqOne)
+    (le_refl one)
+  where
+    e : n ≡ m
+    e = equal-sound n m (sym hbeq)
+    hzero' : count n g ≡ zero
+    hzero' = subst (λ k. count k g ≡ zero) (sym e) hzero
+    eqOne : count n (more m g) ≡ one
+    eqOne =
+      count-more-true n m g (sym hbeq) ∙ ap suc hzero'
+once-cons-helper false n m g hbeq hzero hle =
+  subst (λ x. x ≤ one) (sym (count-more-false n m g (sym hbeq))) hle
+
+-- Adding a fresh number keeps the count at most one.
+once-cons : (n m : ℕ) → (g : Seen) → count m g ≡ zero → count n g ≤ one →
+    count n (more m g) ≤ one
+once-cons n m g hzero hle =
+  once-cons-helper (equal n m) n m g refl hzero hle
+
+-- The ghost list after one receive.
+once-receive-helper :
+    (b : Bool) → (n m : ℕ) → (f : ℕ) → (r g : Seen) →
+    b ≡ fresh m (state f r g) →
+    ghost-once (state f r g) → ghost-covered (state f r g) →
+    count n (cond b (more m g) g) ≤ one
+unfolding ghost-once ghostOf
+once-receive-helper false n m f r g hb inv cov = inv n
+once-receive-helper true n m f r g hb inv cov =
+  once-cons n m g
+    (count-zero-unseen m g (fresh-ghost-unseen m (state f r g) cov (sym hb)))
+    (inv n)
+
+-- Receiving one number preserves the at-most-once invariant.
+once-receive : (n m : ℕ) → (f : ℕ) → (r g : Seen) →
+    ghost-once (state f r g) → ghost-covered (state f r g) →
+    count n (ghostOf (step (receive m) (state f r g))) ≤ one
+unfolding step ghostOf
+once-receive n m f r g inv cov =
+  subst (λ z. count n z ≤ one)
+    (sym (ghostOf-cond (fresh m (state f r g))
+      (state f (more m r) (more m g)) (state f r g)))
+    (once-receive-helper (fresh m (state f r g)) n m f r g refl inv cov)
+
+-- Forgetting preserves the at-most-once invariant.
+once-forget : (n a : ℕ) → (f : ℕ) → (r g : Seen) →
+    ghost-once (state f r g) →
+    count n (ghostOf (step (forget a) (state f r g))) ≤ one
+unfolding step ghostOf ghost-once
+once-forget n a f r g inv = inv n
+
+once-step : (e : Event) → (s : State) → ghost-once s → ghost-covered s →
+    ghost-once (step e s)
+unfolding ghost-once
+once-step (receive m) (state f r g) inv cov =
+  λ n. once-receive n m f r g inv cov
+once-step (forget a) (state f r g) inv cov =
+  λ n. once-forget n a f r g inv
+
+-- Coveredness helpers.
+
+covered-receive-more :
+    (beq : Bool) → (n m : ℕ) → (f : ℕ) → (r g : Seen) →
+    beq ≡ equal n m → ghost-covered (state f r g) →
+    seen n (more m g) ≡ true → leB f n ≡ true →
+    seen n (more m r) ≡ true
+unfolding ghost-covered ghostOf floorOf remOf
+covered-receive-more true n m f r g hbeq cov hseen hle =
+  seen-cons-eq n m r (sym hbeq)
+covered-receive-more false n m f r g hbeq cov hseen hle =
+  seen-weaken n m r (cov n (seen-cons-ne n m g (sym hbeq) hseen) hle)
+
+covered-receive-helper :
+    (b : Bool) → (n m : ℕ) → (f : ℕ) → (r g : Seen) →
+    b ≡ fresh m (state f r g) → ghost-covered (state f r g) →
+    seen n (cond b (more m g) g) ≡ true →
+    leB (cond b f f) n ≡ true →
+    seen n (cond b (more m r) r) ≡ true
+unfolding ghost-covered ghostOf floorOf remOf
+covered-receive-helper false n m f r g hb cov hseen hle =
+  cov n hseen hle
+covered-receive-helper true n m f r g hb cov hseen hle =
+  covered-receive-more (equal n m) n m f r g refl cov hseen hle
+
+covered-receive : (n m : ℕ) → (f : ℕ) → (r g : Seen) →
+    ghost-covered (state f r g) →
+    seen n (ghostOf (step (receive m) (state f r g))) ≡ true →
+    leB (floorOf (step (receive m) (state f r g))) n ≡ true →
+    seen n (remOf (step (receive m) (state f r g))) ≡ true
+unfolding step ghostOf floorOf remOf
+covered-receive n m f r g cov hseen hle =
+  subst (λ z. seen n z ≡ true)
+    (sym (remOf-cond b x y))
+    (covered-receive-helper b n m f r g refl cov
+      (subst (λ z. seen n z ≡ true) (ghostOf-cond b x y) hseen)
+      (subst (λ z. leB z n ≡ true) (floorOf-cond b x y) hle))
+  where
+    b : Bool
+    b = fresh m (state f r g)
+    x : State
+    x = state f (more m r) (more m g)
+    y : State
+    y = state f r g
+
+covered-forget : (n a : ℕ) → (f : ℕ) → (r g : Seen) →
+    ghost-covered (state f r g) →
+    seen n (ghostOf (step (forget a) (state f r g))) ≡ true →
+    leB (floorOf (step (forget a) (state f r g))) n ≡ true →
+    seen n (remOf (step (forget a) (state f r g))) ≡ true
+unfolding step ghostOf remOf floorOf ghost-covered
+covered-forget n a f r g cov hseen hle =
+  seen-dropBelow-keep n (max f a) r hle
+    (cov n hseen
+      (leB-complete f n
+        (le_trans (le-max_left f a) (leB-sound (max f a) n hle))))
+
+covered-step : (e : Event) → (s : State) → ghost-covered s →
+    ghost-covered (step e s)
+unfolding ghost-covered
+covered-step (receive m) (state f r g) cov =
+  λ n. covered-receive n m f r g cov
+covered-step (forget a) (state f r g) cov =
+  λ n. covered-forget n a f r g cov
+
+-- Soundness helpers.
+
+sound-receive-more :
+    (beq : Bool) → (n m : ℕ) → (f : ℕ) → (r g : Seen) →
+    beq ≡ equal n m → ghost-sound (state f r g) →
+    seen n (more m r) ≡ true → seen n (more m g) ≡ true
+unfolding ghost-sound remOf ghostOf
+sound-receive-more true n m f r g hbeq snd hseen =
+  seen-cons-eq n m g (sym hbeq)
+sound-receive-more false n m f r g hbeq snd hseen =
+  seen-weaken n m g (snd n (seen-cons-ne n m r (sym hbeq) hseen))
+
+sound-receive-helper :
+    (b : Bool) → (n m : ℕ) → (f : ℕ) → (r g : Seen) →
+    b ≡ fresh m (state f r g) → ghost-sound (state f r g) →
+    seen n (cond b (more m r) r) ≡ true →
+    seen n (cond b (more m g) g) ≡ true
+unfolding ghost-sound remOf ghostOf
+sound-receive-helper false n m f r g hb snd hseen = snd n hseen
+sound-receive-helper true n m f r g hb snd hseen =
+  sound-receive-more (equal n m) n m f r g refl snd hseen
+
+sound-receive : (n m : ℕ) → (f : ℕ) → (r g : Seen) →
+    ghost-sound (state f r g) →
+    seen n (remOf (step (receive m) (state f r g))) ≡ true →
+    seen n (ghostOf (step (receive m) (state f r g))) ≡ true
+unfolding step remOf ghostOf
+sound-receive n m f r g snd hseen =
+  subst (λ z. seen n z ≡ true)
+    (sym (ghostOf-cond b x y))
+    (sound-receive-helper b n m f r g refl snd
+      (subst (λ z. seen n z ≡ true) (remOf-cond b x y) hseen))
+  where
+    b : Bool
+    b = fresh m (state f r g)
+    x : State
+    x = state f (more m r) (more m g)
+    y : State
+    y = state f r g
+
+sound-forget : (n a : ℕ) → (f : ℕ) → (r g : Seen) →
+    ghost-sound (state f r g) →
+    seen n (remOf (step (forget a) (state f r g))) ≡ true →
+    seen n (ghostOf (step (forget a) (state f r g))) ≡ true
+unfolding step remOf ghostOf ghost-sound
+sound-forget n a f r g snd hseen =
+  snd n (seen-dropBelow-drop n (max f a) r hseen)
+
+sound-step : (e : Event) → (s : State) → ghost-sound s →
+    ghost-sound (step e s)
+unfolding ghost-sound
+sound-step (receive m) (state f r g) snd =
+  λ n. sound-receive n m f r g snd
+sound-step (forget a) (state f r g) snd =
+  λ n. sound-forget n a f r g snd
+
+-- All three invariants hold after every event and every event list.
+good-step : (e : Event) → (s : State) → good s → good (step e s)
+unfolding good
+good-step e s g = (once-step e s g.0 g.1, covered-step e s g.1, sound-step e s g.2)
+
+good-run-from : (es : EventList) → (s : State) → good s → good (run es s)
+unfolding run good
+good-run-from finish s g = g
+good-run-from (later e es) s g =
+  good-run-from es (step e s) (good-step e s g)
+
+good-run : (es : EventList) → good (run es initial)
+good-run es = good-run-from es initial good-initial
+
+-- Theorem 1 (processed once): a packet number the receiver processed appears
+-- in the ghost history at most once, so no packet is handed on twice.
+theorem-processed-once : (es : EventList) → (n : ℕ) →
+    count n (ghostOf (run es initial)) ≤ one
+unfolding good ghost-once
+theorem-processed-once es = (good-run es).0
+
+-- Theorem 2 (ack sound): every remembered number was processed, so an ACK
+-- that lists a remembered number never claims a packet the receiver skipped.
+theorem-ack-sound : (es : EventList) → (n : ℕ) →
+    seen n (remOf (run es initial)) ≡ true →
+    seen n (ghostOf (run es initial)) ≡ true
+unfolding good ghost-sound
+theorem-ack-sound es = (good-run es).2
+
+-- Theorem 3 (ack complete): every processed number at or above the floor is
+-- still remembered, so an ACK never omits a packet the receiver still accepts.
+theorem-ack-complete : (es : EventList) → (n : ℕ) →
+    seen n (ghostOf (run es initial)) ≡ true →
+    floorOf (run es initial) ≤ n →
+    seen n (remOf (run es initial)) ≡ true
+unfolding good ghost-covered
+theorem-ack-complete es n hseen hle =
+  (good-run es).1 n hseen (leB-complete (floorOf (run es initial)) n hle)
+
+-- Floor monotonicity helpers.
+
+-- A conditional choice of the same number is that number or above.
+le-cond-same : (b : Bool) → (x : ℕ) → x ≤ cond b x x
+le-cond-same true x = le_refl x
+le-cond-same false x = le_refl x
+
+-- One event never lowers the floor.
+step-floor : (e : Event) → (s : State) → floorOf s ≤ floorOf (step e s)
+unfolding step floorOf
+step-floor (receive m) (state f r g) =
+  subst (λ x. f ≤ x)
+    (sym (floorOf-cond (fresh m (state f r g))
+      (state f (more m r) (more m g)) (state f r g)))
+    (le-cond-same (fresh m (state f r g)) f)
+step-floor (forget a) (state f r g) = le-max_left f a
+
+-- Any further event list never lowers the floor.
+run-floor : (es : EventList) → (s : State) → floorOf s ≤ floorOf (run es s)
+unfolding run
+run-floor finish s = le_refl (floorOf s)
+run-floor (later e es) s =
+  le_trans (step-floor e s) (run-floor es (step e s))
+
+-- Theorem 6 (floor never falls): a later forget can only raise the floor, so
+-- a packet number once refused as too old is never accepted again.
+theorem-floor-monotone : (es : EventList) → (es2 : EventList) →
+    floorOf (run es initial) ≤ floorOf (run es2 (run es initial))
+theorem-floor-monotone es es2 = run-floor es2 (run es initial)
+
+-- New-number helpers.
+
+-- A conjunction of two true tests is true.
+and-true-intro : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+and-true-intro a b ha hb =
+  subst (λ x. (x && b) ≡ true) (sym ha)
+    (subst (λ y. (true && y) ≡ true) (sym hb) refl)
+
+-- Receiving a fresh number takes the accepting branch.
+step-receive-fresh : (n : ℕ) → (f : ℕ) → (r g : Seen) →
+    fresh n (state f r g) ≡ true →
+    step (receive n) (state f r g) ≡ state f (more n r) (more n g)
+unfolding step
+step-receive-fresh n f r g h =
+  subst (λ b.
+      cond b (state f (more n r) (more n g)) (state f r g) ≡
+      state f (more n r) (more n g))
+    (sym h) refl
+
+new-accepted-from : (s : State) → good s → (n : ℕ) →
+    floorOf s ≤ n → seen n (ghostOf s) ≡ false →
+    (fresh n s ≡ true) ×
+    (count n (ghostOf (step (receive n) s)) ≡ one)
+unfolding good ghost-sound ghost-covered ghost-once fresh ghostOf floorOf remOf
+new-accepted-from (state f r g) gd n hle hghost = (hfresh, hcount)
+  where
+    hrem : seen n r ≡ false
+    hrem =
+      not-true-is-false-b (seen n r)
+        (λ h. true≢false (sym (gd.2 n h) ∙ hghost))
+    hleB : leB f n ≡ true
+    hleB = leB-complete f n hle
+    hnot : not (seen n r) ≡ true
+    hnot = subst (λ b. not b ≡ true) (sym hrem) refl
+    hfresh : fresh n (state f r g) ≡ true
+    hfresh = and-true-intro (leB f n) (not (seen n r)) hleB hnot
+    eqStep : step (receive n) (state f r g) ≡ state f (more n r) (more n g)
+    eqStep = step-receive-fresh n f r g hfresh
+    hzero : count n g ≡ zero
+    hzero = count-zero-unseen n g hghost
+    eqCount : count n (more n g) ≡ one
+    eqCount = count-more-true n n g (equal-refl n) ∙ ap suc hzero
+    hcount : count n (ghostOf (step (receive n) (state f r g))) ≡ one
+    hcount =
+      subst (λ z. count n (ghostOf z) ≡ one) (sym eqStep) eqCount
+
+-- Theorem 5 (new numbers are accepted): an unprocessed number at or above the
+-- floor is fresh, and receiving it records it in the processed history once.
+theorem-new-is-accepted : (es : EventList) → (n : ℕ) →
+    floorOf (run es initial) ≤ n →
+    seen n (ghostOf (run es initial)) ≡ false →
+    (fresh n (run es initial) ≡ true) ×
+    (count n (ghostOf (step (receive n) (run es initial))) ≡ one)
+theorem-new-is-accepted es n hle hghost =
+  new-accepted-from (run es initial) (good-run es) n hle hghost
+
+-- Refusal helpers.
+
+-- A false left operand makes a conjunction false.
+and-false-left-false : (a b : Bool) → a ≡ false → (a && b) ≡ false
+and-false-left-false a b h =
+  subst (λ x. (x && b) ≡ false) (sym h) refl
+
+-- A false right operand makes a conjunction false.
+and-false-right-false : (a b : Bool) → b ≡ false → (a && b) ≡ false
+and-false-right-false a b h =
+  subst (λ x. (a && x) ≡ false) (sym h) (and-false a)
+
+-- A fresh test fails when the floor is above n.
+fresh-false-of-floor : (n : ℕ) → (s : State) →
+    leB (floorOf s) n ≡ false → fresh n s ≡ false
+unfolding fresh
+fresh-false-of-floor n s h =
+  and-false-left-false (leB (floorOf s) n) (not (seen n (remOf s))) h
+
+-- A fresh test fails when n is remembered.
+fresh-false-of-seen : (n : ℕ) → (s : State) →
+    seen n (remOf s) ≡ true → fresh n s ≡ false
+unfolding fresh
+fresh-false-of-seen n s h =
+  and-false-right-false (leB (floorOf s) n) (not (seen n (remOf s))) hnot
+  where
+    hnot : not (seen n (remOf s)) ≡ false
+    hnot = subst (λ b. not b ≡ false) (sym h) refl
+
+-- A failed fresh test at or above the floor means n is remembered.
+fresh-false-seen : (n : ℕ) → (s : State) →
+    leB (floorOf s) n ≡ true → fresh n s ≡ false →
+    seen n (remOf s) ≡ true
+unfolding fresh
+fresh-false-seen n s hle hfalse =
+  not-false-is-true (seen n (remOf s))
+    (and-true-left-false (leB (floorOf s) n) (not (seen n (remOf s)))
+      hle hfalse)
+
+fresh-forget-kept :
+    (lub : Bool) → (n a f : ℕ) → (r g : Seen) →
+    lub ≡ leB (max f a) n → seen n r ≡ true →
+    fresh n (state (max f a) (dropBelow (max f a) r) g) ≡ false
+unfolding floorOf remOf dropBelow
+fresh-forget-kept true n a f r g hlub hseen =
+  fresh-false-of-seen n (state (max f a) (dropBelow (max f a) r) g)
+    (seen-dropBelow-keep n (max f a) r (sym hlub) hseen)
+fresh-forget-kept false n a f r g hlub hseen =
+  fresh-false-of-floor n (state (max f a) (dropBelow (max f a) r) g) (sym hlub)
+
+fresh-forget-helper :
+    (b : Bool) → (n a f : ℕ) → (r g : Seen) →
+    b ≡ leB f n → fresh n (state f r g) ≡ false →
+    fresh n (state (max f a) (dropBelow (max f a) r) g) ≡ false
+unfolding floorOf remOf
+fresh-forget-helper false n a f r g hb hfalse =
+  fresh-false-of-floor n (state (max f a) (dropBelow (max f a) r) g)
+    (leB-false-mono f (max f a) n (le-max_left f a) (sym hb))
+fresh-forget-helper true n a f r g hb hfalse =
+  fresh-forget-kept (leB (max f a) n) n a f r g refl
+    (fresh-false-seen n (state f r g) (sym hb) hfalse)
+
+fresh-receive-bn :
+    (bn : Bool) → (n m f : ℕ) → (r g : Seen) →
+    bn ≡ leB f n → fresh n (state f r g) ≡ false →
+    fresh n (state f (more m r) (more m g)) ≡ false
+unfolding floorOf remOf
+fresh-receive-bn true n m f r g hbn hfalse =
+  fresh-false-of-seen n (state f (more m r) (more m g))
+    (seen-weaken n m r (fresh-false-seen n (state f r g) (sym hbn) hfalse))
+fresh-receive-bn false n m f r g hbn hfalse =
+  fresh-false-of-floor n (state f (more m r) (more m g)) (sym hbn)
+
+fresh-receive-helper :
+    (b : Bool) → (n m f : ℕ) → (r g : Seen) →
+    b ≡ fresh m (state f r g) → fresh n (state f r g) ≡ false →
+    fresh n (cond b (state f (more m r) (more m g)) (state f r g)) ≡ false
+fresh-receive-helper false n m f r g hb hfalse = hfalse
+fresh-receive-helper true n m f r g hb hfalse =
+  fresh-receive-bn (leB f n) n m f r g refl hfalse
+
+-- One event never makes a refused number fresh again.
+fresh-step-false : (e : Event) → (s : State) → (n : ℕ) →
+    fresh n s ≡ false → fresh n (step e s) ≡ false
+unfolding step
+fresh-step-false (receive m) (state f r g) n hfalse =
+  fresh-receive-helper (fresh m (state f r g)) n m f r g refl hfalse
+fresh-step-false (forget a) (state f r g) n hfalse =
+  fresh-forget-helper (leB f n) n a f r g refl hfalse
+
+-- Any further event list never makes a refused number fresh again.
+fresh-run-false : (es2 : EventList) → (s : State) → (n : ℕ) →
+    fresh n s ≡ false → fresh n (run es2 s) ≡ false
+unfolding run
+fresh-run-false finish s n hfalse = hfalse
+fresh-run-false (later e es2) s n hfalse =
+  fresh-run-false es2 (step e s) n (fresh-step-false e s n hfalse)
+
+-- Theorem 4 (refusal is final): a number refused as below the floor or as a
+-- duplicate is never accepted later, whatever events the connection sees.
+theorem-refusal-is-final : (es : EventList) → (es2 : EventList) → (n : ℕ) →
+    fresh n (run es initial) ≡ false →
+    fresh n (run es2 (run es initial)) ≡ false
+theorem-refusal-is-final es es2 n hfalse =
+  fresh-run-false es2 (run es initial) n hfalse
