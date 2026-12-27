@@ -1,6 +1,7 @@
 // Sending side of the connection engine: packet assembly, timers, close and
 // the public driver API.
 use crate::buffers::SendBuffer;
+use crate::cids::{LocalIds, RemoteIds};
 use crate::connection::*;
 use crate::core::MAX_VARINT;
 use crate::crypto::{Crypto, Level, Side};
@@ -11,6 +12,10 @@ use crate::streams::Streams;
 
 // A header, the longest ACK header and the tag; less room is not worth a packet.
 const MIN_ROOM: usize = 48;
+
+// The longest pause between two probes of a silent path next to others, unless its PTO is
+// longer.
+const PATH_PROBE: u64 = 1_000_000;
 
 struct PacketStart {
     pn: u64,
@@ -47,13 +52,33 @@ impl<C: Crypto> Connection<C> {
             self.side == Side::Server && handshake_alive && self.level_due(SpaceId::Handshake, now);
         let mut route = None;
         let mut initial_elicited = false;
-        // One datagram coalesces the handshake spaces and path 0.
-        for id in [SpaceId::Initial, SpaceId::Handshake, SpaceId::Path(0)] {
-            if id == SpaceId::Initial && skip_initial {
-                continue;
+        // One datagram coalesces the handshake spaces and path 0 only.
+        if self.initial.is_some() || self.handshake.is_some() {
+            for id in [SpaceId::Initial, SpaceId::Handshake, SpaceId::Path(0)] {
+                if id == SpaceId::Initial && skip_initial {
+                    continue;
+                }
+                let sent =
+                    self.try_send_space(id, now, out, coalesce_handshake, &mut initial_elicited);
+                route = route.or(sent);
             }
-            let sent = self.try_send_space(id, now, out, coalesce_handshake, &mut initial_elicited);
-            route = route.or(sent);
+        }
+        if route.is_none() {
+            // The path with the lowest RTT first.
+            let mut order: Vec<(u64, u32)> = Vec::new();
+            for (id, p) in &self.paths {
+                if self.level_due(SpaceId::Path(*id), now) {
+                    order.push((p.rtt.smoothed, *id));
+                }
+            }
+            order.sort_unstable();
+            for (_, id) in order {
+                let id = SpaceId::Path(id);
+                route = self.try_send_space(id, now, out, false, &mut initial_elicited);
+                if route.is_some() {
+                    break;
+                }
+            }
         }
         if route.is_none() {
             out.clear();
@@ -88,7 +113,8 @@ impl<C: Crypto> Connection<C> {
             return None;
         }
         out.resize(limit, 0);
-        if !self.seal_packet(Level::OneRtt, &pkt, limit, out) {
+        let crypto_path = if self.multipath { Some(path) } else { None };
+        if !self.seal_packet(Level::OneRtt, &pkt, limit, out, crypto_path) {
             out.clear();
             return None;
         }
@@ -121,9 +147,6 @@ impl<C: Crypto> Connection<C> {
         }
         if !self.level_due(id, now) {
             return None;
-        }
-        if level == Level::OneRtt {
-            self.issue_ids();
         }
         let start = out.len();
         let mut room = self.config.mtu.saturating_sub(start);
@@ -185,30 +208,60 @@ impl<C: Crypto> Connection<C> {
             .saturating_sub(p.bytes_sent)
     }
 
-    fn other_content(&self, id: SpaceId) -> bool {
-        if self.crypto_streams[level_index(id.level())]
-            .send
-            .pending(MAX_VARINT)
-        {
-            return true;
+    // Whether another path can take over what this one has to send.
+    fn replaceable(&self, path: u32) -> bool {
+        self.paths.iter().any(|(id, p)| *id != path && p.usable())
+    }
+
+    // Whether stream data, datagrams and frames about the whole connection may use the path.
+    // A backup path takes them only when nothing else can.
+    fn carries_data(&self, path: u32) -> bool {
+        match self.paths.get(&path) {
+            Some(p) => {
+                p.abandon_code.is_none()
+                    && !p.suspect
+                    && (path == 0 || p.validated)
+                    && !(p.backup() && self.paths.values().any(|q| q.usable() && !q.backup()))
+            }
+            None => false,
         }
-        match id {
-            SpaceId::Path(_) => {
-                if self.handshake_done_due
-                    || !self.datagrams_out.is_empty()
-                    || self.streams.pending()
+    }
+
+    // ACKs of a path that cannot send them itself go to the others.
+    fn acks_elsewhere(p: &Path) -> bool {
+        (p.suspect || p.abandon_code.is_some()) && p.space.received.pending()
+    }
+
+    fn other_content(&self, id: SpaceId) -> bool {
+        let crypto = self.crypto_streams[level_index(id.level())]
+            .send
+            .pending(MAX_VARINT);
+        let path = match id {
+            SpaceId::Path(path) => path,
+            _ => return crypto,
+        };
+        match self.paths.get(&path) {
+            Some(p) if p.abandon_code.is_none() && !p.suspect => {
+                if p.response.is_some()
+                    || p.challenge_due
+                    || p.local_ids.unsent()
+                    || p.remote_ids.retiring()
                 {
                     return true;
                 }
-                if let Some(p) = self.path_of(id) {
-                    if p.response.is_some() || p.challenge_due || p.local_ids.missing() > 0 {
-                        return true;
-                    }
-                }
-                false
             }
-            _ => false,
+            _ => return false,
         }
+        self.carries_data(path)
+            && (crypto
+                || self.handshake_done_due
+                || !self.datagrams_out.is_empty()
+                || self.streams.pending()
+                || self.max_path_due
+                || self.pending.values().any(|u| u.local_ids.unsent())
+                || self.paths.iter().any(|(id, p)| {
+                    p.status_due || p.abandon_due || (*id != path && Self::acks_elsewhere(p))
+                }))
     }
 
     fn level_due(&self, id: SpaceId, now: u64) -> bool {
@@ -216,8 +269,23 @@ impl<C: Crypto> Connection<C> {
             Some(s) => s,
             None => return false,
         };
-        if space.probes > 0 || space.received.deadline().map_or(false, |d| d <= now) {
+        let ack_due = |s: &PacketSpace| s.received.deadline().map_or(false, |d| d <= now);
+        if let SpaceId::Path(path) = id {
+            if self.paths[&path].abandon_code.is_some() {
+                return false;
+            }
+        }
+        if space.probes > 0 || ack_due(space) {
             return true;
+        }
+        if let SpaceId::Path(path) = id {
+            let others_due = self
+                .paths
+                .iter()
+                .any(|(id, p)| *id != path && Self::acks_elsewhere(p) && ack_due(&p.space));
+            if others_due && self.carries_data(path) {
+                return true;
+            }
         }
         // While the window is closed, ACKs wait for their own deadline.
         self.window_open(id, 1)
@@ -354,6 +422,7 @@ impl<C: Crypto> Connection<C> {
         pkt: &PacketStart,
         limit: usize,
         out: &mut Vec<u8>,
+        path: Option<u32>,
     ) -> bool {
         let need = pkt.start + pkt.header_len + 4usize.saturating_sub(pkt.pn_len);
         if out.len() < need {
@@ -374,7 +443,7 @@ impl<C: Crypto> Connection<C> {
             out.truncate(pkt.start);
             return false;
         }
-        if !self.seal_at(level, pkt.pn, pkt.start, pkt.pn_offset, out) {
+        if !self.seal_at(level, path, pkt.pn, pkt.start, pkt.pn_offset, out) {
             out.truncate(pkt.start);
             return false;
         }
@@ -408,6 +477,11 @@ impl<C: Crypto> Connection<C> {
                 .map_or(false, |s| s.probes > 0 || s.non_eliciting >= 32)
             || (level == Level::OneRtt && self.keep_alive_ping);
         let exp = self.local_params.ack_delay_exponent;
+        let ack_path = if level == Level::OneRtt && self.multipath {
+            Some(Self::path_id(id))
+        } else {
+            None
+        };
         let ack_largest = {
             let space = match self.space_mut(id) {
                 Some(s) => s,
@@ -419,7 +493,7 @@ impl<C: Crypto> Connection<C> {
             if space.received.pending()
                 && (sending_other || space.received.deadline().map_or(false, |d| d <= now))
             {
-                space.received.write(out, limit, None, now, exp)
+                space.received.write(out, limit, ack_path, now, exp)
             } else {
                 None
             }
@@ -428,105 +502,50 @@ impl<C: Crypto> Connection<C> {
             records.push(Record::Ack { space: id, largest });
             wrote = true;
         }
-        let idx = level_index(level);
-        while self.crypto_streams[idx].send.pending(MAX_VARINT) {
-            if !write_crypto_frame(
-                out,
-                data_limit,
-                &mut self.crypto_streams[idx].send,
-                level,
-                &mut records,
-            ) {
-                break;
+        // A suspect path carries nothing but its own ACK and PING.
+        let own = match id {
+            SpaceId::Path(path) if !self.paths[&path].suspect => Some(path),
+            _ => None,
+        };
+        let data_ok = match id {
+            SpaceId::Path(path) => self.carries_data(path),
+            _ => true,
+        };
+        if let (Some(path), true) = (own, data_ok) {
+            for (other, p) in &mut self.paths {
+                if *other == path || !Self::acks_elsewhere(p) {
+                    continue;
+                }
+                if let Some(largest) = p.space.received.write(out, limit, Some(*other), now, exp) {
+                    records.push(Record::Ack {
+                        space: SpaceId::Path(*other),
+                        largest,
+                    });
+                    wrote = true;
+                }
             }
-            eliciting = true;
-            wrote = true;
         }
-        if let SpaceId::Path(path_id) = id {
-            if self.handshake_done_due && encode::numbers(out, data_limit, &[0x1e]) {
-                records.push(Record::HandshakeDone);
-                self.handshake_done_due = false;
+        let before_frames = records.len();
+        let crypto = &mut self.crypto_streams[level_index(level)].send;
+        while data_ok
+            && crypto.pending(MAX_VARINT)
+            && write_crypto_frame(out, data_limit, crypto, level, &mut records)
+        {}
+        if let Some(path) = own {
+            validation_frame = self.write_path_frames(path, out, data_limit, &mut records);
+        }
+        if own.is_some() && data_ok {
+            self.write_connection_frames(out, data_limit, &mut records);
+        }
+        // A PATH_RESPONSE is never repeated, so it has no record.
+        eliciting |= records.len() > before_frames || validation_frame;
+        wrote |= eliciting;
+        if own.is_some() && data_ok {
+            // Longer than a packet can hold since the peer chose a longer connection ID.
+            let whole = !wrote && window_open && room == self.config.mtu;
+            if self.write_datagrams(out, data_limit, whole) {
                 eliciting = true;
                 wrote = true;
-            }
-            if let Some(p) = self.paths.get_mut(&path_id) {
-                if let Some(response) = p.response {
-                    if encode::path_response(out, data_limit, &response.token) {
-                        p.response = None;
-                        validation_frame = true;
-                        eliciting = true;
-                        wrote = true;
-                    }
-                }
-                if p.challenge_due {
-                    if let Some(token) = p.challenge {
-                        if encode::path_challenge(out, data_limit, &token) {
-                            p.challenge_due = false;
-                            records.push(Record::PathChallenge { path: path_id });
-                            validation_frame = true;
-                            eliciting = true;
-                            wrote = true;
-                        }
-                    }
-                }
-                while let Some(seq) = p.local_ids.write(out, data_limit, None) {
-                    records.push(Record::NewConnectionId {
-                        path: path_id,
-                        sequence: seq,
-                    });
-                    eliciting = true;
-                    wrote = true;
-                }
-                while let Some(seq) = p.remote_ids.write_retire(out, data_limit, None) {
-                    records.push(Record::RetireConnectionId {
-                        path: path_id,
-                        sequence: seq,
-                    });
-                    eliciting = true;
-                    wrote = true;
-                }
-            }
-            let mut popped_any = false;
-            loop {
-                let mut did = false;
-                let mut popped = 0usize;
-                if let Some(d) = self.datagrams_out.front() {
-                    let len = d.len() as u64;
-                    let frame_len = 1 + encode::varint_len(len);
-                    if out.len() + frame_len + d.len() <= data_limit
-                        && encode::numbers(out, data_limit, &[0x31, len])
-                    {
-                        out.extend_from_slice(&d[..]);
-                        popped = d.len();
-                        did = true;
-                    }
-                }
-                if !did {
-                    // Longer than a packet can hold since the peer chose a longer connection ID.
-                    let never = !wrote && window_open && room == self.config.mtu;
-                    match self.datagrams_out.front() {
-                        Some(d) if never => {
-                            self.datagram_bytes_out =
-                                self.datagram_bytes_out.saturating_sub(d.len());
-                            self.datagrams_out.pop_front();
-                            popped_any = true;
-                            continue;
-                        }
-                        _ => break,
-                    }
-                }
-                self.datagrams_out.pop_front();
-                self.datagram_bytes_out = self.datagram_bytes_out.saturating_sub(popped);
-                popped_any = true;
-                eliciting = true;
-                wrote = true;
-            }
-            if popped_any
-                && self.datagrams_blocked
-                && self.datagram_bytes_out < self.config.datagram_buffer
-            {
-                self.datagrams_blocked = false;
-                self.events.push_back(Event::DatagramsUnblocked);
             }
             if out.len() < data_limit && self.streams.pending() {
                 let before = out.len();
@@ -568,7 +587,12 @@ impl<C: Crypto> Connection<C> {
         if out.len() < full {
             out.resize(full, 0);
         }
-        if !self.seal_packet(level, &pkt, limit, out) {
+        let crypto_path = if level == Level::OneRtt && self.multipath {
+            Some(Self::path_id(id))
+        } else {
+            None
+        };
+        if !self.seal_packet(level, &pkt, limit, out, crypto_path) {
             out.truncate(start);
             return None;
         }
@@ -581,22 +605,126 @@ impl<C: Crypto> Connection<C> {
         })
     }
 
+    // Validation, connection IDs and address changes of one path, sent on that path.
+    // Returns whether the packet takes part in path validation.
+    fn write_path_frames(
+        &mut self,
+        path: u32,
+        out: &mut Vec<u8>,
+        limit: usize,
+        records: &mut Vec<Record>,
+    ) -> bool {
+        let frame_path = if self.multipath { Some(path) } else { None };
+        let p = match self.paths.get_mut(&path) {
+            Some(p) => p,
+            None => return false,
+        };
+        let mut validation = false;
+        if let Some(response) = p.response {
+            if encode::path_response(out, limit, &response.token) {
+                p.response = None;
+                validation = true;
+            }
+        }
+        if let (Some(token), true) = (p.challenge, p.challenge_due) {
+            if encode::path_challenge(out, limit, &token) {
+                p.challenge_due = false;
+                records.push(Record::PathChallenge { path });
+                validation = true;
+            }
+        }
+        while let Some(sequence) = p.local_ids.write(out, limit, frame_path) {
+            records.push(Record::NewConnectionId { path, sequence });
+        }
+        while let Some(sequence) = p.remote_ids.write_retire(out, limit, frame_path) {
+            records.push(Record::RetireConnectionId { path, sequence });
+        }
+        validation
+    }
+
+    // Frames about the connection or about other paths, on whichever path sends next.
+    // They go before stream data, which would leave them no room during a long transfer.
+    fn write_connection_frames(
+        &mut self,
+        out: &mut Vec<u8>,
+        limit: usize,
+        records: &mut Vec<Record>,
+    ) {
+        if self.handshake_done_due && encode::numbers(out, limit, &[0x1e]) {
+            self.handshake_done_due = false;
+            records.push(Record::HandshakeDone);
+        }
+        for (path, p) in &mut self.paths {
+            let path = *path;
+            if let (Some(code), true) = (p.abandon_code, p.abandon_due) {
+                if encode::numbers(out, limit, &[0x3e75, path as u64, code]) {
+                    p.abandon_due = false;
+                    records.push(Record::PathAbandon { path, code });
+                }
+            }
+            let kind = if p.local_backup { 0x3e76 } else { 0x3e77 };
+            if p.status_due && encode::numbers(out, limit, &[kind, path as u64, p.status_seq]) {
+                p.status_due = false;
+                let sequence = p.status_seq;
+                records.push(Record::PathStatus { path, sequence });
+            }
+        }
+        let value = self.local_max_path_id;
+        if self.max_path_due && encode::numbers(out, limit, &[0x3e7a, value as u64]) {
+            self.max_path_due = false;
+            records.push(Record::MaxPathId { value });
+        }
+        for (path, unused) in &mut self.pending {
+            let path = *path;
+            while let Some(sequence) = unused.local_ids.write(out, limit, Some(path)) {
+                records.push(Record::NewConnectionId { path, sequence });
+            }
+        }
+    }
+
+    // `whole` says that the packet is empty and as large as any: what does not fit now never will.
+    fn write_datagrams(&mut self, out: &mut Vec<u8>, limit: usize, whole: bool) -> bool {
+        let mut wrote = false;
+        let mut popped = false;
+        while let Some(d) = self.datagrams_out.front() {
+            let len = d.len() as u64;
+            let fits = out.len() + 1 + encode::varint_len(len) + d.len() <= limit
+                && encode::numbers(out, limit, &[0x31, len]);
+            if fits {
+                out.extend_from_slice(d);
+                wrote = true;
+            } else if !whole || wrote {
+                break;
+            }
+            self.datagram_bytes_out = self.datagram_bytes_out.saturating_sub(d.len());
+            self.datagrams_out.pop_front();
+            popped = true;
+        }
+        if popped && self.datagrams_blocked && self.datagram_bytes_out < self.config.datagram_buffer
+        {
+            self.datagrams_blocked = false;
+            self.events.push_back(Event::DatagramsUnblocked);
+        }
+        wrote
+    }
+
     // Seals the packet at out[start..] in place. Crypto::seal takes a whole packet
     // as a Vec, so only a coalesced packet is staged; a lone packet is sealed as is.
     fn seal_at(
         &mut self,
         level: Level,
+        path: Option<u32>,
         pn: u64,
         start: usize,
         pn_offset: usize,
         out: &mut Vec<u8>,
     ) -> bool {
         if start == 0 {
-            return self.tls.seal(level, None, pn, pn_offset, out);
+            return self.tls.seal(level, path, pn, pn_offset, out);
         }
         self.stage.clear();
         self.stage.extend_from_slice(&out[start..]);
-        let ok = self.tls.seal(level, None, pn, pn_offset, &mut self.stage);
+        let ok = self.tls.seal(level, path, pn, pn_offset, &mut self.stage);
         if ok {
             out.truncate(start);
             out.extend_from_slice(&self.stage);
@@ -613,15 +741,21 @@ impl<C: Crypto> Connection<C> {
         }
         let path = self.path_of(id)?;
         let space = self.space(id)?;
+        if path.abandon_code.is_some() && space.pto_count > 0 {
+            // Everything was handed over already.
+            return None;
+        }
         let extra = if id.level() == Level::OneRtt {
             self.peer_max_ack_delay()
         } else {
             0
         };
-        let full = path
-            .rtt
-            .pto(extra)
-            .saturating_mul(1u64 << space.pto_count.min(16));
+        let pto = path.rtt.pto(extra);
+        let mut full = pto.saturating_mul(1u64 << space.pto_count.min(16));
+        if self.paths.len() > 1 {
+            // Look often which of them is back.
+            full = full.min(pto.max(PATH_PROBE));
+        }
         match space.sent.last_eliciting() {
             Some(t) => Some(t.saturating_add(full)),
             None => {
@@ -658,10 +792,7 @@ impl<C: Crypto> Connection<C> {
         if self.idle_timeout == 0 {
             return 0;
         }
-        let pto3 = match self.paths.get(&0) {
-            Some(p) => p.rtt.pto(self.peer_max_ack_delay()).saturating_mul(3),
-            None => 0,
-        };
+        let pto3 = self.largest_pto().saturating_mul(3);
         self.idle_timeout.max(pto3)
     }
 
@@ -682,9 +813,15 @@ impl<C: Crypto> Connection<C> {
         for id in [SpaceId::Initial, SpaceId::Handshake] {
             best = include_min(best, self.space_deadline(id));
         }
+        let carried = self.paths.keys().any(|path| self.carries_data(*path));
         for (path, p) in &self.paths {
-            best = include_min(best, self.space_deadline(SpaceId::Path(*path)));
-            best = include_min(best, p.challenge_deadline);
+            // Others answer for a closed path, and get what was lost on it.
+            let open = p.abandon_code.is_none() && p.remote_ids.current().is_some();
+            if open || (p.abandon_code.is_some() && carried) {
+                best = include_min(best, self.space_deadline(SpaceId::Path(*path)));
+                best = include_min(best, p.challenge_deadline);
+            }
+            best = include_min(best, p.abandon_deadline);
         }
         best
     }
@@ -699,42 +836,68 @@ impl<C: Crypto> Connection<C> {
         if !self.pto_deadline(id).map_or(false, |d| d <= now) {
             return;
         }
-        let picked: Vec<Record> = match self.space_mut(id) {
-            Some(space) => {
-                let mut picked = Vec::new();
-                let mut count = 0;
-                for pkt in space.sent.in_flight() {
-                    if count >= 2 {
-                        break;
-                    }
-                    if pkt.eliciting && !pkt.payload.requeued {
-                        pkt.payload.requeued = true;
-                        for r in &pkt.payload.records {
-                            picked.push(*r);
-                        }
-                        count += 1;
-                    }
-                }
-                picked
+        // draft-21 section 5.7: with another path at hand everything unanswered goes there.
+        let (closed, suspect) = match id {
+            SpaceId::Path(path) => {
+                let p = &self.paths[&path];
+                let closed = p.abandon_code.is_some();
+                let replaceable = p.validated && self.multipath && self.replaceable(path);
+                (closed, replaceable && !closed)
             }
-            None => return,
+            _ => (false, false),
         };
-        if !picked.is_empty() {
-            self.requeue_records(&picked);
-        }
+        self.requeue_unanswered(id, if closed || suspect { usize::MAX } else { 2 });
         if let Some(s) = self.space_mut(id) {
             s.pto_count = s.pto_count.saturating_add(1);
             s.probes = 2;
         }
-        if let SpaceId::Path(path_id) = id {
-            if let Some(p) = self.paths.get_mut(&path_id) {
-                if p.challenge.is_some() && !p.validated {
-                    if let Some(deadline) = p.challenge_deadline {
-                        if now < deadline {
-                            p.challenge_due = true;
-                        }
-                    }
+        if let SpaceId::Path(path) = id {
+            if let Some(p) = self.paths.get_mut(&path) {
+                if suspect && !p.suspect {
+                    p.suspect_since = now;
                 }
+                p.suspect = suspect;
+                if p.challenge.is_some() && !p.validated {
+                    p.challenge_due = true;
+                }
+            }
+        }
+    }
+
+    // Hands the content of the oldest unanswered packets back for sending. They stay tracked,
+    // so that a late ACK still counts.
+    fn requeue_unanswered(&mut self, id: SpaceId, most: usize) {
+        let mut records: Vec<Record> = Vec::new();
+        if let Some(space) = self.space_mut(id) {
+            let mut left = most;
+            for pkt in space.sent.in_flight() {
+                if left == 0 {
+                    break;
+                }
+                if pkt.eliciting && !pkt.payload.requeued {
+                    pkt.payload.requeued = true;
+                    records.extend_from_slice(&pkt.payload.records);
+                    left -= 1;
+                }
+            }
+        }
+        self.requeue_records(&records);
+    }
+
+    // A path answers again: what waits on silent ones need not wait for their next PTO.
+    pub fn path_returned(&mut self, now: u64, path: u32) {
+        let silent: Vec<u32> = self
+            .paths
+            .iter()
+            .filter(|(id, p)| **id != path && p.usable() && p.space.pto_count > 0)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in silent {
+            self.requeue_unanswered(SpaceId::Path(id), usize::MAX);
+            if let Some(p) = self.paths.get_mut(&id) {
+                p.suspect = true;
+                p.suspect_since = now;
+                p.space.probes = 2;
             }
         }
     }
@@ -760,14 +923,42 @@ impl<C: Crypto> Connection<C> {
             self.events.push_back(Event::Drained);
             return;
         }
-        let failed_paths: Vec<u32> = self
+        let due_paths: Vec<u32> = self
+            .paths
+            .iter()
+            .filter(|(_, p)| p.abandon_deadline.map_or(false, |d| now >= d))
+            .map(|(id, _)| *id)
+            .collect();
+        for path in due_paths {
+            self.finalize_path(path);
+        }
+        let failed: Vec<u32> = self
             .paths
             .iter()
             .filter(|(_, p)| p.challenge_deadline.map_or(false, |d| now >= d))
             .map(|(id, _)| *id)
             .collect();
-        for path in failed_paths {
-            self.path_validation_failed(path);
+        for path in failed {
+            self.path_validation_failed(path, now);
+        }
+        if self.idle_timeout > 0 {
+            let silent: Vec<u32> = self
+                .paths
+                .iter()
+                .filter(|(_, p)| {
+                    p.suspect && now >= p.last_received.saturating_add(self.idle_timeout)
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            for path in silent {
+                if self.replaceable(path) {
+                    self.start_abandon(now, path, PATH_UNSTABLE_OR_POOR, false);
+                }
+            }
+        }
+        match &self.state {
+            State::Closing { .. } => return,
+            _ => {}
         }
         let mut spaces = vec![SpaceId::Initial, SpaceId::Handshake];
         spaces.extend(self.paths.keys().map(|path| SpaceId::Path(*path)));
@@ -798,39 +989,55 @@ impl<C: Crypto> Connection<C> {
         let mut token = [0u8; 8];
         self.tls.random(&mut token);
         if let Some(p) = self.paths.get_mut(&path) {
-            if p.route == route {
+            if p.route == route || p.abandon_code.is_some() {
                 return;
             }
-            let old = p.route;
             if p.validated {
-                p.prev_route = Some(old);
+                p.prev_route = Some(p.route);
             }
             reset_route(p, route, initial_rtt, mtu);
             p.validated = false;
+            p.suspect = false;
             p.bytes_received = received;
-            p.challenge = Some(token);
-            p.challenge_due = true;
-            p.challenge_deadline = Some(now.saturating_add(p.rtt.pto(max_ack).saturating_mul(3)));
+            p.challenge(now, token, max_ack);
             p.remote_ids.switch();
         }
     }
 
-    fn path_validation_failed(&mut self, path: u32) {
+    fn path_validation_failed(&mut self, path: u32, now: u64) {
         let initial_rtt = self.config.initial_rtt;
         let mtu = self.config.mtu as u64;
-        if let Some(p) = self.paths.get_mut(&path) {
-            p.challenge = None;
-            p.challenge_due = false;
-            p.challenge_deadline = None;
-            if let Some(prev) = p.prev_route {
-                reset_route(p, prev, initial_rtt, mtu);
-                p.validated = true;
-                p.prev_route = None;
-            } else {
-                p.validated = false;
-            }
+        let others = self
+            .paths
+            .iter()
+            .any(|(id, p)| *id != path && p.abandon_code.is_none());
+        let p = match self.paths.get_mut(&path) {
+            Some(p) => p,
+            None => return,
+        };
+        p.challenge = None;
+        p.challenge_due = false;
+        p.challenge_deadline = None;
+        if let Some(prev) = p.prev_route {
+            reset_route(p, prev, initial_rtt, mtu);
+            p.validated = true;
+            p.prev_route = None;
+        } else if others {
+            self.start_abandon(now, path, PATH_UNSTABLE_OR_POOR, false);
+        } else if path != 0 {
+            // The others were closed while this one was being validated.
+            self.begin_close(
+                now,
+                Close {
+                    application: false,
+                    code: NO_VIABLE_PATH,
+                    frame_type: None,
+                    reason: Vec::new(),
+                },
+            );
         }
     }
+
     pub fn close(&mut self, now: u64, code: u64, reason: &[u8]) {
         match &self.state {
             State::Closed | State::Closing { .. } | State::Draining { .. } => return,
@@ -852,40 +1059,43 @@ impl<C: Crypto> Connection<C> {
         self.events
             .push_back(Event::Closed(Reason::Local(close.clone())));
         self.state = State::Closing { until, close };
-        self.close_due = true;
+        // The close goes out on every path, as nobody will notice if one of them is dead.
+        self.close_paths = self
+            .paths
+            .iter()
+            .filter(|(id, p)| p.abandon_code.is_none() && (**id == 0 || p.validated))
+            .map(|(id, _)| *id)
+            .collect();
         self.close_seen = 0;
         self.close_replies = 0;
     }
 
     fn transmit_close(&mut self, out: &mut Vec<u8>) -> Option<u32> {
-        if !self.close_due {
-            return None;
-        }
         let close = match &self.state {
             State::Closing { close, .. } => close.clone(),
             _ => return None,
         };
-        let route = self.paths.get(&0)?.route;
-        // RFC 9000 section 10.2.3: until the handshake is confirmed the peer may lack the newest
-        // keys, so every level that it may be able to read gets the close.
-        let handshake = self.handshake.is_some() && self.tls.ready(Level::Handshake);
-        let initial = self.initial.is_some() && !(self.side == Side::Client && handshake);
-        for (id, wanted) in [
-            (SpaceId::Initial, initial),
-            (SpaceId::Handshake, handshake),
-            (SpaceId::Path(0), self.handshake_complete),
-        ] {
-            if wanted && self.tls.ready(id.level()) {
-                self.build_close_packet(id, &close, out);
+        while let Some(path) = self.close_paths.pop() {
+            // RFC 9000 section 10.2.3: until the handshake is confirmed the peer may lack the
+            // newest keys, so every level that it may be able to read gets the close.
+            let handshake = self.handshake.is_some() && self.tls.ready(Level::Handshake);
+            let initial = self.initial.is_some() && !(self.side == Side::Client && handshake);
+            for (id, wanted) in [
+                (SpaceId::Initial, initial && path == 0),
+                (SpaceId::Handshake, handshake && path == 0),
+                (SpaceId::Path(path), self.handshake_complete),
+            ] {
+                if wanted && self.tls.ready(id.level()) {
+                    self.build_close_packet(id, &close, out);
+                }
+            }
+            if !out.is_empty() {
+                self.stats.sent_bytes = self.stats.sent_bytes.saturating_add(out.len() as u64);
+                self.close_replies = self.close_replies.saturating_add(1);
+                return self.route(path);
             }
         }
-        if out.is_empty() {
-            return None;
-        }
-        self.stats.sent_bytes = self.stats.sent_bytes.saturating_add(out.len() as u64);
-        self.close_due = false;
-        self.close_replies = self.close_replies.saturating_add(1);
-        Some(route)
+        None
     }
 
     fn build_close_packet(&mut self, id: SpaceId, close: &Close, out: &mut Vec<u8>) {
@@ -923,7 +1133,12 @@ impl<C: Crypto> Connection<C> {
         if id == SpaceId::Initial && self.side == Side::Client {
             out.resize(limit, 0);
         }
-        if !written || !self.seal_packet(id.level(), &pkt, limit, out) {
+        let crypto_path = if id.level() == Level::OneRtt && self.multipath {
+            Some(Self::path_id(id))
+        } else {
+            None
+        };
+        if !written || !self.seal_packet(id.level(), &pkt, limit, out, crypto_path) {
             out.truncate(start);
             return;
         }
@@ -960,8 +1175,11 @@ impl<C: Crypto> Connection<C> {
         }
         let remote_cid = self
             .paths
-            .get(&0)
-            .map_or(0, |p| p.remote_ids.current().map_or(0, |c| c.len()));
+            .values()
+            .filter_map(|p| p.remote_ids.current())
+            .map(|id| id.len())
+            .max()
+            .unwrap_or(0);
         // Short header with the longest packet number, tag, and a 4-byte length.
         let overhead = 1 + remote_cid + 4 + 16 + 1 + 4;
         let cap = (payload as usize).min(self.config.mtu.saturating_sub(overhead));
@@ -1009,12 +1227,244 @@ impl<C: Crypto> Connection<C> {
         Some(d)
     }
 
-    pub fn open_path(&mut self, _now: u64, _route: u32) -> Result<u32, PathError> {
-        Err(PathError::Unavailable)
+    pub fn random_cid(&mut self, len: usize) -> (Vec<u8>, [u8; 16]) {
+        let mut id = vec![0u8; len];
+        let mut token = [0u8; 16];
+        self.tls.random(&mut id);
+        self.tls.random(&mut token);
+        (id, token)
     }
 
-    pub fn abandon_path(&mut self, _now: u64, _path: u32, _code: u64) -> Result<(), PathError> {
-        Err(PathError::Unavailable)
+    // Prepares the path IDs that both sides allow and gives every path its connection IDs.
+    pub fn issue_ids(&mut self) {
+        let len = self.ids.local.len();
+        if self.peer_params.is_none() || len == 0 || len > MAX_CID_LEN {
+            return;
+        }
+        while self.multipath && self.prepared < self.local_max_path_id.min(self.peer_max_path_id) {
+            self.unused_path(self.prepared + 1);
+            self.prepared += 1;
+        }
+        while let Some(path) = self.path_short_of_ids() {
+            let (id, token) = self.random_cid(len);
+            if let Some(p) = self.paths.get_mut(&path) {
+                p.local_ids.issue(id.clone(), token);
+            } else if let Some(unused) = self.pending.get_mut(&path) {
+                unused.local_ids.issue(id.clone(), token);
+            }
+            self.local_cids.insert(id.clone(), path);
+            self.events.push_back(Event::CidIssued(id));
+        }
+        self.notify_available();
+    }
+
+    fn path_short_of_ids(&self) -> Option<u32> {
+        for (path, p) in &self.paths {
+            if p.abandon_code.is_none() && p.local_ids.missing() > 0 {
+                return Some(*path);
+            }
+        }
+        for (path, unused) in &self.pending {
+            if *path <= self.prepared && unused.local_ids.missing() > 0 {
+                return Some(*path);
+            }
+        }
+        None
+    }
+
+    // The state of a path ID that is not open, or None when it is closed. The peer may
+    // send connection IDs before its MAX_PATH_ID lets us prepare the path.
+    pub fn unused_path(&mut self, path: u32) -> Option<&mut UnusedPath> {
+        if path > self.prepared && !self.pending.contains_key(&path) {
+            let remote = RemoteIds::new(None, self.local_params.active_connection_id_limit);
+            let unused = UnusedPath::new(LocalIds::new(None), remote);
+            self.pending.insert(path, unused);
+        }
+        self.pending.get_mut(&path)
+    }
+
+    // Tells the client once both sides have given connection IDs for an unused path ID.
+    pub fn notify_available(&mut self) {
+        if self.side != Side::Client {
+            return;
+        }
+        for (path, unused) in &mut self.pending {
+            if !unused.notified && *path <= self.prepared && unused.remote_ids.current().is_some() {
+                unused.notified = true;
+                self.events.push_back(Event::PathAvailable);
+            }
+        }
+    }
+
+    pub fn open_path(&mut self, now: u64, route: u32) -> Result<u32, PathError> {
+        let connected = match &self.state {
+            State::Connected => self.handshake_complete && self.tls.ready(Level::OneRtt),
+            _ => false,
+        };
+        if self.side != Side::Client || !connected {
+            return Err(PathError::Unavailable);
+        }
+        let path = self
+            .pending
+            .iter()
+            .find(|(_, unused)| unused.notified)
+            .map(|(path, _)| *path)
+            .ok_or(PathError::Unavailable)?;
+        self.start_path(now, route, path);
+        if let Some(p) = self.paths.get_mut(&path) {
+            p.requested = true;
+        }
+        Ok(path)
+    }
+
+    // Turns an unused path ID into an open path that is being validated.
+    pub fn start_path(&mut self, now: u64, route: u32, path: u32) -> bool {
+        let unused = match self.pending.remove(&path) {
+            Some(unused) => unused,
+            None => return false,
+        };
+        let mut token = [0u8; 8];
+        self.tls.random(&mut token);
+        let mut p = Path::new(path, route, unused, now, &self.config);
+        p.challenge(now, token, self.peer_max_ack_delay());
+        self.paths.insert(path, p);
+        true
+    }
+
+    pub fn abandon_path(&mut self, now: u64, path: u32, code: u64) -> Result<(), PathError> {
+        if !self.multipath {
+            return Err(PathError::Unavailable);
+        }
+        match &self.state {
+            State::Connected => {}
+            _ => return Err(PathError::Unavailable),
+        }
+        if !self.paths.contains_key(&path) {
+            return Err(PathError::Unknown);
+        }
+        let already = self
+            .paths
+            .get(&path)
+            .map_or(false, |p| p.abandon_code.is_some());
+        if already {
+            return Ok(());
+        }
+        let others = self
+            .paths
+            .iter()
+            .any(|(id, p)| *id != path && p.validated && p.abandon_code.is_none());
+        if !others {
+            return Err(PathError::LastPath);
+        }
+        self.start_abandon(now, path, code, false);
+        Ok(())
+    }
+
+    // A backup path carries data only while no other path can. The peer is asked to do the same.
+    pub fn set_path_status(&mut self, path: u32, backup: bool) -> Result<(), PathError> {
+        if !self.multipath {
+            return Err(PathError::Unavailable);
+        }
+        let p = match self.paths.get_mut(&path) {
+            Some(p) => p,
+            None => return Err(PathError::Unknown),
+        };
+        if p.abandon_code.is_some() {
+            return Ok(());
+        }
+        p.local_backup = backup;
+        p.status_seq = p.status_seq.saturating_add(1);
+        p.status_due = true;
+        Ok(())
+    }
+
+    pub fn paths(&self) -> Vec<PathStats> {
+        let mut out = Vec::new();
+        for p in self.paths.values() {
+            out.push(PathStats {
+                id: p.id,
+                route: p.route,
+                validated: p.validated,
+                suspect: p.suspect,
+                backup: p.backup(),
+                rtt: p.rtt.smoothed,
+                window: p.congestion.window,
+                bytes_sent: p.bytes_sent,
+                bytes_received: p.bytes_received,
+                lost_packets: p.lost_packets,
+            });
+        }
+        out
+    }
+
+    // Nothing leaves on the path any more. Its state stays for packets that are under way until
+    // some time after the peer has closed it too.
+    pub fn start_abandon(&mut self, now: u64, path: u32, code: u64, by_peer: bool) {
+        let limit = self.local_params.active_connection_id_limit;
+        if let Some(p) = self.paths.get_mut(&path) {
+            if p.abandon_code.is_none() {
+                p.abandon_code = Some(code);
+                p.abandon_due = true;
+                p.remote_ids = RemoteIds::new(None, limit);
+                p.suspect = false;
+                p.space.probes = 0;
+                p.space.pto_count = 0;
+                p.response = None;
+                p.challenge = None;
+                p.challenge_due = false;
+                p.challenge_deadline = None;
+                p.status_due = false;
+            }
+        }
+        if by_peer {
+            self.expire_path(now, path);
+        }
+    }
+
+    // Drops the state of a closed path three PTOs from now.
+    pub fn expire_path(&mut self, now: u64, path: u32) {
+        let max_ack = self.peer_max_ack_delay();
+        if let Some(p) = self.paths.get_mut(&path) {
+            if p.abandon_code.is_some() {
+                let period = p.rtt.pto(max_ack).saturating_mul(3);
+                p.abandon_deadline = Some(now.saturating_add(period));
+            }
+        }
+    }
+
+    // Removes a closed path and hands what is still unanswered to the others.
+    fn finalize_path(&mut self, path: u32) {
+        let mut p = match self.paths.remove(&path) {
+            Some(p) => p,
+            None => return,
+        };
+        for pkt in p.space.sent.take_all() {
+            self.stats.lost_packets = self.stats.lost_packets.saturating_add(1);
+            self.stats.lost_bytes = self.stats.lost_bytes.saturating_add(pkt.bytes);
+            if !pkt.payload.requeued {
+                self.requeue_records(&pkt.payload.records);
+            }
+        }
+        let ids: Vec<Vec<u8>> = self
+            .local_cids
+            .iter()
+            .filter(|(_, owner)| **owner == path)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            self.local_cids.remove(&id);
+            self.events.push_back(Event::CidRetired(id));
+        }
+        self.phase.start.remove(&path);
+        if p.opened || p.requested {
+            let code = p.abandon_code.unwrap_or(0);
+            self.events.push_back(Event::PathClosed { path, code });
+        }
+        if self.local_max_path_id < u32::MAX {
+            self.local_max_path_id += 1;
+            self.max_path_due = true;
+            self.issue_ids();
+        }
     }
 
     pub fn route(&self, path: u32) -> Option<u32> {
@@ -1048,7 +1498,9 @@ impl<C: Crypto> Connection<C> {
 
     pub fn stats(&self) -> Stats {
         let mut stats = self.stats;
-        if let Some(p) = self.paths.get(&0) {
+        // The oldest open path stands for the connection.
+        let open = self.paths.values().find(|p| p.abandon_code.is_none());
+        if let Some(p) = open {
             stats.rtt = p.rtt.smoothed;
             stats.min_rtt = p.rtt.min;
             stats.cwnd = p.congestion.window;

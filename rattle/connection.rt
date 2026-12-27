@@ -15,6 +15,8 @@ pub const CRYPTO_BUFFER_EXCEEDED: u64 = 0xd;
 pub const FRAME_ENCODING_ERROR: u64 = 0x7;
 pub const TRANSPORT_PARAMETER_ERROR: u64 = 0x8;
 pub const PROTOCOL_VIOLATION: u64 = 0xa;
+pub const NO_VIABLE_PATH: u64 = 0x10;
+pub const PATH_UNSTABLE_OR_POOR: u64 = 0x3e76;
 
 // Handshake bytes buffered ahead of the read offset. RFC 9000 section 7.5 asks for at least 4096.
 pub const CRYPTO_LIMIT: u64 = 1 << 16;
@@ -33,6 +35,8 @@ pub struct Config {
     pub initial_rtt: u64,
     // RFC 9001 section 6 recommends a key update after 2^23 packets.
     pub key_update_after: u64,
+    // Multipath is negotiated when both sides set at least 2.
+    pub max_paths: u32,
 }
 
 impl Config {
@@ -54,6 +58,7 @@ impl Config {
             datagram_buffer: 65536,
             initial_rtt: 333_000,
             key_update_after: 1 << 23,
+            max_paths: 1,
         }
     }
 
@@ -66,7 +71,12 @@ impl Config {
         };
         p.initial_source_cid = Some(ids.local.clone());
         p.retry_source_cid = None;
-        p.initial_max_path_id = None;
+        // draft-21 section 2.1: not with zero-length connection IDs.
+        p.initial_max_path_id = if self.max_paths >= 2 && !ids.local.is_empty() {
+            Some(self.max_paths - 1)
+        } else {
+            None
+        };
         p
     }
 }
@@ -122,6 +132,22 @@ pub enum DatagramError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathError {
     Unavailable,
+    LastPath,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathStats {
+    pub id: u32,
+    pub route: u32,
+    pub validated: bool,
+    pub suspect: bool,
+    pub backup: bool,
+    pub rtt: u64,
+    pub window: u64,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    pub lost_packets: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,6 +230,9 @@ pub enum Record {
     HandshakeDone,
     NewConnectionId { path: u32, sequence: u64 },
     RetireConnectionId { path: u32, sequence: u64 },
+    PathAbandon { path: u32, code: u64 },
+    PathStatus { path: u32, sequence: u64 },
+    MaxPathId { value: u32 },
 }
 
 pub struct Payload {
@@ -237,7 +266,7 @@ pub struct PacketSpace {
 }
 
 impl PacketSpace {
-    fn new(at_once: bool, now: u64) -> Self {
+    pub fn new(at_once: bool, now: u64) -> Self {
         Self {
             sent: SentPackets::new(PACKET_THRESHOLD),
             received: Received::new(at_once),
@@ -273,6 +302,102 @@ pub struct Path {
     pub challenge_due: bool,
     pub challenge_deadline: Option<u64>,
     pub response: Option<Response>,
+    // Silent for a PTO while another path works: only PING and ACK until one is answered.
+    pub suspect: bool,
+    pub suspect_since: u64,
+    pub last_received: u64,
+    pub lost_packets: u64,
+    pub local_backup: bool,
+    pub status_seq: u64,
+    pub status_due: bool,
+    pub peer_backup: bool,
+    pub peer_status_seq: Option<u64>,
+    // Set as soon as either side closes the path. Nothing is sent on it from then on.
+    pub abandon_code: Option<u64>,
+    pub abandon_due: bool,
+    // When the state is dropped: some time after the PATH_ABANDON of the peer.
+    pub abandon_deadline: Option<u64>,
+    // Whether the application knows of the path from open_path or from PathOpened.
+    pub requested: bool,
+    pub opened: bool,
+}
+
+impl Path {
+    pub fn new(id: u32, route: u32, ids: UnusedPath, now: u64, config: &Config) -> Self {
+        Self {
+            id,
+            route,
+            local_ids: ids.local_ids,
+            remote_ids: ids.remote_ids,
+            validated: false,
+            prev_route: None,
+            bytes_received: 0,
+            bytes_sent: 0,
+            space: PacketSpace::new(false, now),
+            rtt: Rtt::new(config.initial_rtt),
+            congestion: NewReno::new(config.mtu as u64),
+            first_rtt_sample: None,
+            challenge: None,
+            challenge_due: false,
+            challenge_deadline: None,
+            response: None,
+            suspect: false,
+            suspect_since: 0,
+            last_received: now,
+            lost_packets: 0,
+            local_backup: false,
+            status_seq: 0,
+            status_due: false,
+            peer_backup: ids.peer_backup,
+            peer_status_seq: ids.peer_status_seq,
+            abandon_code: None,
+            abandon_due: false,
+            abandon_deadline: None,
+            requested: false,
+            opened: false,
+        }
+    }
+
+    pub fn challenge(&mut self, now: u64, token: [u8; 8], max_ack_delay: u64) {
+        self.challenge = Some(token);
+        self.challenge_due = true;
+        let period = self.rtt.pto(max_ack_delay).saturating_mul(3);
+        self.challenge_deadline = Some(now.saturating_add(period));
+    }
+
+    // Whether the connection can go on with this path alone.
+    pub fn usable(&self) -> bool {
+        self.validated
+            && !self.suspect
+            && self.abandon_code.is_none()
+            && self.remote_ids.current().is_some()
+    }
+
+    pub fn backup(&self) -> bool {
+        self.local_backup || self.peer_backup
+    }
+}
+
+// Connection IDs and status of a path ID that was never used. An ID that is neither here
+// nor open is closed for good.
+pub struct UnusedPath {
+    pub local_ids: LocalIds,
+    pub remote_ids: RemoteIds,
+    pub notified: bool,
+    pub peer_backup: bool,
+    pub peer_status_seq: Option<u64>,
+}
+
+impl UnusedPath {
+    pub fn new(local_ids: LocalIds, remote_ids: RemoteIds) -> Self {
+        Self {
+            local_ids,
+            remote_ids,
+            notified: false,
+            peer_backup: false,
+            peer_status_seq: None,
+        }
+    }
 }
 
 // Key phase state is shared by all paths (RFC 9001 section 6).
@@ -305,6 +430,17 @@ pub struct Connection<C: Crypto> {
     pub initial: Option<PacketSpace>,
     pub handshake: Option<PacketSpace>,
     pub paths: BTreeMap<u32, Path>,
+    // Path IDs that both sides allow and that were never used.
+    pub pending: BTreeMap<u32, UnusedPath>,
+    pub multipath: bool,
+    // Peer's highest allowed path ID, from its params or MAX_PATH_ID.
+    pub peer_max_path_id: u32,
+    pub peer_initial_max_path_id: u32,
+    // Highest path ID we advertise to the peer.
+    pub local_max_path_id: u32,
+    // Highest path ID that got connection IDs from us.
+    pub prepared: u32,
+    pub max_path_due: bool,
     // Every local connection ID we still accept, mapped to its path.
     pub local_cids: BTreeMap<Vec<u8>, u32>,
     pub crypto_streams: [CryptoStream; 3],
@@ -327,7 +463,8 @@ pub struct Connection<C: Crypto> {
     pub keep_alive_at: Option<u64>,
     pub keep_alive_ping: bool,
     pub datagrams_blocked: bool,
-    pub close_due: bool,
+    // Paths on which the close still has to go out.
+    pub close_paths: Vec<u32>,
     pub close_seen: u64,
     pub close_replies: u64,
     pub phase: KeyPhase,
@@ -371,24 +508,16 @@ impl<C: Crypto> Connection<C> {
         let first_remote = ids.peer.clone();
         let mut local_ids = LocalIds::new(Some(ids.local.clone()));
         local_ids.set_limit(local_params.active_connection_id_limit);
-        let path = Path {
-            id: 0,
+        let remote_ids = RemoteIds::new(first_remote, local_params.active_connection_id_limit);
+        let mut path = Path::new(
+            0,
             route,
-            local_ids,
-            remote_ids: RemoteIds::new(first_remote, local_params.active_connection_id_limit),
-            validated: side == Side::Client,
-            prev_route: None,
-            bytes_received: 0,
-            bytes_sent: 0,
-            space: PacketSpace::new(false, now),
-            rtt: Rtt::new(config.initial_rtt),
-            congestion: NewReno::new(config.mtu as u64),
-            first_rtt_sample: None,
-            challenge: None,
-            challenge_due: false,
-            challenge_deadline: None,
-            response: None,
-        };
+            UnusedPath::new(local_ids, remote_ids),
+            now,
+            &config,
+        );
+        path.validated = side == Side::Client;
+        path.opened = true;
         let mut paths = BTreeMap::new();
         paths.insert(0, path);
         let mut local_cids = BTreeMap::new();
@@ -410,6 +539,13 @@ impl<C: Crypto> Connection<C> {
             initial: Some(PacketSpace::new(true, now)),
             handshake: Some(PacketSpace::new(true, now)),
             paths,
+            pending: BTreeMap::new(),
+            multipath: false,
+            peer_max_path_id: 0,
+            peer_initial_max_path_id: 0,
+            local_max_path_id: 0,
+            prepared: 0,
+            max_path_due: false,
             local_cids,
             crypto_streams: [
                 CryptoStream {
@@ -443,7 +579,7 @@ impl<C: Crypto> Connection<C> {
             keep_alive_at,
             keep_alive_ping: false,
             datagrams_blocked: false,
-            close_due: false,
+            close_paths: Vec::new(),
             close_seen: 0,
             close_replies: 0,
             phase: KeyPhase {

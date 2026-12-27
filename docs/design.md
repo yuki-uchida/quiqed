@@ -99,7 +99,9 @@ impl Received {
 impl LocalIds {                                     // 相手に渡したID
     pub fn new(first: Option<Vec<u8>>) -> Self;
     pub fn set_limit(&mut self, limit: u64);
+    pub fn next(&self) -> u64;                      // 次に渡すIDの番号
     pub fn missing(&self) -> u64;                   // あと何個渡せるか
+    pub fn unsent(&self) -> bool;
     pub fn issue(&mut self, id: Vec<u8>, token: [u8; 16]);
     pub fn write(&mut self, out: &mut Vec<u8>, limit: usize, path: Option<u32>) -> Option<u64>;
     pub fn lost(&mut self, sequence: u64);
@@ -112,6 +114,7 @@ impl RemoteIds {                                    // 相手からもらったI
     pub fn current(&self) -> Option<&[u8]>;
     pub fn switch(&mut self) -> bool;               // 別のIDに替え、いまのIDを返す
     pub fn is_reset(&self, token: &[u8]) -> bool;
+    pub fn retiring(&self) -> bool;                 // 返すIDの通知が残っている
     pub fn write_retire(&mut self, out: &mut Vec<u8>, limit: usize, path: Option<u32>) -> Option<u64>;
     pub fn lost_retire(&mut self, sequence: u64);
 }
@@ -162,6 +165,8 @@ impl<C: Crypto> Connection<C> {
     pub fn close(&mut self, now: u64, code: u64, reason: &[u8]);
     pub fn open_path(&mut self, now: u64, route: u32) -> Result<u32, PathError>;
     pub fn abandon_path(&mut self, now: u64, path: u32, code: u64) -> Result<(), PathError>;
+    pub fn set_path_status(&mut self, path: u32, backup: bool) -> Result<(), PathError>;
+    pub fn paths(&self) -> Vec<PathStats>;
     pub fn stats(&self) -> Stats;
 }
 ```
@@ -176,15 +181,19 @@ draft-21が実装に任せている点は、次のように決めた。
 
 | 項目 | 規則 |
 |---|---|
-| 交渉 | `Config.max_paths`が2以上のときだけ`initial_max_path_id = max_paths - 1`を送る。両方が送ったときだけ使う。経路を1つ片付けるたびに`MAX_PATH_ID`を1つ上げるので、同時に持つ経路は`max_paths`を超えない |
+| 交渉 | `Config.max_paths`が2以上のときだけ`initial_max_path_id = max_paths - 1`を送る。両方が送り、両方の接続IDが空でないときだけ使う。経路を1つ片付けるたびに`MAX_PATH_ID`を1つ上げるので、同時に持つ経路は`max_paths`を超えない |
 | 接続ID | 両者の上限までの全経路IDに2個ずつ、`PATH_NEW_CONNECTION_ID`で先に渡す。クライアントは未使用の経路IDに相手のIDがそろうと`PathAvailable`を受け取る |
-| 開始 | クライアントだけが`open_path`できる。1200バイトに満たした`PATH_CHALLENGE`を新しい経路で送り、応答が来るまでデータを載せない。サーバーは未使用の経路IDの正しいパケットを受けたら経路を作り、自分も検証する。3倍の送信制限は経路ごとに数える。3回のPTOの間に応答がなければ`PATH_UNSTABLE_OR_POOR`で閉じる |
+| 開始 | クライアントだけが`open_path`できる。1200バイトに満たした`PATH_CHALLENGE`を新しい経路で送り、応答が来るまでデータを載せない。サーバーは未使用の経路IDの正しいパケットを受けたら経路を作り、自分も検証する。経路IDの順に開く必要はない。一度閉じた経路IDは二度と使わない。3倍の送信制限は経路ごとに数える。3回のPTOの間に応答がなければ`PATH_UNSTABLE_OR_POOR`で閉じる。ほかに経路がなければ接続を`NO_VIABLE_PATH`で閉じる |
 | 確認応答 | 交渉が済めば経路0も`PATH_ACK`を使う。受け取った経路で返す。RTTの値が安定し、別の経路の遅さに引きずられないため。その経路が疑わしいか閉じているときだけ、ほかの経路で返す |
-| 振り分け | 輻輳ウィンドウが空いている検証済みの経路のうち、RTTが最小のものを使う。相手が`BACKUP`とした経路は、ほかに使える経路がないときだけ使う |
-| 疑わしい経路 | PTOが切れたら、応答が来るまで新しいデータを載せない。使える経路がほかにあれば、応答を待っているパケットの中身をその場で送り直しの対象に戻す。パケットの記録は残すので、遅れて届いたACKも有効になる。その経路ではPINGだけを間隔を広げながら送り続け、応答が来れば元に戻す |
+| 振り分け | 輻輳ウィンドウが空いている検証済みの経路のうち、RTTが最小のものを使う。自分か相手が`BACKUP`とした経路は、ほかに使える経路がないときだけ使う。接続全体や別の経路についてのフレームはストリームより先に詰める。長い送信の間も待たせないため |
+| 疑わしい経路 | 使える経路がほかにあるときにPTOが切れた経路は、応答が来るまで新しいデータを載せない。応答を待っているパケットの中身は、その場で送り直しの対象に戻す。パケットの記録は残すので、遅れて届いたACKも有効になる。その経路ではPINGだけを送り続け、疑ってから送ったパケットに応答が来れば元に戻す。使える最後の経路は疑わしいとはせず、データで探り続ける。黙っていた経路が戻ったら、ほかの黙っている経路に残る中身もすぐ引き取る |
+| 探りの間隔 | 経路が2つ以上あるときは、PTOを倍にしていっても1秒より長くは空けない（PTO自体が1秒を超えるときはPTO）。どの回線が先に戻っても1秒ほどで気付くため |
 | 自動で閉じる | ほかに使える経路があり、アイドルタイムアウトと同じ時間だけ応答がない経路は`PATH_UNSTABLE_OR_POOR`で閉じる |
-| 閉じ方 | `PATH_ABANDON`を別の経路で送り、相手からの`PATH_ABANDON`を受けてから3 PTOの間は受信だけ続ける。その後、残ったパケットを損失として扱い、経路の状態を消す。最後の経路は`abandon_path`では閉じられない。相手が最後の経路を閉じたら接続を閉じる |
+| 閉じ方 | `PATH_ABANDON`を別の経路で送り、相手からの`PATH_ABANDON`を受けてから3 PTOの間は受信だけ続ける。応答を待っているパケットの中身は、1 PTOの沈黙でほかの経路へ渡す。切れた回線の経路をアプリが閉じても、閉じないときより遅くならないため。期間が過ぎたら経路の状態を消し、その接続IDを`CidRetired`で返す。ほかに検証済みの経路がなければ`abandon_path`は`LastPath`を返す。相手が最後の経路を閉じたら接続を閉じる |
+| 接続の終了 | `CONNECTION_CLOSE`は開いている全経路で送る。1つが切れていても相手に伝わるため |
 | 輻輳制御 | 経路ごとに独立したNewReno。同じボトルネックを共有する経路があると、1本の接続より多く帯域を取ることがある |
+
+draft-21と違う点は2つある。`PATHS_BLOCKED`と`PATH_CIDS_BLOCKED`は受け取って検査するが、自分からは送らない。大きすぎて読めない経路IDのフレームには、`PROTOCOL_VIOLATION`ではなく`FRAME_ENCODING_ERROR`を返す。
 
 「疑わしい経路」の送り直しと「遅れて届いたACK」の組み合わせは、`proof/src/Send.antt`の`lose`、`abandon`、`acknowledge`が任意の順で起きる場合として証明の対象に入っている。
 

@@ -4,6 +4,41 @@ use crate::connection::{Close, Config, Connection, Event, Ids, Reason};
 use crate::crypto::Side;
 use crate::fake_crypto::FakeCrypto;
 use crate::{params, streams};
+use std::collections::BTreeMap;
+
+// One link per route for multipath tests: delay, jitter, loss and duplication per thousand,
+// bytes per second, the longest queue in microseconds (0 means endless) and a switch per direction.
+#[derive(Clone)]
+pub struct Link {
+    pub delay: u64,
+    pub jitter: u64,
+    pub loss: u64,
+    pub dup: u64,
+    pub bandwidth: u64,
+    pub queue: u64,
+    pub to_server: bool,
+    pub to_client: bool,
+}
+
+impl Link {
+    pub fn new(delay: u64, bandwidth: u64) -> Self {
+        Self {
+            delay,
+            jitter: 0,
+            loss: 0,
+            dup: 0,
+            bandwidth,
+            queue: 0,
+            to_server: true,
+            to_client: true,
+        }
+    }
+
+    pub fn on(&mut self, on: bool) {
+        self.to_server = on;
+        self.to_client = on;
+    }
+}
 pub fn cid(seed: u8, len: usize) -> Vec<u8> {
     let mut out = Vec::new();
     for i in 0..len {
@@ -127,6 +162,10 @@ pub struct Net {
     pub datagrams_to_client: u64,
     pub dropped_to_server: u64,
     pub dropped_to_client: u64,
+    pub links: BTreeMap<u32, Link>,
+    pub free_to_server: BTreeMap<u32, u64>,
+    pub free_to_client: BTreeMap<u32, u64>,
+    pub remap_at: Option<(u64, u32, u32)>,
 }
 
 impl Net {
@@ -163,10 +202,169 @@ impl Net {
             datagrams_to_client: 0,
             dropped_to_server: 0,
             dropped_to_client: 0,
+            links: BTreeMap::new(),
+            free_to_server: BTreeMap::new(),
+            free_to_client: BTreeMap::new(),
+            remap_at: None,
+        }
+    }
+
+    // Keeps flights sorted by arrival time, latest first, so the next due is at the end.
+    pub fn push_flight_sorted(&mut self, flight: Flight) {
+        let mut lo = 0usize;
+        let mut hi = self.flights.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.flights[mid].at > flight.at {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        self.flights.insert(lo, flight);
+    }
+
+    pub fn emit_linked(&mut self, now: u64, from_server: bool, route: u32, data: &[u8]) {
+        let mut wire_route = route;
+        if !from_server {
+            if let Some((when, old, new)) = self.remap_at {
+                if now >= when && route == old {
+                    wire_route = new;
+                }
+            }
+        }
+        let link = match self.links.get(&wire_route) {
+            Some(l) => l.clone(),
+            None => return,
+        };
+        self.sent_count += 1;
+        let mut drop = false;
+        if !from_server && self.block_client && self.sent_count > 1 {
+            drop = true;
+        }
+        if !from_server && self.block_all {
+            drop = true;
+        }
+        if from_server && self.block_all {
+            drop = true;
+        }
+        let dir_ok = if from_server {
+            link.to_client
+        } else {
+            link.to_server
+        };
+        if !dir_ok {
+            drop = true;
+        }
+        if !drop && link.loss > 0 && self.rng.range(1000) < link.loss {
+            drop = true;
+        }
+        if from_server && self.dead_routes.contains(&wire_route) {
+            self.emitted_dead += 1;
+            drop = true;
+        }
+        if drop {
+            if from_server {
+                self.dropped_to_client += 1;
+            } else {
+                self.dropped_to_server += 1;
+            }
+            return;
+        }
+        let serial = if link.bandwidth > 0 {
+            (data.len() as u64 * 1_000_000 + link.bandwidth - 1) / link.bandwidth
+        } else {
+            0
+        };
+        let (free, dropped) = if from_server {
+            (&mut self.free_to_client, &mut self.dropped_to_client)
+        } else {
+            (&mut self.free_to_server, &mut self.dropped_to_server)
+        };
+        let begin = free.get(&wire_route).copied().unwrap_or(0).max(now);
+        if link.queue > 0 && begin - now > link.queue {
+            *dropped += 1;
+            return;
+        }
+        let depart = begin + serial;
+        free.insert(wire_route, depart);
+        let extra = if link.jitter > 0 {
+            self.rng.range(link.jitter + 1)
+        } else {
+            0
+        };
+        let at = depart.saturating_add(link.delay).saturating_add(extra);
+        let to_server = !from_server;
+        if self.inject_permille > 0 {
+            self.captured.push(data.to_vec());
+            if self.captured.len() > 12 {
+                self.captured.remove(0);
+            }
+        }
+        self.push_flight_sorted(Flight {
+            at,
+            to_server,
+            route: wire_route,
+            data: data.to_vec(),
+        });
+        if link.dup > 0 && self.rng.range(1000) < link.dup {
+            let late = 1 + self.rng.range(20_000);
+            self.push_flight_sorted(Flight {
+                at: at.saturating_add(late),
+                to_server,
+                route: wire_route,
+                data: data.to_vec(),
+            });
+        }
+        if self.inject_permille > 0
+            && !self.captured.is_empty()
+            && self.rng.range(1000) < self.inject_permille
+        {
+            let pick = self.rng.range(self.captured.len() as u64) as usize;
+            let mut bad = self.captured[pick].clone();
+            let to_bad_server = self.rng.range(2) == 0;
+            let kind = self.rng.range(3);
+            if bad.is_empty() {
+                bad.push(self.rng.next() as u8);
+            }
+            match kind {
+                0 => {
+                    let flips = 1 + self.rng.range(4);
+                    for _ in 0..flips {
+                        let pos = self.rng.range(bad.len() as u64) as usize;
+                        let bit = self.rng.range(8);
+                        bad[pos] ^= 1u8 << bit;
+                    }
+                }
+                1 => {
+                    let keep = self.rng.range(bad.len() as u64 + 1) as usize;
+                    bad.truncate(keep);
+                }
+                _ => {
+                    let len = 1 + self.rng.range(1200) as usize;
+                    bad = vec![0u8; len];
+                    for i in 0..len {
+                        bad[i] = (self.rng.next() & 0xff) as u8;
+                    }
+                }
+            }
+            let late = 1 + self.rng.range(30_000);
+            let bad_route = if to_bad_server { wire_route } else { 0 };
+            self.injected += 1;
+            self.push_flight_sorted(Flight {
+                at: at.saturating_add(late),
+                to_server: to_bad_server,
+                route: bad_route,
+                data: bad,
+            });
         }
     }
 
     pub fn emit(&mut self, now: u64, from_server: bool, route: u32, data: &[u8], serial: u64) {
+        if !self.links.is_empty() {
+            self.emit_linked(now, from_server, route, data);
+            return;
+        }
         self.sent_count += 1;
         let mut drop = false;
         if let Some(n) = self.drop_nth {
@@ -268,12 +466,17 @@ impl Net {
     }
 
     pub fn inject(&mut self, at: u64, to_server: bool, route: u32, data: Vec<u8>) {
-        self.flights.push(Flight {
+        let flight = Flight {
             at,
             to_server,
             route,
             data,
-        });
+        };
+        if self.links.is_empty() {
+            self.flights.push(flight);
+        } else {
+            self.push_flight_sorted(flight);
+        }
     }
 }
 
@@ -300,26 +503,47 @@ pub fn wake(net: &mut Net, is_server: bool, now: u64) {
     }
 }
 
-// The bytes in flight are exactly those of the packets still tracked.
+// The bytes in flight are exactly those of the packets still tracked, and a suspect path has
+// a packet under way that can clear it.
 pub fn check_bookkeeping(conn: &mut Connection<FakeCrypto>) {
-    let mut tracked = 0u64;
+    let mut handshake_tracked = 0u64;
     for space in [conn.initial.as_mut(), conn.handshake.as_mut()] {
         if let Some(space) = space {
             for packet in space.sent.in_flight() {
-                tracked += packet.bytes;
+                handshake_tracked += packet.bytes;
             }
         }
     }
-    if let Some(path) = conn.paths.get_mut(&0) {
-        for packet in path.space.sent.in_flight() {
-            tracked += packet.bytes;
+    let keys: Vec<u32> = conn.paths.keys().cloned().collect();
+    for key in keys {
+        let mut tracked = 0u64;
+        if let Some(path) = conn.paths.get_mut(&key) {
+            for packet in path.space.sent.in_flight() {
+                tracked += packet.bytes;
+            }
+            if key == 0 {
+                tracked += handshake_tracked;
+            }
+            assert!(
+                path.congestion.in_flight == tracked,
+                "path {}: {} bytes counted in flight, {} tracked",
+                key,
+                path.congestion.in_flight,
+                tracked
+            );
+            let since = path.suspect_since;
+            assert!(
+                !path.suspect
+                    || path.space.probes > 0
+                    || path
+                        .space
+                        .sent
+                        .last_eliciting()
+                        .map_or(false, |t| t >= since),
+                "nothing can clear the suspect path {}",
+                key
+            );
         }
-        assert!(
-            path.congestion.in_flight == tracked,
-            "{} bytes counted in flight, {} tracked",
-            path.congestion.in_flight,
-            tracked
-        );
     }
 }
 
@@ -337,12 +561,22 @@ pub fn run_net<A: App>(p: &mut Pair, net: &mut Net, now: &mut u64, until: u64, a
         }
         // Deliver everything due now, in arrival order.
         let mut due: Vec<Flight> = Vec::new();
-        let mut i = 0;
-        while i < net.flights.len() {
-            if net.flights[i].at <= *now {
-                due.push(net.flights.remove(i));
-            } else {
-                i += 1;
+        if !net.links.is_empty() {
+            while let Some(f) = net.flights.last() {
+                if f.at <= *now {
+                    due.push(net.flights.pop().unwrap());
+                } else {
+                    break;
+                }
+            }
+        } else {
+            let mut i = 0;
+            while i < net.flights.len() {
+                if net.flights[i].at <= *now {
+                    due.push(net.flights.remove(i));
+                } else {
+                    i += 1;
+                }
             }
         }
         while !due.is_empty() {
@@ -362,7 +596,13 @@ pub fn run_net<A: App>(p: &mut Pair, net: &mut Net, now: &mut u64, until: u64, a
                 wake(net, true, *now);
             } else {
                 net.datagrams_to_client += 1;
-                p.client.receive(*now, 0, &mut data);
+                // A client does not see that its address was changed on the way.
+                let recv_route = match net.remap_at {
+                    _ if net.links.is_empty() => 0,
+                    Some((_, old, new)) if f.route == new => old,
+                    _ => f.route,
+                };
+                p.client.receive(*now, recv_route, &mut data);
                 wake(net, false, *now);
             }
             app.pump(p, *now);
@@ -422,7 +662,9 @@ pub fn run_net<A: App>(p: &mut Pair, net: &mut Net, now: &mut u64, until: u64, a
                     Some(route) => {
                         let len = buf.len() as u64;
                         assert!(len > 0, "transmit must not return an empty datagram");
-                        let serial = if net.bandwidth > 0 {
+                        let serial = if !net.links.is_empty() {
+                            0
+                        } else if net.bandwidth > 0 {
                             (len * 1_000_000 + net.bandwidth - 1) / net.bandwidth
                         } else {
                             0
@@ -449,6 +691,19 @@ pub fn run_net<A: App>(p: &mut Pair, net: &mut Net, now: &mut u64, until: u64, a
                                     });
                                 }
                             }
+                        }
+                        if !net.links.is_empty() {
+                            if calls >= 128 {
+                                if is_server {
+                                    net.server_busy = *now + 1;
+                                    net.server_try = *now + 1;
+                                } else {
+                                    net.client_busy = *now + 1;
+                                    net.client_try = *now + 1;
+                                }
+                                break;
+                            }
+                            continue;
                         }
                         if serial > 0 {
                             break;
@@ -484,12 +739,22 @@ pub fn run_net<A: App>(p: &mut Pair, net: &mut Net, now: &mut u64, until: u64, a
         // Next strictly later event; a flight due at `now` keeps the clock here once.
         let mut t = until;
         let mut flight_now = false;
-        for f in &net.flights {
-            if f.at <= *now {
-                flight_now = true;
+        if !net.links.is_empty() {
+            if let Some(f) = net.flights.last() {
+                if f.at <= *now {
+                    flight_now = true;
+                } else if f.at < t {
+                    t = f.at;
+                }
             }
-            if f.at < t {
-                t = f.at;
+        } else {
+            for f in &net.flights {
+                if f.at <= *now {
+                    flight_now = true;
+                }
+                if f.at < t {
+                    t = f.at;
+                }
             }
         }
         if let Some(d) = p.client.timeout() {
@@ -534,6 +799,9 @@ pub struct EvLog {
     pub cids_retired: Vec<Vec<u8>>,
     pub datagram_events: u32,
     pub unblocked: u32,
+    pub path_available: u32,
+    pub paths_opened: Vec<u32>,
+    pub paths_closed: Vec<(u32, u64)>,
 }
 
 impl EvLog {
@@ -547,6 +815,9 @@ impl EvLog {
             cids_retired: Vec::new(),
             datagram_events: 0,
             unblocked: 0,
+            path_available: 0,
+            paths_opened: Vec::new(),
+            paths_closed: Vec::new(),
         }
     }
 
@@ -571,6 +842,9 @@ pub fn collect(conn: &mut Connection<FakeCrypto>, log: &mut EvLog) {
             Event::CidRetired(id) => log.cids_retired.push(id),
             Event::DatagramReceived => log.datagram_events += 1,
             Event::DatagramsUnblocked => log.unblocked += 1,
+            Event::PathAvailable => log.path_available += 1,
+            Event::PathOpened(p) => log.paths_opened.push(p),
+            Event::PathClosed { path, code } => log.paths_closed.push((path, code)),
             _ => {}
         }
     }
@@ -655,7 +929,9 @@ impl BulkApp {
                 Event::Drained => log.drained += 1,
                 Event::CidIssued(id) => log.cids_issued.push(id),
                 Event::CidRetired(id) => log.cids_retired.push(id),
-                Event::PathOpened(_) | Event::PathAvailable | Event::PathClosed { .. } => {}
+                Event::PathAvailable => log.path_available += 1,
+                Event::PathOpened(p) => log.paths_opened.push(p),
+                Event::PathClosed { path, code } => log.paths_closed.push((path, code)),
                 Event::DatagramReceived => log.datagram_events += 1,
                 Event::DatagramsUnblocked => log.unblocked += 1,
                 _ => {}

@@ -1,0 +1,1415 @@
+#![dialect(Rust)]
+mod acks;
+mod buffers;
+mod cids;
+mod connection;
+mod connection_net;
+mod connection_receive;
+mod connection_send;
+mod core;
+mod crypto;
+mod encode;
+mod fake_crypto;
+mod frames;
+mod packet;
+mod params;
+mod path_frames;
+mod ranges;
+mod recovery;
+mod stream;
+mod streams;
+
+use crate::connection::{
+    Config, Connection, PathError, PathStats, Reason, State, PATH_UNSTABLE_OR_POOR,
+    PROTOCOL_VIOLATION,
+};
+use crate::connection_net::*;
+use crate::crypto::{Crypto, Level};
+use crate::fake_crypto::FakeCrypto;
+
+fn mp_config(max_paths: u32) -> Config {
+    let mut c = Config::new();
+    c.max_paths = max_paths;
+    c.mtu = 1400;
+    c.params.max_idle_timeout = 30_000;
+    c
+}
+
+fn links2(d0: u64, b0: u64, d1: u64, b1: u64) -> Net {
+    let mut net = Net::new(1);
+    net.links.insert(0, Link::new(d0, b0));
+    net.links.insert(1, Link::new(d1, b1));
+    net
+}
+
+fn basic() {
+    let cc = mp_config(2);
+    let sc = mp_config(2);
+    let mut p = pair_with(cc, sc, 5);
+    let mut net = links2(10_000, 500_000, 40_000, 500_000);
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 500_000);
+    let mut cl = EvLog::new();
+    let mut sl = EvLog::new();
+    collect(&mut p.client, &mut cl);
+    collect(&mut p.server, &mut sl);
+    assert!(cl.connected == 1 && sl.connected == 1, "connected");
+    assert!(
+        cl.path_available >= 1,
+        "path available {}",
+        cl.path_available
+    );
+    let r = p.client.open_path(now, 1);
+    assert!(r == Ok(1), "open path {:?}", r);
+    settle(&mut p, &mut net, &mut now, 500_000);
+    collect(&mut p.client, &mut cl);
+    collect(&mut p.server, &mut sl);
+    assert!(
+        cl.paths_opened.contains(&1),
+        "client path opened {:?}",
+        cl.paths_opened
+    );
+    assert!(
+        sl.paths_opened.contains(&1),
+        "server path opened {:?}",
+        sl.paths_opened
+    );
+    let cp = p.client.paths();
+    let sp = p.server.paths();
+    assert!(cp.len() == 2 && sp.len() == 2, "two paths");
+    for s in &cp {
+        assert!(s.validated, "client path {} validated", s.id);
+    }
+    for s in &sp {
+        assert!(s.validated, "server path {} validated", s.id);
+    }
+}
+
+fn handshake_mp(p: &mut Pair, net: &mut Net, now: &mut u64) {
+    settle(p, net, now, 500_000);
+    collect(&mut p.client, &mut EvLog::new());
+    collect(&mut p.server, &mut EvLog::new());
+}
+
+// A 1-RTT packet with the given payload on an open path or as the first one of an unused path.
+fn crafted_path(client: &mut Connection<FakeCrypto>, path: u32, payload: &[u8]) -> Vec<u8> {
+    let mut pn = 0;
+    let ids = match client.paths.get_mut(&path) {
+        Some(p) => {
+            pn = p.space.sent.next_pn().unwrap();
+            p.space.sent.skip();
+            &p.remote_ids
+        }
+        None => &client.pending.get(&path).unwrap().remote_ids,
+    };
+    let dcid = ids.current().unwrap().to_vec();
+    let params = packet::HeaderParams {
+        kind: packet::PacketType::Short,
+        dcid: &dcid,
+        scid: &[],
+        token: &[],
+        spin: false,
+        key_phase: client.tls.key_phase(),
+    };
+    let mut buf = vec![0u8; 1300];
+    let mut writer = packet::begin(&mut buf, &params, pn, 4, payload.len(), 16).unwrap();
+    writer.write(payload).unwrap();
+    let pn_offset = writer.pn_offset();
+    let end = writer.finish();
+    buf.truncate(end - 16);
+    assert!(client
+        .tls
+        .seal(Level::OneRtt, Some(path), pn, pn_offset, &mut buf));
+    buf
+}
+
+fn unused_path_and_amplification() {
+    let mut p = pair_with(mp_config(2), mp_config(2), 21);
+    let mut net = links2(5_000, 2_000_000, 5_000, 2_000_000);
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    let token = [7u8; 8];
+    let mut payload = Vec::new();
+    assert!(encode::path_challenge(&mut payload, 100, &token));
+    let mut bad = crafted_path(&mut p.client, 1, &payload);
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    p.server.receive(now, 1, &mut bad);
+    assert!(
+        !p.server.paths.contains_key(&1),
+        "unauthenticated path packet must not create state"
+    );
+    let mut good = crafted_path(&mut p.client, 1, &payload);
+    p.server.receive(now, 1, &mut good);
+    assert!(
+        p.server.paths.contains_key(&1),
+        "authenticated packet creates path"
+    );
+    let mut buf = Vec::new();
+    let route = p.server.transmit(now, &mut buf);
+    assert!(route.is_some(), "server answers the challenge");
+    let p1 = p.server.paths.get(&1).unwrap();
+    assert!(p1.bytes_received > 0);
+    assert!(
+        p1.bytes_sent <= p1.bytes_received.saturating_mul(3),
+        "per-path 3x limit: sent {} received {}",
+        p1.bytes_sent,
+        p1.bytes_received
+    );
+}
+
+fn bulk_done(p: &mut Pair, net: &mut Net, now: &mut u64, app: &mut BulkApp, limit: u64) {
+    while !(app.client_done && app.server_done) && *now < limit {
+        let until = *now + 5_000;
+        run_net(p, net, now, until, app);
+        app.pump(p, *now);
+    }
+    assert!(
+        app.client_done && app.server_done,
+        "bulk did not finish by {}",
+        limit
+    );
+    assert!(app.server_got == app.client_data, "server content exact");
+    assert!(app.client_got == app.server_data, "client content exact");
+}
+
+// Both links are 2 MB/s with 1 percent loss; link 0 is 10 ms, link 1 is 40 ms.
+fn speed_case(bw: u64, loss: u64, two: bool) -> (u64, Pair, Net) {
+    let len = 1_048_576usize;
+    let mut p = pair_with(mp_config(2), mp_config(2), 11);
+    let mut net = Net::new(12);
+    let mut la = Link::new(10_000, bw);
+    la.loss = loss;
+    net.links.insert(0, la);
+    if two {
+        let mut lb = Link::new(40_000, bw);
+        lb.loss = loss;
+        net.links.insert(1, lb);
+    }
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    if two {
+        let id = p.client.open_path(now, 1).unwrap();
+        assert!(id == 1);
+        settle(&mut p, &mut net, &mut now, 200_000);
+        let mut cl = EvLog::new();
+        let mut sl = EvLog::new();
+        collect(&mut p.client, &mut cl);
+        collect(&mut p.server, &mut sl);
+        assert!(cl.paths_opened.contains(&1) && sl.paths_opened.contains(&1));
+    }
+    let mut app = Track::new_step(len, len, 13, 10_000);
+    let start = now;
+    track_done_step(
+        &mut p,
+        &mut net,
+        &mut now,
+        &mut app,
+        start + 40_000_000,
+        10_000,
+    );
+    (now - start, p, net)
+}
+
+fn two_links_speed() {
+    // Both links are 4 MB/s with 20 permille loss; link 0 is 10 ms, link 1 is 40 ms.
+    let (alone, _p0, _n0) = speed_case(4_000_000, 20, false);
+    let (both, p, _net) = speed_case(4_000_000, 20, true);
+    assert!(
+        both * 100 < alone * 70,
+        "two links {} us vs better link alone {} us",
+        both,
+        alone
+    );
+    for s in p.client.paths() {
+        assert!(
+            s.bytes_sent > 0,
+            "client path {} used {}",
+            s.id,
+            s.bytes_sent
+        );
+        assert!(
+            s.bytes_received > 0,
+            "client path {} got {}",
+            s.id,
+            s.bytes_received
+        );
+    }
+    for s in p.server.paths() {
+        assert!(
+            s.bytes_sent > 0,
+            "server path {} used {}",
+            s.id,
+            s.bytes_sent
+        );
+        assert!(
+            s.bytes_received > 0,
+            "server path {} got {}",
+            s.id,
+            s.bytes_received
+        );
+    }
+}
+
+fn two_path_net(seed: u64, d0: u64, b0: u64, d1: u64, b1: u64) -> (Pair, Net, u64) {
+    let mut p = pair_with(mp_config(2), mp_config(2), seed);
+    let mut net = Net::new(seed + 1);
+    net.links.insert(0, Link::new(d0, b0));
+    net.links.insert(1, Link::new(d1, b1));
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    assert!(p.client.open_path(now, 1) == Ok(1), "open path");
+    settle(&mut p, &mut net, &mut now, 200_000);
+    let mut cl = EvLog::new();
+    let mut sl = EvLog::new();
+    collect(&mut p.client, &mut cl);
+    collect(&mut p.server, &mut sl);
+    assert!(cl.paths_opened.contains(&1) && sl.paths_opened.contains(&1));
+    (p, net, now)
+}
+
+struct Track {
+    inner: BulkApp,
+    s_len: usize,
+    c_len: usize,
+    s_started: bool,
+    c_started: bool,
+    s_time: u64,
+    c_time: u64,
+    max_s_gap: u64,
+    max_c_gap: u64,
+    last_pump: u64,
+    pumped: bool,
+    pump_step: u64,
+}
+
+impl Track {
+    fn new(client_len: usize, server_len: usize, seed: u64) -> Self {
+        Self::new_step(client_len, server_len, seed, 20_000)
+    }
+
+    fn new_step(client_len: usize, server_len: usize, seed: u64, pump_step: u64) -> Self {
+        Self {
+            inner: BulkApp::new(client_len, server_len, seed),
+            s_len: 0,
+            c_len: 0,
+            s_started: false,
+            c_started: false,
+            s_time: 0,
+            c_time: 0,
+            max_s_gap: 0,
+            max_c_gap: 0,
+            last_pump: 0,
+            pumped: false,
+            pump_step,
+        }
+    }
+
+    fn done(&self) -> bool {
+        self.inner.client_done && self.inner.server_done
+    }
+}
+
+impl App for Track {
+    fn pump(&mut self, p: &mut Pair, now: u64) {
+        if self.pumped && now < self.last_pump.saturating_add(self.pump_step) {
+            return;
+        }
+        self.last_pump = now;
+        self.pumped = true;
+        BulkApp::pump(&mut self.inner, p, now);
+        let slen = self.inner.server_got.len();
+        if slen > self.s_len {
+            if self.s_started {
+                let gap = now.saturating_sub(self.s_time);
+                if gap > self.max_s_gap {
+                    self.max_s_gap = gap;
+                }
+            }
+            self.s_len = slen;
+            self.s_time = now;
+            self.s_started = true;
+        }
+        let clen = self.inner.client_got.len();
+        if clen > self.c_len {
+            if self.c_started {
+                let gap = now.saturating_sub(self.c_time);
+                if gap > self.max_c_gap {
+                    self.max_c_gap = gap;
+                }
+            }
+            self.c_len = clen;
+            self.c_time = now;
+            self.c_started = true;
+        }
+    }
+}
+
+fn track_done_step(
+    p: &mut Pair,
+    net: &mut Net,
+    now: &mut u64,
+    app: &mut Track,
+    limit: u64,
+    step: u64,
+) {
+    while !app.done() && *now < limit {
+        let until = *now + step;
+        run_net(p, net, now, until, app);
+        app.pump(p, *now);
+    }
+    assert!(
+        app.done(),
+        "transfer did not finish by {}: client {:?} server {:?}",
+        limit,
+        p.client.paths(),
+        p.server.paths()
+    );
+    assert!(app.inner.server_got == app.inner.client_data);
+    assert!(app.inner.client_got == app.inner.server_data);
+}
+
+fn track_done(p: &mut Pair, net: &mut Net, now: &mut u64, app: &mut Track, limit: u64) {
+    track_done_step(p, net, now, app, limit, 100_000);
+}
+
+fn link_stop_case(mode: u8) {
+    let (mut p, mut net, mut now) = two_path_net(31, 10_000, 2_000_000, 40_000, 2_000_000);
+    let mut app = Track::new(1_048_576, 1_048_576, 33);
+    let start = now;
+    run_net(&mut p, &mut net, &mut now, start + 200_000, &mut app);
+    app.pump(&mut p, now);
+    let pto0 = p
+        .client
+        .paths
+        .get(&0)
+        .unwrap()
+        .rtt
+        .pto(25_000)
+        .max(p.server.paths.get(&0).unwrap().rtt.pto(25_000));
+    let rtt1 = p
+        .client
+        .paths
+        .get(&1)
+        .unwrap()
+        .rtt
+        .smoothed
+        .max(p.server.paths.get(&1).unwrap().rtt.smoothed);
+    {
+        let l0 = net.links.get_mut(&0).unwrap();
+        if mode == 0 || mode == 2 {
+            l0.to_server = false;
+        }
+        if mode == 1 || mode == 2 {
+            l0.to_client = false;
+        }
+    }
+    track_done(&mut p, &mut net, &mut now, &mut app, start + 15_000_000);
+    if mode == 0 {
+        let path0 = p.client.paths.get_mut(&0).unwrap();
+        if path0.suspect {
+            let marked = path0
+                .space
+                .sent
+                .in_flight()
+                .any(|pkt| pkt.eliciting && pkt.payload.requeued);
+            assert!(marked, "suspicion marks the packets it requeued");
+        }
+    }
+    let limit = pto0 + rtt1;
+    assert!(
+        app.max_s_gap <= limit,
+        "mode {} server gap {} > pto {} + rtt {}",
+        mode,
+        app.max_s_gap,
+        pto0,
+        rtt1
+    );
+    assert!(
+        app.max_c_gap <= limit,
+        "mode {} client gap {} > pto {} + rtt {}",
+        mode,
+        app.max_c_gap,
+        pto0,
+        rtt1
+    );
+}
+
+fn rest_with(p: &mut Pair, net: &mut Net, now: &mut u64, app: &mut Track, extra: u64) {
+    let until = *now + extra;
+    run_net(p, net, now, until, app);
+    app.pump(p, *now);
+}
+
+fn link_return() {
+    let (mut p, mut net, mut now) = two_path_net(41, 10_000, 200_000, 40_000, 200_000);
+    let mut app = Track::new(1_048_576, 1_048_576, 43);
+    let start = now;
+    run_net(&mut p, &mut net, &mut now, start + 200_000, &mut app);
+    {
+        let l0 = net.links.get_mut(&0).unwrap();
+        l0.on(false);
+    }
+    run_net(&mut p, &mut net, &mut now, start + 2_000_000, &mut app);
+    app.pump(&mut p, now);
+    let before_c = stat(&p.client, 0).bytes_sent;
+    let before_s = stat(&p.server, 0).bytes_sent;
+    net.links.get_mut(&0).unwrap().on(true);
+    track_done(&mut p, &mut net, &mut now, &mut app, start + 30_000_000);
+    let after_c = stat(&p.client, 0).bytes_sent;
+    let after_s = stat(&p.server, 0).bytes_sent;
+    assert!(
+        after_c > before_c,
+        "client used returning path {} -> {}",
+        before_c,
+        after_c
+    );
+    assert!(
+        after_s > before_s,
+        "server used returning path {} -> {}",
+        before_s,
+        after_s
+    );
+}
+
+// what: 0 client abandons, 1 server abandons, 2 both at once. target: path id.
+fn abandon_case(what: u8, target: u32, seed: u64) {
+    let (mut p, mut net, mut now) = two_path_net(seed, 10_000, 1_000_000, 40_000, 1_000_000);
+    {
+        let l0 = net.links.get_mut(&0).unwrap();
+        l0.loss = 50;
+        let l1 = net.links.get_mut(&1).unwrap();
+        l1.loss = 50;
+    }
+    let code = 0x3eu64;
+    let mut app = Track::new(1_048_576, 1_048_576, seed + 2);
+    let start = now;
+    run_net(&mut p, &mut net, &mut now, start + 400_000, &mut app);
+    app.pump(&mut p, now);
+    match what {
+        0 => {
+            assert!(p.client.abandon_path(now, target, code) == Ok(()));
+        }
+        1 => {
+            assert!(p.server.abandon_path(now, target, code) == Ok(()));
+        }
+        _ => {
+            assert!(p.client.abandon_path(now, target, code) == Ok(()));
+            assert!(p.server.abandon_path(now, target, code) == Ok(()));
+        }
+    }
+    track_done(&mut p, &mut net, &mut now, &mut app, start + 30_000_000);
+    let close_deadline = now + 2_000_000;
+    while !(app.inner.client_log.paths_closed.contains(&(target, code))
+        && app.inner.server_log.paths_closed.contains(&(target, code)))
+        && now < close_deadline
+    {
+        let until = now + 50_000;
+        run_net(&mut p, &mut net, &mut now, until, &mut app);
+        app.pump(&mut p, now);
+    }
+    for log in [&app.inner.client_log, &app.inner.server_log] {
+        assert!(
+            log.paths_closed.contains(&(target, code)),
+            "closed {:?}",
+            log.paths_closed
+        );
+    }
+    assert!(p.client.paths().len() == 1 && p.server.paths().len() == 1);
+    assert!(p.client.paths()[0].id == 1 - target || target == 1);
+}
+
+fn address_change() {
+    let (mut p, mut net, mut now) = two_path_net(71, 10_000, 500_000, 40_000, 500_000);
+    net.links.insert(5, Link::new(40_000, 500_000));
+    let mut app = Track::new(1_048_576, 1_048_576, 73);
+    let start = now;
+    net.remap_at = Some((start + 300_000, 1, 5));
+    track_done(&mut p, &mut net, &mut now, &mut app, start + 20_000_000);
+    let s1 = stat(&p.server, 1);
+    let s0 = stat(&p.server, 0);
+    assert!(
+        s1.route == 5 && s1.validated,
+        "server path 1 follows new route {} {}",
+        s1.route,
+        s1.validated
+    );
+    assert!(s0.route == 0 && s0.validated, "server path 0 unchanged");
+    assert!(s1.bytes_sent > 0 && s0.bytes_sent > 0);
+    rest_with(&mut p, &mut net, &mut now, &mut app, 200_000);
+    assert!(p.client.paths().iter().all(|s| s.validated));
+    assert!(p.server.paths().iter().all(|s| s.validated));
+}
+
+fn backup_setup(seed: u64, bw: u64) -> (Pair, Net, u64) {
+    // The backup (path 1) has the lower RTT, so only the backup rule keeps data off it.
+    let (mut p, mut net, mut now) = two_path_net(seed, 30_000, bw, 5_000, bw);
+    assert!(p.client.set_path_status(1, true) == Ok(()));
+    settle(&mut p, &mut net, &mut now, 200_000);
+    let mut cl = EvLog::new();
+    let mut sl = EvLog::new();
+    collect(&mut p.client, &mut cl);
+    collect(&mut p.server, &mut sl);
+    for s in p.client.paths() {
+        if s.id == 1 {
+            assert!(s.backup, "client sees backup");
+        }
+    }
+    for s in p.server.paths() {
+        if s.id == 1 {
+            assert!(s.backup, "server sees backup");
+        }
+    }
+    (p, net, now)
+}
+
+fn backup_path() {
+    // Healthy primary at 100 MB/s: the backup stays silent until the primary fails.
+    let (mut p, mut net, mut now) = backup_setup(81, 100_000_000);
+    let base_c = stat(&p.client, 1).bytes_sent;
+    let base_s = stat(&p.server, 1).bytes_sent;
+    let mut app = Track::new(1_048_576, 1_048_576, 83);
+    let start = now;
+    run_net(&mut p, &mut net, &mut now, start + 3_000, &mut app);
+    let quiet_c = stat(&p.client, 1).bytes_sent;
+    let quiet_s = stat(&p.server, 1).bytes_sent;
+    assert!(
+        quiet_c == base_c,
+        "client backup silent {} -> {}",
+        base_c,
+        quiet_c
+    );
+    assert!(
+        quiet_s == base_s,
+        "server backup silent {} -> {}",
+        base_s,
+        quiet_s
+    );
+    let p0_used = stat(&p.client, 0).bytes_sent;
+    assert!(p0_used > 0, "primary was being used");
+    // The primary fails mid transfer: the backup takes over.
+    net.links.get_mut(&0).unwrap().on(false);
+    track_done(&mut p, &mut net, &mut now, &mut app, start + 30_000_000);
+    let used_c = stat(&p.client, 1).bytes_sent;
+    let used_s = stat(&p.server, 1).bytes_sent;
+    assert!(
+        used_c > quiet_c,
+        "client backup carried {} -> {}",
+        quiet_c,
+        used_c
+    );
+    assert!(
+        used_s > quiet_s,
+        "server backup carried {} -> {}",
+        quiet_s,
+        used_s
+    );
+}
+
+fn no_peer_multipath(client_mp: bool) {
+    let cc = if client_mp {
+        mp_config(2)
+    } else {
+        mp_config(1)
+    };
+    let sc = if client_mp {
+        mp_config(1)
+    } else {
+        mp_config(2)
+    };
+    let mut p = pair_with(cc, sc, 91);
+    let mut net = Net::new(92);
+    net.links.insert(0, Link::new(5_000, 2_000_000));
+    net.links.insert(1, Link::new(5_000, 2_000_000));
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    assert!(p.client.open_path(now, 1) == Err(PathError::Unavailable));
+    assert!(p.server.open_path(now, 1) == Err(PathError::Unavailable));
+    let mut app = BulkApp::new(200_000, 200_000, 93);
+    let mut now2 = now;
+    bulk_done(&mut p, &mut net, &mut now2, &mut app, now + 30_000_000);
+    assert!(p.client.paths().len() == 1 && p.server.paths().len() == 1);
+}
+
+fn max_track(maximum: &mut usize, value: usize) {
+    if value > *maximum {
+        *maximum = value;
+    }
+}
+
+fn many_paths() {
+    let mut p = pair_with(mp_config(2), mp_config(2), 101);
+    let mut net = Net::new(102);
+    net.links.insert(0, Link::new(1_000, 100_000_000));
+    net.links.insert(1, Link::new(1_000, 100_000_000));
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    settle(&mut p, &mut net, &mut now, 100_000);
+    let mut cl = EvLog::new();
+    let mut sl = EvLog::new();
+    collect(&mut p.client, &mut cl);
+    collect(&mut p.server, &mut sl);
+    let mut app = NoApp;
+    let mut max_p = 0usize;
+    let mut max_pending = 0usize;
+    let mut max_cids = 0usize;
+    let mut max_phase = 0usize;
+    let mut max_inflight = 0usize;
+    let code = 0x3e75u64;
+    for round in 1..=200u32 {
+        let id = loop {
+            match p.client.open_path(now, 1) {
+                Ok(v) => break v,
+                Err(PathError::Unavailable) => {
+                    let until = now + 50_000;
+                    run_net(&mut p, &mut net, &mut now, until, &mut app);
+                    collect(&mut p.client, &mut cl);
+                    collect(&mut p.server, &mut sl);
+                    assert!(now < 2_000_000_000, "open stuck round {}", round);
+                }
+                Err(e) => panic!("open failed {:?}", e),
+            }
+        };
+        assert!(id == round, "path id {} round {}", id, round);
+        let deadline = now + 5_000_000;
+        while !(cl.paths_opened.contains(&id) && sl.paths_opened.contains(&id)) {
+            let until = now + 50_000;
+            run_net(&mut p, &mut net, &mut now, until, &mut app);
+            collect(&mut p.client, &mut cl);
+            collect(&mut p.server, &mut sl);
+            assert!(now < deadline, "open path {} timed out", id);
+        }
+        max_track(&mut max_p, p.client.paths.len());
+        max_track(&mut max_p, p.server.paths.len());
+        max_track(&mut max_pending, p.client.pending.len());
+        max_track(&mut max_pending, p.server.pending.len());
+        max_track(&mut max_cids, p.client.local_cids.len());
+        max_track(&mut max_cids, p.server.local_cids.len());
+        max_track(&mut max_phase, p.client.phase.start.len());
+        max_track(&mut max_phase, p.server.phase.start.len());
+        max_track(&mut max_inflight, p.client.sent_queued());
+        max_track(&mut max_inflight, p.server.sent_queued());
+        assert!(p.client.abandon_path(now, id, code) == Ok(()));
+        let deadline = now + 5_000_000;
+        while !(cl.paths_closed.contains(&(id, code)) && sl.paths_closed.contains(&(id, code))) {
+            let until = now + 50_000;
+            run_net(&mut p, &mut net, &mut now, until, &mut app);
+            collect(&mut p.client, &mut cl);
+            collect(&mut p.server, &mut sl);
+            assert!(now < deadline, "close path {} timed out", id);
+        }
+        asserteq_len(&p);
+    }
+    assert!(max_p <= 2, "paths peaked at {}", max_p);
+    assert!(max_pending <= 2, "pending peaked at {}", max_pending);
+    assert!(max_cids <= 12, "local cids peaked at {}", max_cids);
+    assert!(max_phase <= 2, "phase entries peaked at {}", max_phase);
+    assert!(
+        max_inflight <= 4,
+        "tracked packets peaked at {}",
+        max_inflight
+    );
+}
+
+fn asserteq_len(p: &Pair) {
+    assert!(p.client.paths().len() == 1 && p.server.paths().len() == 1);
+    assert!(p.client.paths()[0].id == 0 && p.server.paths()[0].id == 0);
+    assert!(p.client.phase.start.len() <= 2 && p.server.phase.start.len() <= 2);
+}
+
+fn data_config(max_paths: u32) -> Config {
+    let mut c = mp_config(max_paths);
+    c.params.max_datagram_frame_size = 1500;
+    c
+}
+
+fn datagrams_after_stop() {
+    let mut p = pair_with(data_config(2), data_config(2), 111);
+    let mut net = Net::new(112);
+    net.links.insert(0, Link::new(10_000, 1_000_000));
+    net.links.insert(1, Link::new(40_000, 1_000_000));
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    assert!(p.client.open_path(now, 1) == Ok(1));
+    settle(&mut p, &mut net, &mut now, 200_000);
+    net.links.get_mut(&0).unwrap().on(false);
+    let mut app = NoApp;
+    let mut got_client: Vec<Vec<u8>> = Vec::new();
+    let mut got_server: Vec<Vec<u8>> = Vec::new();
+    let mut last_c = Vec::new();
+    let mut last_s = Vec::new();
+    for i in 0..80u64 {
+        let mut c = pattern(113 + i, 900);
+        c[0] = i as u8;
+        let mut s = pattern(213 + i, 900);
+        s[0] = i as u8;
+        let _ = p.client.send_datagram(c.clone(), false);
+        let _ = p.server.send_datagram(s.clone(), false);
+        last_c = c;
+        last_s = s;
+        let until = now + 10_000;
+        run_net(&mut p, &mut net, &mut now, until, &mut app);
+        while let Some(d) = p.server.receive_datagram() {
+            got_server.push(d);
+        }
+        while let Some(d) = p.client.receive_datagram() {
+            got_client.push(d);
+        }
+    }
+    let until = now + 300_000;
+    run_net(&mut p, &mut net, &mut now, until, &mut app);
+    while let Some(d) = p.server.receive_datagram() {
+        got_server.push(d);
+    }
+    while let Some(d) = p.client.receive_datagram() {
+        got_client.push(d);
+    }
+    assert!(
+        got_server.len() >= 20,
+        "server got {} of 80 datagrams",
+        got_server.len()
+    );
+    assert!(
+        got_client.len() >= 20,
+        "client got {} of 80 datagrams",
+        got_client.len()
+    );
+    assert!(
+        got_server.last().unwrap() == &last_c,
+        "last client datagram"
+    );
+    assert!(
+        got_client.last().unwrap() == &last_s,
+        "last server datagram"
+    );
+    // In-order delivery on the surviving link.
+    for pair in got_server.windows(2) {
+        if pair[0][0] != 0xff {
+            assert!(
+                pair[1][0] == pair[0][0].wrapping_add(1),
+                "server datagram order"
+            );
+        }
+    }
+}
+
+fn random_schedule(from: u64, to: u64) {
+    for seed in from..to {
+        let s = 1000 + seed * 7919;
+        let mut rng = Rng::new(s);
+        let max_paths = 2 + rng.range(3) as u32;
+        let routes = max_paths;
+        let mut p = pair_with(mp_config(max_paths), mp_config(max_paths), s);
+        let mut net = Net::new(s + 1);
+        for r in 0..routes {
+            let mut l = Link::new(4_000 + rng.range(26_000), 400_000 + rng.range(1_600_000));
+            l.loss = rng.range(25);
+            l.jitter = rng.range(2_000);
+            l.dup = rng.range(20);
+            l.queue = if rng.range(3) == 0 {
+                0
+            } else {
+                10_000 + rng.range(100_000)
+            };
+            net.links.insert(r, l);
+        }
+        let mut now = 0u64;
+        settle(&mut p, &mut net, &mut now, 1_200_000);
+        let client_len = 20_000 + rng.range(700_000) as usize;
+        let server_len = 20_000 + rng.range(700_000) as usize;
+        let mut app = Track::new(client_len, server_len, s + 2);
+        let start = now;
+        let deadline = start + 10_000_000;
+        let mut next_link = now;
+        let mut next_restore = now + 250_000 + rng.range(450_000);
+        let mut prev_now = now;
+        let mut last_progress = now;
+        let mut last_total = 0usize;
+        while !app.done() && now < deadline {
+            let until = now + 100_000;
+            run_net(&mut p, &mut net, &mut now, until, &mut app);
+            app.pump(&mut p, now);
+            let total = app.inner.server_got.len() + app.inner.client_got.len();
+            if total > last_total {
+                last_total = total;
+                last_progress = now;
+            }
+            if now >= last_progress + 4_000_000 && !app.done() {
+                break;
+            }
+            assert!(now > prev_now, "seed {}: virtual time must advance", seed);
+            prev_now = now;
+            if now >= next_restore {
+                for l in net.links.values_mut() {
+                    l.on(true);
+                }
+                next_restore = now + 250_000 + rng.range(450_000);
+            }
+            if now >= next_link {
+                let r = rng.range(routes as u64) as u32;
+                if let Some(l) = net.links.get_mut(&r) {
+                    match rng.range(4) {
+                        0 => l.to_server = !l.to_server,
+                        1 => l.to_client = !l.to_client,
+                        2 => l.on(!(l.to_server && l.to_client)),
+                        _ => {
+                            l.loss = rng.range(60);
+                            l.jitter = rng.range(4_000);
+                        }
+                    }
+                }
+                next_link = now + 40_000 + rng.range(300_000);
+            }
+            if rng.range(100) < 30 {
+                let action = rng.range(5);
+                if action == 0 {
+                    let r = if routes > 1 {
+                        1 + rng.range(routes as u64 - 1) as u32
+                    } else {
+                        0
+                    };
+                    let _ = p.client.open_path(now, r);
+                } else if action == 1 || action == 2 {
+                    let side_client = action == 1;
+                    let valids: Vec<u32> = if side_client {
+                        p.client
+                            .paths()
+                            .iter()
+                            .filter(|s| s.validated && s.id != 0)
+                            .map(|s| s.id)
+                            .collect()
+                    } else {
+                        p.server
+                            .paths()
+                            .iter()
+                            .filter(|s| s.validated && s.id != 0)
+                            .map(|s| s.id)
+                            .collect()
+                    };
+                    if !valids.is_empty() {
+                        let pick = valids[rng.range(valids.len() as u64) as usize];
+                        let code = 0x3e + rng.range(2);
+                        if side_client {
+                            let _ = p.client.abandon_path(now, pick, code);
+                        } else {
+                            let _ = p.server.abandon_path(now, pick, code);
+                        }
+                    }
+                } else if action == 3 || action == 4 {
+                    let side_client = action == 3;
+                    let ids: Vec<u32> = if side_client {
+                        p.client.paths().iter().map(|s| s.id).collect()
+                    } else {
+                        p.server.paths().iter().map(|s| s.id).collect()
+                    };
+                    if !ids.is_empty() {
+                        let pick = ids[rng.range(ids.len() as u64) as usize];
+                        let backup = rng.range(2) == 0;
+                        if side_client {
+                            let _ = p.client.set_path_status(pick, backup);
+                        } else {
+                            let _ = p.server.set_path_status(pick, backup);
+                        }
+                    }
+                }
+            }
+        }
+        if !app.done() {
+            for l in net.links.values_mut() {
+                l.on(true);
+                l.loss = 0;
+            }
+            track_done(&mut p, &mut net, &mut now, &mut app, start + 60_000_000);
+        }
+        assert!(
+            app.inner.server_got == app.inner.client_data,
+            "seed {} server content",
+            seed
+        );
+        assert!(
+            app.inner.client_got == app.inner.server_data,
+            "seed {} client content",
+            seed
+        );
+        assert!(
+            p.client.paths().len() <= max_paths as usize
+                && p.server.paths().len() <= max_paths as usize,
+            "seed {}: paths bounded {} {}",
+            seed,
+            p.client.paths().len(),
+            p.server.paths().len()
+        );
+        // Whatever happened before, both ends agree again once the links are up.
+        for l in net.links.values_mut() {
+            l.on(true);
+            l.loss = 0;
+        }
+        rest_with(&mut p, &mut net, &mut now, &mut app, 12_000_000);
+        let (client, server) = (p.client.paths(), p.server.paths());
+        let ids = |stats: &Vec<PathStats>| stats.iter().map(|s| s.id).collect::<Vec<u32>>();
+        assert!(ids(&client) == ids(&server), "seed {}", seed);
+        for s in client.iter().chain(&server) {
+            assert!(s.validated && !s.suspect, "seed {}: {:?}", seed, s);
+        }
+        check_ids(&p.client, &app.inner.client_log);
+        check_ids(&p.server, &app.inner.server_log);
+        assert!(p.client.pending.len() + client.len() == max_paths as usize);
+        assert!(p.server.pending.len() + server.len() == max_paths as usize);
+        p.server.close(now, 5, b"");
+        wake(&mut net, true, now);
+        rest_with(&mut p, &mut net, &mut now, &mut app, 200_000);
+        assert!(app.inner.client_log.closed == 1, "seed {}", seed);
+    }
+}
+
+fn stat(conn: &Connection<FakeCrypto>, path: u32) -> PathStats {
+    conn.paths().iter().find(|s| s.id == path).cloned().unwrap()
+}
+
+fn logs(p: &mut Pair) -> (EvLog, EvLog) {
+    let (mut client, mut server) = (EvLog::new(), EvLog::new());
+    collect(&mut p.client, &mut client);
+    collect(&mut p.server, &mut server);
+    (client, server)
+}
+
+// The first packet of path 2 overtakes the one of path 1.
+fn paths_open_out_of_order() {
+    let mut p = pair_with(mp_config(3), mp_config(3), 121);
+    let mut net = Net::new(122);
+    net.links.insert(0, Link::new(5_000, 1_000_000));
+    net.links.insert(1, Link::new(60_000, 1_000_000));
+    net.links.insert(2, Link::new(5_000, 1_000_000));
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    assert!(p.client.open_path(now, 1) == Ok(1));
+    assert!(p.client.open_path(now, 2) == Ok(2));
+    settle(&mut p, &mut net, &mut now, 1_000_000);
+    for conn in [&p.client, &p.server] {
+        let stats = conn.paths();
+        assert!(stats.len() == 3, "{} of 3 paths", stats.len());
+        assert!(stats.iter().all(|s| s.validated));
+    }
+}
+
+// Attempts over a dead link must not use up the paths that may exist at a time.
+fn failed_attempts_free_their_path() {
+    let mut p = pair_with(mp_config(2), mp_config(2), 131);
+    let mut net = links2(5_000, 1_000_000, 5_000, 1_000_000);
+    net.links.get_mut(&1).unwrap().on(false);
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    for attempt in 1..=4u32 {
+        assert!(
+            p.client.open_path(now, 1) == Ok(attempt),
+            "attempt {}",
+            attempt
+        );
+        settle(&mut p, &mut net, &mut now, 12_000_000);
+        let (client, server) = logs(&mut p);
+        assert!(client.paths_closed == vec![(attempt, PATH_UNSTABLE_OR_POOR)]);
+        assert!(server.paths_closed.is_empty() && server.paths_opened.is_empty());
+        assert!(p.client.paths().len() == 1 && p.server.paths().len() == 1);
+        assert!(p.client.pending.len() == 1 && p.server.pending.len() == 1);
+    }
+    net.links.get_mut(&1).unwrap().on(true);
+    assert!(p.client.open_path(now, 1) == Ok(5));
+    settle(&mut p, &mut net, &mut now, 1_000_000);
+    assert!(p.server.paths().len() == 2);
+}
+
+// The close has to leave on a path that works.
+fn close_with_dead_primary(by_client: bool, transfer: bool) {
+    let (mut p, mut net, mut now) = two_path_net(141, 5_000, 2_000_000, 20_000, 2_000_000);
+    net.links.get_mut(&0).unwrap().on(false);
+    let mut app = BulkApp::new(400_000, 400_000, 142);
+    let until = now + 600_000;
+    if transfer {
+        run_net(&mut p, &mut net, &mut now, until, &mut app);
+        assert!(stat(&p.client, 0).suspect && stat(&p.server, 0).suspect);
+    }
+    let conn = if by_client {
+        &mut p.client
+    } else {
+        &mut p.server
+    };
+    conn.close(now, 7, b"bye");
+    wake(&mut net, !by_client, now);
+    settle(&mut p, &mut net, &mut now, 100_000);
+    let other = if by_client {
+        &mut p.server
+    } else {
+        &mut p.client
+    };
+    if transfer {
+        let closed = match &other.state {
+            State::Draining { .. } | State::Closed => true,
+            _ => false,
+        };
+        assert!(closed, "the peer did not hear the close");
+    }
+}
+
+// RFC 9000 section 10.2 after draft-21 section 3.4: without another path the connection ends.
+fn peer_abandons_the_only_path() {
+    let mut p = pair_with(mp_config(2), mp_config(2), 151);
+    let mut net = links2(5_000, 1_000_000, 5_000, 1_000_000);
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    assert!(p.client.abandon_path(now, 0, 0) == Err(PathError::LastPath));
+    let mut payload = Vec::new();
+    assert!(encode::numbers(&mut payload, 100, &[0x3e75, 0, 0]));
+    let mut packet = crafted_path(&mut p.client, 0, &payload);
+    p.server.receive(now, 0, &mut packet);
+    wake(&mut net, true, now);
+    settle(&mut p, &mut net, &mut now, 100_000);
+    let (client, server) = logs(&mut p);
+    assert!(server.closed == 1 && client.closed == 1, "both ends closed");
+}
+
+// An unvalidated path does not carry the connection alone.
+fn unvalidated_path_is_no_replacement() {
+    let mut p = pair_with(mp_config(2), mp_config(2), 161);
+    let mut net = links2(5_000, 1_000_000, 5_000, 1_000_000);
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    assert!(p.client.open_path(now, 1) == Ok(1));
+    assert!(p.client.abandon_path(now, 0, 0) == Err(PathError::LastPath));
+    assert!(p.client.abandon_path(now, 1, 0) == Ok(()));
+}
+
+fn check_ids(conn: &Connection<FakeCrypto>, log: &EvLog) {
+    let mut known = log.cids_issued.clone();
+    known.retain(|id| !log.cids_retired.contains(id));
+    // The one of the handshake is not announced.
+    let first = &conn.ids.local;
+    if !log.cids_retired.contains(first) {
+        known.push(first.clone());
+    }
+    assert!(conn.local_cids.len() == known.len());
+    assert!(known.iter().all(|id| conn.local_cids.contains_key(id)));
+}
+
+// Every ID that a connection accepts was announced, and is taken back when its path is gone.
+fn connection_ids_are_taken_back() {
+    let mut p = pair_with(mp_config(3), mp_config(3), 171);
+    let mut net = links2(5_000, 1_000_000, 5_000, 1_000_000);
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 500_000);
+    let (mut client, mut server) = logs(&mut p);
+    for _ in 0..5 {
+        let id = p.client.open_path(now, 1).unwrap();
+        settle(&mut p, &mut net, &mut now, 500_000);
+        assert!(p.server.abandon_path(now, id, 0) == Ok(()));
+        settle(&mut p, &mut net, &mut now, 2_000_000);
+        collect(&mut p.client, &mut client);
+        collect(&mut p.server, &mut server);
+    }
+    check_ids(&p.client, &client);
+    check_ids(&p.server, &server);
+}
+
+// Both links fail one after the other. When the first one is back, everything moves there
+// at once, also what the other path had not given up yet.
+fn first_link_returns_alone(close: bool) {
+    let (mut p, mut net, mut now) = two_path_net(261, 10_000, 1_000_000, 10_000, 1_000_000);
+    let mut app = BulkApp::new(100_000, 100_000, 262);
+    for link in net.links.values_mut() {
+        link.queue = 50_000;
+    }
+    let mut steps = |p: &mut Pair, net: &mut Net, app: &mut BulkApp, time: u64| {
+        let until = now + time;
+        run_net(p, net, &mut now, until, app);
+        app.pump(p, now);
+        now
+    };
+    steps(&mut p, &mut net, &mut app, 30_000);
+    net.links.get_mut(&0).unwrap().on(false);
+    steps(&mut p, &mut net, &mut app, 75_000);
+    net.links.get_mut(&1).unwrap().on(false);
+    let now = steps(&mut p, &mut net, &mut app, 2_000_000);
+    assert!(!app.client_done && !app.server_done);
+    for conn in [&p.client, &p.server] {
+        // The one that failed last still counts as the one to use.
+        assert!(stat(conn, 0).suspect && !stat(conn, 1).suspect);
+    }
+    net.links.get_mut(&0).unwrap().on(true);
+    if close {
+        assert!(p.client.abandon_path(now, 1, 0) == Ok(()));
+        wake(&mut net, false, now);
+    }
+    let answered = |p: &Pair| !stat(&p.client, 0).suspect || !stat(&p.server, 0).suspect;
+    let mut waited = 0u64;
+    while !answered(&p) {
+        steps(&mut p, &mut net, &mut app, 1_000);
+        waited += 1_000;
+    }
+    assert!(waited <= 1_100_000, "{} us until a probe", waited);
+    // Without the handover the data would wait for a PTO of path 1.
+    steps(&mut p, &mut net, &mut app, 200_000);
+    assert!(app.server_done && app.client_done);
+}
+
+// As above, with a path that is probed for long.
+fn silent_paths_are_probed_often() {
+    let (mut p, mut net, mut now) = two_path_net(231, 10_000, 500_000, 20_000, 500_000);
+    let mut app = BulkApp::new(2_000_000, 2_000_000, 232);
+    let mut run = |p: &mut Pair, net: &mut Net, app: &mut BulkApp, time: u64| {
+        let until = now + time;
+        run_net(p, net, &mut now, until, app);
+        app.pump(p, now);
+    };
+    run(&mut p, &mut net, &mut app, 500_000);
+    net.links.get_mut(&0).unwrap().on(false);
+    run(&mut p, &mut net, &mut app, 500_000);
+    net.links.get_mut(&1).unwrap().on(false);
+    run(&mut p, &mut net, &mut app, 4_000_000);
+    let before = (app.server_got.len(), app.client_got.len());
+    net.links.get_mut(&0).unwrap().on(true);
+    // A probe a second and a round trip, also on the path that was given up last.
+    run(&mut p, &mut net, &mut app, 1_300_000);
+    assert!(app.server_got.len() > before.0 && app.client_got.len() > before.1);
+    run(&mut p, &mut net, &mut app, 10_000_000);
+    assert!(app.server_done && app.client_done);
+}
+
+// A path is closed in the middle of a transfer without waiting for its end.
+fn control_frames_pass_a_transfer() {
+    let (mut p, mut net, mut now) = two_path_net(241, 10_000, 1_000_000, 10_000, 1_000_000);
+    for link in net.links.values_mut() {
+        link.queue = 20_000;
+    }
+    let mut app = BulkApp::new(6_000_000, 6_000_000, 242);
+    let until = now + 500_000;
+    run_net(&mut p, &mut net, &mut now, until, &mut app);
+    assert!(p.client.abandon_path(now, 1, 0) == Ok(()));
+    let until = now + 1_500_000;
+    run_net(&mut p, &mut net, &mut now, until, &mut app);
+    app.pump(&mut p, now);
+    assert!(
+        !app.client_done && !app.server_done,
+        "a longer transfer is needed"
+    );
+    assert!(app.server_log.paths_closed == vec![(1, 0)]);
+    assert!(app.client_log.paths_closed == vec![(1, 0)]);
+    // The next path ID is ready as well.
+    assert!(p.client.open_path(now, 1) == Ok(2));
+}
+
+// The application closes a path because its link is gone. What was under way there is sent
+// again after one PTO, as it would be without closing it.
+fn closing_a_dead_path_is_no_delay() {
+    for path in [0u32, 1] {
+        let (mut p, mut net, mut now) = two_path_net(251, 20_000, 1_000_000, 20_000, 1_000_000);
+        let start = now;
+        let mut app = BulkApp::new(60_000, 60_000, 252);
+        run_net(&mut p, &mut net, &mut now, start + 10_000, &mut app);
+        app.pump(&mut p, now);
+        net.links.get_mut(&path).unwrap().on(false);
+        net.flights.retain(|f| f.route != path);
+        assert!(p.client.abandon_path(now, path, 0) == Ok(()));
+        run_net(&mut p, &mut net, &mut now, start + 250_000, &mut app);
+        app.pump(&mut p, now);
+        assert!(app.client_done && app.server_done, "path {}", path);
+    }
+}
+
+// A path that is silent for as long as the idle timeout is closed. The connection goes on.
+fn dead_path_is_closed_in_the_end() {
+    let mut config = mp_config(2);
+    config.params.max_idle_timeout = 3_000;
+    config.keep_alive = Some(1_000_000);
+    let mut p = pair_with(config.clone(), config, 271);
+    let mut net = links2(10_000, 1_000_000, 5_000, 1_000_000);
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    assert!(p.client.open_path(now, 1) == Ok(1));
+    settle(&mut p, &mut net, &mut now, 200_000);
+    // The path with the lower RTT carries what a single path can.
+    let before = (stat(&p.client, 0).bytes_sent, stat(&p.client, 1).bytes_sent);
+    let mut app = BulkApp::new(5_000, 0, 272);
+    let start = now;
+    run_net(&mut p, &mut net, &mut now, start + 100_000, &mut app);
+    app.pump(&mut p, now);
+    assert!(app.server_done);
+    assert!(stat(&p.client, 0).bytes_sent == before.0);
+    assert!(stat(&p.client, 1).bytes_sent > before.1 + 5_000);
+    net.links.get_mut(&1).unwrap().on(false);
+    let start = now;
+    run_net(&mut p, &mut net, &mut now, start + 10_000_000, &mut app);
+    app.pump(&mut p, now);
+    let closed = vec![(1, PATH_UNSTABLE_OR_POOR)];
+    assert!(app.client_log.paths_closed == closed && app.server_log.paths_closed == closed);
+    assert!(app.client_log.closed == 0 && app.server_log.closed == 0);
+}
+
+// draft-21 sections 3.4 and 4.3: a closed path ID never comes back, as its packet numbers
+// would repeat, and an old PATH_STATUS does not undo a newer one.
+fn late_frames_change_nothing() {
+    let mut p = pair_with(mp_config(2), mp_config(2), 281);
+    let mut net = links2(5_000, 1_000_000, 5_000, 1_000_000);
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    assert!(p.client.open_path(now, 1) == Ok(1));
+    settle(&mut p, &mut net, &mut now, 200_000);
+    for (kind, sequence, backup) in [(0x3e76, 5, true), (0x3e77, 3, true), (0x3e77, 6, false)] {
+        let mut payload = Vec::new();
+        assert!(encode::numbers(&mut payload, 100, &[kind, 1, sequence]));
+        let mut packet = crafted_path(&mut p.server, 0, &payload);
+        p.client.receive(now, 0, &mut packet);
+        assert!(stat(&p.client, 1).backup == backup, "{} {}", kind, sequence);
+    }
+    assert!(p.client.abandon_path(now, 1, 0) == Ok(()));
+    wake(&mut net, false, now);
+    settle(&mut p, &mut net, &mut now, 1_000_000);
+    assert!(p.client.paths().len() == 1);
+    let mut payload = Vec::new();
+    assert!(encode::numbers(&mut payload, 100, &[0x3e78, 1, 9, 0]));
+    payload.push(8);
+    payload.extend_from_slice(&[7; 24]);
+    let mut packet = crafted_path(&mut p.server, 0, &payload);
+    p.client.receive(now, 0, &mut packet);
+    assert!(!p.client.pending.contains_key(&1));
+    assert!(p.client.open_path(now, 1) == Ok(2));
+}
+
+// The limits, statistics and datagrams do not depend on path 0.
+fn life_without_path_zero() {
+    let (mut p, mut net, mut now) = two_path_net(181, 5_000, 1_000_000, 20_000, 1_000_000);
+    let with_both = p.client.max_datagram();
+    assert!(p.client.abandon_path(now, 0, 0) == Ok(()));
+    settle(&mut p, &mut net, &mut now, 1_000_000);
+    assert!(p.client.paths().len() == 1 && p.server.paths().len() == 1);
+    assert!(p.client.max_datagram() == with_both);
+    let mut app = BulkApp::new(300_000, 300_000, 182);
+    let limit = now + 20_000_000;
+    bulk_done(&mut p, &mut net, &mut now, &mut app, limit);
+    let stats = p.client.stats();
+    assert!(stats.rtt >= 40_000 && stats.cwnd > 0, "rtt {}", stats.rtt);
+}
+
+// draft-21 section 4.7
+fn blocked_frames_respect_the_limit() {
+    for (frame, valid) in [
+        (vec![0x3e7bu64, 1], true),
+        (vec![0x3e7b, 2], false),
+        (vec![0x3e7c, 1, 2], true),
+        (vec![0x3e7c, 1, 3], false),
+        (vec![0x3e7c, 2, 0], false),
+    ] {
+        let mut p = pair_with(mp_config(2), mp_config(2), 191);
+        let mut net = links2(5_000, 1_000_000, 5_000, 1_000_000);
+        let mut now = 0u64;
+        handshake_mp(&mut p, &mut net, &mut now);
+        let mut payload = Vec::new();
+        assert!(encode::numbers(&mut payload, 100, &frame));
+        let mut packet = crafted_path(&mut p.client, 0, &payload);
+        p.server.receive(now, 0, &mut packet);
+        let (_, server) = logs(&mut p);
+        let refused = match &server.reason {
+            Some(Reason::Local(close)) => close.code == PROTOCOL_VIOLATION,
+            _ => false,
+        };
+        assert!(refused != valid, "{:?}", frame);
+    }
+}
+
+// RFC 9000 section 9: a client ignores packets from an address it does not talk to.
+fn client_ignores_unknown_routes() {
+    let mut p = pair_with(mp_config(2), mp_config(2), 201);
+    let mut net = links2(5_000, 1_000_000, 5_000, 1_000_000);
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    let mut packet = crafted_path(&mut p.server, 0, &[1]);
+    let before = stat(&p.client, 0).bytes_received;
+    let mut copy = packet.clone();
+    p.client.receive(now, 9, &mut copy);
+    assert!(stat(&p.client, 0).bytes_received == before);
+    assert!(!p.client.paths[&0].space.received.pending());
+    p.client.receive(now, 0, &mut packet);
+    assert!(p.client.paths[&0].space.received.pending());
+}
+
+// RFC 9000 section 8.1 counts datagrams even when nothing in them can be used.
+fn discarded_datagrams_count_for_their_path() {
+    let (mut p, _net, now) = two_path_net(211, 5_000, 1_000_000, 5_000, 1_000_000);
+    let mut packet = crafted_path(&mut p.client, 1, &[1]);
+    let last = packet.len() - 1;
+    packet[last] ^= 1;
+    let before = (
+        stat(&p.server, 0).bytes_received,
+        stat(&p.server, 1).bytes_received,
+    );
+    p.server.receive(now, 1, &mut packet.clone());
+    assert!(stat(&p.server, 0).bytes_received == before.0);
+    assert!(stat(&p.server, 1).bytes_received == before.1 + packet.len() as u64);
+    // From another address they count for nothing.
+    p.server.receive(now, 7, &mut packet);
+    assert!(stat(&p.server, 1).bytes_received == before.1 + packet.len() as u64);
+}
+
+// Two equal links with short queues and no random loss carry a transfer in well under the
+// time of one, although one of them is four times as far.
+fn clean_links_add_up() {
+    let mut times = Vec::new();
+    for both in [false, true] {
+        let mut p = pair_with(mp_config(2), mp_config(2), 221);
+        let mut net = links2(10_000, 1_000_000, 40_000, 1_000_000);
+        for link in net.links.values_mut() {
+            link.queue = 40_000;
+        }
+        let mut now = 0u64;
+        handshake_mp(&mut p, &mut net, &mut now);
+        if both {
+            assert!(p.client.open_path(now, 1) == Ok(1));
+            settle(&mut p, &mut net, &mut now, 300_000);
+        }
+        let start = now;
+        let mut app = BulkApp::new(3_000_000, 1_000, 222);
+        bulk_done(&mut p, &mut net, &mut now, &mut app, start + 30_000_000);
+        times.push(now - start);
+    }
+    assert!(times[1] * 100 < times[0] * 70, "{:?}", times);
+}
+
+fn main() {
+    basic();
+    unused_path_and_amplification();
+    two_links_speed();
+    link_stop_case(0);
+    link_stop_case(1);
+    link_stop_case(2);
+    link_return();
+    abandon_case(0, 1, 51);
+    abandon_case(1, 1, 52);
+    abandon_case(2, 1, 53);
+    address_change();
+    backup_path();
+    no_peer_multipath(true);
+    no_peer_multipath(false);
+    many_paths();
+    datagrams_after_stop();
+    random_schedule(0, 10);
+    random_schedule(10, 20);
+    random_schedule(20, 30);
+    paths_open_out_of_order();
+    failed_attempts_free_their_path();
+    close_with_dead_primary(true, true);
+    close_with_dead_primary(false, true);
+    peer_abandons_the_only_path();
+    unvalidated_path_is_no_replacement();
+    connection_ids_are_taken_back();
+    life_without_path_zero();
+    blocked_frames_respect_the_limit();
+    client_ignores_unknown_routes();
+    discarded_datagrams_count_for_their_path();
+    clean_links_add_up();
+    first_link_returns_alone(false);
+    first_link_returns_alone(true);
+    silent_paths_are_probed_often();
+    dead_path_is_closed_in_the_end();
+    late_frames_change_nothing();
+    control_frames_pass_a_transfer();
+    closing_a_dead_path_is_no_delay();
+    println!("multipath ok");
+}

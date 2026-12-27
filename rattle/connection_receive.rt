@@ -5,6 +5,7 @@ use crate::crypto::{Crypto, Level, Side};
 use crate::frames::{self, Frame};
 use crate::packet::{self, PacketType};
 use crate::params::{self};
+use crate::path_frames::{self, PathFrame};
 use crate::ranges::RangeSet;
 use crate::recovery::persistent_congestion;
 
@@ -17,25 +18,30 @@ impl<C: Crypto> Connection<C> {
         match &self.state {
             State::Closed | State::Draining { .. } => return,
             State::Closing { .. } => {
-                self.on_receive_closing();
+                self.on_receive_closing(route);
                 return;
             }
             _ => {}
         }
         self.stats.received_bytes = self.stats.received_bytes.saturating_add(n as u64);
-        let current_route = match self.paths.get(&0) {
-            Some(p) => p.route,
-            None => return,
-        };
-        if self.side == Side::Client && route != current_route {
+        // RFC 9000 section 9: a client hears only addresses that it sends to.
+        if self.side == Side::Client && !self.paths.values().any(|p| p.route == route) {
             return;
         }
-        if self.side == Side::Server && route == current_route {
-            if let Some(p) = self.paths.get_mut(&0) {
+        let local_cid_len = self.ids.local.len();
+        // RFC 9000 section 8.1: all bytes count, even those of packets that cannot be used.
+        let owner = match datagram.first() {
+            Some(first) if first & 0x80 == 0 => datagram
+                .get(1..1 + local_cid_len)
+                .and_then(|id| self.local_cids.get(id))
+                .copied(),
+            _ => Some(0),
+        };
+        if let Some(p) = owner.and_then(|id| self.paths.get_mut(&id)) {
+            if p.route == route {
                 p.bytes_received = p.bytes_received.saturating_add(n as u64);
             }
         }
-        let local_cid_len = self.ids.local.len();
         let mut start = 0usize;
         while start < datagram.len() {
             // A close or a reset ends the connection in the middle of a datagram.
@@ -128,8 +134,8 @@ impl<C: Crypto> Connection<C> {
         } else if level != Level::Initial {
             return None;
         }
-        if let Some(&path) = self.local_cids.get(dcid) {
-            return Some(path);
+        if self.local_cids.get(dcid) == Some(&0) {
+            return Some(0);
         }
         if level == Level::Initial
             && self.side == Side::Server
@@ -164,11 +170,12 @@ impl<C: Crypto> Connection<C> {
                 return Ok(None);
             }
         };
-        if level != Level::OneRtt {
-            let route_ok = self.paths.get(&path_id).map_or(false, |p| p.route == route);
-            if !route_ok {
-                return Ok(None);
-            }
+        // The first packet of a path that the client opens. It leaves no trace unless it is genuine.
+        let first = self.side == Side::Server && self.pending.contains_key(&path_id);
+        match self.paths.get(&path_id) {
+            Some(p) if level == Level::OneRtt || p.route == route => {}
+            None if first => {}
+            _ => return Ok(None),
         }
         // RFC 9001 section 5.7: a server does not process 1-RTT packets before its handshake completes.
         if level == Level::OneRtt && self.side == Side::Server && !self.handshake_complete {
@@ -180,17 +187,26 @@ impl<C: Crypto> Connection<C> {
             Level::Handshake => SpaceId::Handshake,
             _ => SpaceId::Path(path_id),
         };
-        let (largest, ready) = match self.space(space_id) {
-            Some(s) => (s.received.largest(), self.tls.ready(level)),
+        let largest = match self.space(space_id) {
+            Some(s) => s.received.largest(),
+            None if first => None,
             None => return Ok(None),
         };
-        if !ready {
+        if !self.tls.ready(level) {
             if level == Level::OneRtt {
                 self.check_stateless_reset(now, level, &reset_tail, has_tail);
             }
             return Ok(None);
         }
-        let opened = match self.tls.open(level, None, largest, pn_offset, packet) {
+        let crypto_path = if level == Level::OneRtt && self.multipath {
+            Some(path_id)
+        } else {
+            None
+        };
+        let opened = match self
+            .tls
+            .open(level, crypto_path, largest, pn_offset, packet)
+        {
             Some(o) => o,
             None => {
                 self.check_stateless_reset(now, level, &reset_tail, has_tail);
@@ -203,6 +219,11 @@ impl<C: Crypto> Connection<C> {
         };
         if reserved {
             return Err(PROTOCOL_VIOLATION);
+        }
+        if first && self.start_path(now, route, path_id) {
+            if let Some(p) = self.paths.get_mut(&path_id) {
+                p.bytes_received = packet.len() as u64;
+            }
         }
         let pn = opened.pn;
         let is_new = self
@@ -228,6 +249,29 @@ impl<C: Crypto> Connection<C> {
         let mut eliciting = false;
         let mut non_probing = false;
         while !rest.is_empty() {
+            if path_frames::is_path_frame(rest) {
+                if level != Level::OneRtt || !self.multipath {
+                    return Err(PROTOCOL_VIOLATION);
+                }
+                let (frame, used) = path_frames::parse(rest).map_err(|_| FRAME_ENCODING_ERROR)?;
+                if used == 0 || used > rest.len() {
+                    return Err(FRAME_ENCODING_ERROR);
+                }
+                rest = &rest[used..];
+                match &frame {
+                    PathFrame::NewConnectionId { .. } => {}
+                    _ => non_probing = true,
+                }
+                match &frame {
+                    PathFrame::Ack { .. } => {}
+                    _ => eliciting = true,
+                }
+                self.on_path_frame(now, dcid, &frame)?;
+                match &self.state {
+                    State::Closing { .. } => return Ok(None),
+                    _ => continue,
+                }
+            }
             let (frame, used) = frames::parse(rest).map_err(|_| FRAME_ENCODING_ERROR)?;
             if used == 0 || used > rest.len() {
                 return Err(FRAME_ENCODING_ERROR);
@@ -235,7 +279,7 @@ impl<C: Crypto> Connection<C> {
             rest = &rest[used..];
             let probing = match &frame {
                 Frame::Padding | Frame::PathChallenge(_) | Frame::PathResponse(_) => true,
-                Frame::NewConnectionId { .. } | Frame::RetireConnectionId(_) => true,
+                Frame::NewConnectionId { .. } => true,
                 _ => false,
             };
             if !probing {
@@ -311,6 +355,144 @@ impl<C: Crypto> Connection<C> {
             non_probing,
         }))
     }
+    // draft-21 section 4: no frame may name a path ID above our limit.
+    fn check_path_limit(&self, path: u32) -> Result<(), u64> {
+        if path > self.local_max_path_id {
+            return Err(PROTOCOL_VIOLATION);
+        }
+        Ok(())
+    }
+
+    // Frames about a path that is closed for good are ignored.
+    fn on_path_frame(&mut self, now: u64, dcid: &[u8], frame: &PathFrame<'_>) -> Result<(), u64> {
+        match frame {
+            PathFrame::Ack { path, .. }
+            | PathFrame::Abandon { path, .. }
+            | PathFrame::Backup { path, .. }
+            | PathFrame::Available { path, .. }
+            | PathFrame::NewConnectionId { path, .. }
+            | PathFrame::RetireConnectionId { path, .. }
+            | PathFrame::PathCidsBlocked { path, .. }
+            | PathFrame::PathsBlocked(path) => self.check_path_limit(*path)?,
+            PathFrame::MaxPathId(_) => {}
+        }
+        match frame {
+            PathFrame::Ack { path, ack } => {
+                if self.paths.contains_key(path) {
+                    let ranges = ack_ranges(ack)?;
+                    return self.on_ack(SpaceId::Path(*path), ack, &ranges, now);
+                }
+            }
+            PathFrame::Abandon { path, code } => self.on_path_abandon(now, *path, *code),
+            PathFrame::Backup { path, sequence } => self.on_path_status(*path, *sequence, true),
+            PathFrame::Available { path, sequence } => self.on_path_status(*path, *sequence, false),
+            PathFrame::NewConnectionId {
+                path,
+                sequence,
+                retire_prior_to,
+                id,
+                token,
+            } => {
+                let max_ack = self.peer_max_ack_delay();
+                if let Some(p) = self.paths.get_mut(path) {
+                    if p.abandon_code.is_some() {
+                        return Ok(());
+                    }
+                    let waited = p.remote_ids.current().is_none();
+                    p.remote_ids.add(*sequence, *retire_prior_to, id, token)?;
+                    if let (true, Some(token)) = (waited, p.challenge) {
+                        // Only now can the challenge leave.
+                        p.challenge(now, token, max_ack);
+                    }
+                } else if let Some(unused) = self.unused_path(*path) {
+                    unused
+                        .remote_ids
+                        .add(*sequence, *retire_prior_to, id, token)?;
+                    self.notify_available();
+                }
+            }
+            PathFrame::RetireConnectionId { path, sequence } => {
+                return self.on_retire(*path, *sequence, dcid);
+            }
+            PathFrame::MaxPathId(value) => {
+                if *value < self.peer_initial_max_path_id {
+                    return Err(PROTOCOL_VIOLATION);
+                }
+                self.peer_max_path_id = self.peer_max_path_id.max(*value);
+                self.issue_ids();
+            }
+            PathFrame::PathsBlocked(_) => {}
+            PathFrame::PathCidsBlocked { path, sequence } => {
+                let next = match (self.paths.get(path), self.pending.get(path)) {
+                    (Some(p), _) => p.local_ids.next(),
+                    (None, Some(unused)) => unused.local_ids.next(),
+                    (None, None) => return Ok(()),
+                };
+                if *sequence > next {
+                    return Err(PROTOCOL_VIOLATION);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn on_retire(&mut self, path: u32, sequence: u64, dcid: &[u8]) -> Result<(), u64> {
+        let ids = match (self.paths.get_mut(&path), self.pending.get_mut(&path)) {
+            (Some(p), _) => &mut p.local_ids,
+            (None, Some(unused)) => &mut unused.local_ids,
+            (None, None) => return Ok(()),
+        };
+        if let Some(id) = ids.retire(sequence, dcid)? {
+            self.local_cids.remove(&id);
+            self.events.push_back(Event::CidRetired(id));
+            self.issue_ids();
+        }
+        Ok(())
+    }
+
+    // draft-21 section 3.4. The answer is a PATH_ABANDON of our own, also for a path that never
+    // got here: its ID is used up on both sides.
+    fn on_path_abandon(&mut self, now: u64, path: u32, code: u64) {
+        let last = !self
+            .paths
+            .iter()
+            .any(|(id, p)| *id != path && p.abandon_code.is_none());
+        if last && self.paths.contains_key(&path) {
+            self.begin_close(
+                now,
+                Close {
+                    application: false,
+                    code: NO_ERROR,
+                    frame_type: Some(0x3e75),
+                    reason: Vec::new(),
+                },
+            );
+            return;
+        }
+        if !self.paths.contains_key(&path) {
+            if path > self.prepared {
+                return;
+            }
+            let route = self.paths.values().next().map_or(0, |p| p.route);
+            if !self.start_path(now, route, path) {
+                return;
+            }
+        }
+        self.start_abandon(now, path, code, true);
+    }
+
+    fn on_path_status(&mut self, path: u32, sequence: u64, backup: bool) {
+        let (last, state) = match (self.paths.get_mut(&path), self.pending.get_mut(&path)) {
+            (Some(p), _) => (&mut p.peer_status_seq, &mut p.peer_backup),
+            (None, Some(unused)) => (&mut unused.peer_status_seq, &mut unused.peer_backup),
+            (None, None) => return,
+        };
+        if last.map_or(true, |s| sequence > s) {
+            *last = Some(sequence);
+            *state = backup;
+        }
+    }
+
     fn on_frame(
         &mut self,
         now: u64,
@@ -338,18 +520,16 @@ impl<C: Crypto> Connection<C> {
             // The caller, which knows the route, records the challenge.
             Frame::Padding | Frame::Ping | Frame::PathChallenge(_) => Ok(()),
             Frame::Ack(ack) => {
-                let mut ranges = RangeSet::new();
-                let mut iter = ack.ranges();
-                while let Some(r) = iter.next() {
-                    if r.smallest > r.largest {
-                        return Err(FRAME_ENCODING_ERROR);
+                let ranges = ack_ranges(ack)?;
+                let mut target = space;
+                if one_rtt && self.multipath {
+                    // draft-21 section 2.3
+                    target = SpaceId::Path(0);
+                    if !self.paths.contains_key(&0) {
+                        return Ok(());
                     }
-                    ranges.insert(r.smallest, r.largest + 1);
                 }
-                if iter.remaining() != 0 {
-                    return Err(FRAME_ENCODING_ERROR);
-                }
-                self.on_ack(space, ack, &ranges, now)
+                self.on_ack(target, ack, &ranges, now)
             }
             Frame::Crypto { offset, data } => {
                 let len = data.len() as u64;
@@ -416,6 +596,11 @@ impl<C: Crypto> Connection<C> {
                         p.challenge = None;
                         p.challenge_due = false;
                         p.challenge_deadline = None;
+                        p.last_received = now;
+                        if !p.opened {
+                            p.opened = true;
+                            self.events.push_back(Event::PathOpened(path));
+                        }
                     }
                 }
                 Ok(())
@@ -425,25 +610,13 @@ impl<C: Crypto> Connection<C> {
                 retire_prior,
                 cid,
                 reset_token,
-            } => {
-                let path = Self::path_id(space);
-                let p = self.paths.get_mut(&path).ok_or(PROTOCOL_VIOLATION)?;
-                p.remote_ids
-                    .add(*sequence, *retire_prior, cid, reset_token)?;
-                Ok(())
-            }
-            Frame::RetireConnectionId(sequence) => {
-                let path = Self::path_id(space);
-                let retired = match self.paths.get_mut(&path) {
-                    Some(p) => p.local_ids.retire(*sequence, dcid)?,
-                    None => return Err(PROTOCOL_VIOLATION),
-                };
-                if let Some(id) = retired {
-                    self.local_cids.remove(&id);
-                    self.events.push_back(Event::CidRetired(id));
+            } => match self.paths.get_mut(&0) {
+                Some(p) if p.abandon_code.is_none() => {
+                    p.remote_ids.add(*sequence, *retire_prior, cid, reset_token)
                 }
-                Ok(())
-            }
+                _ => Ok(()),
+            },
+            Frame::RetireConnectionId(sequence) => self.on_retire(0, *sequence, dcid),
             Frame::Datagram(data) => {
                 let bound = self.config.datagram_buffer;
                 let was_empty = self.datagrams_in.is_empty();
@@ -579,6 +752,13 @@ impl<C: Crypto> Connection<C> {
                 }
             }
             if let SpaceId::Path(path) = space {
+                if let Some(p) = self.paths.get_mut(&path) {
+                    p.last_received = now;
+                    if p.suspect && pkt.time >= p.suspect_since {
+                        p.suspect = false;
+                        self.path_returned(now, path);
+                    }
+                }
                 if self
                     .phase
                     .start
@@ -605,9 +785,21 @@ impl<C: Crypto> Connection<C> {
                     Record::HandshakeDone => {
                         self.handshake_done_due = false;
                     }
+                    // The peer may never answer with its own.
+                    Record::PathAbandon { path, .. } => {
+                        if self
+                            .paths
+                            .get(&path)
+                            .map_or(false, |p| p.abandon_deadline.is_none())
+                        {
+                            self.expire_path(now, path);
+                        }
+                    }
                     Record::PathChallenge { .. }
                     | Record::NewConnectionId { .. }
-                    | Record::RetireConnectionId { .. } => {}
+                    | Record::RetireConnectionId { .. }
+                    | Record::PathStatus { .. }
+                    | Record::MaxPathId { .. } => {}
                 }
             }
         }
@@ -638,11 +830,30 @@ impl<C: Crypto> Connection<C> {
                 Record::NewConnectionId { path, sequence } => {
                     if let Some(p) = self.paths.get_mut(&path) {
                         p.local_ids.lost(sequence);
+                    } else if let Some(unused) = self.pending.get_mut(&path) {
+                        unused.local_ids.lost(sequence);
                     }
                 }
                 Record::RetireConnectionId { path, sequence } => {
                     if let Some(p) = self.paths.get_mut(&path) {
                         p.remote_ids.lost_retire(sequence);
+                    }
+                }
+                Record::PathAbandon { path, .. } => {
+                    if let Some(p) = self.paths.get_mut(&path) {
+                        p.abandon_due = true;
+                    }
+                }
+                Record::PathStatus { path, sequence } => {
+                    if let Some(p) = self.paths.get_mut(&path) {
+                        if p.status_seq == sequence {
+                            p.status_due = true;
+                        }
+                    }
+                }
+                Record::MaxPathId { value } => {
+                    if value == self.local_max_path_id {
+                        self.max_path_due = true;
                     }
                 }
             }
@@ -669,6 +880,9 @@ impl<C: Crypto> Connection<C> {
         for pkt in lost {
             self.stats.lost_packets = self.stats.lost_packets.saturating_add(1);
             self.stats.lost_bytes = self.stats.lost_bytes.saturating_add(pkt.bytes);
+            if let Some(p) = self.path_of_mut(space) {
+                p.lost_packets = p.lost_packets.saturating_add(1);
+            }
             if pkt.bytes > 0 {
                 if let Some(p) = self.path_of_mut(space) {
                     p.congestion.on_lost(pkt.bytes);
@@ -762,38 +976,23 @@ impl<C: Crypto> Connection<C> {
             a.min(b)
         };
         self.idle_timeout = ms.saturating_mul(1000);
+        let limits = (
+            self.local_params.initial_max_path_id,
+            peer.initial_max_path_id,
+        );
         self.peer_params = Some(peer);
+        if limits.1.is_some() && self.peer_scid.as_ref().map_or(true, |id| id.is_empty()) {
+            // draft-21 section 2.1
+            return Err(PROTOCOL_VIOLATION);
+        }
+        if let (Some(local), Some(peer)) = limits {
+            self.multipath = true;
+            self.local_max_path_id = local;
+            self.peer_max_path_id = peer;
+            self.peer_initial_max_path_id = peer;
+        }
         self.issue_ids();
         Ok(())
-    }
-
-    // Issues local connection IDs on path 0 up to the peer's limit.
-    pub fn issue_ids(&mut self) {
-        if self.peer_params.is_none() {
-            return;
-        }
-        let len = self.ids.local.len();
-        if len == 0 || len > MAX_CID_LEN {
-            return;
-        }
-        loop {
-            let missing = match self.paths.get(&0) {
-                Some(p) => p.local_ids.missing(),
-                None => break,
-            };
-            if missing == 0 {
-                break;
-            }
-            let mut id = vec![0u8; len];
-            let mut token = [0u8; 16];
-            self.tls.random(&mut id);
-            self.tls.random(&mut token);
-            if let Some(p) = self.paths.get_mut(&0) {
-                p.local_ids.issue(id.clone(), token);
-            }
-            self.local_cids.insert(id.clone(), 0);
-            self.events.push_back(Event::CidIssued(id));
-        }
     }
 
     fn fail(&mut self, now: u64, code: u64, frame_type: u64) {
@@ -814,7 +1013,7 @@ impl<C: Crypto> Connection<C> {
             State::Closing { until, .. } => {
                 let until = *until;
                 self.state = State::Draining { until };
-                self.close_due = false;
+                self.close_paths.clear();
                 return;
             }
             _ => {}
@@ -822,7 +1021,7 @@ impl<C: Crypto> Connection<C> {
         let until = now.saturating_add(self.close_duration());
         self.state = State::Draining { until };
         self.events.push_back(Event::Closed(Reason::Peer(close)));
-        self.close_due = false;
+        self.close_paths.clear();
     }
 
     fn check_stateless_reset(
@@ -848,18 +1047,23 @@ impl<C: Crypto> Connection<C> {
                 let until = now.saturating_add(self.close_duration());
                 self.state = State::Draining { until };
                 self.events.push_back(Event::Closed(Reason::Reset));
-                self.close_due = false;
+                self.close_paths.clear();
             }
         }
         true
     }
 
+    pub fn largest_pto(&self) -> u64 {
+        let max_ack = self.peer_max_ack_delay();
+        self.paths
+            .values()
+            .map(|p| p.rtt.pto(max_ack))
+            .max()
+            .unwrap_or(self.config.initial_rtt)
+    }
+
     pub fn close_duration(&self) -> u64 {
-        let base = match self.paths.get(&0) {
-            Some(p) => p.rtt.pto(self.peer_max_ack_delay()),
-            None => 3 * self.config.initial_rtt,
-        };
-        base.saturating_mul(3).max(1)
+        self.largest_pto().saturating_mul(3).max(1)
     }
 
     pub fn peer_max_ack_delay(&self) -> u64 {
@@ -869,10 +1073,35 @@ impl<C: Crypto> Connection<C> {
         }
     }
 
-    fn on_receive_closing(&mut self) {
+    // Answers fewer and fewer packets, on the path that the peer still uses.
+    fn on_receive_closing(&mut self, route: u32) {
         self.close_seen = self.close_seen.saturating_add(1);
         if self.close_seen >= self.close_replies.saturating_mul(2).saturating_add(1) {
-            self.close_due = true;
+            let path = self
+                .paths
+                .iter()
+                .find(|(_, p)| p.route == route)
+                .map(|(id, _)| *id);
+            if let Some(path) = path {
+                if !self.close_paths.contains(&path) {
+                    self.close_paths.push(path);
+                }
+            }
         }
     }
+}
+
+fn ack_ranges(ack: &frames::Ack<'_>) -> Result<RangeSet, u64> {
+    let mut ranges = RangeSet::new();
+    let mut iter = ack.ranges();
+    while let Some(r) = iter.next() {
+        if r.smallest > r.largest {
+            return Err(FRAME_ENCODING_ERROR);
+        }
+        ranges.insert(r.smallest, r.largest + 1);
+    }
+    if iter.remaining() != 0 {
+        return Err(FRAME_ENCODING_ERROR);
+    }
+    Ok(ranges)
 }
