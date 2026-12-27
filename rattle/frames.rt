@@ -1,0 +1,453 @@
+use crate::core::{decode, encode, MAX_VARINT};
+use crate::stream::{self, StreamFrame, StreamError};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Truncated,
+    InvalidFrame,
+    UnknownFrame,
+}
+
+// RFC 9000 section 19.11: MAX_STREAMS and STREAMS_BLOCKED counts top out at 2^60.
+pub const MAX_STREAM_COUNT: u64 = 1u64 << 60;
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct EcnCounts {
+    pub ect0: u64,
+    pub ect1: u64,
+    pub ce: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct AckRange {
+    pub smallest: u64,
+    pub largest: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Ack<'a> {
+    pub largest: u64,
+    pub delay: u64,
+    pub first_range: u64,
+    pub range_count: u64,
+    range_bytes: &'a [u8],
+    pub ecn: Option<EcnCounts>,
+}
+
+// Iterates every acknowledged range from largest to smallest, decoding pairs on demand.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct AckRanges<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    left: u64,
+    largest: u64,
+    smallest: u64,
+    first: bool,
+}
+
+impl<'a> Ack<'a> {
+    pub fn ranges(&self) -> AckRanges<'a> {
+        AckRanges {
+            bytes: self.range_bytes,
+            at: 0,
+            left: self.range_count,
+            largest: self.largest,
+            smallest: self.largest - self.first_range,
+            first: true,
+        }
+    }
+}
+
+impl<'a> AckRanges<'a> {
+    pub fn remaining(&self) -> u64 {
+        if self.first {
+            self.left + 1
+        } else {
+            self.left
+        }
+    }
+
+    pub fn next(&mut self) -> Option<AckRange> {
+        if self.first {
+            self.first = false;
+            return Some(AckRange {
+                smallest: self.smallest,
+                largest: self.largest,
+            });
+        }
+        if self.left == 0 {
+            return None;
+        }
+        let (gap, used1) = match decode(&self.bytes[self.at..]) {
+            Some(value) => value,
+            None => return None,
+        };
+        self.at += used1;
+        let (len, used2) = match decode(&self.bytes[self.at..]) {
+            Some(value) => value,
+            None => return None,
+        };
+        self.at += used2;
+        let after_gap = match self.smallest.checked_sub(gap) {
+            Some(value) => value,
+            None => return None,
+        };
+        let largest = match after_gap.checked_sub(2) {
+            Some(value) => value,
+            None => return None,
+        };
+        let smallest = match largest.checked_sub(len) {
+            Some(value) => value,
+            None => return None,
+        };
+        self.largest = largest;
+        self.smallest = smallest;
+        self.left -= 1;
+        Some(AckRange { smallest, largest })
+    }
+}
+
+pub enum Frame<'a> {
+    Padding,
+    Ping,
+    Ack(Ack<'a>),
+    ResetStream {
+        id: u64,
+        code: u64,
+        final_size: u64,
+    },
+    StopSending {
+        id: u64,
+        code: u64,
+    },
+    Crypto {
+        offset: u64,
+        data: &'a [u8],
+    },
+    NewToken {
+        token: &'a [u8],
+    },
+    Stream(StreamFrame<'a>),
+    MaxData(u64),
+    MaxStreamData {
+        id: u64,
+        limit: u64,
+    },
+    MaxStreams {
+        bidi: bool,
+        limit: u64,
+    },
+    DataBlocked(u64),
+    StreamDataBlocked {
+        id: u64,
+        limit: u64,
+    },
+    StreamsBlocked {
+        bidi: bool,
+        limit: u64,
+    },
+    NewConnectionId {
+        sequence: u64,
+        retire_prior: u64,
+        cid: &'a [u8],
+        reset_token: &'a [u8],
+    },
+    RetireConnectionId(u64),
+    PathChallenge(&'a [u8]),
+    PathResponse(&'a [u8]),
+    ConnectionClose {
+        application: bool,
+        code: u64,
+        frame_type: Option<u64>,
+        reason: &'a [u8],
+    },
+    HandshakeDone,
+    Datagram(&'a [u8]),
+}
+
+fn take(input: &[u8], at: &mut usize) -> Result<u64, Error> {
+    let (value, used) = decode(&input[*at..]).ok_or(Error::Truncated)?;
+    *at += used;
+    Ok(value)
+}
+
+fn take_byte(input: &[u8], at: &mut usize) -> Result<u8, Error> {
+    if *at >= input.len() {
+        return Err(Error::Truncated);
+    }
+    let value = input[*at];
+    *at += 1;
+    Ok(value)
+}
+
+fn take_slice<'a>(input: &'a [u8], at: &mut usize, len: u64) -> Result<&'a [u8], Error> {
+    if len > (input.len() - *at) as u64 {
+        return Err(Error::Truncated);
+    }
+    let end = *at + len as usize;
+    let data = &input[*at..end];
+    *at = end;
+    Ok(data)
+}
+
+fn parse_ack<'a>(input: &'a [u8], ecn: bool, mut at: usize) -> Result<(Ack<'a>, usize), Error> {
+    let largest = take(input, &mut at)?;
+    let delay = take(input, &mut at)?;
+    let count = take(input, &mut at)?;
+    let first_range = take(input, &mut at)?;
+    if first_range > largest {
+        return Err(Error::InvalidFrame);
+    }
+    let mut smallest = largest - first_range;
+    let start = at;
+    let mut left = 0u64;
+    while left < count {
+        let gap = take(input, &mut at)?;
+        let len = take(input, &mut at)?;
+        let after_gap = match smallest.checked_sub(gap) {
+            Some(value) => value,
+            None => return Err(Error::InvalidFrame),
+        };
+        let next_largest = match after_gap.checked_sub(2) {
+            Some(value) => value,
+            None => return Err(Error::InvalidFrame),
+        };
+        smallest = match next_largest.checked_sub(len) {
+            Some(value) => value,
+            None => return Err(Error::InvalidFrame),
+        };
+        left += 1;
+    }
+    let range_bytes = &input[start..at];
+    let counts = if ecn {
+        let ect0 = take(input, &mut at)?;
+        let ect1 = take(input, &mut at)?;
+        let ce = take(input, &mut at)?;
+        Some(EcnCounts { ect0, ect1, ce })
+    } else {
+        None
+    };
+    Ok((
+        Ack {
+            largest,
+            delay,
+            first_range,
+            range_count: count,
+            range_bytes,
+            ecn: counts,
+        },
+        at,
+    ))
+}
+
+pub fn parse(input: &[u8]) -> Result<(Frame<'_>, usize), Error> {
+    let (kind, mut at) = decode(input).ok_or(Error::Truncated)?;
+    let mut minimal = [0u8; 8];
+    if at != encode(kind, &mut minimal).unwrap_or(0) {
+        let known = kind <= 0x1e || kind == 0x30 || kind == 0x31;
+        return Err(if known {
+            Error::InvalidFrame
+        } else {
+            Error::UnknownFrame
+        });
+    }
+    match kind {
+        0x00 => Ok((Frame::Padding, at)),
+        0x01 => Ok((Frame::Ping, at)),
+        0x02 | 0x03 => {
+            let (ack, end) = parse_ack(input, kind == 0x03, at)?;
+            Ok((Frame::Ack(ack), end))
+        }
+        0x04 => {
+            let id = take(input, &mut at)?;
+            let code = take(input, &mut at)?;
+            let final_size = take(input, &mut at)?;
+            Ok((
+                Frame::ResetStream {
+                    id,
+                    code,
+                    final_size,
+                },
+                at,
+            ))
+        }
+        0x05 => {
+            let id = take(input, &mut at)?;
+            let code = take(input, &mut at)?;
+            Ok((Frame::StopSending { id, code }, at))
+        }
+        0x06 => {
+            let offset = take(input, &mut at)?;
+            let len = take(input, &mut at)?;
+            if len > MAX_VARINT - offset {
+                return Err(Error::InvalidFrame);
+            }
+            let data = take_slice(input, &mut at, len)?;
+            Ok((Frame::Crypto { offset, data }, at))
+        }
+        0x07 => {
+            let len = take(input, &mut at)?;
+            if len == 0 {
+                return Err(Error::InvalidFrame);
+            }
+            let token = take_slice(input, &mut at, len)?;
+            Ok((Frame::NewToken { token }, at))
+        }
+        0x08..=0x0f => match stream::parse(input) {
+            Ok((frame, end)) => Ok((Frame::Stream(frame), end)),
+            Err(StreamError::Truncated) => Err(Error::Truncated),
+            Err(_) => Err(Error::InvalidFrame),
+        },
+        0x10 => {
+            let limit = take(input, &mut at)?;
+            Ok((Frame::MaxData(limit), at))
+        }
+        0x11 => {
+            let id = take(input, &mut at)?;
+            let limit = take(input, &mut at)?;
+            Ok((Frame::MaxStreamData { id, limit }, at))
+        }
+        0x12 | 0x13 => {
+            let limit = take(input, &mut at)?;
+            if limit > MAX_STREAM_COUNT {
+                return Err(Error::InvalidFrame);
+            }
+            Ok((
+                Frame::MaxStreams {
+                    bidi: kind == 0x12,
+                    limit,
+                },
+                at,
+            ))
+        }
+        0x14 => {
+            let limit = take(input, &mut at)?;
+            Ok((Frame::DataBlocked(limit), at))
+        }
+        0x15 => {
+            let id = take(input, &mut at)?;
+            let limit = take(input, &mut at)?;
+            Ok((Frame::StreamDataBlocked { id, limit }, at))
+        }
+        0x16 | 0x17 => {
+            let limit = take(input, &mut at)?;
+            if limit > MAX_STREAM_COUNT {
+                return Err(Error::InvalidFrame);
+            }
+            Ok((
+                Frame::StreamsBlocked {
+                    bidi: kind == 0x16,
+                    limit,
+                },
+                at,
+            ))
+        }
+        0x18 => {
+            let sequence = take(input, &mut at)?;
+            let retire_prior = take(input, &mut at)?;
+            if retire_prior > sequence {
+                return Err(Error::InvalidFrame);
+            }
+            let cid_len = take_byte(input, &mut at)?;
+            if cid_len < 1 || cid_len > 20 {
+                return Err(Error::InvalidFrame);
+            }
+            let cid = take_slice(input, &mut at, cid_len as u64)?;
+            let reset_token = take_slice(input, &mut at, 16)?;
+            Ok((
+                Frame::NewConnectionId {
+                    sequence,
+                    retire_prior,
+                    cid,
+                    reset_token,
+                },
+                at,
+            ))
+        }
+        0x19 => {
+            let sequence = take(input, &mut at)?;
+            Ok((Frame::RetireConnectionId(sequence), at))
+        }
+        0x1a => {
+            let data = take_slice(input, &mut at, 8)?;
+            Ok((Frame::PathChallenge(data), at))
+        }
+        0x1b => {
+            let data = take_slice(input, &mut at, 8)?;
+            Ok((Frame::PathResponse(data), at))
+        }
+        0x1c | 0x1d => {
+            let application = kind == 0x1d;
+            let code = take(input, &mut at)?;
+            let frame_type = if application {
+                None
+            } else {
+                Some(take(input, &mut at)?)
+            };
+            let len = take(input, &mut at)?;
+            let reason = take_slice(input, &mut at, len)?;
+            Ok((
+                Frame::ConnectionClose {
+                    application,
+                    code,
+                    frame_type,
+                    reason,
+                },
+                at,
+            ))
+        }
+        0x1e => Ok((Frame::HandshakeDone, at)),
+        0x30 => {
+            let data = &input[at..];
+            Ok((Frame::Datagram(data), input.len()))
+        }
+        0x31 => {
+            let len = take(input, &mut at)?;
+            let data = take_slice(input, &mut at, len)?;
+            Ok((Frame::Datagram(data), at))
+        }
+        _ => Err(Error::UnknownFrame),
+    }
+}
+
+pub fn crypto(offset: u64, data: &[u8], out: &mut [u8]) -> Option<usize> {
+    let len = data.len() as u64;
+    if len > MAX_VARINT {
+        return None;
+    }
+    if offset > MAX_VARINT - len {
+        return None;
+    }
+    let mut header = [0u8; 25];
+    let mut used = 0;
+    used += encode(0x06u64, &mut header[used..])?;
+    for n in [offset, len] {
+        used += encode(n, &mut header[used..])?;
+    }
+    if out.len() < used || out.len() - used < data.len() {
+        return None;
+    }
+    out[..used].copy_from_slice(&header[..used]);
+    let end = used + data.len();
+    out[used..end].copy_from_slice(data);
+    Some(end)
+}
+
+// Writes the explicit-length DATAGRAM form (0x31); parse accepts 0x30 as well.
+pub fn datagram(data: &[u8], out: &mut [u8]) -> Option<usize> {
+    let len = data.len() as u64;
+    if len > MAX_VARINT {
+        return None;
+    }
+    let mut header = [0u8; 10];
+    let mut used = 0;
+    used += encode(0x31u64, &mut header[used..])?;
+    used += encode(len, &mut header[used..])?;
+    if out.len() < used || out.len() - used < data.len() {
+        return None;
+    }
+    out[..used].copy_from_slice(&header[..used]);
+    let end = used + data.len();
+    out[used..end].copy_from_slice(data);
+    Some(end)
+}

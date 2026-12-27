@@ -1,0 +1,493 @@
+#![dialect(Rust)]
+mod core;
+mod frames;
+mod stream;
+
+use crate::core::{encode, MAX_VARINT};
+use crate::frames::{crypto, datagram, parse, EcnCounts, Error, Frame, MAX_STREAM_COUNT};
+use crate::stream::StreamFrame;
+
+fn put(wire: &mut [u8], at: &mut usize, n: u64) {
+    let used = encode(n, &mut wire[*at..]).unwrap();
+    *at += used;
+}
+
+fn fails(input: &[u8], expected: Error) {
+    assert!(parse(input).err() == Some(expected));
+}
+
+fn prefixes_truncated(wire: &[u8]) {
+    let mut size = 0;
+    while size < wire.len() {
+        fails(&wire[..size], Error::Truncated);
+        size += 1;
+    }
+}
+
+fn main() {
+    let mut wire = [0u8; 96];
+
+    // Single-byte frames and non-minimal frame type varints (RFC 9000 section 12.4).
+    let (frame, used) = parse(&[0, 0, 1]).unwrap();
+    match frame {
+        Frame::Padding => {}
+        _ => assert!(false),
+    }
+    assert!(used == 1);
+    let (frame, used) = parse(&[1]).unwrap();
+    match frame {
+        Frame::Ping => {}
+        _ => assert!(false),
+    }
+    assert!(used == 1);
+    let mut type_byte = 0u64;
+    while type_byte <= 0x1e {
+        fails(&[0x40, type_byte as u8], Error::InvalidFrame);
+        type_byte += 1;
+    }
+    fails(&[0x40, 0x30], Error::InvalidFrame);
+    fails(&[0x40, 0x31], Error::InvalidFrame);
+    let (frame, used) = parse(&[0x1e]).unwrap();
+    match frame {
+        Frame::HandshakeDone => {}
+        _ => assert!(false),
+    }
+    assert!(used == 1);
+    fails(&[], Error::Truncated);
+    fails(&[0x40], Error::Truncated);
+    fails(&[0x1f], Error::UnknownFrame);
+    fails(&[0x32], Error::UnknownFrame);
+    fails(&[0x3f], Error::UnknownFrame);
+    fails(&[0x40, 0x3e], Error::UnknownFrame);
+
+    // CRYPTO writer and reader.
+    let n = crypto(5, b"hello", &mut wire).unwrap();
+    assert!(wire[0] == 0x06);
+    match parse(&wire[..n]).unwrap() {
+        (Frame::Crypto { offset, data }, used) => {
+            assert!(offset == 5);
+            assert!(data == b"hello");
+            assert!(used == n);
+        }
+        _ => assert!(false),
+    }
+    prefixes_truncated(&wire[..n]);
+    let n = crypto(MAX_VARINT, b"", &mut wire).unwrap();
+    match parse(&wire[..n]).unwrap() {
+        (Frame::Crypto { offset, data }, used) => {
+            assert!(offset == MAX_VARINT);
+            assert!(data.is_empty());
+            assert!(used == n);
+        }
+        _ => assert!(false),
+    }
+    assert!(crypto(MAX_VARINT, b"x", &mut wire).is_none());
+    assert!(crypto(MAX_VARINT + 1, b"", &mut wire).is_none());
+    assert!(crypto(0, b"hello", &mut wire[..7]).is_none());
+    let mut at = 0;
+    put(&mut wire, &mut at, 0x06);
+    put(&mut wire, &mut at, MAX_VARINT);
+    put(&mut wire, &mut at, 1);
+    wire[at] = 97;
+    at += 1;
+    fails(&wire[..at], Error::InvalidFrame);
+
+    // RFC 9221 DATAGRAM, with and without the explicit length.
+    let n = datagram(b"abc", &mut wire).unwrap();
+    assert!(wire[0] == 0x31 && wire[1] == 3);
+    match parse(&wire[..n]).unwrap() {
+        (Frame::Datagram(data), used) => {
+            assert!(data == b"abc");
+            assert!(used == n);
+        }
+        _ => assert!(false),
+    }
+    prefixes_truncated(&wire[..n]);
+    let n = datagram(b"", &mut wire).unwrap();
+    assert!(n == 2);
+    match parse(&wire[..n]).unwrap() {
+        (Frame::Datagram(data), used) => {
+            assert!(data.is_empty());
+            assert!(used == 2);
+        }
+        _ => assert!(false),
+    }
+    match parse(&[0x30, 97, 98]).unwrap() {
+        (Frame::Datagram(data), used) => {
+            assert!(data == b"ab");
+            assert!(used == 3);
+        }
+        _ => assert!(false),
+    }
+    match parse(&[0x30]).unwrap() {
+        (Frame::Datagram(data), used) => {
+            assert!(data.is_empty());
+            assert!(used == 1);
+        }
+        _ => assert!(false),
+    }
+    fails(&[0x31, 5, 97], Error::Truncated);
+    assert!(datagram(b"abc", &mut wire[..4]).is_none());
+
+    // ACK without ECN: one range and a cold PING after it.
+    let simple = [0x02, 10, 7, 0, 3, 0x01];
+    match parse(&simple).unwrap() {
+        (Frame::Ack(ack), used) => {
+            assert!(used == 5);
+            assert!(ack.largest == 10 && ack.delay == 7);
+            assert!(ack.first_range == 3 && ack.range_count == 0);
+            assert!(ack.ecn == None);
+            let mut ranges = ack.ranges();
+            assert!(ranges.remaining() == 1);
+            let r = ranges.next().unwrap();
+            assert!(r.smallest == 7 && r.largest == 10);
+            assert!(ranges.remaining() == 0);
+            assert!(ranges.next().is_none());
+        }
+        _ => assert!(false),
+    }
+    match parse(&simple[5..]).unwrap() {
+        (Frame::Ping, used) => assert!(used == 1),
+        _ => assert!(false),
+    }
+    prefixes_truncated(&simple[..5]);
+    fails(&[0x40, 0x02, 10, 0, 0, 3], Error::InvalidFrame);
+
+    // Multiple ACK ranges with gaps.
+    let mut at = 0;
+    put(&mut wire, &mut at, 0x02);
+    put(&mut wire, &mut at, 10);
+    put(&mut wire, &mut at, 0);
+    put(&mut wire, &mut at, 2);
+    put(&mut wire, &mut at, 2);
+    put(&mut wire, &mut at, 0);
+    put(&mut wire, &mut at, 1);
+    put(&mut wire, &mut at, 1);
+    put(&mut wire, &mut at, 0);
+    let multi_len = at;
+    put(&mut wire, &mut at, 0x01);
+    match parse(&wire[..at]).unwrap() {
+        (Frame::Ack(ack), used) => {
+            assert!(used == multi_len);
+            assert!(ack.range_count == 2);
+            let mut ranges = ack.ranges();
+            assert!(ranges.remaining() == 3);
+            let first = ranges.next().unwrap();
+            assert!(first.smallest == 8 && first.largest == 10);
+            let second = ranges.next().unwrap();
+            assert!(second.smallest == 5 && second.largest == 6);
+            let third = ranges.next().unwrap();
+            assert!(third.smallest == 2 && third.largest == 2);
+            assert!(ranges.remaining() == 0);
+            assert!(ranges.next().is_none());
+        }
+        _ => assert!(false),
+    }
+    match parse(&wire[multi_len..at]).unwrap() {
+        (Frame::Ping, used) => assert!(used == 1),
+        _ => assert!(false),
+    }
+    prefixes_truncated(&wire[..multi_len]);
+
+    // ACK with ECN counts.
+    let mut at = 0;
+    put(&mut wire, &mut at, 0x03);
+    put(&mut wire, &mut at, 20);
+    put(&mut wire, &mut at, 4);
+    put(&mut wire, &mut at, 1);
+    put(&mut wire, &mut at, 3);
+    put(&mut wire, &mut at, 0);
+    put(&mut wire, &mut at, 2);
+    put(&mut wire, &mut at, 5);
+    put(&mut wire, &mut at, 6);
+    put(&mut wire, &mut at, 7);
+    let ecn_len = at;
+    put(&mut wire, &mut at, 0x01);
+    match parse(&wire[..at]).unwrap() {
+        (Frame::Ack(ack), used) => {
+            assert!(used == ecn_len);
+            assert!(ack.largest == 20 && ack.delay == 4);
+            assert!(ack.first_range == 3 && ack.range_count == 1);
+            assert!(ack.ecn == Some(EcnCounts { ect0: 5, ect1: 6, ce: 7 }));
+            let mut ranges = ack.ranges();
+            let first = ranges.next().unwrap();
+            assert!(first.smallest == 17 && first.largest == 20);
+            let second = ranges.next().unwrap();
+            assert!(second.smallest == 13 && second.largest == 15);
+            assert!(ranges.next().is_none());
+        }
+        _ => assert!(false),
+    }
+    prefixes_truncated(&wire[..ecn_len]);
+
+    // Malformed ACK fields and an attacker-sized range count.
+    fails(&[0x02, 5, 0, 0, 6], Error::InvalidFrame);
+    fails(&[0x02, 5, 0, 1, 0, 4, 0], Error::InvalidFrame);
+    fails(&[0x02, 10, 0, 1, 0, 0, 9], Error::InvalidFrame);
+    fails(&[0x03, 10, 0, 0, 3, 1, 2], Error::Truncated);
+    let mut at = 0;
+    put(&mut wire, &mut at, 0x02);
+    put(&mut wire, &mut at, 10);
+    put(&mut wire, &mut at, 0);
+    put(&mut wire, &mut at, MAX_VARINT);
+    put(&mut wire, &mut at, 0);
+    fails(&wire[..at], Error::Truncated);
+
+    // STREAM delegates to crate::stream, including a non-minimal frame type.
+    let tail = StreamFrame {
+        id: 4,
+        offset: 5,
+        fin: true,
+        data: b"tail",
+    };
+    let n = stream::write(&tail, &mut wire).unwrap();
+    match parse(&wire[..n]).unwrap() {
+        (Frame::Stream(frame), used) => {
+            assert!(used == n);
+            assert!(frame.id == 4 && frame.offset == 5);
+            assert!(frame.fin && frame.data == b"tail");
+        }
+        _ => assert!(false),
+    }
+    prefixes_truncated(&wire[..n]);
+    let mut wide = [0u8; 96];
+    wide[0] = 0x40;
+    wide[1] = wire[0];
+    let mut i = 1;
+    while i < n {
+        wide[i + 1] = wire[i];
+        i += 1;
+    }
+    fails(&wide[..n + 1], Error::InvalidFrame);
+    // Non-type integer fields may still use non-minimal encodings.
+    match parse(&[0x08, 0x40, 0x02, 97]).unwrap() {
+        (Frame::Stream(frame), used) => {
+            assert!(used == 4 && frame.id == 2 && frame.offset == 0);
+            assert!(!frame.fin && frame.data == b"a");
+        }
+        _ => assert!(false),
+    }
+    match parse(&[0x08, 2, 97, 98, 99]).unwrap() {
+        (Frame::Stream(frame), used) => {
+            assert!(used == 5 && frame.id == 2 && frame.offset == 0);
+            assert!(!frame.fin && frame.data == b"abc");
+        }
+        _ => assert!(false),
+    }
+    match parse(&[0x0c, 2, 3, 97]).unwrap() {
+        (Frame::Stream(frame), used) => {
+            assert!(used == 4 && frame.id == 2 && frame.offset == 3);
+            assert!(!frame.fin && frame.data == b"a");
+        }
+        _ => assert!(false),
+    }
+    match parse(&[0x09, 2, 97]).unwrap() {
+        (Frame::Stream(frame), used) => {
+            assert!(used == 3 && frame.id == 2 && frame.offset == 0);
+            assert!(frame.fin && frame.data == b"a");
+        }
+        _ => assert!(false),
+    }
+    fails(&[0x0e, 2, 3, 4, 1], Error::Truncated);
+    fails(&[0x0e, 2, 3], Error::Truncated);
+
+    // Flow-control and stream-state frames.
+    let mut at = 0;
+    put(&mut wire, &mut at, 0x10);
+    put(&mut wire, &mut at, 1000);
+    match parse(&wire[..at]).unwrap() {
+        (Frame::MaxData(limit), used) => {
+            assert!(limit == 1000 && used == at);
+        }
+        _ => assert!(false),
+    }
+    match parse(&[0x10, 0x40, 0x0a]).unwrap() {
+        (Frame::MaxData(limit), used) => {
+            assert!(limit == 10 && used == 3);
+        }
+        _ => assert!(false),
+    }
+    let mut at = 0;
+    put(&mut wire, &mut at, 0x11);
+    put(&mut wire, &mut at, 4);
+    put(&mut wire, &mut at, 100000);
+    match parse(&wire[..at]).unwrap() {
+        (Frame::MaxStreamData { id, limit }, used) => {
+            assert!(id == 4 && limit == 100000 && used == at);
+        }
+        _ => assert!(false),
+    }
+    let mut at = 0;
+    put(&mut wire, &mut at, 0x12);
+    put(&mut wire, &mut at, MAX_STREAM_COUNT);
+    match parse(&wire[..at]).unwrap() {
+        (Frame::MaxStreams { bidi, limit }, used) => {
+            assert!(bidi && limit == MAX_STREAM_COUNT && used == at);
+        }
+        _ => assert!(false),
+    }
+    match parse(&[0x13, 3]).unwrap() {
+        (Frame::MaxStreams { bidi, limit }, used) => {
+            assert!(!bidi && limit == 3 && used == 2);
+        }
+        _ => assert!(false),
+    }
+    let mut at = 0;
+    put(&mut wire, &mut at, 0x12);
+    put(&mut wire, &mut at, MAX_STREAM_COUNT + 1);
+    fails(&wire[..at], Error::InvalidFrame);
+    let mut at = 0;
+    put(&mut wire, &mut at, 0x17);
+    put(&mut wire, &mut at, MAX_STREAM_COUNT + 1);
+    fails(&wire[..at], Error::InvalidFrame);
+    match parse(&[0x14, 9]).unwrap() {
+        (Frame::DataBlocked(limit), used) => {
+            assert!(limit == 9 && used == 2);
+        }
+        _ => assert!(false),
+    }
+    match parse(&[0x15, 2, 3]).unwrap() {
+        (Frame::StreamDataBlocked { id, limit }, used) => {
+            assert!(id == 2 && limit == 3 && used == 3);
+        }
+        _ => assert!(false),
+    }
+    match parse(&[0x16, 7]).unwrap() {
+        (Frame::StreamsBlocked { bidi, limit }, used) => {
+            assert!(bidi && limit == 7 && used == 2);
+        }
+        _ => assert!(false),
+    }
+    match parse(&[0x17, 8]).unwrap() {
+        (Frame::StreamsBlocked { bidi, limit }, used) => {
+            assert!(!bidi && limit == 8 && used == 2);
+        }
+        _ => assert!(false),
+    }
+    fails(&[0x10], Error::Truncated);
+    fails(&[0x11, 4], Error::Truncated);
+    fails(&[0x12, 0x40], Error::Truncated);
+    fails(&[0x14], Error::Truncated);
+    fails(&[0x15, 2], Error::Truncated);
+    fails(&[0x16], Error::Truncated);
+
+    let mut at = 0;
+    put(&mut wire, &mut at, 0x04);
+    put(&mut wire, &mut at, 3);
+    put(&mut wire, &mut at, 9);
+    put(&mut wire, &mut at, 100);
+    match parse(&wire[..at]).unwrap() {
+        (Frame::ResetStream { id, code, final_size }, used) => {
+            assert!(id == 3 && code == 9 && final_size == 100 && used == at);
+        }
+        _ => assert!(false),
+    }
+    fails(&[0x04, 3, 9], Error::Truncated);
+    match parse(&[0x05, 3, 9]).unwrap() {
+        (Frame::StopSending { id, code }, used) => {
+            assert!(id == 3 && code == 9 && used == 3);
+        }
+        _ => assert!(false),
+    }
+    fails(&[0x05, 3], Error::Truncated);
+
+    // NEW_TOKEN, connection ID frames, and path validation.
+    let mut at = 0;
+    put(&mut wire, &mut at, 0x07);
+    put(&mut wire, &mut at, 3);
+    wire[at] = 97;
+    at += 1;
+    wire[at] = 98;
+    at += 1;
+    wire[at] = 99;
+    at += 1;
+    match parse(&wire[..at]).unwrap() {
+        (Frame::NewToken { token }, used) => {
+            assert!(token == b"abc" && used == at);
+        }
+        _ => assert!(false),
+    }
+    prefixes_truncated(&wire[..at]);
+    fails(&[0x07, 0], Error::InvalidFrame);
+    fails(&[0x07, 4, 97], Error::Truncated);
+
+    let new_cid = [
+        0x18, 3, 2, 2, 0xaa, 0xbb, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+    ];
+    match parse(&new_cid).unwrap() {
+        (Frame::NewConnectionId { sequence, retire_prior, cid, reset_token }, used) => {
+            assert!(sequence == 3 && retire_prior == 2 && used == 22);
+            assert!(cid == [0xaa, 0xbb]);
+            assert!(reset_token.len() == 16);
+            assert!(reset_token[0] == 1 && reset_token[15] == 16);
+        }
+        _ => assert!(false),
+    }
+    prefixes_truncated(&new_cid);
+    fails(&[0x18, 2, 3], Error::InvalidFrame);
+    fails(&[0x18, 1, 1, 0], Error::InvalidFrame);
+    fails(&[0x18, 1, 1, 21], Error::InvalidFrame);
+    match parse(&[0x19, 9]).unwrap() {
+        (Frame::RetireConnectionId(sequence), used) => {
+            assert!(sequence == 9 && used == 2);
+        }
+        _ => assert!(false),
+    }
+    fails(&[0x19], Error::Truncated);
+
+    let path = [0x1a, 1, 2, 3, 4, 5, 6, 7, 8, 0x01];
+    match parse(&path).unwrap() {
+        (Frame::PathChallenge(data), used) => {
+            assert!(used == 9);
+            assert!(data == [1, 2, 3, 4, 5, 6, 7, 8]);
+        }
+        _ => assert!(false),
+    }
+    match parse(&path[9..]).unwrap() {
+        (Frame::Ping, used) => assert!(used == 1),
+        _ => assert!(false),
+    }
+    match parse(&[0x1b, 1, 2, 3, 4, 5, 6, 7, 8]).unwrap() {
+        (Frame::PathResponse(data), used) => {
+            assert!(used == 9);
+            assert!(data == [1, 2, 3, 4, 5, 6, 7, 8]);
+        }
+        _ => assert!(false),
+    }
+    fails(&[0x1a, 1, 2, 3], Error::Truncated);
+    fails(&[0x1b], Error::Truncated);
+
+    // CONNECTION_CLOSE in both transport and application forms.
+    let transport = [0x1c, 2, 6, 3, 98, 97, 100, 0x01];
+    match parse(&transport).unwrap() {
+        (Frame::ConnectionClose { application, code, frame_type, reason }, used) => {
+            assert!(!application && code == 2 && frame_type == Some(6));
+            assert!(reason == b"bad" && used == 7);
+        }
+        _ => assert!(false),
+    }
+    match parse(&transport[7..]).unwrap() {
+        (Frame::Ping, used) => assert!(used == 1),
+        _ => assert!(false),
+    }
+    prefixes_truncated(&transport[..7]);
+    let application = [0x1d, 12, 3, 98, 97, 100];
+    match parse(&application).unwrap() {
+        (Frame::ConnectionClose { application, code, frame_type, reason }, used) => {
+            assert!(application && code == 12 && frame_type == None);
+            assert!(reason == b"bad" && used == 6);
+        }
+        _ => assert!(false),
+    }
+    prefixes_truncated(&application);
+    match parse(&[0x1c, 2, 6, 0]).unwrap() {
+        (Frame::ConnectionClose { reason, .. }, used) => {
+            assert!(reason.is_empty() && used == 4);
+        }
+        _ => assert!(false),
+    }
+    fails(&[0x1c, 2, 6, 4, 97], Error::Truncated);
+    fails(&[0x1d, 2, 4, 97], Error::Truncated);
+
+    println!("frames ok");
+}
