@@ -136,6 +136,8 @@ impl Streams {
     pub fn set_priority(&mut self, id: u64, priority: i32) -> Result<(), WriteError>;
     pub fn read(&mut self, id: u64, out: &mut [u8]) -> Result<Read, ReadError>;
     pub fn stop(&mut self, id: u64, code: u64) -> Result<(), ReadError>;
+    pub fn readable(&self, id: u64) -> usize;           // いま読めるバイト数
+    pub fn stop_code(&self, id: u64) -> Option<u64>;    // 相手のSTOP_SENDINGの理由
     pub fn event(&mut self) -> Option<StreamEvent>;
     // パケット側
     pub fn on_frame(&mut self, frame: &Frame<'_>) -> Result<bool, u64>; // Errはトランスポートエラーコード
@@ -167,6 +169,7 @@ impl<C: Crypto> Connection<C> {
     pub fn abandon_path(&mut self, now: u64, path: u32, code: u64) -> Result<(), PathError>;
     pub fn set_path_status(&mut self, path: u32, backup: bool) -> Result<(), PathError>;
     pub fn paths(&self) -> Vec<PathStats>;
+    pub fn uses_route(&self, route: u32) -> bool;   // falseなら、その番号を別のアドレスに使い回してよい
     pub fn stats(&self) -> Stats;
 }
 ```
@@ -188,6 +191,7 @@ draft-21が実装に任せている点は、次のように決めた。
 | 振り分け | 輻輳ウィンドウが空いている検証済みの経路のうち、RTTが最小のものを使う。自分か相手が`BACKUP`とした経路は、ほかに使える経路がないときだけ使う。接続全体や別の経路についてのフレームはストリームより先に詰める。長い送信の間も待たせないため |
 | 疑わしい経路 | 使える経路がほかにあるときにPTOが切れた経路は、応答が来るまで新しいデータを載せない。応答を待っているパケットの中身は、その場で送り直しの対象に戻す。パケットの記録は残すので、遅れて届いたACKも有効になる。その経路ではPINGだけを送り続け、疑ってから送ったパケットに応答が来れば元に戻す。使える最後の経路は疑わしいとはせず、データで探り続ける。黙っていた経路が戻ったら、ほかの黙っている経路に残る中身もすぐ引き取る |
 | 探りの間隔 | 経路が2つ以上あるときは、PTOを倍にしていっても1秒より長くは空けない（PTO自体が1秒を超えるときはPTO）。どの回線が先に戻っても1秒ほどで気付くため |
+| 生存確認 | `keep_alive`は経路ごとに数え、使える経路それぞれでPINGを送る。待機中の経路が切れたことは、これがないと次に使うまで分からない。使う前に疑っておけば、切り替え先として選ばずに済む |
 | 自動で閉じる | ほかに使える経路があり、アイドルタイムアウトと同じ時間だけ応答がない経路は`PATH_UNSTABLE_OR_POOR`で閉じる |
 | 閉じ方 | `PATH_ABANDON`を別の経路で送り、相手からの`PATH_ABANDON`を受けてから3 PTOの間は受信だけ続ける。応答を待っているパケットの中身は、1 PTOの沈黙でほかの経路へ渡す。切れた回線の経路をアプリが閉じても、閉じないときより遅くならないため。期間が過ぎたら経路の状態を消し、その接続IDを`CidRetired`で返す。ほかに検証済みの経路がなければ`abandon_path`は`LastPath`を返す。相手が最後の経路を閉じたら接続を閉じる |
 | 接続の終了 | `CONNECTION_CLOSE`は開いている全経路で送る。1つが切れていても相手に伝わるため |
@@ -198,3 +202,4 @@ draft-21と違う点は2つある。`PATHS_BLOCKED`と`PATH_CIDS_BLOCKED`は受�
 「疑わしい経路」の送り直しと「遅れて届いたACK」の組み合わせは、`proof/src/Send.antt`の`lose`、`abandon`、`acknowledge`が任意の順で起きる場合として証明の対象に入っている。
 
 `multipath.rt`の2経路の型は、最初の証明と両言語の照合に使っている。接続エンジンが同じ検査を満たした時点で置き換えて消す。
+
