@@ -1,0 +1,1067 @@
+-- Send-side model of one unit of stream data: whether it still has to be sent,
+-- whether it is acknowledged, and the copies of it sent on three paths together
+-- with whether each copy has arrived at the receiver. The receiver counts how
+-- many times the unit reached the application.
+from std.Bool use Bool, false, false≢true, true, true≢false, cond, ◌||◌
+from std.Nat use ℕ, suc, zero
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Three network paths.
+data Path : Type 0 where
+  primary : Path
+  secondary : Path
+  tertiary : Path
+
+-- A unit is either waiting to be sent (new or declared lost), sent and waiting,
+-- or acknowledged.
+data Status : Type 0 where
+  todo : Status
+  inFlight : Status
+  acked : Status
+
+-- One copy on the wire; the Bool says whether it has arrived at the receiver.
+-- The path a copy was sent on is the path partition that holds it.
+data Copy : Type 0 where
+  copy : Bool → Copy
+
+-- Whether a copy has arrived.
+copyArrived : Copy → Bool
+copyArrived (copy arrived) = arrived
+
+-- A finite list of copies, newest first, for one path.
+data CopyList : Type 0 where
+  none : CopyList
+  more : Copy → CopyList → CopyList
+
+-- The copies of the unit on the three paths.
+data Copies : Type 0 where
+  copies : CopyList → CopyList → CopyList → Copies
+
+-- The list of copies sent on one path.
+listOn : Path → Copies → CopyList
+listOn primary (copies a b c) = a
+listOn secondary (copies a b c) = b
+listOn tertiary (copies a b c) = c
+
+-- Replace the list of copies on one path.
+replaceOn : Path → CopyList → Copies → Copies
+replaceOn primary l (copies a b c) = copies l b c
+replaceOn secondary l (copies a b c) = copies a l c
+replaceOn tertiary l (copies a b c) = copies a b l
+
+-- A copy of the unit was sent on path p: add a new, not arrived copy on p.
+addOn : Path → Copies → Copies
+addOn p cs = replaceOn p (more (copy false) (listOn p cs)) cs
+
+-- Abandoning path p drops every copy on p.
+clearOn : Path → Copies → Copies
+clearOn primary (copies a b c) = copies none b c
+clearOn secondary (copies a b c) = copies a none c
+clearOn tertiary (copies a b c) = copies a b none
+
+-- Whether a list has at least one copy.
+notEmpty : CopyList → Bool
+notEmpty none = false
+notEmpty (more c rest) = true
+
+-- Whether any copy in a list has arrived.
+anyArrivedList : CopyList → Bool
+anyArrivedList none = false
+anyArrivedList (more c rest) = copyArrived c || anyArrivedList rest
+
+-- Whether any copy on any path has arrived.
+anyArrivedCopies : Copies → Bool
+anyArrivedCopies (copies a b c) =
+  anyArrivedList a || (anyArrivedList b || anyArrivedList c)
+
+-- Whether there is any copy on the wire.
+hasAnyCopies : Copies → Bool
+hasAnyCopies (copies a b c) =
+  notEmpty a || (notEmpty b || notEmpty c)
+
+-- Whether a copy exists at index i (0 is the newest copy on that path).
+existsAt : ℕ → CopyList → Bool
+existsAt zero none = false
+existsAt zero (more c rest) = true
+existsAt (suc i) none = false
+existsAt (suc i) (more c rest) = existsAt i rest
+
+-- Whether the copy at index i has arrived.
+arrivedAt : ℕ → CopyList → Bool
+arrivedAt zero none = false
+arrivedAt zero (more c rest) = copyArrived c
+arrivedAt (suc i) none = false
+arrivedAt (suc i) (more c rest) = arrivedAt i rest
+
+-- Mark the copy at index i as arrived; a missing index leaves the list unchanged.
+markArrivedAt : ℕ → CopyList → CopyList
+markArrivedAt zero none = none
+markArrivedAt zero (more c rest) = more (copy true) rest
+markArrivedAt (suc i) none = none
+markArrivedAt (suc i) (more c rest) = more c (markArrivedAt i rest)
+
+-- Whether a copy exists on path p at index i.
+existsOn : Path → ℕ → Copies → Bool
+existsOn p i cs = existsAt i (listOn p cs)
+
+-- Whether the copy on path p at index i has arrived.
+arrivedOn : Path → ℕ → Copies → Bool
+arrivedOn p i cs = arrivedAt i (listOn p cs)
+
+-- Mark the copy on path p at index i as arrived.
+markArrivedCopies : Path → ℕ → Copies → Copies
+markArrivedCopies p i cs = replaceOn p (markArrivedAt i (listOn p cs)) cs
+
+-- Whether path p currently has any copy.
+hasOn : Path → Copies → Bool
+hasOn p cs = notEmpty (listOn p cs)
+
+-- A state: sender status, copies on the three paths, and how many times the
+-- receiver handed the unit to the application.
+data State : Type 0 where
+  state : Status → Copies → ℕ → State
+
+-- An event: send on a path, arrive/ack/loss for the copy at path p index i,
+-- or abandon a whole path.
+data Event : Type 0 where
+  sendOn : Path → Event
+  arrive : Path → ℕ → Event
+  acknowledge : Path → ℕ → Event
+  lose : Path → ℕ → Event
+  abandon : Path → Event
+
+-- Sender status predicates.
+statusAcked : Status → Bool
+statusAcked todo = false
+statusAcked inFlight = false
+statusAcked acked = true
+
+statusTodo : Status → Bool
+statusTodo todo = true
+statusTodo inFlight = false
+statusTodo acked = false
+
+-- Acking an unacked unit retires it; loss or abandonment makes an unacked unit
+-- todo again. An acknowledged unit is never changed back to todo.
+fallBack : Status → Status
+fallBack todo = todo
+fallBack inFlight = todo
+fallBack acked = acked
+
+-- Receiver hands the unit to the application if it has not done so yet.
+handOver : ℕ → ℕ
+handOver zero = suc zero
+handOver (suc n) = suc n
+
+-- Whether the receiver got the unit at most once.
+atMostOne : ℕ → Bool
+atMostOne zero = true
+atMostOne (suc zero) = true
+atMostOne (suc (suc n)) = false
+
+-- One hand-over keeps the count at most one.
+atMostOne-handOver : (d : ℕ) → atMostOne d ≡ true → atMostOne (handOver d) ≡ true
+unfolding handOver atMostOne
+atMostOne-handOver zero h = refl
+atMostOne-handOver (suc zero) h = refl
+atMostOne-handOver (suc (suc n)) h = absurd (false≢true h)
+
+-- One hand-over of a state within the bound delivers exactly once.
+handOver-one : (d : ℕ) → atMostOne d ≡ true → handOver d ≡ suc zero
+unfolding handOver atMostOne
+handOver-one zero h = refl
+handOver-one (suc zero) h = refl
+handOver-one (suc (suc n)) h = absurd (false≢true h)
+
+-- Apply one event to a state.
+step : Event → State → State
+step (sendOn p) (state st cs d) =
+  cond (statusTodo st) (state inFlight (addOn p cs) d) (state st cs d)
+step (arrive p i) (state st cs d) =
+  cond (existsOn p i cs) (state st (markArrivedCopies p i cs) (handOver d)) (state st cs d)
+step (acknowledge p i) (state st cs d) =
+  cond (arrivedOn p i cs) (state acked cs d) (state st cs d)
+step (lose p i) (state st cs d) =
+  cond (existsOn p i cs) (state (fallBack st) cs d) (state st cs d)
+step (abandon p) (state st cs d) =
+  cond (hasOn p cs) (state (fallBack st) (clearOn p cs) d) (state st cs d)
+
+-- Whether two paths are the same.
+samePath : Path → Path → Bool
+samePath primary primary = true
+samePath primary secondary = false
+samePath primary tertiary = false
+samePath secondary primary = false
+samePath secondary secondary = true
+samePath secondary tertiary = false
+samePath tertiary primary = false
+samePath tertiary secondary = false
+samePath tertiary tertiary = true
+
+-- Each path is the same as itself.
+samePath-refl : (p : Path) → samePath p p ≡ true
+unfolding samePath
+samePath-refl primary = refl
+samePath-refl secondary = refl
+samePath-refl tertiary = refl
+
+-- A finite sequence of events.
+data EventList : Type 0 where
+  finish : EventList
+  later : Event → EventList → EventList
+
+-- Run a finite sequence of events from a state.
+run : EventList → State → State
+run finish s = s
+run (later e es) s = run es (step e s)
+
+-- The empty send buffer: the unit still has to be sent, no copies, never delivered.
+initial : State
+initial = state todo (copies none none none) zero
+
+-- State predicates and projections.
+statusOf : State → Status
+statusOf (state st cs d) = st
+
+copiesOf : State → Copies
+copiesOf (state st cs d) = cs
+
+isAcked : State → Bool
+isAcked (state st cs d) = statusAcked st
+
+isTodo : State → Bool
+isTodo (state st cs d) = statusTodo st
+
+hasWire : State → Bool
+hasWire (state st cs d) = hasAnyCopies cs
+
+delivered : State → ℕ
+delivered (state st cs d) = d
+
+anyArrived : State → Bool
+anyArrived (state st cs d) = anyArrivedCopies cs
+
+-- Theorem 1 invariant: acked, or todo, or at least one copy on the wire.
+neverForgotten : State → Bool
+neverForgotten (state st cs d) =
+  statusAcked st || (statusTodo st || hasAnyCopies cs)
+
+-- Basic Boolean facts.
+
+-- A true left operand makes a disjunction true.
+or-true-left : (a b : Bool) → a ≡ true → (a || b) ≡ true
+or-true-left true b h = refl
+or-true-left false b h = absurd (false≢true h)
+
+-- A true right operand makes a disjunction true.
+or-true-right : (a b : Bool) → b ≡ true → (a || b) ≡ true
+or-true-right true b h = refl
+or-true-right false b h = h
+
+-- A false left operand drops out of a true disjunction.
+or-false-left-true : (a b : Bool) → a ≡ false → (a || b) ≡ true → b ≡ true
+or-false-left-true true b h hh = absurd (true≢false h)
+or-false-left-true false b h hh = hh
+
+-- A false right operand drops out of a true disjunction.
+or-true-right-false : (a b : Bool) → b ≡ false → (a || b) ≡ true → a ≡ true
+or-true-right-false true true h hh = absurd (true≢false h)
+or-true-right-false true false h hh = refl
+or-true-right-false false true h hh = absurd (true≢false h)
+or-true-right-false false false h hh = absurd (false≢true hh)
+
+-- x || false is x.
+or-right-false : (x : Bool) → (x || false) ≡ x
+or-right-false true = refl
+or-right-false false = refl
+
+-- Weakening the right side of a true disjunction.
+or-weaken-left : (x y z : Bool) → (x || z) ≡ true → (x || (y || z)) ≡ true
+or-weaken-left true y z h = refl
+or-weaken-left false y z h = or-true-right y z h
+
+or-weaken-right : (x y z : Bool) → (x || y) ≡ true → (x || (y || z)) ≡ true
+or-weaken-right true y z h = refl
+or-weaken-right false y z h = or-true-left y z h
+
+-- Copy-list facts.
+
+-- Marking a copy as arrived does not change whether the list is nonempty.
+notEmpty-mark : (i : ℕ) → (cs : CopyList) → notEmpty (markArrivedAt i cs) ≡ notEmpty cs
+unfolding markArrivedAt notEmpty
+notEmpty-mark zero none = refl
+notEmpty-mark zero (more c rest) = refl
+notEmpty-mark (suc i) none = refl
+notEmpty-mark (suc i) (more c rest) = refl
+
+-- A true arrived-bit at a copy index puts an arrived copy in the list.
+arrivedAt-implies-any : (i : ℕ) → (cs : CopyList) →
+    arrivedAt i cs ≡ true → anyArrivedList cs ≡ true
+unfolding arrivedAt anyArrivedList copyArrived
+arrivedAt-implies-any zero none h = absurd (false≢true h)
+arrivedAt-implies-any zero (more c rest) h =
+    subst (λ x. (x || anyArrivedList rest) ≡ true) (sym h) refl
+arrivedAt-implies-any (suc i) none h = absurd (false≢true h)
+arrivedAt-implies-any (suc i) (more c rest) h =
+    or-true-right (copyArrived c) (anyArrivedList rest) (arrivedAt-implies-any i rest h)
+
+-- Marking an existing copy as arrived makes its arrived-bit true.
+markArrivedAt-arrived : (i : ℕ) → (cs : CopyList) →
+    existsAt i cs ≡ true → arrivedAt i (markArrivedAt i cs) ≡ true
+unfolding existsAt markArrivedAt arrivedAt copyArrived
+markArrivedAt-arrived zero none h = absurd (false≢true h)
+markArrivedAt-arrived zero (more c rest) h = refl
+markArrivedAt-arrived (suc i) none h = absurd (false≢true h)
+markArrivedAt-arrived (suc i) (more c rest) h =
+    markArrivedAt-arrived i rest h
+
+-- Marking an existing copy makes the list have an arrived copy.
+markArrivedAt-arrived-any : (i : ℕ) → (cs : CopyList) →
+    existsAt i cs ≡ true → anyArrivedList (markArrivedAt i cs) ≡ true
+markArrivedAt-arrived-any i cs h =
+    arrivedAt-implies-any i (markArrivedAt i cs) (markArrivedAt-arrived i cs h)
+
+-- Marking a copy on one path makes the whole copies triple have an arrived copy.
+anyArrived-mark : (p : Path) → (i : ℕ) → (cs : Copies) →
+    existsOn p i cs ≡ true → anyArrivedCopies (markArrivedCopies p i cs) ≡ true
+unfolding existsOn markArrivedCopies replaceOn listOn anyArrivedCopies
+anyArrived-mark primary i (copies a b c) h =
+    or-true-left (anyArrivedList (markArrivedAt i a))
+      (anyArrivedList b || anyArrivedList c)
+      (markArrivedAt-arrived-any i a h)
+anyArrived-mark secondary i (copies a b c) h =
+    or-true-right (anyArrivedList a)
+      (anyArrivedList (markArrivedAt i b) || anyArrivedList c)
+      (or-true-left (anyArrivedList (markArrivedAt i b))
+        (anyArrivedList c) (markArrivedAt-arrived-any i b h))
+anyArrived-mark tertiary i (copies a b c) h =
+    or-true-right (anyArrivedList a)
+      (anyArrivedList b || anyArrivedList (markArrivedAt i c))
+      (or-true-right (anyArrivedList b) (anyArrivedList (markArrivedAt i c))
+        (markArrivedAt-arrived-any i c h))
+
+-- Whether path p currently has a copy implies there is a copy on the wire.
+hasOn-implies-any : (p : Path) → (cs : Copies) → hasOn p cs ≡ true → hasAnyCopies cs ≡ true
+unfolding hasOn hasAnyCopies listOn notEmpty
+hasOn-implies-any primary (copies a b c) h = or-true-left (notEmpty a) _ h
+hasOn-implies-any secondary (copies a b c) h =
+    or-true-right (notEmpty a) _ (or-true-left (notEmpty b) (notEmpty c) h)
+hasOn-implies-any tertiary (copies a b c) h =
+    or-true-right (notEmpty a) _
+      (or-true-right (notEmpty b) (notEmpty c) h)
+
+-- Marking an arrived copy does not change whether there is a copy on the wire.
+hasAny-mark : (p : Path) → (i : ℕ) → (cs : Copies) →
+    hasAnyCopies (markArrivedCopies p i cs) ≡ hasAnyCopies cs
+unfolding markArrivedCopies replaceOn listOn hasAnyCopies
+hasAny-mark primary i (copies a b c) =
+    ap (λ x. x || (notEmpty b || notEmpty c)) (notEmpty-mark i a)
+hasAny-mark secondary i (copies a b c) =
+    ap (λ x. notEmpty a || (x || notEmpty c)) (notEmpty-mark i b)
+hasAny-mark tertiary i (copies a b c) =
+    ap (λ x. notEmpty a || (notEmpty b || x)) (notEmpty-mark i c)
+
+-- Adding a copy makes there be a copy on the wire.
+hasAny-add : (p : Path) → (cs : Copies) → hasAnyCopies (addOn p cs) ≡ true
+unfolding addOn replaceOn listOn hasAnyCopies notEmpty
+hasAny-add primary (copies a b c) = refl
+hasAny-add secondary (copies a b c) =
+    or-true-right (notEmpty a) true refl
+hasAny-add tertiary (copies a b c) =
+    or-true-right (notEmpty a) (notEmpty b || true)
+      (or-true-right (notEmpty b) true refl)
+
+-- Adding a fresh, not arrived copy does not change arrivals.
+anyArrived-add : (p : Path) → (cs : Copies) →
+    anyArrivedCopies (addOn p cs) ≡ anyArrivedCopies cs
+unfolding addOn replaceOn listOn anyArrivedCopies anyArrivedList copyArrived
+anyArrived-add primary (copies a b c) = refl
+anyArrived-add secondary (copies a b c) = refl
+anyArrived-add tertiary (copies a b c) = refl
+
+-- Clearing a path cannot make an arrived copy appear from nowhere.
+anyArrived-clear-true : (p : Path) → (cs : Copies) →
+    anyArrivedCopies (clearOn p cs) ≡ true → anyArrivedCopies cs ≡ true
+unfolding clearOn anyArrivedCopies anyArrivedList
+anyArrived-clear-true primary (copies a b c) h =
+    or-true-right (anyArrivedList a)
+      (anyArrivedList b || anyArrivedList c) h
+anyArrived-clear-true secondary (copies a b c) h =
+    or-weaken-left (anyArrivedList a) (anyArrivedList b) (anyArrivedList c) h
+anyArrived-clear-true tertiary (copies a b c) h =
+    or-weaken-right (anyArrivedList a) (anyArrivedList b) (anyArrivedList c)
+      (subst (λ x. (anyArrivedList a || x) ≡ true) (or-right-false (anyArrivedList b)) h)
+
+-- A true arrived-bit on a path puts an arrived copy in the copies triple.
+arrivedOn-implies-any : (p : Path) → (i : ℕ) → (cs : Copies) →
+    arrivedOn p i cs ≡ true → anyArrivedCopies cs ≡ true
+unfolding arrivedOn listOn anyArrivedCopies
+arrivedOn-implies-any primary i (copies a b c) h =
+    or-true-left (anyArrivedList a) _ (arrivedAt-implies-any i a h)
+arrivedOn-implies-any secondary i (copies a b c) h =
+    or-true-right (anyArrivedList a) _
+      (or-true-left (anyArrivedList b) (anyArrivedList c) (arrivedAt-implies-any i b h))
+arrivedOn-implies-any tertiary i (copies a b c) h =
+    or-true-right (anyArrivedList a) _
+      (or-true-right (anyArrivedList b) (anyArrivedList c) (arrivedAt-implies-any i c h))
+
+-- Clearing a path where the copy on that path is nonempty leaves a copy elsewhere unchanged.
+clear-other : (p q : Path) → (cs : Copies) →
+    samePath p q ≡ false → listOn q (clearOn p cs) ≡ listOn q cs
+unfolding samePath clearOn listOn
+clear-other primary primary (copies a b c) h = absurd (true≢false h)
+clear-other primary secondary (copies a b c) h = refl
+clear-other primary tertiary (copies a b c) h = refl
+clear-other secondary primary (copies a b c) h = refl
+clear-other secondary secondary (copies a b c) h = absurd (true≢false h)
+clear-other secondary tertiary (copies a b c) h = refl
+clear-other tertiary primary (copies a b c) h = refl
+clear-other tertiary secondary (copies a b c) h = refl
+clear-other tertiary tertiary (copies a b c) h = absurd (true≢false h)
+
+-- Theorem 1, per event: the invariant neverForgotten is preserved.
+
+nf-arrive-helper :
+    (b : Bool) → (p : Path) → (i : ℕ) → (st : Status) → (cs : Copies) → (d : ℕ) →
+    neverForgotten (state st cs d) ≡ true →
+    neverForgotten
+      (cond b (state st (markArrivedCopies p i cs) (handOver d)) (state st cs d)) ≡ true
+unfolding neverForgotten statusAcked statusTodo
+nf-arrive-helper true p i st cs d h =
+    subst (λ x. (statusAcked st || (statusTodo st || x)) ≡ true)
+      (sym (hasAny-mark p i cs)) h
+nf-arrive-helper false p i st cs d h = h
+
+nf-ack-helper :
+    (b : Bool) → (st : Status) → (cs : Copies) → (d : ℕ) →
+    neverForgotten (state st cs d) ≡ true →
+    neverForgotten (cond b (state acked cs d) (state st cs d)) ≡ true
+unfolding neverForgotten statusAcked statusTodo
+nf-ack-helper true st cs d h = refl
+nf-ack-helper false st cs d h = h
+
+nf-lose-helper :
+    (b : Bool) → (st : Status) → (cs : Copies) → (d : ℕ) →
+    neverForgotten (state st cs d) ≡ true →
+    neverForgotten (cond b (state (fallBack st) cs d) (state st cs d)) ≡ true
+unfolding neverForgotten statusAcked statusTodo fallBack
+nf-lose-helper true todo cs d h = refl
+nf-lose-helper true inFlight cs d h = refl
+nf-lose-helper true acked cs d h = refl
+nf-lose-helper false st cs d h = h
+
+nf-abandon-helper :
+    (b : Bool) → (p : Path) → (st : Status) → (cs : Copies) → (d : ℕ) →
+    neverForgotten (state st cs d) ≡ true →
+    neverForgotten
+      (cond b (state (fallBack st) (clearOn p cs) d) (state st cs d)) ≡ true
+unfolding neverForgotten statusAcked statusTodo fallBack
+nf-abandon-helper true p todo cs d h = refl
+nf-abandon-helper true p inFlight cs d h = refl
+nf-abandon-helper true p acked cs d h = refl
+nf-abandon-helper false p st cs d h = h
+
+nf-step : (e : Event) → (s : State) →
+    neverForgotten s ≡ true → neverForgotten (step e s) ≡ true
+unfolding step neverForgotten statusAcked statusTodo hasAnyCopies
+nf-step (sendOn p) (state todo cs d) h = hasAny-add p cs
+nf-step (sendOn p) (state inFlight cs d) h = h
+nf-step (sendOn p) (state acked cs d) h = h
+nf-step (arrive p i) (state st cs d) h =
+    nf-arrive-helper (existsOn p i cs) p i st cs d h
+nf-step (acknowledge p i) (state st cs d) h =
+    nf-ack-helper (arrivedOn p i cs) st cs d h
+nf-step (lose p i) (state st cs d) h =
+    nf-lose-helper (existsOn p i cs) st cs d h
+nf-step (abandon p) (state st cs d) h =
+    nf-abandon-helper (hasOn p cs) p st cs d h
+
+nf-run-from : (es : EventList) → (s : State) →
+    neverForgotten s ≡ true → neverForgotten (run es s) ≡ true
+unfolding run
+nf-run-from finish s h = h
+nf-run-from (later e es) s h = nf-run-from es (step e s) (nf-step e s h)
+
+nf-run : (es : EventList) → neverForgotten (run es initial) ≡ true
+unfolding neverForgotten initial statusAcked statusTodo
+nf-run es = nf-run-from es initial refl
+
+-- With no copy on the wire, a unit that is not acked is todo.
+nf-empty-todo : (s : State) → neverForgotten s ≡ true →
+    isAcked s ≡ false → hasWire s ≡ false → isTodo s ≡ true
+unfolding neverForgotten isAcked isTodo hasWire
+nf-empty-todo (state st cs d) h hA hW =
+    or-true-right-false (statusTodo st) (hasAnyCopies cs) hW
+      (or-false-left-true (statusAcked st) (statusTodo st || hasAnyCopies cs) hA h)
+
+-- Theorem 3a, per event: the delivery count never exceeds one.
+
+atMost-arrive-helper :
+    (b : Bool) → (st : Status) → (p : Path) → (i : ℕ) → (cs : Copies) → (d : ℕ) →
+    atMostOne d ≡ true →
+    atMostOne (delivered
+      (cond b (state st (markArrivedCopies p i cs) (handOver d)) (state st cs d))) ≡ true
+unfolding delivered atMostOne
+atMost-arrive-helper true st p i cs d h = atMostOne-handOver d h
+atMost-arrive-helper false st p i cs d h = h
+
+atMost-keep-helper :
+    (b : Bool) → (stA stB : Status) → (csA csB : Copies) → (d : ℕ) →
+    atMostOne d ≡ true →
+    atMostOne (delivered (cond b (state stA csA d) (state stB csB d))) ≡ true
+unfolding delivered
+atMost-keep-helper true stA stB csA csB d h = h
+atMost-keep-helper false stA stB csA csB d h = h
+
+atMost-step : (e : Event) → (s : State) →
+    atMostOne (delivered s) ≡ true → atMostOne (delivered (step e s)) ≡ true
+unfolding step delivered
+atMost-step (sendOn p) (state st cs d) h =
+    atMost-keep-helper (statusTodo st) inFlight st (addOn p cs) cs d h
+atMost-step (arrive p i) (state st cs d) h =
+    atMost-arrive-helper (existsOn p i cs) st p i cs d h
+atMost-step (acknowledge p i) (state st cs d) h =
+    atMost-keep-helper (arrivedOn p i cs) acked st cs cs d h
+atMost-step (lose p i) (state st cs d) h =
+    atMost-keep-helper (existsOn p i cs) (fallBack st) st cs cs d h
+atMost-step (abandon p) (state st cs d) h =
+    atMost-keep-helper (hasOn p cs) (fallBack st) st (clearOn p cs) cs d h
+
+atMost-run-from : (es : EventList) → (s : State) →
+    atMostOne (delivered s) ≡ true → atMostOne (delivered (run es s)) ≡ true
+unfolding run
+atMost-run-from finish s h = h
+atMost-run-from (later e es) s h = atMost-run-from es (step e s) (atMost-step e s h)
+
+atMost-run : (es : EventList) → atMostOne (delivered (run es initial)) ≡ true
+unfolding delivered initial atMostOne run statusAcked statusTodo
+atMost-run es = atMost-run-from es initial refl
+
+-- Theorem 2/3 support: any arrived copy implies the receiver got the unit once.
+
+arrivedSound : State → Type 0
+arrivedSound s = anyArrived s ≡ true → delivered s ≡ suc zero
+
+arrived-arrive-helper :
+    (b : Bool) → (st : Status) → (p : Path) → (i : ℕ) → (cs : Copies) → (d : ℕ) →
+    atMostOne d ≡ true → arrivedSound (state st cs d) →
+    anyArrived (cond b (state st (markArrivedCopies p i cs) (handOver d)) (state st cs d)) ≡ true →
+    delivered (cond b (state st (markArrivedCopies p i cs) (handOver d)) (state st cs d)) ≡ suc zero
+unfolding anyArrived delivered arrivedSound
+arrived-arrive-helper true st p i cs d hMost hArr hnew = handOver-one d hMost
+arrived-arrive-helper false st p i cs d hMost hArr hnew = hArr hnew
+
+arrived-keep-helper :
+    (b : Bool) → (stA stB : Status) → (cs : Copies) → (d : ℕ) →
+    arrivedSound (state stB cs d) →
+    anyArrived (cond b (state stA cs d) (state stB cs d)) ≡ true →
+    delivered (cond b (state stA cs d) (state stB cs d)) ≡ suc zero
+unfolding anyArrived delivered arrivedSound
+arrived-keep-helper true stA stB cs d hArr hnew = hArr hnew
+arrived-keep-helper false stA stB cs d hArr hnew = hArr hnew
+
+arrived-abandon-helper :
+    (b : Bool) → (p : Path) → (st : Status) → (cs : Copies) → (d : ℕ) →
+    arrivedSound (state st cs d) →
+    anyArrived (cond b (state (fallBack st) (clearOn p cs) d) (state st cs d)) ≡ true →
+    delivered (cond b (state (fallBack st) (clearOn p cs) d) (state st cs d)) ≡ suc zero
+unfolding anyArrived delivered arrivedSound
+arrived-abandon-helper true p st cs d hArr hnew =
+    hArr (anyArrived-clear-true p cs hnew)
+arrived-abandon-helper false p st cs d hArr hnew = hArr hnew
+
+arrived-step : (e : Event) → (s : State) →
+    atMostOne (delivered s) ≡ true → arrivedSound s →
+    anyArrived (step e s) ≡ true → delivered (step e s) ≡ suc zero
+unfolding step anyArrived delivered arrivedSound statusTodo
+arrived-step (sendOn p) (state todo cs d) hMost hArr hnew =
+    hArr (subst (λ x. x ≡ true) (anyArrived-add p cs) hnew)
+arrived-step (sendOn p) (state inFlight cs d) hMost hArr hnew = hArr hnew
+arrived-step (sendOn p) (state acked cs d) hMost hArr hnew = hArr hnew
+arrived-step (arrive p i) (state st cs d) hMost hArr hnew =
+    arrived-arrive-helper (existsOn p i cs) st p i cs d hMost hArr hnew
+arrived-step (acknowledge p i) (state st cs d) hMost hArr hnew =
+    arrived-keep-helper (arrivedOn p i cs) acked st cs d hArr hnew
+arrived-step (lose p i) (state st cs d) hMost hArr hnew =
+    arrived-keep-helper (existsOn p i cs) (fallBack st) st cs d hArr hnew
+arrived-step (abandon p) (state st cs d) hMost hArr hnew =
+    arrived-abandon-helper (hasOn p cs) p st cs d hArr hnew
+
+arrived-initial : arrivedSound initial
+unfolding arrivedSound anyArrived initial anyArrivedCopies anyArrivedList
+arrived-initial h = absurd (false≢true h)
+
+arrived-run-from : (es : EventList) → (s : State) →
+    atMostOne (delivered s) ≡ true → arrivedSound s → arrivedSound (run es s)
+unfolding run arrivedSound
+arrived-run-from finish s hMost hArr = hArr
+arrived-run-from (later e es) s hMost hArr =
+    arrived-run-from es (step e s) (atMost-step e s hMost) (arrived-step e s hMost hArr)
+
+arrived-run : (es : EventList) → arrivedSound (run es initial)
+unfolding atMostOne delivered initial
+arrived-run es = arrived-run-from es initial refl arrived-initial
+
+-- Theorem 2, per event: an acknowledged unit was delivered exactly once.
+
+ackedSound : State → Type 0
+ackedSound s = isAcked s ≡ true → delivered s ≡ suc zero
+
+-- One hand-over of a count already known to be one keeps it one.
+handOver-suc : (d : ℕ) → d ≡ suc zero → handOver d ≡ suc zero
+unfolding handOver
+handOver-suc d h = subst (λ x. handOver x ≡ suc zero) (sym h) refl
+
+acked-arrive-helper :
+    (b : Bool) → (st : Status) → (p : Path) → (i : ℕ) → (cs : Copies) → (d : ℕ) →
+    ackedSound (state st cs d) →
+    isAcked (cond b (state st (markArrivedCopies p i cs) (handOver d)) (state st cs d)) ≡ true →
+    delivered (cond b (state st (markArrivedCopies p i cs) (handOver d)) (state st cs d)) ≡ suc zero
+unfolding isAcked statusAcked delivered ackedSound
+acked-arrive-helper true st p i cs d hAck hpre =
+    handOver-suc d (hAck hpre)
+acked-arrive-helper false st p i cs d hAck hpre = hAck hpre
+
+acked-ack-helper :
+    (b : Bool) → (p : Path) → (i : ℕ) → (st : Status) → (cs : Copies) → (d : ℕ) →
+    b ≡ arrivedOn p i cs → arrivedSound (state st cs d) → ackedSound (state st cs d) →
+    isAcked (cond b (state acked cs d) (state st cs d)) ≡ true →
+    delivered (cond b (state acked cs d) (state st cs d)) ≡ suc zero
+unfolding isAcked statusAcked delivered arrivedSound ackedSound anyArrived anyArrivedCopies
+acked-ack-helper true p i st cs d hb hArr hAck hpre =
+    hArr (arrivedOn-implies-any p i cs (sym hb))
+acked-ack-helper false p i st cs d hb hArr hAck hpre = hAck hpre
+
+acked-lose-helper :
+    (b : Bool) → (st : Status) → (cs : Copies) → (d : ℕ) →
+    ackedSound (state st cs d) →
+    isAcked (cond b (state (fallBack st) cs d) (state st cs d)) ≡ true →
+    delivered (cond b (state (fallBack st) cs d) (state st cs d)) ≡ suc zero
+unfolding isAcked statusAcked delivered fallBack ackedSound
+acked-lose-helper true todo cs d hAck hpre = absurd (false≢true hpre)
+acked-lose-helper true inFlight cs d hAck hpre = absurd (false≢true hpre)
+acked-lose-helper true acked cs d hAck hpre = hAck refl
+acked-lose-helper false st cs d hAck hpre = hAck hpre
+
+acked-abandon-helper :
+    (b : Bool) → (p : Path) → (st : Status) → (cs : Copies) → (d : ℕ) →
+    ackedSound (state st cs d) →
+    isAcked (cond b (state (fallBack st) (clearOn p cs) d) (state st cs d)) ≡ true →
+    delivered (cond b (state (fallBack st) (clearOn p cs) d) (state st cs d)) ≡ suc zero
+unfolding isAcked statusAcked delivered fallBack ackedSound
+acked-abandon-helper true p todo cs d hAck hpre = absurd (false≢true hpre)
+acked-abandon-helper true p inFlight cs d hAck hpre = absurd (false≢true hpre)
+acked-abandon-helper true p acked cs d hAck hpre = hAck refl
+acked-abandon-helper false p st cs d hAck hpre = hAck hpre
+
+acked-step : (e : Event) → (s : State) →
+    arrivedSound s → ackedSound s →
+    isAcked (step e s) ≡ true → delivered (step e s) ≡ suc zero
+unfolding step isAcked statusAcked statusTodo delivered arrivedSound ackedSound
+acked-step (sendOn p) (state todo cs d) hArr hAck hpre =
+    absurd (false≢true hpre)
+acked-step (sendOn p) (state inFlight cs d) hArr hAck hpre = hAck hpre
+acked-step (sendOn p) (state acked cs d) hArr hAck hpre = hAck hpre
+acked-step (arrive p i) (state st cs d) hArr hAck hpre =
+    acked-arrive-helper (existsOn p i cs) st p i cs d hAck hpre
+acked-step (acknowledge p i) (state st cs d) hArr hAck hpre =
+    acked-ack-helper (arrivedOn p i cs) p i st cs d refl hArr hAck hpre
+acked-step (lose p i) (state st cs d) hArr hAck hpre =
+    acked-lose-helper (existsOn p i cs) st cs d hAck hpre
+acked-step (abandon p) (state st cs d) hArr hAck hpre =
+    acked-abandon-helper (hasOn p cs) p st cs d hAck hpre
+
+acked-initial : ackedSound initial
+unfolding ackedSound isAcked initial statusAcked
+acked-initial h = absurd (false≢true h)
+
+acked-run-from : (es : EventList) → (s : State) →
+    atMostOne (delivered s) ≡ true → arrivedSound s → ackedSound s →
+    ackedSound (run es s)
+unfolding run ackedSound arrivedSound
+acked-run-from finish s hMost hArr hAck = hAck
+acked-run-from (later e es) s hMost hArr hAck =
+    acked-run-from es (step e s) (atMost-step e s hMost)
+      (arrived-step e s hMost hArr) (acked-step e s hArr hAck)
+
+acked-run : (es : EventList) → ackedSound (run es initial)
+unfolding atMostOne delivered initial
+acked-run es = acked-run-from es initial refl arrived-initial acked-initial
+
+-- Theorem 4 support: abandoning a path removes its copies and leaves the rest alone.
+
+-- A path cleared of copies has no copy at index 0 or anywhere else.
+clearOn-list : (p : Path) → (cs : Copies) → listOn p (clearOn p cs) ≡ none
+unfolding clearOn listOn
+clearOn-list primary (copies a b c) = refl
+clearOn-list secondary (copies a b c) = refl
+clearOn-list tertiary (copies a b c) = refl
+
+-- An empty copy-list flag means the list is empty.
+empty-if-notEmpty-false : (l : CopyList) → notEmpty l ≡ false → l ≡ none
+unfolding notEmpty
+empty-if-notEmpty-false none h = refl
+empty-if-notEmpty-false (more c rest) h = absurd (true≢false h)
+
+abandon-list-helper :
+    (b : Bool) → (p : Path) → (st : Status) → (cs : Copies) → (d : ℕ) →
+    b ≡ hasOn p cs →
+    listOn p (copiesOf
+      (cond b (state (fallBack st) (clearOn p cs) d) (state st cs d))) ≡ none
+unfolding copiesOf hasOn
+abandon-list-helper true p st cs d hb = clearOn-list p cs
+abandon-list-helper false p st cs d hb =
+    empty-if-notEmpty-false (listOn p cs) (sym hb)
+
+abandon-clears-list : (p : Path) → (s : State) →
+    listOn p (copiesOf (step (abandon p) s)) ≡ none
+unfolding step
+abandon-clears-list p (state st cs d) =
+    abandon-list-helper (hasOn p cs) p st cs d refl
+
+abandon-clears : (p : Path) → (s : State) →
+    hasOn p (copiesOf (step (abandon p) s)) ≡ false
+unfolding hasOn notEmpty
+abandon-clears p s = ap notEmpty (abandon-clears-list p s)
+
+acked-fallBack : (st : Status) → statusAcked (fallBack st) ≡ statusAcked st
+unfolding fallBack statusAcked
+acked-fallBack todo = refl
+acked-fallBack inFlight = refl
+acked-fallBack acked = refl
+
+abandon-acked-helper :
+    (b : Bool) → (p : Path) → (st : Status) → (cs : Copies) → (d : ℕ) →
+    isAcked (cond b (state (fallBack st) (clearOn p cs) d) (state st cs d)) ≡
+    isAcked (state st cs d)
+unfolding isAcked
+abandon-acked-helper true p st cs d = acked-fallBack st
+abandon-acked-helper false p st cs d = refl
+
+abandon-acked : (p : Path) → (s : State) →
+    isAcked (step (abandon p) s) ≡ isAcked s
+unfolding step
+abandon-acked p (state st cs d) =
+    abandon-acked-helper (hasOn p cs) p st cs d
+
+abandon-delivered-helper :
+    (b : Bool) → (p : Path) → (st : Status) → (cs : Copies) → (d : ℕ) →
+    delivered (cond b (state (fallBack st) (clearOn p cs) d) (state st cs d)) ≡
+    delivered (state st cs d)
+unfolding delivered
+abandon-delivered-helper true p st cs d = refl
+abandon-delivered-helper false p st cs d = refl
+
+abandon-delivered : (p : Path) → (s : State) →
+    delivered (step (abandon p) s) ≡ delivered s
+unfolding step
+abandon-delivered p (state st cs d) =
+    abandon-delivered-helper (hasOn p cs) p st cs d
+
+abandon-other-list-helper :
+    (b : Bool) → (p q : Path) → (st : Status) → (cs : Copies) → (d : ℕ) →
+    samePath p q ≡ false →
+    listOn q (copiesOf
+      (cond b (state (fallBack st) (clearOn p cs) d) (state st cs d))) ≡
+    listOn q (copiesOf (state st cs d))
+unfolding copiesOf
+abandon-other-list-helper true p q st cs d hneq = clear-other p q cs hneq
+abandon-other-list-helper false p q st cs d hneq = refl
+
+abandon-other-list : (p q : Path) → (s : State) →
+    samePath p q ≡ false →
+    listOn q (copiesOf (step (abandon p) s)) ≡ listOn q (copiesOf s)
+unfolding step
+abandon-other-list p q (state st cs d) hneq =
+    abandon-other-list-helper (hasOn p cs) p q st cs d hneq
+
+-- Declaring the newest copy on each of the three paths lost. A path without a
+-- copy is left as it is.
+loseThree : State → State
+loseThree s =
+    step (lose tertiary zero)
+      (step (lose secondary zero) (step (lose primary zero) s))
+
+-- An unacknowledged unit that has not been forgotten is todo afterwards; the
+-- copies stay, because a copy declared lost can still arrive.
+loseThree-normal :
+    (st : Status) → (a b c : CopyList) → (d : ℕ) →
+    neverForgotten (state st (copies a b c) d) ≡ true →
+    statusAcked st ≡ false →
+    loseThree (state st (copies a b c) d) ≡ state todo (copies a b c) d
+unfolding loseThree step existsOn existsAt listOn fallBack neverForgotten
+  statusAcked statusTodo hasAnyCopies notEmpty
+loseThree-normal acked a b c d h hNot = absurd (true≢false hNot)
+loseThree-normal todo none none none d h hNot = refl
+loseThree-normal todo none none (more z c) d h hNot = refl
+loseThree-normal todo none (more y b) none d h hNot = refl
+loseThree-normal todo none (more y b) (more z c) d h hNot = refl
+loseThree-normal todo (more x a) none none d h hNot = refl
+loseThree-normal todo (more x a) none (more z c) d h hNot = refl
+loseThree-normal todo (more x a) (more y b) none d h hNot = refl
+loseThree-normal todo (more x a) (more y b) (more z c) d h hNot = refl
+loseThree-normal inFlight none none none d h hNot = absurd (false≢true h)
+loseThree-normal inFlight none none (more z c) d h hNot = refl
+loseThree-normal inFlight none (more y b) none d h hNot = refl
+loseThree-normal inFlight none (more y b) (more z c) d h hNot = refl
+loseThree-normal inFlight (more x a) none none d h hNot = refl
+loseThree-normal inFlight (more x a) none (more z c) d h hNot = refl
+loseThree-normal inFlight (more x a) (more y b) none d h hNot = refl
+loseThree-normal inFlight (more x a) (more y b) (more z c) d h hNot = refl
+
+-- Theorem 5 support: sending on one given path, then delivering and acking,
+-- acknowledges any unacknowledged unit.
+
+-- Sending when todo adds a fresh copy on the chosen path.
+send-todo-step : (q : Path) → (cs : Copies) → (d : ℕ) →
+    step (sendOn q) (state todo cs d) ≡ state inFlight (addOn q cs) d
+unfolding step statusTodo
+send-todo-step q cs d = refl
+
+-- Arriving a copy that exists marks it arrived and hands the unit over once.
+arrive-true-step : (q : Path) → (st : Status) → (cs : Copies) → (d : ℕ) →
+    existsOn q zero cs ≡ true →
+    step (arrive q zero) (state st cs d) ≡
+      state st (markArrivedCopies q zero cs) (handOver d)
+unfolding step
+arrive-true-step q st cs d h =
+    subst (λ x. cond x
+        (state st (markArrivedCopies q zero cs) (handOver d))
+        (state st cs d) ≡
+      state st (markArrivedCopies q zero cs) (handOver d)) (sym h) refl
+
+-- Acking an arrived copy acknowledges the unit.
+ack-true-step : (q : Path) → (st : Status) → (cs : Copies) → (d : ℕ) →
+    arrivedOn q zero cs ≡ true →
+    step (acknowledge q zero) (state st cs d) ≡ state acked cs d
+unfolding step
+ack-true-step q st cs d h =
+    subst (λ x. cond x (state acked cs d) (state st cs d) ≡
+      state acked cs d) (sym h) refl
+
+-- The fresh copy at index zero on the path it was sent on exists.
+exists-add-zero : (q : Path) → (cs : Copies) →
+    existsOn q zero (addOn q cs) ≡ true
+unfolding existsOn addOn replaceOn listOn existsAt
+exists-add-zero primary (copies a b c) = refl
+exists-add-zero secondary (copies a b c) = refl
+exists-add-zero tertiary (copies a b c) = refl
+
+-- Arriving that fresh copy makes its arrived-bit true.
+arrived-mark-add-zero : (q : Path) → (cs : Copies) →
+    arrivedOn q zero (markArrivedCopies q zero (addOn q cs)) ≡ true
+unfolding arrivedOn markArrivedCopies replaceOn listOn addOn
+  markArrivedAt arrivedAt copyArrived
+arrived-mark-add-zero primary (copies a b c) = refl
+arrived-mark-add-zero secondary (copies a b c) = refl
+arrived-mark-add-zero tertiary (copies a b c) = refl
+
+-- Events that send only on path q.
+eventOnlyOn : Path → Event → Bool
+eventOnlyOn q (sendOn p) = samePath p q
+eventOnlyOn q (arrive p i) = true
+eventOnlyOn q (acknowledge p i) = true
+eventOnlyOn q (lose p i) = true
+eventOnlyOn q (abandon p) = true
+
+-- A sequence of events that sends only on path q.
+sendsOnlyOn : Path → EventList → Bool
+sendsOnlyOn q finish = true
+sendsOnlyOn q (later e es) =
+    cond (eventOnlyOn q e) (sendsOnlyOn q es) false
+
+-- The one-path progress plan: the copies in flight are declared lost, then the
+-- unit is sent once on q, that copy arrives and it is acknowledged.
+plan : Path → EventList
+plan q =
+    later (lose primary zero)
+      (later (lose secondary zero)
+        (later (lose tertiary zero)
+          (later (sendOn q)
+            (later (arrive q zero)
+              (later (acknowledge q zero) finish)))))
+
+-- The plan sends only on q.
+only-other : (q : Path) → (e : Event) → (es : EventList) →
+    eventOnlyOn q e ≡ true → sendsOnlyOn q es ≡ true →
+    sendsOnlyOn q (later e es) ≡ true
+unfolding sendsOnlyOn
+only-other q e es he hs =
+    subst (λ x. cond x (sendsOnlyOn q es) false ≡ true) (sym he) hs
+
+only-own-send : (q : Path) → (es : EventList) →
+    sendsOnlyOn q es ≡ true →
+    sendsOnlyOn q (later (sendOn q) es) ≡ true
+unfolding sendsOnlyOn eventOnlyOn
+only-own-send q es hs =
+    subst (λ x. cond x (sendsOnlyOn q es) false ≡ true)
+      (sym (samePath-refl q)) hs
+
+plan-sendsOnly : (q : Path) → sendsOnlyOn q (plan q) ≡ true
+unfolding plan eventOnlyOn sendsOnlyOn samePath
+plan-sendsOnly q =
+    only-other q (lose primary zero)
+      (later (lose secondary zero)
+        (later (lose tertiary zero)
+          (later (sendOn q)
+            (later (arrive q zero)
+              (later (acknowledge q zero) finish)))))
+      refl
+      (only-other q (lose secondary zero)
+        (later (lose tertiary zero)
+          (later (sendOn q)
+            (later (arrive q zero)
+              (later (acknowledge q zero) finish))))
+        refl
+        (only-other q (lose tertiary zero)
+          (later (sendOn q)
+            (later (arrive q zero)
+              (later (acknowledge q zero) finish)))
+          refl
+          (only-own-send q
+            (later (arrive q zero)
+              (later (acknowledge q zero) finish))
+            (only-other q (arrive q zero)
+              (later (acknowledge q zero) finish)
+              refl
+              (only-other q (acknowledge q zero) finish refl refl)))))
+
+-- Finishing the plan from a state: send on q, arrive the new copy, acknowledge it.
+finishWith : Path → State → State
+finishWith q s =
+    step (acknowledge q zero) (step (arrive q zero) (step (sendOn q) s))
+
+-- Running the plan equals finishing after the three losses.
+run-plan : (q : Path) → (s : State) →
+    run (plan q) s ≡ finishWith q (loseThree s)
+unfolding plan run finishWith loseThree
+run-plan q s = refl
+
+-- Finishing from a todo state acknowledges the unit and hands it over.
+finish-canonical : (q : Path) → (cs : Copies) → (d : ℕ) →
+    finishWith q (state todo cs d) ≡
+    state acked (markArrivedCopies q zero (addOn q cs)) (handOver d)
+unfolding finishWith
+finish-canonical q cs d =
+    ap (λ x. step (acknowledge q zero) (step (arrive q zero) x))
+      (send-todo-step q cs d)
+    ∙ ap (step (acknowledge q zero))
+        (arrive-true-step q inFlight (addOn q cs) d (exists-add-zero q cs))
+    ∙ ack-true-step q inFlight
+        (markArrivedCopies q zero (addOn q cs))
+        (handOver d)
+        (arrived-mark-add-zero q cs)
+
+progressFrom : (q : Path) → (s : State) →
+    neverForgotten s ≡ true → atMostOne (delivered s) ≡ true →
+    isAcked s ≡ false →
+    (isAcked (run (plan q) s) ≡ true) ×
+    (delivered (run (plan q) s) ≡ suc zero)
+unfolding delivered isAcked statusAcked
+progressFrom q (state st (copies a b c) d) hNF hMost hNot =
+    let eqF : run (plan q) (state st (copies a b c) d) ≡
+          state acked
+            (markArrivedCopies q zero (addOn q (copies a b c)))
+            (handOver d) =
+          run-plan q (state st (copies a b c) d)
+          ∙ ap (finishWith q) (loseThree-normal st a b c d hNF hNot)
+          ∙ finish-canonical q (copies a b c) d in
+    ( subst (λ x. isAcked x ≡ true) (sym eqF) refl
+    , subst (λ x. delivered x ≡ suc zero) (sym eqF) (handOver-one d hMost) )
+
+-- Theorem 1 (Never forgotten): an unacknowledged unit is always either waiting
+-- to be sent or still has a copy on the wire.
+theorem-never-forgotten : (es : EventList) →
+    neverForgotten (run es initial) ≡ true
+theorem-never-forgotten es = nf-run es
+
+-- Theorem 1, loss: declaring a copy of an unacknowledged unit lost puts the unit
+-- back in the queue at once. The theorem above alone would also hold for a
+-- sender that ignores losses, because a lost copy stays in the wire list.
+fallBack-todo : (st : Status) → statusAcked st ≡ false →
+    statusTodo (fallBack st) ≡ true
+unfolding fallBack statusAcked statusTodo
+fallBack-todo todo h = refl
+fallBack-todo inFlight h = refl
+fallBack-todo acked h = absurd (true≢false h)
+
+theorem-loss-requeues : (p : Path) → (i : ℕ) → (s : State) →
+    existsOn p i (copiesOf s) ≡ true → isAcked s ≡ false →
+    isTodo (step (lose p i) s) ≡ true
+unfolding step isAcked isTodo copiesOf
+theorem-loss-requeues p i (state st cs d) he hNot =
+    subst (λ b. isTodo (cond b (state (fallBack st) cs d) (state st cs d)) ≡ true)
+      (sym he) (fallBack-todo st hNot)
+
+-- Theorem 1, path failure: abandoning a path that has a copy of an
+-- unacknowledged unit puts the unit back in the queue at once.
+theorem-abandon-requeues : (p : Path) → (s : State) →
+    hasOn p (copiesOf s) ≡ true → isAcked s ≡ false →
+    isTodo (step (abandon p) s) ≡ true
+unfolding step isAcked isTodo copiesOf
+theorem-abandon-requeues p (state st cs d) he hNot =
+    subst (λ b. isTodo
+        (cond b (state (fallBack st) (clearOn p cs) d) (state st cs d)) ≡ true)
+      (sym he) (fallBack-todo st hNot)
+
+-- Theorem 1 corollary: once nothing is on the wire, an unacknowledged unit is
+-- todo and so will be sent again.
+theorem-never-forgotten-empty : (es : EventList) →
+    isAcked (run es initial) ≡ false →
+    hasWire (run es initial) ≡ false →
+    isTodo (run es initial) ≡ true
+theorem-never-forgotten-empty es hA hW =
+    nf-empty-todo (run es initial) (nf-run es) hA hW
+
+-- Theorem 2 (No false acknowledgement): an acknowledged unit was delivered to
+-- the application exactly once.
+theorem-no-false-acknowledgement : (es : EventList) →
+    isAcked (run es initial) ≡ true → delivered (run es initial) ≡ suc zero
+unfolding ackedSound
+theorem-no-false-acknowledgement es = acked-run es
+
+-- Theorem 3 (Exactly once): the application gets the unit at most once, and
+-- exactly once when the unit is acknowledged.
+theorem-exactly-once : (es : EventList) →
+    (atMostOne (delivered (run es initial)) ≡ true) ×
+    (isAcked (run es initial) ≡ true → delivered (run es initial) ≡ suc zero)
+unfolding ackedSound
+theorem-exactly-once es = (atMost-run es, acked-run es)
+
+-- Theorem 4 (Path failure): abandoning a path leaves no copy on that path,
+-- does not change acknowledgement or the receiver, keeps the copies on every
+-- other path exactly as they were, and leaves Theorem 1 true even after any
+-- further sequence of events.
+theorem-path-failure : (p : Path) → (es : EventList) →
+    (hasOn p (copiesOf (step (abandon p) (run es initial))) ≡ false) ×
+    (isAcked (step (abandon p) (run es initial)) ≡
+        isAcked (run es initial)) ×
+    (delivered (step (abandon p) (run es initial)) ≡
+        delivered (run es initial)) ×
+    ((q : Path) → samePath p q ≡ false →
+        listOn q (copiesOf (step (abandon p) (run es initial))) ≡
+        listOn q (copiesOf (run es initial))) ×
+    ((es2 : EventList) →
+        neverForgotten (run es2 (step (abandon p) (run es initial))) ≡ true)
+theorem-path-failure p es =
+    ( abandon-clears p (run es initial)
+    , abandon-acked p (run es initial)
+    , abandon-delivered p (run es initial)
+    , (λ q hneq. abandon-other-list p q (run es initial) hneq)
+    , (λ es2. nf-run-from es2
+        (step (abandon p) (run es initial))
+        (nf-step (abandon p) (run es initial) (nf-run es))) )
+
+-- Theorem 5 (Progress): one usable path is enough. From every reachable state
+-- where the unit is not acknowledged, once the copies in flight are declared
+-- lost, sending once on any one path q, with that copy arriving and being
+-- acknowledged, makes the unit acknowledged and delivered exactly once.
+theorem-progress : (q : Path) → (es : EventList) →
+    isAcked (run es initial) ≡ false →
+    (sendsOnlyOn q (plan q) ≡ true) ×
+    ((isAcked (run (plan q) (run es initial)) ≡ true) ×
+     (delivered (run (plan q) (run es initial)) ≡ suc zero))
+theorem-progress q es hNot =
+    ( plan-sendsOnly q
+    , progressFrom q (run es initial) (nf-run es) (atMost-run es) hNot )
+

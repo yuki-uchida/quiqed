@@ -38,6 +38,8 @@ CHECKS = {
     "AnTT proofs": lambda: run(TOOLS / "antt-x86_64-windows/antt.exe", "check", "proof", "--no-cache"),
     "receive model matches Rattle": lambda: run(sys.executable, "proof/check_receive.py"),
     "receive check finds a broken set": lambda: run(sys.executable, "proof/check_receive.py", "--mutate"),
+    "send model matches Rattle": lambda: run(sys.executable, "proof/check_send.py"),
+    "send check finds a broken buffer": lambda: run(sys.executable, "proof/check_send.py", "--mutate"),
     "Blood port matches Rattle": lambda: run(sys.executable, "compare_blood.py"),
     "Blood comparison finds a broken set": lambda: run(sys.executable, "compare_blood.py", "--mutate"),
 }
