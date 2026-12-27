@@ -36,6 +36,8 @@ CHECKS = {
     "Rattle two-path frames": two_path_frames,
     "Blood tests": lambda: run(TOOLS / "bin/blood.exe", "test", cwd=ROOT / "blood", BLOOD_NO_VERDICT_CACHE="1"),
     "AnTT proofs": lambda: run(TOOLS / "antt-x86_64-windows/antt.exe", "check", "proof", "--no-cache"),
+    "receive model matches Rattle": lambda: run(sys.executable, "proof/check_receive.py"),
+    "receive check finds a broken set": lambda: run(sys.executable, "proof/check_receive.py", "--mutate"),
 }
 
 

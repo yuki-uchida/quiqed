@@ -1,0 +1,334 @@
+-- Receive-side model of duplicate detection and per-path packet-number state.
+-- The state is a finite list of the numbers already seen.
+from std.Bool use Bool, false, false≢true, true, true≢false, cond, ◌||◌
+from std.Nat use ℕ, suc, zero
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A finite list of the numbers this receiver has seen.
+data Seen : Type 0 where
+  none : Seen
+  more : ℕ → Seen → Seen
+
+-- Structural equality test for natural numbers.
+equal : ℕ → ℕ → Bool
+equal zero zero = true
+equal zero (suc b) = false
+equal (suc a) zero = false
+equal (suc a) (suc b) = equal a b
+
+-- Whether n occurs in the finite seen-list s.
+seen : ℕ → Seen → Bool
+seen n none = false
+seen n (more x xs) = equal n x || seen n xs
+
+-- What receive reports: whether the number was new, and the receiver's next state.
+data Reply : Type 0 where
+  reply : Bool → Seen → Reply
+
+-- The new/duplicate bit of a receive result.
+isNew : Reply → Bool
+isNew (reply fresh rest) = fresh
+
+-- The next seen-list of a receive result.
+nextState : Reply → Seen
+nextState (reply fresh rest) = rest
+
+-- Accept n into s, reporting new exactly when n is not already seen.
+receive : ℕ → Seen → Reply
+receive n s = cond (seen n s) (reply false s) (reply true (more n s))
+
+-- Structural equality on naturals is reflexive.
+equal-refl : (n : ℕ) → equal n n ≡ true
+unfolding equal
+equal-refl zero = refl
+equal-refl (suc n) = equal-refl n
+
+-- Structural equality on naturals is sound.
+equal-sound : (m n : ℕ) → equal m n ≡ true → m ≡ n
+unfolding equal
+equal-sound zero zero h = refl
+equal-sound zero (suc n) h = absurd (false≢true h)
+equal-sound (suc m) zero h = absurd (false≢true h)
+equal-sound (suc m) (suc n) h = ap suc (equal-sound m n h)
+
+-- A true right operand makes a Boolean disjunction true.
+or-true-right : (a b : Bool) → b ≡ true → (a || b) ≡ true
+or-true-right true b h = refl
+or-true-right false b h = h
+
+-- A false disjunction has a false left operand.
+or-false-left : (a b : Bool) → (a || b) ≡ false → a ≡ false
+or-false-left true b h = absurd (true≢false h)
+or-false-left false b h = refl
+
+-- A false disjunction has a false right operand.
+or-false-right : (a b : Bool) → (a || b) ≡ false → b ≡ false
+or-false-right true b h = absurd (true≢false h)
+or-false-right false b h = h
+
+-- Consing n onto a list makes n seen.
+seen-self : (n : ℕ) → (s : Seen) → seen n (more n s) ≡ true
+unfolding seen
+seen-self n s =
+    subst (λ b. (b || seen n s) ≡ true) (sym (equal-refl n)) refl
+
+-- A seen number stays seen when another number is consed onto the list.
+seen-weaken : (n m : ℕ) → (s : Seen) → seen n s ≡ true → seen n (more m s) ≡ true
+unfolding seen
+seen-weaken n m s h = or-true-right (equal n m) (seen n s) h
+
+-- Unfolding a receive decision, a true seen-bit leaves n seen.
+after-receive-helper :
+    (b : Bool) → (n : ℕ) → (s : Seen) → b ≡ seen n s →
+    seen n (nextState (cond b (reply false s) (reply true (more n s)))) ≡ true
+unfolding nextState
+after-receive-helper true n s h = sym h
+after-receive-helper false n s h = seen-self n s
+
+-- Theorem 1: after receiving n, n is seen.
+after-receive-seen : (n : ℕ) → (s : Seen) → seen n (nextState (receive n s)) ≡ true
+unfolding receive
+after-receive-seen n s = after-receive-helper (seen n s) n s refl
+
+-- Unfolding a receive of m preserves n's seen-bit, by cases on m's seen-bit.
+receive-preserves-helper :
+    (b : Bool) → (n m : ℕ) → (s : Seen) → b ≡ seen m s → seen n s ≡ true →
+    seen n (nextState (cond b (reply false s) (reply true (more m s)))) ≡ true
+unfolding nextState
+receive-preserves-helper true n m s hb hn = hn
+receive-preserves-helper false n m s hb hn = seen-weaken n m s hn
+
+-- Theorem 2a: receiving any number (so in particular any other number) never forgets n.
+receive-preserves : (n m : ℕ) → (s : Seen) → seen n s ≡ true →
+    seen n (nextState (receive m s)) ≡ true
+unfolding receive
+receive-preserves n m s hn = receive-preserves-helper (seen m s) n m s refl hn
+
+-- A finite sequence of receive events.
+data ReceiveList : Type 0 where
+  finish : ReceiveList
+  later : ℕ → ReceiveList → ReceiveList
+
+-- Run a finite sequence of receives from a state.
+run : ReceiveList → Seen → Seen
+run finish s = s
+run (later m ms) s = run ms (nextState (receive m s))
+
+-- Theorem 2b: by induction, no finite sequence of receives forgets a seen number.
+run-preserves : (n : ℕ) → (ms : ReceiveList) → (s : Seen) →
+    seen n s ≡ true → seen n (run ms s) ≡ true
+unfolding run
+run-preserves n finish s h = h
+run-preserves n (later m ms) s h =
+    run-preserves n ms (nextState (receive m s)) (receive-preserves n m s h)
+
+-- A seen number is reported as a duplicate.
+seen-reports-duplicate : (n : ℕ) → (s : Seen) → seen n s ≡ true →
+    isNew (receive n s) ≡ false
+unfolding receive isNew
+seen-reports-duplicate n s h =
+    subst (λ b. isNew (cond b (reply false s) (reply true (more n s))) ≡ false)
+      (sym h) refl
+
+-- A number absent from the seen-list is reported as new.
+unseen-reports-new : (n : ℕ) → (s : Seen) → seen n s ≡ false →
+    isNew (receive n s) ≡ true
+unfolding receive isNew
+unseen-reports-new n s h =
+    subst (λ b. isNew (cond b (reply false s) (reply true (more n s))) ≡ true)
+      (sym h) refl
+
+-- The empty state has not seen any number.
+none-unseen : (n : ℕ) → seen n none ≡ false
+unfolding seen
+none-unseen n = refl
+
+-- Theorem 4a: a number never received (absent from the initial empty state) is reported as new.
+empty-reports-new : (n : ℕ) → isNew (receive n none) ≡ true
+empty-reports-new n = unseen-reports-new n none (none-unseen n)
+
+-- Receiving m does not mark an unseen n when n and m are unequal.
+unseen-receive-other-helper :
+    (b : Bool) → (n m : ℕ) → (s : Seen) → b ≡ seen m s →
+    equal n m ≡ false → seen n s ≡ false →
+    seen n (nextState (cond b (reply false s) (reply true (more m s)))) ≡ false
+unfolding nextState seen
+unseen-receive-other-helper true n m s hb heq hs = hs
+unseen-receive-other-helper false n m s hb heq hs =
+    subst (λ x. (x || seen n s) ≡ false) (sym heq) hs
+
+-- Receiving an unequal number leaves n unseen.
+unseen-receive-other : (n m : ℕ) → (s : Seen) →
+    equal n m ≡ false → seen n s ≡ false →
+    seen n (nextState (receive m s)) ≡ false
+unfolding receive
+unseen-receive-other n m s heq hs =
+    unseen-receive-other-helper (seen m s) n m s refl heq hs
+
+-- Whether n occurs in a finite sequence of received numbers.
+occurs : ℕ → ReceiveList → Bool
+occurs n finish = false
+occurs n (later m ms) = equal n m || occurs n ms
+
+-- A number absent from the history stays absent from the state.
+absent-remains-absent : (n : ℕ) → (ms : ReceiveList) → (s : Seen) →
+    seen n s ≡ false → occurs n ms ≡ false → seen n (run ms s) ≡ false
+unfolding run occurs
+absent-remains-absent n finish s hs ho = hs
+absent-remains-absent n (later m ms) s hs ho =
+    absent-remains-absent n ms (nextState (receive m s))
+      (unseen-receive-other n m s
+        (or-false-left (equal n m) (occurs n ms) ho) hs)
+      (or-false-right (equal n m) (occurs n ms) ho)
+
+-- Theorem 4b: a number never appearing in a finite receive history is reported as new.
+never-received-reported-new : (n : ℕ) → (ms : ReceiveList) → occurs n ms ≡ false →
+    isNew (receive n (run ms none)) ≡ true
+never-received-reported-new n ms ho =
+    unseen-reports-new n (run ms none)
+      (absent-remains-absent n ms none (none-unseen n) ho)
+
+-- After receiving n, n remains seen through any finite sequence.
+accepted-stays-seen : (n : ℕ) → (s : Seen) → (ms : ReceiveList) →
+    seen n (run ms (nextState (receive n s))) ≡ true
+accepted-stays-seen n s ms =
+    run-preserves n ms (nextState (receive n s)) (after-receive-seen n s)
+
+-- Theorem 3: after n was received once, any later receive of n after a finite sequence is a duplicate.
+accepted-duplicate-later : (n : ℕ) → (s : Seen) → (ms : ReceiveList) →
+    isNew (receive n (run ms (nextState (receive n s)))) ≡ false
+accepted-duplicate-later n s ms =
+    seen-reports-duplicate n (run ms (nextState (receive n s)))
+      (accepted-stays-seen n s ms)
+
+-- The same theorem with the explicit premise that the first receive accepted n as new.
+accepted-at-most-once : (n : ℕ) → (s : Seen) → (ms : ReceiveList) →
+    isNew (receive n s) ≡ true →
+    isNew (receive n (run ms (nextState (receive n s)))) ≡ false
+accepted-at-most-once n s ms h = accepted-duplicate-later n s ms
+
+-- Two packet-number paths.
+data Path : Type 0 where
+  primary : Path
+  secondary : Path
+
+-- The other path.
+other : Path → Path
+other primary = secondary
+other secondary = primary
+
+-- Independent seen-lists for the two paths.
+data PathStates : Type 0 where
+  both : Seen → Seen → PathStates
+
+-- The seen-list held by one path.
+stateOn : Path → PathStates → Seen
+stateOn primary (both a b) = a
+stateOn secondary (both a b) = b
+
+-- A receive result together with the next pair of path states.
+data PathReply : Type 0 where
+  pathReply : Bool → PathStates → PathReply
+
+-- The new/duplicate bit of a path receive result.
+isNewAt : PathReply → Bool
+isNewAt (pathReply fresh st) = fresh
+
+-- The next pair of path states of a path receive result.
+nextOn : PathReply → PathStates
+nextOn (pathReply fresh st) = st
+
+-- Save a primary-path result, leaving the secondary state untouched.
+savePrimary : Reply → Seen → PathReply
+savePrimary (reply fresh next) b = pathReply fresh (both next b)
+
+-- Save a secondary-path result, leaving the primary state untouched.
+saveSecondary : Reply → Seen → PathReply
+saveSecondary (reply fresh next) a = pathReply fresh (both a next)
+
+-- Receive n on one path, updating only that path's seen-list.
+receiveAt : Path → ℕ → PathStates → PathReply
+receiveAt primary n (both a b) = savePrimary (receive n a) b
+receiveAt secondary n (both a b) = saveSecondary (receive n b) a
+
+-- Whether n is seen on a given path.
+seenAt : Path → ℕ → PathStates → Bool
+seenAt primary n (both a b) = seen n a
+seenAt secondary n (both a b) = seen n b
+
+-- Saving a primary result leaves the secondary seen-list unchanged.
+primary-keeps-secondary : (r : Reply) → (n : ℕ) → (b : Seen) →
+    seenAt secondary n (nextOn (savePrimary r b)) ≡ seen n b
+unfolding savePrimary nextOn seenAt
+primary-keeps-secondary (reply fresh next) n b = refl
+
+-- Saving a secondary result leaves the primary seen-list unchanged.
+secondary-keeps-primary : (r : Reply) → (n : ℕ) → (a : Seen) →
+    seenAt primary n (nextOn (saveSecondary r a)) ≡ seen n a
+unfolding saveSecondary nextOn seenAt
+secondary-keeps-primary (reply fresh next) n a = refl
+
+-- Theorem 5a: receiving on one path leaves the other path's seen-set unchanged.
+other-path-seen-unchanged : (p : Path) → (m n : ℕ) → (st : PathStates) →
+    seenAt (other p) n (nextOn (receiveAt p m st)) ≡ seenAt (other p) n st
+unfolding other receiveAt seenAt seen
+other-path-seen-unchanged primary m n (both a b) =
+    primary-keeps-secondary (receive m a) n b
+other-path-seen-unchanged secondary m n (both a b) =
+    secondary-keeps-primary (receive m b) n a
+
+-- Saving a primary result leaves the secondary state itself unchanged.
+primary-keeps-secondary-state : (r : Reply) → (b : Seen) →
+    stateOn secondary (nextOn (savePrimary r b)) ≡ b
+unfolding savePrimary nextOn stateOn
+primary-keeps-secondary-state (reply fresh next) b = refl
+
+-- Saving a secondary result leaves the primary state itself unchanged.
+secondary-keeps-primary-state : (r : Reply) → (a : Seen) →
+    stateOn primary (nextOn (saveSecondary r a)) ≡ a
+unfolding saveSecondary nextOn stateOn
+secondary-keeps-primary-state (reply fresh next) a = refl
+
+-- Receiving on one path leaves the other path's state itself unchanged.
+other-path-state-unchanged : (p : Path) → (m : ℕ) → (st : PathStates) →
+    stateOn (other p) (nextOn (receiveAt p m st)) ≡ stateOn (other p) st
+unfolding other receiveAt stateOn
+other-path-state-unchanged primary m (both a b) =
+    primary-keeps-secondary-state (receive m a) b
+other-path-state-unchanged secondary m (both a b) =
+    secondary-keeps-primary-state (receive m b) a
+
+-- Saving a path result reports the same new/duplicate bit as its underlying receive.
+savePrimary-reports : (r : Reply) → (b : Seen) →
+    isNewAt (savePrimary r b) ≡ isNew r
+unfolding savePrimary isNewAt isNew
+savePrimary-reports (reply fresh next) b = refl
+
+-- Saving a secondary result reports the same new/duplicate bit as its underlying receive.
+saveSecondary-reports : (r : Reply) → (a : Seen) →
+    isNewAt (saveSecondary r a) ≡ isNew r
+unfolding saveSecondary isNewAt isNew
+saveSecondary-reports (reply fresh next) a = refl
+
+-- A path receive reports exactly what receive says of that path's state.
+receiveAt-reports : (p : Path) → (n : ℕ) → (st : PathStates) →
+    isNewAt (receiveAt p n st) ≡ isNew (receive n (stateOn p st))
+unfolding receiveAt stateOn
+receiveAt-reports primary n (both a b) = savePrimary-reports (receive n a) b
+receiveAt-reports secondary n (both a b) = saveSecondary-reports (receive n b) a
+
+-- Theorem 5b: receiving n on one path does not change the other path's answer for n.
+other-path-report-unchanged : (p : Path) → (n m : ℕ) → (st : PathStates) →
+    isNew (receive n (stateOn (other p) (nextOn (receiveAt p m st)))) ≡
+    isNew (receive n (stateOn (other p) st))
+other-path-report-unchanged p n m st =
+    ap (λ (s : Seen). isNew (receive n s)) (other-path-state-unchanged p m st)
+
+-- Theorem 5c: in terms of path results, the other path's receive bit for n is unchanged.
+other-path-receiveAt-report-unchanged : (p : Path) → (n m : ℕ) → (st : PathStates) →
+    isNewAt (receiveAt (other p) n (nextOn (receiveAt p m st))) ≡
+    isNewAt (receiveAt (other p) n st)
+other-path-receiveAt-report-unchanged p n m st =
+    receiveAt-reports (other p) n (nextOn (receiveAt p m st))
+    ∙ ap (λ (s : Seen). isNew (receive n s)) (other-path-state-unchanged p m st)
+    ∙ sym (receiveAt-reports (other p) n st)
