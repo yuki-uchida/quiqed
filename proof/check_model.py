@@ -11,12 +11,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PROOF = ROOT / "proof"
-ANTT = ROOT / ".tools" / "antt-x86_64-windows" / "antt.exe"
-STD = ROOT / ".tools" / "antt-x86_64-windows" / "lib"
 WORK = ROOT / ".work"
 
 sys.path.insert(0, str(ROOT))
-from bench import expected  # noqa: E402
+from bench import TOOLS, expected  # noqa: E402
+
+ANTT = TOOLS / "antt-x86_64-windows" / "antt.exe"
+STD = TOOLS / "antt-x86_64-windows" / "lib"
 
 STATUSES = {0: "flying", 1: "lost", 2: "acked"}
 EVENTS = {0: ("ack", "primary"), 1: ("ack", "secondary"),
@@ -75,7 +76,9 @@ def check_workspace(folder: Path, declarations: str) -> subprocess.CompletedProc
     mount = Path(os.path.relpath(STD, folder)).as_posix()
     project = json.dumps({"name": "ledger", "mounts": {"std": mount}})
     (folder / "antt-project.json").write_bytes(project.encode("utf-8"))
-    model = (PROOF / "src" / "Lib.antt").read_text(encoding="utf-8")
+    # The proofs in the other modules do not use this model and are checked with the project.
+    lines = (PROOF / "src" / "Lib.antt").read_text(encoding="utf-8").splitlines()
+    model = "\n".join(line for line in lines if not line.startswith("pub mod "))
     (source_dir / "Lib.antt").write_bytes((model + "\n" + declarations).encode("utf-8"))
     return subprocess.run([str(ANTT), "check", str(folder), "--no-cache"],
                           cwd=ROOT, capture_output=True, text=True, timeout=120)
