@@ -11,6 +11,8 @@
 ```text
 ─────────────────────────────── ここから下はI/Oも時計も持たない
 connection.rt    パケットの組み立てと受信、タイマー、経路、イベント
+acks.rt          受信済み番号とACKを返す時期（パケット番号空間ごと）
+cids.rt          接続IDの発行と交換（経路ごと）
 streams.rt       ストリームの集合、ID、フロー制御
 buffers.rt       送信データの保持と再送、受信データの並べ替え
 recovery.rt      RTT、損失検出、輻輳制御
@@ -79,6 +81,39 @@ impl SentPackets<T> {
     pub fn detect_lost(&mut self, now: u64, rtt: &Rtt) -> Vec<Sent<T>>;
     pub fn loss_time(&self) -> Option<u64>;
     pub fn take_all(&mut self) -> Vec<Sent<T>>;
+}
+
+// acks.rt: 1つのパケット番号空間の受信側
+impl Received {
+    pub fn new(at_once: bool) -> Self;              // InitialとHandshakeは毎回すぐ返す
+    pub fn is_new(&self, pn: u64) -> bool;
+    pub fn largest(&self) -> Option<u64>;
+    pub fn record(&mut self, pn: u64, eliciting: bool, now: u64, max_ack_delay: u64);
+    pub fn pending(&self) -> bool;                  // ほかに送るものがあればACKも載せる
+    pub fn deadline(&self) -> Option<u64>;          // この時刻までにACKを送る
+    pub fn write(&mut self, out: &mut Vec<u8>, limit: usize, path: Option<u32>, now: u64, exponent: u64) -> Option<u64>;
+    pub fn confirmed(&mut self, largest: u64);      // largestまでを載せたACKが相手に届いた
+}
+
+// cids.rt: 1つの経路の接続ID
+impl LocalIds {                                     // 相手に渡したID
+    pub fn new(first: Option<Vec<u8>>) -> Self;
+    pub fn set_limit(&mut self, limit: u64);
+    pub fn missing(&self) -> u64;                   // あと何個渡せるか
+    pub fn issue(&mut self, id: Vec<u8>, token: [u8; 16]);
+    pub fn write(&mut self, out: &mut Vec<u8>, limit: usize, path: Option<u32>) -> Option<u64>;
+    pub fn lost(&mut self, sequence: u64);
+    pub fn retire(&mut self, sequence: u64, used: &[u8]) -> Result<Option<Vec<u8>>, u64>;
+}
+impl RemoteIds {                                    // 相手からもらったID
+    pub fn new(first: Option<Vec<u8>>, limit: u64) -> Self;
+    pub fn replace_first(&mut self, id: Vec<u8>, token: Option<[u8; 16]>);
+    pub fn add(&mut self, sequence: u64, retire_prior_to: u64, id: &[u8], token: &[u8]) -> Result<(), u64>;
+    pub fn current(&self) -> Option<&[u8]>;
+    pub fn switch(&mut self) -> bool;               // 別のIDに替え、いまのIDを返す
+    pub fn is_reset(&self, token: &[u8]) -> bool;
+    pub fn write_retire(&mut self, out: &mut Vec<u8>, limit: usize, path: Option<u32>) -> Option<u64>;
+    pub fn lost_retire(&mut self, sequence: u64);
 }
 
 // crypto.rt（実装済み）: TLSとの境界。Level、Side、Opened、Cryptoトレイト
