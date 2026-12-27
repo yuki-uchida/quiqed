@@ -1,0 +1,1879 @@
+#![dialect(Rust)]
+mod buffers;
+mod core;
+mod crypto;
+mod encode;
+mod frames;
+mod params;
+mod ranges;
+mod stream;
+mod streams;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::crypto::Side;
+use crate::frames::Frame;
+use crate::params::Params;
+use crate::stream::StreamFrame;
+use crate::streams::{Dir, Read, ReadError, StreamEvent, StreamRecord, Streams, WriteError};
+
+fn client_params() -> Params {
+    let mut p = Params::new();
+    p.initial_max_data = 1000;
+    p.initial_max_stream_data_bidi_local = 100;
+    p.initial_max_stream_data_bidi_remote = 200;
+    p.initial_max_stream_data_uni = 50;
+    p.initial_max_streams_bidi = 4;
+    p.initial_max_streams_uni = 2;
+    p
+}
+
+fn server_params() -> Params {
+    let mut p = Params::new();
+    p.initial_max_data = 2000;
+    p.initial_max_stream_data_bidi_local = 80;
+    p.initial_max_stream_data_bidi_remote = 90;
+    p.initial_max_stream_data_uni = 70;
+    p.initial_max_streams_bidi = 2;
+    p.initial_max_streams_uni = 1;
+    p
+}
+
+fn ids_and_limits() {
+    let local = client_params();
+    let peer = server_params();
+    let mut s = Streams::new(Side::Client, &local, 100);
+    assert!(s.open(Dir::Bi).is_none());
+    assert!(s.event().is_none());
+    s.set_peer(&peer);
+    assert!(s.event().unwrap() == StreamEvent::Available(Dir::Bi));
+    assert!(s.event().is_none());
+    assert!(s.accept(Dir::Bi).is_none());
+    assert!(s.accept(Dir::Uni).is_none());
+    assert!(s.open(Dir::Bi) == Some(0));
+    assert!(s.open(Dir::Uni) == Some(2));
+    assert!(s.open(Dir::Bi) == Some(4));
+    assert!(s.open(Dir::Bi).is_none());
+    assert!(s.open(Dir::Uni).is_none());
+    assert!(s.event().is_none());
+
+    let mut server = Streams::new(Side::Server, &peer, 100);
+    server.set_peer(&local);
+    assert!(server.open(Dir::Bi) == Some(1));
+    assert!(server.open(Dir::Uni) == Some(3));
+    assert!(server.open(Dir::Bi) == Some(5));
+    assert!(server.open(Dir::Bi) == Some(9));
+    assert!(server.open(Dir::Bi) == Some(13));
+    assert!(server.open(Dir::Bi).is_none());
+    assert!(server.open(Dir::Uni) == Some(7));
+    assert!(server.open(Dir::Uni).is_none());
+}
+
+fn stream<'a>(id: u64, offset: u64, data: &'a [u8], fin: bool) -> Frame<'a> {
+    Frame::Stream(StreamFrame {
+        id,
+        offset,
+        fin,
+        data,
+    })
+}
+
+fn recv_directed() {
+    let local = client_params();
+    let mut s = Streams::new(Side::Client, &local, 1000);
+    let mut peer = server_params();
+    peer.initial_max_streams_bidi = 2;
+    peer.initial_max_streams_uni = 1;
+    s.set_peer(&peer);
+
+    // Implicit opening of lower peer streams and accept order.
+    assert!(s.on_frame(&stream(5, 0, b"", false)).unwrap());
+    assert!(s.accept(Dir::Bi) == Some(1));
+    assert!(s.event().unwrap() == StreamEvent::Opened(Dir::Bi));
+    assert!(s.accept(Dir::Bi) == Some(5));
+    assert!(s.event().unwrap() == StreamEvent::Opened(Dir::Bi));
+    assert!(s.accept(Dir::Bi).is_none());
+    assert!(s.event().is_none());
+
+    // STREAM: read, Blocked, Finished once, then Closed.
+    assert!(s.on_frame(&stream(1, 0, b"hello", false)).unwrap());
+    assert!(s.event().unwrap() == StreamEvent::Readable(1));
+    let mut out = [0u8; 8];
+    assert!(s.read(1, &mut out).unwrap() == Read::Data(5));
+    assert!(out[0] == b'h' && out[4] == b'o');
+    assert!(s.read(1, &mut out).unwrap() == Read::Blocked);
+    assert!(s.on_frame(&stream(1, 5, b"", true)).unwrap());
+    assert!(s.read(1, &mut out).unwrap() == Read::Finished);
+    assert!(s.read(1, &mut out).err() == Some(ReadError::Closed));
+    // Retransmitted FIN after the end is still harmless.
+    assert!(s.on_frame(&stream(1, 5, b"", true)).unwrap());
+    assert!(s.read(1, &mut out).err() == Some(ReadError::Closed));
+
+    // Direction and unopened checks.
+    assert!(s.on_frame(&stream(0, 0, b"x", false)).err() == Some(0x05));
+    let uni = s.open(Dir::Uni).unwrap();
+    assert!(uni == 2);
+    assert!(s.on_frame(&stream(2, 0, b"x", false)).err() == Some(0x05));
+    let max_on_uni = Frame::MaxStreamData { id: 3, limit: 10 };
+    assert!(s.on_frame(&max_on_uni).err() == Some(0x05));
+    let stop_on_uni = Frame::StopSending { id: 3, code: 1 };
+    assert!(s.on_frame(&stop_on_uni).err() == Some(0x05));
+    assert!(s.on_frame(&Frame::Ping).unwrap() == false);
+    assert!(s.on_frame(&Frame::DataBlocked(3)).unwrap());
+
+    // Peer stream count limit; MAX_STREAMS raises it and announces Available.
+    let mut small = Streams::new(Side::Client, &local, 1000);
+    small.set_peer(&peer);
+    assert!(small.open(Dir::Bi) == Some(0));
+    assert!(small.open(Dir::Bi) == Some(4));
+    assert!(small.open(Dir::Bi).is_none());
+    assert!(small
+        .on_frame(&Frame::MaxStreams {
+            bidi: true,
+            limit: 3
+        })
+        .unwrap());
+    assert!(small.event().unwrap() == StreamEvent::Available(Dir::Bi));
+    assert!(small.open(Dir::Bi) == Some(8));
+    // Too high a peer stream number exceeds the announced limit.
+    assert!(s.on_frame(&stream(25, 0, b"x", false)).err() == Some(0x04));
+
+    // Stream and connection flow control errors and final size.
+    let mut tight = Params::new();
+    tight.initial_max_data = 10;
+    tight.initial_max_stream_data_bidi_remote = 8;
+    tight.initial_max_streams_bidi = 4;
+    let mut f = Streams::new(Side::Client, &tight, 100);
+    let mut pp = Params::new();
+    pp.initial_max_streams_bidi = 4;
+    f.set_peer(&pp);
+    assert!(f.on_frame(&stream(1, 0, b"12345678", false)).is_ok());
+    assert!(f.on_frame(&stream(1, 8, b"x", false)).err() == Some(0x03));
+    assert!(f.on_frame(&stream(5, 0, b"123", false)).err() == Some(0x03));
+    assert!(f.on_frame(&stream(1, 0, b"123", true)).err() == Some(0x06));
+    assert!(f.on_frame(&stream(1, 7, b"", true)).err() == Some(0x06));
+
+    // Bad final size via RESET_STREAM.
+    assert!(
+        f.on_frame(&Frame::ResetStream {
+            id: 1,
+            code: 7,
+            final_size: 9
+        })
+        .err()
+            == Some(0x03)
+    );
+    assert!(f
+        .on_frame(&Frame::ResetStream {
+            id: 1,
+            code: 3,
+            final_size: 8
+        })
+        .unwrap());
+    assert!(f.read(1, &mut out).err() == Some(ReadError::Reset(3)));
+    assert!(f.read(1, &mut out).err() == Some(ReadError::Closed));
+    assert!(f.on_frame(&stream(1, 7, b"", true)).err() == Some(0x06));
+}
+
+fn send_directed() {
+    let local = client_params();
+    let peer = server_params();
+
+    // Basic STREAM, FIN, Finished, Closed and lost retransmission.
+    let mut s = Streams::new(Side::Client, &local, 100);
+    s.set_peer(&peer);
+    let id = s.open(Dir::Bi).unwrap();
+    assert!(id == 0);
+    assert!(s.write(id, b"hello").unwrap() == 5);
+    assert!(s.pending());
+    let mut out: Vec<u8> = Vec::new();
+    let mut recs: Vec<StreamRecord> = Vec::new();
+    s.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1);
+    assert!(out.len() <= 100);
+    let (frame, used) = crate::frames::parse(&out).unwrap();
+    assert!(used == out.len());
+    match frame {
+        Frame::Stream(st) => {
+            assert!(st.id == id && st.offset == 0 && !st.fin);
+            assert!(st.data.len() == 5 && st.data[0] == b'h');
+        }
+        _ => assert!(false),
+    }
+    let first = recs[0];
+    assert!(!s.pending());
+    // Retransmit before new data.
+    assert!(s.write(id, b"world").unwrap() == 5);
+    s.lost(&first);
+    out.clear();
+    recs.clear();
+    s.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 2);
+    match recs[0] {
+        StreamRecord::Stream { id: rid, chunk } => {
+            assert!(rid == id && chunk.offset == 0 && chunk.len == 5 && !chunk.fin);
+        }
+        _ => assert!(false),
+    }
+    match recs[1] {
+        StreamRecord::Stream { id: rid, chunk } => {
+            assert!(rid == id && chunk.offset == 5 && chunk.len == 5 && !chunk.fin);
+        }
+        _ => assert!(false),
+    }
+    s.acked(&first);
+    s.acked(&recs[0]);
+    s.acked(&recs[1]);
+    assert!(s.reset(id, 1).is_err() == false);
+    assert!(s.write(id, b"x").err() == Some(WriteError::Closed));
+    assert!(s.finish(id).err() == Some(WriteError::Closed));
+
+    let mut f = Streams::new(Side::Client, &local, 100);
+    f.set_peer(&peer);
+    let id = f.open(Dir::Bi).unwrap();
+    assert!(f.write(id, b"hello").unwrap() == 5);
+    assert!(f.finish(id).unwrap() == ());
+    assert!(f.finish(id).err() == Some(WriteError::Closed));
+    assert!(f.write(id, b"x").err() == Some(WriteError::Closed));
+    out.clear();
+    recs.clear();
+    f.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1);
+    match recs[0] {
+        StreamRecord::Stream { chunk, .. } => {
+            assert!(chunk.offset == 0 && chunk.len == 5 && chunk.fin);
+        }
+        _ => assert!(false),
+    }
+    assert!(f.event().is_none());
+    f.acked(&recs[0]);
+    assert!(f.event().unwrap() == StreamEvent::Finished(id));
+    f.acked(&recs[0]);
+    assert!(f.event().is_none());
+    assert!(f.reset(id, 9).err() == Some(WriteError::Closed));
+    assert!(!f.pending());
+
+    // Splitting and limit.
+    let mut sp = Streams::new(Side::Client, &local, 100);
+    sp.set_peer(&peer);
+    let id = sp.open(Dir::Bi).unwrap();
+    assert!(sp.write(id, b"abcdefghijklmnopqrst").unwrap() == 20);
+    out.clear();
+    recs.clear();
+    sp.fill(&mut out, 12, &mut recs);
+    assert!(out.len() <= 12 && recs.len() == 1);
+    match recs[0] {
+        StreamRecord::Stream { chunk, .. } => {
+            assert!(chunk.offset == 0 && chunk.len == 8 && !chunk.fin);
+        }
+        _ => assert!(false),
+    }
+    let (frame, used) = crate::frames::parse(&out).unwrap();
+    assert!(used == out.len());
+    match frame {
+        Frame::Stream(st) => assert!(st.data.len() == 8 && st.data[7] == b'h'),
+        _ => assert!(false),
+    }
+    let first = recs[0];
+    out.clear();
+    recs.clear();
+    sp.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1);
+    match recs[0] {
+        StreamRecord::Stream { chunk, .. } => {
+            assert!(chunk.offset == 8 && chunk.len == 12 && !chunk.fin);
+        }
+        _ => assert!(false),
+    }
+    sp.acked(&first);
+    sp.acked(&recs[0]);
+    assert!(!sp.pending());
+
+    // Priority order and equal-priority turn taking.
+    let mut pr = Streams::new(Side::Client, &local, 100);
+    pr.set_peer(&peer);
+    let a = pr.open(Dir::Bi).unwrap();
+    let b = pr.open(Dir::Bi).unwrap();
+    assert!(pr.write(a, b"AAAAAAAA").unwrap() == 8);
+    assert!(pr.write(b, b"BBBBBBBB").unwrap() == 8);
+    assert!(pr.set_priority(b, 5).is_ok());
+    out.clear();
+    recs.clear();
+    pr.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 2);
+    match recs[0] {
+        StreamRecord::Stream { id, .. } => assert!(id == b),
+        _ => assert!(false),
+    }
+    match recs[1] {
+        StreamRecord::Stream { id, .. } => assert!(id == a),
+        _ => assert!(false),
+    }
+
+    let mut fair = Streams::new(Side::Client, &local, 100);
+    fair.set_peer(&peer);
+    let a = fair.open(Dir::Bi).unwrap();
+    let b = fair.open(Dir::Bi).unwrap();
+    assert!(fair.write(a, b"AAAAAAAA").unwrap() == 8);
+    assert!(fair.write(b, b"BBBBBBBB").unwrap() == 8);
+    out.clear();
+    recs.clear();
+    fair.fill(&mut out, 10, &mut recs);
+    assert!(out.len() == 10 && recs.len() == 1);
+    match recs[0] {
+        StreamRecord::Stream { id, chunk } => assert!(id == a && chunk.len == 6),
+        _ => assert!(false),
+    }
+    out.clear();
+    recs.clear();
+    fair.fill(&mut out, 10, &mut recs);
+    assert!(out.len() == 10 && recs.len() == 1);
+    match recs[0] {
+        StreamRecord::Stream { id, chunk } => assert!(id == b && chunk.len == 6),
+        _ => assert!(false),
+    }
+
+    // Local send window, blocked write and one Writable per blocked stream.
+    let mut w = Streams::new(Side::Client, &local, 5);
+    w.set_peer(&peer);
+    let id = w.open(Dir::Bi).unwrap();
+    assert!(w.write(id, b"abc").unwrap() == 3);
+    assert!(w.write(id, b"de").unwrap() == 2);
+    assert!(w.write(id, b"fg").unwrap() == 0);
+    assert!(w.write(id, b"hi").unwrap() == 0);
+    assert!(w.event().is_none());
+    out.clear();
+    recs.clear();
+    w.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1);
+    let sent = recs[0];
+    w.acked(&sent);
+    assert!(w.event().unwrap() == StreamEvent::Writable(id));
+    assert!(w.event().is_none());
+    assert!(w.write(id, b"fg").unwrap() == 2);
+    assert!(w.write(id, b"hi").unwrap() == 2);
+    assert!(w.write(id, b"z").unwrap() == 1);
+    assert!(w.event().is_none());
+    assert!(w.write(id, b"q").unwrap() == 0);
+    out.clear();
+    recs.clear();
+    w.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1);
+    let sent2 = recs[0];
+    w.acked(&sent2);
+    assert!(w.event().unwrap() == StreamEvent::Writable(id));
+    assert!(w.event().is_none());
+}
+
+fn flow_directed() {
+    let local = client_params();
+    let mut peer = server_params();
+    peer.initial_max_data = 10;
+    peer.initial_max_stream_data_bidi_remote = 5;
+    peer.initial_max_streams_bidi = 1;
+
+    // Stream send limit, blocked frame once per limit, MAX_STREAM_DATA.
+    let mut s = Streams::new(Side::Client, &local, 100);
+    s.set_peer(&peer);
+    let id = s.open(Dir::Bi).unwrap();
+    assert!(s.write(id, b"0123456789").unwrap() == 10);
+    let mut out: Vec<u8> = Vec::new();
+    let mut recs: Vec<StreamRecord> = Vec::new();
+    s.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1);
+    match recs[0] {
+        StreamRecord::Stream { chunk, .. } => assert!(chunk.len == 5 && !chunk.fin),
+        _ => assert!(false),
+    }
+    assert!(s.pending());
+    out.clear();
+    recs.clear();
+    s.fill(&mut out, 100, &mut recs);
+    assert!(recs.is_empty() && s.blocked_stream == 1);
+    let (frame, used) = crate::frames::parse(&out).unwrap();
+    assert!(used == out.len());
+    match frame {
+        Frame::StreamDataBlocked { id: sid, limit } => assert!(sid == id && limit == 5),
+        _ => assert!(false),
+    }
+    assert!(!s.pending());
+    out.clear();
+    recs.clear();
+    s.fill(&mut out, 100, &mut recs);
+    assert!(out.is_empty() && s.blocked_stream == 1);
+    assert!(s.on_frame(&Frame::MaxStreamData { id, limit: 20 }).unwrap());
+    out.clear();
+    recs.clear();
+    s.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1);
+    match recs[0] {
+        StreamRecord::Stream { chunk, .. } => {
+            assert!(chunk.offset == 5 && chunk.len == 5 && !chunk.fin);
+        }
+        _ => assert!(false),
+    }
+    assert!(!s.pending());
+
+    // Connection send limit, DATA_BLOCKED once per limit, MAX_DATA.
+    let mut p2 = server_params();
+    p2.initial_max_data = 5;
+    p2.initial_max_stream_data_bidi_remote = 100;
+    p2.initial_max_streams_bidi = 1;
+    let mut c = Streams::new(Side::Client, &local, 100);
+    c.set_peer(&p2);
+    let id = c.open(Dir::Bi).unwrap();
+    assert!(c.write(id, b"0123456789").unwrap() == 10);
+    out.clear();
+    recs.clear();
+    c.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1);
+    match recs[0] {
+        StreamRecord::Stream { chunk, .. } => assert!(chunk.offset == 0 && chunk.len == 5),
+        _ => assert!(false),
+    }
+    assert!(c.pending());
+    out.clear();
+    recs.clear();
+    c.fill(&mut out, 100, &mut recs);
+    assert!(recs.is_empty() && c.blocked_connection == 1);
+    let (frame, _) = crate::frames::parse(&out).unwrap();
+    match frame {
+        Frame::DataBlocked(limit) => assert!(limit == 5),
+        _ => assert!(false),
+    }
+    assert!(!c.pending());
+    assert!(c.on_frame(&Frame::MaxData(8)).unwrap());
+    out.clear();
+    recs.clear();
+    c.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1);
+    match recs[0] {
+        StreamRecord::Stream { chunk, .. } => {
+            assert!(chunk.offset == 5 && chunk.len == 3);
+        }
+        _ => assert!(false),
+    }
+    assert!(c.pending());
+    out.clear();
+    recs.clear();
+    c.fill(&mut out, 100, &mut recs);
+    assert!(c.blocked_connection == 2);
+    let (frame, _) = crate::frames::parse(&out).unwrap();
+    match frame {
+        Frame::DataBlocked(limit) => assert!(limit == 8),
+        _ => assert!(false),
+    }
+    assert!(!c.pending());
+
+    // STREAMS_BLOCKED once per limit and Available on MAX_STREAMS.
+    let mut p3 = server_params();
+    p3.initial_max_data = 100;
+    p3.initial_max_stream_data_bidi_remote = 100;
+    p3.initial_max_stream_data_uni = 100;
+    p3.initial_max_streams_bidi = 1;
+    p3.initial_max_streams_uni = 1;
+    let mut o = Streams::new(Side::Client, &local, 100);
+    o.set_peer(&p3);
+    assert!(o.open(Dir::Bi) == Some(0));
+    assert!(o.open(Dir::Bi).is_none());
+    out.clear();
+    recs.clear();
+    o.fill(&mut out, 100, &mut recs);
+    let (frame, _) = crate::frames::parse(&out).unwrap();
+    match frame {
+        Frame::StreamsBlocked { bidi, limit } => assert!(bidi && limit == 1),
+        _ => assert!(false),
+    }
+    assert!(!o.pending());
+    assert!(o.open(Dir::Bi).is_none());
+    assert!(!o.pending());
+    assert!(o
+        .on_frame(&Frame::MaxStreams {
+            bidi: true,
+            limit: 2
+        })
+        .unwrap());
+    assert!(o.event().unwrap() == StreamEvent::Available(Dir::Bi));
+    assert!(o.open(Dir::Bi) == Some(4));
+    assert!(o.open(Dir::Bi).is_none());
+    out.clear();
+    recs.clear();
+    o.fill(&mut out, 100, &mut recs);
+    let (frame, _) = crate::frames::parse(&out).unwrap();
+    match frame {
+        Frame::StreamsBlocked { bidi, limit } => assert!(bidi && limit == 2),
+        _ => assert!(false),
+    }
+}
+
+fn stop_reset_directed() {
+    let local = client_params();
+    let peer = server_params();
+
+    // STOP_SENDING resets automatically, write returns Stopped, reset resends
+    // after loss until acknowledged.
+    let mut s = Streams::new(Side::Client, &local, 100);
+    s.set_peer(&peer);
+    let id = s.open(Dir::Bi).unwrap();
+    assert!(s.write(id, b"abcdefghij").unwrap() == 10);
+    let mut out: Vec<u8> = Vec::new();
+    let mut recs: Vec<StreamRecord> = Vec::new();
+    s.fill(&mut out, 8, &mut recs);
+    assert!(recs.len() == 1);
+    match recs[0] {
+        StreamRecord::Stream { chunk, .. } => assert!(chunk.len == 4),
+        _ => assert!(false),
+    }
+    assert!(s.on_frame(&Frame::StopSending { id, code: 9 }).unwrap());
+    assert!(s.event().unwrap() == StreamEvent::Stopped { id, code: 9 });
+    assert!(s.write(id, b"x").err() == Some(WriteError::Stopped(9)));
+    assert!(s.finish(id).err() == Some(WriteError::Closed));
+    out.clear();
+    recs.clear();
+    s.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1);
+    assert!(recs[0] == StreamRecord::Reset(id));
+    let (frame, _) = crate::frames::parse(&out).unwrap();
+    match frame {
+        Frame::ResetStream {
+            id: rid,
+            code,
+            final_size,
+        } => assert!(rid == id && code == 9 && final_size == 4),
+        _ => assert!(false),
+    }
+    s.lost(&StreamRecord::Reset(id));
+    assert!(s.pending());
+    out.clear();
+    recs.clear();
+    s.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1 && recs[0] == StreamRecord::Reset(id));
+    s.acked(&StreamRecord::Reset(id));
+    s.acked(&StreamRecord::Reset(id));
+    assert!(!s.pending());
+    out.clear();
+    recs.clear();
+    s.fill(&mut out, 100, &mut recs);
+    assert!(out.is_empty());
+
+    // STOP_SENDING after all data and FIN were acknowledged needs no reset.
+    let mut done = Streams::new(Side::Client, &local, 100);
+    done.set_peer(&peer);
+    let id = done.open(Dir::Bi).unwrap();
+    assert!(done.write(id, b"hi").unwrap() == 2);
+    assert!(done.finish(id).is_ok());
+    out.clear();
+    recs.clear();
+    done.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1);
+    done.acked(&recs[0]);
+    assert!(done.event().unwrap() == StreamEvent::Finished(id));
+    assert!(done.on_frame(&Frame::StopSending { id, code: 7 }).unwrap());
+    assert!(done.event().unwrap() == StreamEvent::Stopped { id, code: 7 });
+    assert!(!done.pending());
+    out.clear();
+    recs.clear();
+    done.fill(&mut out, 100, &mut recs);
+    assert!(out.is_empty());
+
+    // Application reset discards buffered data, frees send window and resends.
+    let mut r = Streams::new(Side::Client, &local, 100);
+    r.set_peer(&peer);
+    let id = r.open(Dir::Bi).unwrap();
+    assert!(r.write(id, b"abcdefgh").unwrap() == 8);
+    out.clear();
+    recs.clear();
+    r.fill(&mut out, 8, &mut recs);
+    assert!(recs.len() == 1);
+    assert!(r.reset(id, 42).is_ok());
+    out.clear();
+    recs.clear();
+    r.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1);
+    let (frame, _) = crate::frames::parse(&out).unwrap();
+    match frame {
+        Frame::ResetStream {
+            id: rid,
+            code,
+            final_size,
+        } => assert!(rid == id && code == 42 && final_size == 4),
+        _ => assert!(false),
+    }
+    assert!(r.finish(id).err() == Some(WriteError::Closed));
+    assert!(r.write(id, b"x").err() == Some(WriteError::Closed));
+    r.lost(&StreamRecord::Reset(id));
+    assert!(r.pending());
+    r.acked(&StreamRecord::Reset(id));
+    assert!(!r.pending());
+
+    // Reset after finish is allowed until everything is acknowledged.
+    let mut rf = Streams::new(Side::Client, &local, 100);
+    rf.set_peer(&peer);
+    let id = rf.open(Dir::Bi).unwrap();
+    assert!(rf.write(id, b"abc").unwrap() == 3);
+    assert!(rf.finish(id).is_ok());
+    out.clear();
+    recs.clear();
+    rf.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1);
+    let data_rec = recs[0];
+    assert!(rf.reset(id, 5).is_ok());
+    out.clear();
+    recs.clear();
+    rf.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1 && recs[0] == StreamRecord::Reset(id));
+    rf.acked(&data_rec);
+    assert!(rf.event().is_none());
+    rf.acked(&StreamRecord::Reset(id));
+    assert!(!rf.pending());
+}
+
+fn recv_windows_directed() {
+    let mut lp = client_params();
+    lp.initial_max_data = 100;
+    lp.initial_max_stream_data_bidi_remote = 100;
+    lp.initial_max_streams_bidi = 4;
+    let mut pp = server_params();
+    pp.initial_max_data = 1000;
+    pp.initial_max_streams_bidi = 4;
+    pp.initial_max_stream_data_bidi_remote = 100;
+    let mut big: Vec<u8> = Vec::new();
+    while big.len() < 80 {
+        big.push(b'x');
+    }
+
+    // RESET_STREAM releases unread bytes.
+    let mut s = Streams::new(Side::Client, &lp, 100);
+    s.set_peer(&pp);
+    assert!(s.on_frame(&stream(1, 0, &big, false)).is_ok());
+    let mut buf = [0u8; 20];
+    assert!(s.read(1, &mut buf).unwrap() == Read::Data(20));
+    assert!(s
+        .on_frame(&Frame::ResetStream {
+            id: 1,
+            code: 7,
+            final_size: 80
+        })
+        .unwrap());
+    let mut out: Vec<u8> = Vec::new();
+    let mut recs: Vec<StreamRecord> = Vec::new();
+    s.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1 && recs[0] == StreamRecord::MaxData);
+    let (frame, used) = crate::frames::parse(&out).unwrap();
+    assert!(used == out.len());
+    match frame {
+        Frame::MaxData(limit) => assert!(limit == 180),
+        _ => assert!(false),
+    }
+    assert!(s.read(1, &mut buf).err() == Some(ReadError::Reset(7)));
+    assert!(s.read(1, &mut buf).err() == Some(ReadError::Closed));
+
+    // STOP_SENDING releases unread bytes, and later data still counts and is
+    // released too.
+    let mut t = Streams::new(Side::Client, &lp, 100);
+    t.set_peer(&pp);
+    assert!(t.on_frame(&stream(1, 0, &big, false)).is_ok());
+    assert!(t.read(1, &mut buf).unwrap() == Read::Data(20));
+    assert!(t.stop(1, 12).is_ok());
+    assert!(t.read(1, &mut buf).err() == Some(ReadError::Closed));
+    out.clear();
+    recs.clear();
+    t.fill(&mut out, 100, &mut recs);
+    let mut max_seen = false;
+    let mut stop_seen = false;
+    let mut at = 0usize;
+    while at < out.len() {
+        let (frame, used) = crate::frames::parse(&out[at..]).unwrap();
+        match frame {
+            Frame::MaxData(limit) => {
+                assert!(limit == 180);
+                max_seen = true;
+            }
+            Frame::StopSending { id, code } => {
+                assert!(id == 1 && code == 12);
+                stop_seen = true;
+            }
+            _ => assert!(false),
+        }
+        at += used;
+    }
+    assert!(max_seen && stop_seen);
+    let mut stop_record = StreamRecord::MaxData;
+    for r in recs.iter() {
+        if *r == StreamRecord::Stop(1) {
+            stop_record = *r;
+        }
+    }
+    assert!(stop_record == StreamRecord::Stop(1));
+    t.acked(&stop_record);
+    t.lost(&stop_record);
+    assert!(!t.pending());
+    assert!(t.on_frame(&stream(1, 80, b"0123456789", false)).is_ok());
+    assert!(!t.pending());
+    // Half of the window is used only if those 10 bytes were counted.
+    assert!(t.on_frame(&stream(5, 0, &big[..40], false)).is_ok());
+    assert!(t.read(5, &mut [0u8; 40]).unwrap() == Read::Data(40));
+    out.clear();
+    recs.clear();
+    t.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1 && recs[0] == StreamRecord::MaxData);
+    let (frame, _) = crate::frames::parse(&out).unwrap();
+    match frame {
+        Frame::MaxData(limit) => assert!(limit == 230),
+        _ => assert!(false),
+    }
+
+    // The application gave the stream up, so its reset is not announced.
+    while t.event().is_some() {}
+    let reset = Frame::ResetStream {
+        id: 1,
+        code: 9,
+        final_size: 90,
+    };
+    assert!(t.on_frame(&reset).unwrap());
+    assert!(t.event().is_none());
+
+    // STOP_SENDING is not sent once the final size was received.
+    let mut f = Streams::new(Side::Client, &lp, 100);
+    f.set_peer(&pp);
+    assert!(f.on_frame(&stream(1, 0, b"abc", true)).is_ok());
+    assert!(f.stop(1, 5).is_ok());
+    out.clear();
+    recs.clear();
+    f.fill(&mut out, 100, &mut recs);
+    assert!(recs.is_empty() && out.is_empty());
+    assert!(f.read(1, &mut buf).err() == Some(ReadError::Closed));
+
+    // MAX_STREAM_DATA at half window, lost only while still receiving.
+    let mut lp2 = client_params();
+    lp2.initial_max_data = 1000;
+    lp2.initial_max_stream_data_bidi_remote = 100;
+    lp2.initial_max_streams_bidi = 4;
+    let mut m = Streams::new(Side::Client, &lp2, 100);
+    m.set_peer(&pp);
+    let half: Vec<u8> = {
+        let mut v: Vec<u8> = Vec::new();
+        while v.len() < 50 {
+            v.push(b'y');
+        }
+        v
+    };
+    let mut buf32 = [0u8; 32];
+    assert!(m.on_frame(&stream(1, 0, &half, false)).is_ok());
+    assert!(m.read(1, &mut buf32).unwrap() == Read::Data(32));
+    assert!(m.read(1, &mut buf32).unwrap() == Read::Data(18));
+    out.clear();
+    recs.clear();
+    m.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1 && recs[0] == StreamRecord::MaxStreamData(1));
+    let (frame, _) = crate::frames::parse(&out).unwrap();
+    match frame {
+        Frame::MaxStreamData { id, limit } => assert!(id == 1 && limit == 150),
+        _ => assert!(false),
+    }
+    let lost_rec = StreamRecord::MaxStreamData(1);
+    m.lost(&lost_rec);
+    assert!(m.pending());
+    out.clear();
+    recs.clear();
+    m.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1 && recs[0] == lost_rec);
+    assert!(m.on_frame(&stream(1, 50, b"", true)).is_ok());
+    m.lost(&lost_rec);
+    assert!(!m.pending());
+    assert!(m.read(1, &mut buf).unwrap() == Read::Finished);
+
+    // MAX_DATA at half of the connection window and resend on loss.
+    let mut lp3 = client_params();
+    lp3.initial_max_data = 100;
+    lp3.initial_max_stream_data_bidi_remote = 1000;
+    lp3.initial_max_streams_bidi = 4;
+    let mut c = Streams::new(Side::Client, &lp3, 100);
+    c.set_peer(&pp);
+    assert!(c.on_frame(&stream(1, 0, &half, false)).is_ok());
+    assert!(c.read(1, &mut buf32).unwrap() == Read::Data(32));
+    assert!(c.read(1, &mut buf32).unwrap() == Read::Data(18));
+    out.clear();
+    recs.clear();
+    c.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1 && recs[0] == StreamRecord::MaxData);
+    let (frame, _) = crate::frames::parse(&out).unwrap();
+    match frame {
+        Frame::MaxData(limit) => assert!(limit == 150),
+        _ => assert!(false),
+    }
+    c.lost(&StreamRecord::MaxData);
+    assert!(c.pending());
+    out.clear();
+    recs.clear();
+    c.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1 && recs[0] == StreamRecord::MaxData);
+    c.acked(&StreamRecord::MaxData);
+    assert!(!c.pending());
+}
+
+fn drop_directed() {
+    let local = client_params();
+    let peer = server_params();
+
+    // Locally initiated unidirectional stream drops after FIN acknowledgement.
+    let mut u = Streams::new(Side::Client, &local, 100);
+    u.set_peer(&peer);
+    let id = u.open(Dir::Uni).unwrap();
+    assert!(id == 2);
+    assert!(u.write(id, b"abc").is_ok());
+    assert!(u.finish(id).is_ok());
+    let mut out: Vec<u8> = Vec::new();
+    let mut recs: Vec<StreamRecord> = Vec::new();
+    u.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1 && u.active() == 1);
+    u.acked(&recs[0]);
+    assert!(u.event().unwrap() == StreamEvent::Finished(id));
+    assert!(u.active() == 0);
+    // Frames for dropped local streams are ignored, not errors.
+    assert!(u.on_frame(&stream(id, 0, b"bad!", true)).unwrap());
+    assert!(u.write(id, b"x").err() == Some(WriteError::Closed));
+
+    // Peer unidirectional stream drops after read Finished and replenishes
+    // MAX_STREAMS.
+    let mut p = Streams::new(Side::Client, &local, 100);
+    p.set_peer(&peer);
+    assert!(p.on_frame(&stream(3, 0, b"hi", true)).is_ok());
+    assert!(p.active() == 1);
+    assert!(p.accept(Dir::Uni) == Some(3));
+    assert!(p.event().unwrap() == StreamEvent::Opened(Dir::Uni));
+    assert!(p.event().unwrap() == StreamEvent::Readable(3));
+    let mut buf = [0u8; 8];
+    assert!(p.read(3, &mut buf).unwrap() == Read::Data(2));
+    assert!(p.active() == 1);
+    assert!(p.read(3, &mut buf).unwrap() == Read::Finished);
+    assert!(p.active() == 0);
+    out.clear();
+    recs.clear();
+    p.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1 && recs[0] == StreamRecord::MaxStreams(Dir::Uni));
+    let (frame, _) = crate::frames::parse(&out).unwrap();
+    match frame {
+        Frame::MaxStreams { bidi, limit } => assert!(!bidi && limit == 3),
+        _ => assert!(false),
+    }
+    assert!(p.on_frame(&stream(3, 0, b"bad!", true)).unwrap());
+    assert!(p.active() == 0);
+
+    // Peer bidirectional stream stays while our sending half is open.
+    let mut b = Streams::new(Side::Client, &local, 100);
+    b.set_peer(&peer);
+    assert!(b.on_frame(&stream(1, 0, b"req", true)).is_ok());
+    assert!(b.accept(Dir::Bi) == Some(1));
+    assert!(b.read(1, &mut buf).unwrap() == Read::Data(3));
+    assert!(b.read(1, &mut buf).unwrap() == Read::Finished);
+    assert!(b.active() == 1);
+    while b.event().is_some() {}
+    assert!(b.write(1, b"ok").unwrap() == 2);
+    assert!(b.finish(1).is_ok());
+    out.clear();
+    recs.clear();
+    b.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1);
+    assert!(b.active() == 1);
+    b.acked(&recs[0]);
+    assert!(b.event().unwrap() == StreamEvent::Finished(1));
+    assert!(b.active() == 0);
+    out.clear();
+    recs.clear();
+    b.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1 && recs[0] == StreamRecord::MaxStreams(Dir::Bi));
+    let (frame, _) = crate::frames::parse(&out).unwrap();
+    match frame {
+        Frame::MaxStreams { bidi, limit } => assert!(bidi && limit == 5),
+        _ => assert!(false),
+    }
+
+    // Many peer streams over a long session leave no state behind.
+    let mut long = Streams::new(Side::Client, &local, 100);
+    long.set_peer(&peer);
+    let mut seq = 0u64;
+    while seq < 1200 {
+        let sid = 4 * seq + 3;
+        assert!(long.on_frame(&stream(sid, 0, b"z", true)).is_ok());
+        assert!(long.accept(Dir::Uni) == Some(sid));
+        while long.event().is_some() {}
+        let mut one = [0u8; 1];
+        assert!(long.read(sid, &mut one).unwrap() == Read::Data(1));
+        assert!(long.read(sid, &mut one).unwrap() == Read::Finished);
+        assert!(long.active() == 0);
+        if seq % 64 == 0 {
+            out.clear();
+            recs.clear();
+            long.fill(&mut out, 100, &mut recs);
+        }
+        seq += 1;
+    }
+    assert!(long.active() == 0);
+    out.clear();
+    recs.clear();
+    long.fill(&mut out, 100, &mut recs);
+    assert!(recs.len() == 1 && recs[0] == StreamRecord::MaxStreams(Dir::Uni));
+}
+
+fn perf_blocked() {
+    let mut lp = Params::new();
+    lp.initial_max_data = 1_000_000;
+    lp.initial_max_streams_bidi = 10_000;
+    lp.initial_max_streams_uni = 10_000;
+    let mut pp = Params::new();
+    pp.initial_max_data = 0;
+    pp.initial_max_streams_bidi = 10_000;
+    pp.initial_max_streams_uni = 10_001;
+    pp.initial_max_stream_data_bidi_remote = 0;
+    pp.initial_max_stream_data_uni = 1_000_000;
+    let mut s = Streams::new(Side::Client, &lp, 1_000_000);
+    s.set_peer(&pp);
+    let mut out: Vec<u8> = Vec::new();
+    let mut recs: Vec<StreamRecord> = Vec::new();
+    let mut i = 0u64;
+    while i < 10_000 {
+        let id = s.open(Dir::Bi).unwrap();
+        assert!(id == 4 * i);
+        assert!(s.write(id, b"x").unwrap() == 1);
+        i += 1;
+    }
+    // Drain the per-stream STREAM_DATA_BLOCKED controls once.
+    s.fill(&mut out, 1_000_000, &mut recs);
+    assert!(recs.is_empty() && !s.pending());
+    i = 0;
+    while i < 10_000 {
+        let id = s.open(Dir::Uni).unwrap();
+        assert!(s.write(id, b"x").unwrap() == 1);
+        i += 1;
+    }
+    out.clear();
+    recs.clear();
+    // One fill parks all 10000 connection-blocked streams and queues DATA_BLOCKED.
+    s.fill(&mut out, 64, &mut recs);
+    assert!(recs.is_empty() && s.pending());
+    let extra = s.open(Dir::Uni).unwrap();
+    assert!(s.finish(extra).is_ok());
+    assert!(s.active() == 20_001);
+    out.clear();
+    recs.clear();
+    let start = std::time::Instant::now();
+    let mut n = 0;
+    while n < 20_000 {
+        let was_pending = s.pending();
+        if n > 0 {
+            assert!(!was_pending);
+        }
+        out.clear();
+        recs.clear();
+        s.fill(&mut out, 64, &mut recs);
+        n += 1;
+    }
+    let elapsed = start.elapsed();
+    assert!(elapsed.as_millis() < 1000);
+    assert!(!s.pending());
+    assert!(s.blocked_stream == 10_000 && s.blocked_connection == 1);
+    println!("perf 20000 blocked streams: {} ms", elapsed.as_millis());
+}
+
+const STOP_CODE: u64 = 0x42;
+const RESET_CODE: u64 = 0x55;
+const MAX_RECV: usize = 13;
+
+fn rnd(seed: &mut u64, limit: u64) -> u64 {
+    *seed = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    (*seed >> 33) % limit
+}
+
+fn payload(seed: u64, id: u64, primary: bool) -> Vec<u8> {
+    let mix =
+        seed ^ id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ if primary { 0x1111u64 } else { 0x2222u64 };
+    let len = 24 + (mix % 21) as usize;
+    let mut data: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < len {
+        data.push((mix.wrapping_mul(i as u64 + 1) >> ((i % 8) * 8)) as u8);
+        i += 1;
+    }
+    data
+}
+
+fn random_params(seed: u64, server: bool) -> Params {
+    let mut p = Params::new();
+    let salt = if server { seed >> 5 } else { seed };
+    p.initial_max_data = 24 + (salt % 5) as u64 * 2;
+    p.initial_max_stream_data_bidi_local = 16 + (salt % 5) as u64;
+    p.initial_max_stream_data_bidi_remote = 18 + ((salt >> 3) % 5) as u64;
+    p.initial_max_stream_data_uni = 13 + ((salt >> 6) % 5) as u64;
+    p.initial_max_streams_bidi = 2;
+    p.initial_max_streams_uni = 1;
+    p
+}
+
+#[derive(Clone, Copy)]
+struct PeerInit {
+    max_data: u64,
+    bidi_local: u64,
+    bidi_remote: u64,
+    uni: u64,
+}
+
+fn peer_init(p: &Params) -> PeerInit {
+    PeerInit {
+        max_data: p.initial_max_data,
+        bidi_local: p.initial_max_stream_data_bidi_local,
+        bidi_remote: p.initial_max_stream_data_bidi_remote,
+        uni: p.initial_max_stream_data_uni,
+    }
+}
+
+fn initial_stream_limit(peer: &PeerInit, side: u8, id: u64) -> u64 {
+    let local_init = id & 1 == side as u64;
+    if id & 2 != 0 {
+        peer.uni
+    } else if local_init {
+        peer.bidi_remote
+    } else {
+        peer.bidi_local
+    }
+}
+
+struct Counts {
+    blocked_stream: u64,
+    blocked_stream_frames: u64,
+    blocked_connection: u64,
+    blocked_conn_frames: u64,
+    blocked_count: u64,
+    blocked_count_frames: u64,
+    retrans: u64,
+    reset_frames: u64,
+    stop_frames: u64,
+    lost_streams: u64,
+    duplicate_deliveries: u64,
+    max_data_frames: u64,
+    max_stream_data_frames: u64,
+    max_streams_frames: u64,
+}
+
+impl Counts {
+    fn new() -> Self {
+        Self {
+            blocked_stream: 0,
+            blocked_stream_frames: 0,
+            blocked_connection: 0,
+            blocked_conn_frames: 0,
+            blocked_count: 0,
+            blocked_count_frames: 0,
+            retrans: 0,
+            reset_frames: 0,
+            stop_frames: 0,
+            lost_streams: 0,
+            duplicate_deliveries: 0,
+            max_data_frames: 0,
+            max_stream_data_frames: 0,
+            max_streams_frames: 0,
+        }
+    }
+}
+
+struct WireCheck {
+    max_data: [u64; 2],
+    stream_limit: [BTreeMap<u64, u64>; 2],
+    total_new: [u64; 2],
+    high: [BTreeMap<u64, u64>; 2],
+}
+
+impl WireCheck {
+    fn new(client_peer: &PeerInit, server_peer: &PeerInit) -> Self {
+        let l0 = BTreeMap::new();
+        let l1 = BTreeMap::new();
+        let h0 = BTreeMap::new();
+        let h1 = BTreeMap::new();
+        Self {
+            max_data: [client_peer.max_data, server_peer.max_data],
+            stream_limit: [l0, l1],
+            total_new: [0, 0],
+            high: [h0, h1],
+        }
+    }
+
+    fn ensure_stream(&mut self, side: u8, id: u64, peer: &PeerInit) {
+        let idx = side as usize;
+        if !self.stream_limit[idx].contains_key(&id) {
+            self.stream_limit[idx].insert(id, initial_stream_limit(peer, side, id));
+        }
+        if !self.high[idx].contains_key(&id) {
+            self.high[idx].insert(id, 0);
+        }
+    }
+
+    fn sync_streams(&mut self, side: u8, ids: &Vec<u64>, peer: &PeerInit) {
+        let mut i = 0;
+        while i < ids.len() {
+            self.ensure_stream(side, ids[i], peer);
+            i += 1;
+        }
+    }
+
+    fn update_max_data(&mut self, side: u8, limit: u64) {
+        let idx = side as usize;
+        if limit > self.max_data[idx] {
+            self.max_data[idx] = limit;
+        }
+    }
+
+    fn update_stream_limit(&mut self, side: u8, id: u64, limit: u64) {
+        let idx = side as usize;
+        let old = self.stream_limit[idx].get(&id).copied().unwrap_or(0);
+        if limit > old {
+            self.stream_limit[idx].insert(id, limit);
+        }
+    }
+
+    fn check_wire(
+        &mut self,
+        side: u8,
+        out: &[u8],
+        recs: &[StreamRecord],
+        lost: &mut [BTreeSet<(u64, u64, usize, bool)>; 2],
+        stats: &mut Counts,
+    ) {
+        let idx = side as usize;
+        let mut record_streams = 0u64;
+        let mut rec_i = 0;
+        while rec_i < recs.len() {
+            if let StreamRecord::Stream { id, chunk } = recs[rec_i] {
+                record_streams += 1;
+                let key = (id, chunk.offset, chunk.len, chunk.fin);
+                if lost[idx].remove(&key) {
+                    stats.retrans += 1;
+                }
+            }
+            rec_i += 1;
+        }
+        let mut stream_frames = 0u64;
+        let mut at = 0usize;
+        while at < out.len() {
+            let (frame, used) = crate::frames::parse(&out[at..]).unwrap();
+            match frame {
+                Frame::Stream(st) => {
+                    stream_frames += 1;
+                    let end = st.offset + st.data.len() as u64;
+                    let limit = self.stream_limit[idx].get(&st.id).copied().unwrap_or(0);
+                    assert!(end <= limit);
+                    let old = self.high[idx].get(&st.id).copied().unwrap_or(0);
+                    let next = old.max(end);
+                    if next > old {
+                        self.total_new[idx] += next - old;
+                        self.high[idx].insert(st.id, next);
+                    }
+                    assert!(self.total_new[idx] <= self.max_data[idx]);
+                }
+                Frame::ResetStream { .. } => stats.reset_frames += 1,
+                Frame::StopSending { .. } => stats.stop_frames += 1,
+                Frame::DataBlocked(_) => stats.blocked_conn_frames += 1,
+                Frame::StreamDataBlocked { .. } => stats.blocked_stream_frames += 1,
+                Frame::StreamsBlocked { .. } => stats.blocked_count_frames += 1,
+                Frame::MaxData(_) => stats.max_data_frames += 1,
+                Frame::MaxStreamData { .. } => stats.max_stream_data_frames += 1,
+                Frame::MaxStreams { .. } => stats.max_streams_frames += 1,
+                _ => assert!(false),
+            }
+            at += used;
+        }
+        assert!(record_streams == stream_frames);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlanMode {
+    Normal,
+    ResetHalf,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecvStatus {
+    Active,
+    Finished,
+    ResetSeen,
+    Stopped,
+}
+
+struct Plan {
+    id: u64,
+    data: Vec<u8>,
+    pos: usize,
+    target: usize,
+    mode: PlanMode,
+    finish_called: bool,
+    reset_called: bool,
+    wait: u32,
+    ended: bool,
+}
+
+struct App {
+    side: u8,
+    seed: u64,
+    target_bidi: u64,
+    target_uni: u64,
+    opened_bidi: u64,
+    opened_uni: u64,
+    known_ids: Vec<u64>,
+    recv_ids: Vec<u64>,
+    plans: Vec<Plan>,
+    expected: BTreeMap<u64, Vec<u8>>,
+    recv_max: BTreeMap<u64, usize>,
+    seen: BTreeMap<u64, Vec<u8>>,
+    recv_status: BTreeMap<u64, RecvStatus>,
+    stop_targets: BTreeSet<u64>,
+    stopped_self: BTreeSet<u64>,
+}
+
+impl App {
+    fn new(side: u8, seed: u64, target_bidi: u64, target_uni: u64) -> Self {
+        Self {
+            side,
+            seed,
+            target_bidi,
+            target_uni,
+            opened_bidi: 0,
+            opened_uni: 0,
+            known_ids: Vec::new(),
+            recv_ids: Vec::new(),
+            plans: Vec::new(),
+            expected: BTreeMap::new(),
+            recv_max: BTreeMap::new(),
+            seen: BTreeMap::new(),
+            recv_status: BTreeMap::new(),
+            stop_targets: BTreeSet::new(),
+            stopped_self: BTreeSet::new(),
+        }
+    }
+
+    fn plan_index(&self, id: u64) -> Option<usize> {
+        let mut i = 0;
+        while i < self.plans.len() {
+            if self.plans[i].id == id {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn ensure_stream(&mut self, id: u64) {
+        if self.known_ids.contains(&id) {
+            return;
+        }
+        self.known_ids.push(id);
+        let local = id & 1 == self.side as u64;
+        let uni = id & 2 != 0;
+        let seq = id >> 2;
+        let mut add_plan = false;
+        let mut primary = false;
+        let mut mode = PlanMode::Normal;
+        if local {
+            add_plan = true;
+            primary = true;
+            if seq % 7 == 2 {
+                mode = PlanMode::ResetHalf;
+            }
+        } else if !uni {
+            add_plan = true;
+            primary = false;
+        }
+        if add_plan {
+            let data = payload(self.seed, id, primary);
+            let target = if mode == PlanMode::ResetHalf {
+                data.len() / 2
+            } else {
+                data.len()
+            };
+            self.plans.push(Plan {
+                id,
+                data,
+                pos: 0,
+                target,
+                mode,
+                finish_called: false,
+                reset_called: false,
+                wait: 0,
+                ended: false,
+            });
+        }
+        if !uni || !local {
+            let expected = payload(self.seed, id, !local);
+            let max_len = if !local && seq % 7 == 2 {
+                expected.len() / 2
+            } else {
+                expected.len()
+            };
+            self.expected.insert(id, expected);
+            self.recv_max.insert(id, max_len);
+            self.seen.insert(id, Vec::new());
+            self.recv_status.insert(id, RecvStatus::Active);
+            self.recv_ids.push(id);
+            if !local && seq % 5 == 1 {
+                self.stop_targets.insert(id);
+            }
+        }
+    }
+
+    fn open_more(&mut self, streams: &mut Streams, dir: Dir, stats: &mut Counts) {
+        loop {
+            let opened = if dir == Dir::Bi {
+                self.opened_bidi
+            } else {
+                self.opened_uni
+            };
+            let target = if dir == Dir::Bi {
+                self.target_bidi
+            } else {
+                self.target_uni
+            };
+            if opened >= target {
+                break;
+            }
+            match streams.open(dir) {
+                Some(id) => {
+                    if dir == Dir::Bi {
+                        self.opened_bidi += 1;
+                    } else {
+                        self.opened_uni += 1;
+                    }
+                    self.ensure_stream(id);
+                }
+                None => {
+                    stats.blocked_count += 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn drain_events(&mut self, streams: &mut Streams, stats: &mut Counts) {
+        while let Some(ev) = streams.event() {
+            match ev {
+                StreamEvent::Opened(dir) => {
+                    let Some(id) = streams.accept(dir) else {
+                        assert!(false);
+                        return;
+                    };
+                    self.ensure_stream(id);
+                }
+                StreamEvent::Available(dir) => self.open_more(streams, dir, stats),
+                StreamEvent::Stopped { id, code } => {
+                    assert!(code == STOP_CODE);
+                    if let Some(idx) = self.plan_index(id) {
+                        self.plans[idx].ended = true;
+                    }
+                }
+                StreamEvent::Finished(id) => {
+                    if let Some(idx) = self.plan_index(id) {
+                        self.plans[idx].ended = true;
+                    }
+                }
+                StreamEvent::Readable(_) | StreamEvent::Writable(_) => {}
+            }
+        }
+    }
+
+    fn finished_all(&self) -> bool {
+        if self.opened_bidi < self.target_bidi || self.opened_uni < self.target_uni {
+            return false;
+        }
+        let expected_recv = (2 * self.target_bidi + self.target_uni) as usize;
+        if self.recv_ids.len() != expected_recv || self.plans.len() != expected_recv {
+            return false;
+        }
+        let mut i = 0;
+        while i < self.recv_ids.len() {
+            if *self
+                .recv_status
+                .get(&self.recv_ids[i])
+                .unwrap_or(&RecvStatus::Active)
+                == RecvStatus::Active
+            {
+                return false;
+            }
+            i += 1;
+        }
+        let mut p = 0;
+        while p < self.plans.len() {
+            if !self.plans[p].ended {
+                return false;
+            }
+            p += 1;
+        }
+        true
+    }
+}
+
+impl App {
+    fn tick_app(&mut self, streams: &mut Streams, stats: &mut Counts) {
+        self.drain_events(streams, stats);
+        let mut i = 0;
+        while i < self.plans.len() {
+            if !self.plans[i].ended {
+                let id = self.plans[i].id;
+                if self.plans[i].mode == PlanMode::ResetHalf {
+                    if self.plans[i].pos < self.plans[i].target {
+                        let res = streams.write(
+                            id,
+                            &self.plans[i].data[self.plans[i].pos..self.plans[i].target],
+                        );
+                        match res {
+                            Ok(n) => {
+                                self.plans[i].pos += n;
+                            }
+                            Err(WriteError::Stopped(_)) => {
+                                self.plans[i].ended = true;
+                            }
+                            Err(_) => {
+                                self.plans[i].ended = true;
+                            }
+                        }
+                    } else if !self.plans[i].reset_called {
+                        self.plans[i].wait += 1;
+                        if self.plans[i].wait >= 4 {
+                            match streams.reset(id, RESET_CODE) {
+                                Ok(()) => {
+                                    self.plans[i].reset_called = true;
+                                    self.plans[i].ended = true;
+                                }
+                                Err(_) => {
+                                    self.plans[i].ended = true;
+                                }
+                            }
+                        }
+                    }
+                } else if self.plans[i].pos < self.plans[i].data.len() {
+                    let res = streams.write(id, &self.plans[i].data[self.plans[i].pos..]);
+                    match res {
+                        Ok(n) => {
+                            self.plans[i].pos += n;
+                        }
+                        Err(WriteError::Stopped(_)) => {
+                            self.plans[i].ended = true;
+                        }
+                        Err(WriteError::Closed) => {
+                            self.plans[i].ended = true;
+                        }
+                        Err(WriteError::InvalidStream) => assert!(false),
+                    }
+                } else if !self.plans[i].finish_called {
+                    match streams.finish(id) {
+                        Ok(()) => self.plans[i].finish_called = true,
+                        Err(_) => self.plans[i].ended = true,
+                    }
+                }
+            }
+            i += 1;
+        }
+        let mut k = 0;
+        while k < self.recv_ids.len() {
+            let id = self.recv_ids[k];
+            let status = *self.recv_status.get(&id).unwrap_or(&RecvStatus::Active);
+            if status == RecvStatus::Active {
+                let mut buf = [0u8; MAX_RECV];
+                match streams.read(id, &mut buf) {
+                    Ok(Read::Data(n)) => {
+                        {
+                            let seen = self.seen.get_mut(&id).unwrap();
+                            seen.extend_from_slice(&buf[..n]);
+                            let exp = self.expected.get(&id).unwrap();
+                            let max = self.recv_max.get(&id).unwrap();
+                            assert!(seen.len() <= *max);
+                            let mut j = 0;
+                            while j < seen.len() {
+                                assert!(seen[j] == exp[j]);
+                                j += 1;
+                            }
+                        }
+                        if self.stop_targets.contains(&id) && !self.stopped_self.contains(&id) {
+                            let enough = match self.seen.get(&id) {
+                                Some(v) => v.len() >= 4,
+                                None => false,
+                            };
+                            if enough {
+                                assert!(streams.stop(id, STOP_CODE).is_ok());
+                                self.stopped_self.insert(id);
+                                let after = streams.read(id, &mut buf);
+                                assert!(after.err() == Some(ReadError::Closed));
+                                self.recv_status.insert(id, RecvStatus::Stopped);
+                            }
+                        }
+                    }
+                    Ok(Read::Blocked) => {}
+                    Ok(Read::Finished) => {
+                        {
+                            let seen = self.seen.get(&id).unwrap();
+                            let exp = self.expected.get(&id).unwrap();
+                            assert!(seen.len() == exp.len());
+                            let mut j = 0;
+                            while j < seen.len() {
+                                assert!(seen[j] == exp[j]);
+                                j += 1;
+                            }
+                        }
+                        self.recv_status.insert(id, RecvStatus::Finished);
+                    }
+                    Err(ReadError::Reset(code)) => {
+                        {
+                            let seen = self.seen.get(&id).unwrap();
+                            let exp = self.expected.get(&id).unwrap();
+                            let max = self.recv_max.get(&id).unwrap();
+                            assert!(seen.len() <= *max);
+                            let mut j = 0;
+                            while j < seen.len() {
+                                assert!(seen[j] == exp[j]);
+                                j += 1;
+                            }
+                        }
+                        let local = id & 1 == self.side as u64;
+                        let seq = id >> 2;
+                        if !local && seq % 7 == 2 {
+                            assert!(
+                                code == RESET_CODE
+                                    || (self.stopped_self.contains(&id) && code == STOP_CODE)
+                            );
+                        } else {
+                            assert!(self.stopped_self.contains(&id) && code == STOP_CODE);
+                        }
+                        let after = streams.read(id, &mut buf);
+                        assert!(after.err() == Some(ReadError::Closed));
+                        self.recv_status.insert(id, RecvStatus::ResetSeen);
+                    }
+                    Err(ReadError::Closed) => assert!(false),
+                    Err(ReadError::InvalidStream) => assert!(false),
+                }
+            }
+            k += 1;
+        }
+    }
+}
+
+enum NetKind {
+    Deliver {
+        from: u8,
+        bytes: Vec<u8>,
+        records: Vec<StreamRecord>,
+    },
+    Ack {
+        records: Vec<StreamRecord>,
+    },
+    Lost {
+        records: Vec<StreamRecord>,
+    },
+}
+
+struct NetEvent {
+    at: u64,
+    to: u8,
+    kind: NetKind,
+}
+
+fn schedule_packet(
+    side: u8,
+    bytes: Vec<u8>,
+    records: Vec<StreamRecord>,
+    now: u64,
+    seed: &mut u64,
+    events: &mut Vec<NetEvent>,
+    stats: &mut Counts,
+) {
+    let delay = 1 + rnd(seed, 8);
+    if rnd(seed, 100) < 24 {
+        let lost_records = records.clone();
+        events.push(NetEvent {
+            at: now + delay,
+            to: side,
+            kind: NetKind::Lost {
+                records: lost_records,
+            },
+        });
+        if rnd(seed, 100) < 55 {
+            let late = now + delay + 1 + rnd(seed, 12);
+            events.push(NetEvent {
+                at: late,
+                to: 1 - side,
+                kind: NetKind::Deliver {
+                    from: side,
+                    bytes: bytes.clone(),
+                    records,
+                },
+            });
+        }
+    } else {
+        let copy_records = records.clone();
+        events.push(NetEvent {
+            at: now + delay,
+            to: 1 - side,
+            kind: NetKind::Deliver {
+                from: side,
+                bytes: bytes.clone(),
+                records,
+            },
+        });
+        if rnd(seed, 100) < 28 {
+            stats.duplicate_deliveries += 1;
+            let late = now + delay + 1 + rnd(seed, 10);
+            events.push(NetEvent {
+                at: late,
+                to: 1 - side,
+                kind: NetKind::Deliver {
+                    from: side,
+                    bytes,
+                    records: copy_records,
+                },
+            });
+        }
+    }
+}
+
+fn process_event(
+    ev: NetEvent,
+    now: u64,
+    client: &mut Streams,
+    server: &mut Streams,
+    wire: &mut WireCheck,
+    lost: &mut [BTreeSet<(u64, u64, usize, bool)>; 2],
+    events: &mut Vec<NetEvent>,
+    seed: &mut u64,
+    stats: &mut Counts,
+) {
+    let to = ev.to;
+    match ev.kind {
+        NetKind::Deliver {
+            from,
+            bytes,
+            records,
+        } => {
+            let mut at = 0usize;
+            while at < bytes.len() {
+                let (frame, used) = crate::frames::parse(&bytes[at..]).unwrap();
+                let handled = if to == 0 {
+                    client.on_frame(&frame)
+                } else {
+                    server.on_frame(&frame)
+                };
+                assert!(handled.unwrap());
+                match frame {
+                    Frame::MaxData(limit) => wire.update_max_data(to, limit),
+                    Frame::MaxStreamData { id, limit } => wire.update_stream_limit(to, id, limit),
+                    _ => {}
+                }
+                at += used;
+            }
+            let delay = 1 + rnd(seed, 12);
+            events.push(NetEvent {
+                at: now + delay,
+                to: from,
+                kind: NetKind::Ack { records },
+            });
+        }
+        NetKind::Ack { records } => {
+            if to == 0 {
+                for r in records.iter() {
+                    client.acked(r);
+                }
+            } else {
+                for r in records.iter() {
+                    server.acked(r);
+                }
+            }
+        }
+        NetKind::Lost { records } => {
+            if to == 0 {
+                for r in records.iter() {
+                    client.lost(r);
+                    if let StreamRecord::Stream { id, chunk } = *r {
+                        lost[0].insert((id, chunk.offset, chunk.len, chunk.fin));
+                        stats.lost_streams += 1;
+                    }
+                }
+            } else {
+                for r in records.iter() {
+                    server.lost(r);
+                    if let StreamRecord::Stream { id, chunk } = *r {
+                        lost[1].insert((id, chunk.offset, chunk.len, chunk.fin));
+                        stats.lost_streams += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn send_packet_for_side(
+    side: u8,
+    app: &App,
+    streams: &mut Streams,
+    wire: &mut WireCheck,
+    peer: &PeerInit,
+    now: u64,
+    seed: &mut u64,
+    events: &mut Vec<NetEvent>,
+    lost: &mut [BTreeSet<(u64, u64, usize, bool)>; 2],
+    stats: &mut Counts,
+) {
+    wire.sync_streams(side, &app.known_ids, peer);
+    if !streams.pending() {
+        return;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut recs: Vec<StreamRecord> = Vec::new();
+    let limit = 16 + rnd(seed, 24) as usize;
+    streams.fill(&mut out, limit, &mut recs);
+    assert!(out.len() <= limit);
+    if out.is_empty() {
+        assert!(recs.is_empty());
+        return;
+    }
+    wire.check_wire(side, &out, &recs, lost, stats);
+    schedule_packet(side, out, recs, now, seed, events, stats);
+}
+
+fn run_round(seed: u64, round: usize, stats: &mut Counts) {
+    let lc = random_params(seed, false);
+    let ls = random_params(seed, true);
+    let mut client = Streams::new(Side::Client, &lc, 22 + (seed % 7) as u64);
+    let mut server = Streams::new(Side::Server, &ls, 20 + ((seed >> 2) % 7) as u64);
+    client.set_peer(&ls);
+    server.set_peer(&lc);
+    let p_client = peer_init(&ls);
+    let p_server = peer_init(&lc);
+    let mut wire = WireCheck::new(&p_client, &p_server);
+    let mut capp = App::new(0, seed, 4, 2);
+    let mut sapp = App::new(1, seed, 4, 2);
+    capp.open_more(&mut client, Dir::Bi, stats);
+    capp.open_more(&mut client, Dir::Uni, stats);
+    sapp.open_more(&mut server, Dir::Bi, stats);
+    sapp.open_more(&mut server, Dir::Uni, stats);
+    let mut events: Vec<NetEvent> = Vec::new();
+    let l0: BTreeSet<(u64, u64, usize, bool)> = BTreeSet::new();
+    let l1: BTreeSet<(u64, u64, usize, bool)> = BTreeSet::new();
+    let mut lost_sets = [l0, l1];
+    let mut rseed = seed ^ 0x9e37_79b9_7f4a_7c15;
+    let mut now = 0u64;
+    let mut completed = false;
+    while now < 8000 {
+        let mut i = 0;
+        while i < events.len() {
+            if events[i].at <= now {
+                let ev = events.remove(i);
+                process_event(
+                    ev,
+                    now,
+                    &mut client,
+                    &mut server,
+                    &mut wire,
+                    &mut lost_sets,
+                    &mut events,
+                    &mut rseed,
+                    stats,
+                );
+            } else {
+                i += 1;
+            }
+        }
+        capp.tick_app(&mut client, stats);
+        sapp.tick_app(&mut server, stats);
+        send_packet_for_side(
+            0,
+            &capp,
+            &mut client,
+            &mut wire,
+            &p_client,
+            now,
+            &mut rseed,
+            &mut events,
+            &mut lost_sets,
+            stats,
+        );
+        send_packet_for_side(
+            1,
+            &sapp,
+            &mut server,
+            &mut wire,
+            &p_server,
+            now,
+            &mut rseed,
+            &mut events,
+            &mut lost_sets,
+            stats,
+        );
+        now += 1;
+        if capp.finished_all()
+            && sapp.finished_all()
+            && events.is_empty()
+            && !client.pending()
+            && !server.pending()
+            && client.active() == 0
+            && server.active() == 0
+        {
+            completed = true;
+            break;
+        }
+    }
+    assert!(
+        completed,
+        "round {} seed {} at {} active {}/{} pending {}/{} events {}",
+        round,
+        seed,
+        now,
+        client.active(),
+        server.active(),
+        client.pending(),
+        server.pending(),
+        events.len()
+    );
+    assert!(client.active() == 0 && server.active() == 0);
+    assert!(!client.pending() && !server.pending());
+    assert!(events.is_empty());
+    assert!(capp.finished_all() && sapp.finished_all());
+    stats.blocked_stream += client.blocked_stream + server.blocked_stream;
+    stats.blocked_connection += client.blocked_connection + server.blocked_connection;
+}
+
+fn random_network() {
+    let mut stats = Counts::new();
+    let mut seed = 0x2026_1228u64;
+    let mut round = 0usize;
+    while round < 6 {
+        run_round(seed, round, &mut stats);
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        round += 1;
+    }
+    assert!(stats.blocked_stream > 0 && stats.blocked_stream_frames > 0);
+    assert!(stats.blocked_connection > 0 && stats.blocked_conn_frames > 0);
+    assert!(stats.blocked_count > 0 && stats.blocked_count_frames > 0);
+    assert!(stats.retrans > 0);
+    assert!(stats.reset_frames > 0);
+    assert!(stats.stop_frames > 0);
+    println!(
+        "random: rounds={} stream_block={}/{} conn_block={}/{} count_block={}/{} retrans={} reset={} stop={} lost_streams={} duplicate_deliveries={} max_data={} max_stream_data={} max_streams={}",
+        round,
+        stats.blocked_stream, stats.blocked_stream_frames,
+        stats.blocked_connection, stats.blocked_conn_frames,
+        stats.blocked_count, stats.blocked_count_frames,
+        stats.retrans, stats.reset_frames, stats.stop_frames,
+        stats.lost_streams, stats.duplicate_deliveries,
+        stats.max_data_frames, stats.max_stream_data_frames, stats.max_streams_frames
+    );
+}
+
+fn main() {
+    ids_and_limits();
+    recv_directed();
+    send_directed();
+    flow_directed();
+    stop_reset_directed();
+    recv_windows_directed();
+    drop_directed();
+    perf_blocked();
+    random_network();
+    println!("streams ok");
+}

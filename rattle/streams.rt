@@ -1,0 +1,1235 @@
+// Stream set: stream IDs and states, flow control, and stream-related frames.
+use crate::buffers::{Chunk, RecvBuffer, SendBuffer};
+use crate::core::MAX_VARINT;
+use crate::crypto::Side;
+use crate::encode;
+use crate::frames::Frame;
+use crate::params::Params;
+use crate::stream::StreamFrame;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+const MAX_STREAM_COUNT: u64 = 1u64 << 60;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Dir {
+    Bi,
+    Uni,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamEvent {
+    Opened(Dir),
+    Available(Dir),
+    Readable(u64),
+    Writable(u64),
+    Stopped { id: u64, code: u64 },
+    Finished(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteError {
+    Closed,
+    Stopped(u64),
+    InvalidStream,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Read {
+    Data(usize),
+    Blocked,
+    Finished,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadError {
+    Closed,
+    Reset(u64),
+    InvalidStream,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamRecord {
+    Stream { id: u64, chunk: Chunk },
+    Reset(u64),
+    Stop(u64),
+    MaxData,
+    MaxStreamData(u64),
+    MaxStreams(Dir),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Control {
+    MaxData,
+    MaxStreamData(u64),
+    MaxStreams(Dir),
+    Reset(u64),
+    Stop(u64),
+    DataBlocked,
+    StreamDataBlocked(u64),
+    StreamsBlocked(Dir),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Reset {
+    code: u64,
+    final_size: u64,
+    acked: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Idle,
+    Ready,
+    Parked,
+}
+
+struct SendSide {
+    buffer: SendBuffer,
+    limit: u64,
+    priority: i32,
+    finished: bool,
+    reset: Option<Reset>,
+    stopped: Option<u64>,
+    blocked: bool,
+    place: Place,
+    blocked_at: Option<u64>,
+}
+
+struct RecvSide {
+    buffer: RecvBuffer,
+    limit: u64,
+    reset: Option<u64>,
+    stopped: Option<u64>,
+    final_size: Option<u64>,
+    ended: bool,
+}
+
+struct Stream {
+    send: Option<SendSide>,
+    recv: Option<RecvSide>,
+}
+
+impl SendSide {
+    fn new(limit: u64) -> Self {
+        Self {
+            buffer: SendBuffer::new(),
+            limit,
+            priority: 0,
+            finished: false,
+            reset: None,
+            stopped: None,
+            blocked: false,
+            place: Place::Idle,
+            blocked_at: None,
+        }
+    }
+}
+
+impl RecvSide {
+    fn new(limit: u64) -> Self {
+        Self {
+            buffer: RecvBuffer::new(),
+            limit,
+            reset: None,
+            stopped: None,
+            final_size: None,
+            ended: false,
+        }
+    }
+}
+
+pub struct Streams {
+    side: Side,
+    send_window: u64,
+    next_local: [u64; 2],
+    peer_streams: [u64; 2],
+    next_peer: [u64; 2],
+    accept_next: [u64; 2],
+    announced_streams: [u64; 2],
+    open_blocked: [bool; 2],
+    streams_blocked_at: [Option<u64>; 2],
+    local_bidi_local: u64,
+    local_bidi_remote: u64,
+    local_uni: u64,
+    peer_bidi_local: u64,
+    peer_bidi_remote: u64,
+    peer_uni: u64,
+    peer_max_data: u64,
+    conn_sent: u64,
+    conn_received: u64,
+    conn_consumed: u64,
+    announced_data: u64,
+    conn_window: u64,
+    data_blocked_at: Option<u64>,
+    buffered: u64,
+    pub blocked_connection: u64,
+    pub blocked_stream: u64,
+    streams: BTreeMap<u64, Stream>,
+    ready: BTreeMap<Reverse<i32>, VecDeque<u64>>,
+    parked: Vec<u64>,
+    control: BTreeSet<Control>,
+    events: VecDeque<StreamEvent>,
+    writers: VecDeque<u64>,
+}
+
+fn dir_index(dir: Dir) -> usize {
+    match dir {
+        Dir::Bi => 0,
+        Dir::Uni => 1,
+    }
+}
+
+fn dir_of(id: u64) -> Dir {
+    if id & 2 != 0 {
+        Dir::Uni
+    } else {
+        Dir::Bi
+    }
+}
+
+fn initiator_bit(side: Side) -> u64 {
+    match side {
+        Side::Client => 0,
+        Side::Server => 1,
+    }
+}
+
+fn make_id(side_bit: u64, dir: Dir, seq: u64) -> u64 {
+    (seq << 2) | (if dir == Dir::Uni { 2 } else { 0 }) | side_bit
+}
+
+impl Streams {
+    pub fn new(side: Side, local: &Params, send_window: u64) -> Self {
+        let announced = [
+            local.initial_max_streams_bidi.min(MAX_STREAM_COUNT),
+            local.initial_max_streams_uni.min(MAX_STREAM_COUNT),
+        ];
+        Self {
+            side,
+            send_window,
+            next_local: [0; 2],
+            peer_streams: [0; 2],
+            next_peer: [0; 2],
+            accept_next: [0; 2],
+            announced_streams: announced,
+            open_blocked: [false; 2],
+            streams_blocked_at: [None; 2],
+            local_bidi_local: local.initial_max_stream_data_bidi_local,
+            local_bidi_remote: local.initial_max_stream_data_bidi_remote,
+            local_uni: local.initial_max_stream_data_uni,
+            peer_bidi_local: 0,
+            peer_bidi_remote: 0,
+            peer_uni: 0,
+            peer_max_data: 0,
+            conn_sent: 0,
+            conn_received: 0,
+            conn_consumed: 0,
+            announced_data: local.initial_max_data,
+            conn_window: local.initial_max_data,
+            data_blocked_at: None,
+            buffered: 0,
+            blocked_connection: 0,
+            blocked_stream: 0,
+            streams: BTreeMap::new(),
+            ready: BTreeMap::new(),
+            parked: Vec::new(),
+            control: BTreeSet::new(),
+            events: VecDeque::new(),
+            writers: VecDeque::new(),
+        }
+    }
+
+    pub fn set_peer(&mut self, peer: &Params) {
+        self.peer_streams = [
+            peer.initial_max_streams_bidi.min(MAX_STREAM_COUNT),
+            peer.initial_max_streams_uni.min(MAX_STREAM_COUNT),
+        ];
+        self.peer_bidi_local = peer.initial_max_stream_data_bidi_local;
+        self.peer_bidi_remote = peer.initial_max_stream_data_bidi_remote;
+        self.peer_uni = peer.initial_max_stream_data_uni;
+        self.peer_max_data = peer.initial_max_data;
+        let mut i = 0;
+        while i < 2 {
+            let dir = if i == 0 { Dir::Bi } else { Dir::Uni };
+            if self.open_blocked[i] && self.next_local[i] < self.peer_streams[i] {
+                self.open_blocked[i] = false;
+                self.control.remove(&Control::StreamsBlocked(dir));
+                self.events.push_back(StreamEvent::Available(dir));
+            }
+            i += 1;
+        }
+    }
+
+    fn local_id(&self, dir: Dir, seq: u64) -> u64 {
+        make_id(initiator_bit(self.side), dir, seq)
+    }
+
+    fn peer_id(&self, dir: Dir, seq: u64) -> u64 {
+        make_id(1 - initiator_bit(self.side), dir, seq)
+    }
+
+    pub fn open(&mut self, dir: Dir) -> Option<u64> {
+        let idx = dir_index(dir);
+        if self.next_local[idx] >= self.peer_streams[idx] {
+            self.open_blocked[idx] = true;
+            if self.streams_blocked_at[idx] != Some(self.peer_streams[idx]) {
+                self.streams_blocked_at[idx] = Some(self.peer_streams[idx]);
+                self.control.insert(Control::StreamsBlocked(dir));
+            }
+            return None;
+        }
+        let seq = self.next_local[idx];
+        self.next_local[idx] += 1;
+        let id = self.local_id(dir, seq);
+        let send_limit = match dir {
+            Dir::Bi => self.peer_bidi_remote,
+            Dir::Uni => self.peer_uni,
+        };
+        let recv = match dir {
+            Dir::Bi => Some(RecvSide::new(self.local_bidi_local)),
+            Dir::Uni => None,
+        };
+        self.streams.insert(
+            id,
+            Stream {
+                send: Some(SendSide::new(send_limit)),
+                recv,
+            },
+        );
+        Some(id)
+    }
+
+    pub fn accept(&mut self, dir: Dir) -> Option<u64> {
+        let idx = dir_index(dir);
+        if self.accept_next[idx] >= self.next_peer[idx] {
+            return None;
+        }
+        let seq = self.accept_next[idx];
+        self.accept_next[idx] += 1;
+        Some(self.peer_id(dir, seq))
+    }
+
+    pub fn event(&mut self) -> Option<StreamEvent> {
+        self.events.pop_front()
+    }
+
+    fn send_mut(&mut self, id: u64) -> Option<&mut SendSide> {
+        self.streams.get_mut(&id)?.send.as_mut()
+    }
+
+    fn recv_mut(&mut self, id: u64) -> Option<&mut RecvSide> {
+        self.streams.get_mut(&id)?.recv.as_mut()
+    }
+
+    fn recv_known(&self, id: u64) -> bool {
+        let idx = dir_index(dir_of(id));
+        let seq = id >> 2;
+        let local = id & 1 == initiator_bit(self.side);
+        if local {
+            seq < self.next_local[idx]
+        } else {
+            seq < self.next_peer[idx]
+        }
+    }
+
+    fn missing_send(&self, id: u64) -> WriteError {
+        if !self.streams.contains_key(&id) && self.recv_known(id) {
+            WriteError::Closed
+        } else {
+            WriteError::InvalidStream
+        }
+    }
+
+    fn missing_recv(&self, id: u64) -> ReadError {
+        let dropped = !self.streams.contains_key(&id)
+            && self.recv_known(id)
+            && (dir_of(id) == Dir::Bi || id & 1 != initiator_bit(self.side));
+        if dropped {
+            ReadError::Closed
+        } else {
+            ReadError::InvalidStream
+        }
+    }
+
+    fn recv_window(&self, id: u64) -> u64 {
+        let local = id & 1 == initiator_bit(self.side);
+        match dir_of(id) {
+            Dir::Bi if local => self.local_bidi_local,
+            Dir::Bi => self.local_bidi_remote,
+            Dir::Uni if local => 0,
+            Dir::Uni => self.local_uni,
+        }
+    }
+
+    // Bytes that were read, or that nobody will read. The peer learns the new limit
+    // when no more than half of the window is left.
+    fn consume(&mut self, amount: u64) {
+        self.conn_consumed = self.conn_consumed.saturating_add(amount);
+        if self.conn_window == 0 {
+            return;
+        }
+        if self.announced_data.saturating_sub(self.conn_consumed) <= self.conn_window / 2 {
+            let next = self
+                .conn_consumed
+                .saturating_add(self.conn_window)
+                .min(MAX_VARINT);
+            if next > self.announced_data {
+                self.announced_data = next;
+                self.control.insert(Control::MaxData);
+            }
+        }
+    }
+
+    fn ready_push_back(&mut self, id: u64, priority: i32) {
+        self.ready
+            .entry(Reverse(priority))
+            .or_default()
+            .push_back(id);
+    }
+
+    fn ready_push_front(&mut self, id: u64, priority: i32) {
+        self.ready
+            .entry(Reverse(priority))
+            .or_default()
+            .push_front(id);
+    }
+
+    fn ready_remove(&mut self, id: u64, priority: i32) {
+        if let Some(queue) = self.ready.get_mut(&Reverse(priority)) {
+            queue.retain(|x| *x != id);
+            if queue.is_empty() {
+                self.ready.remove(&Reverse(priority));
+            }
+        }
+    }
+
+    // Queues the stream when it has something its own limit allows. Otherwise tells
+    // the peer, once per limit, that this limit stops it.
+    fn make_ready(&mut self, id: u64) {
+        let Some(send) = self.send_mut(id) else {
+            return;
+        };
+        if send.reset.is_some() || send.place == Place::Ready {
+            return;
+        }
+        if send.buffer.pending(send.limit) {
+            send.place = Place::Ready;
+            let priority = send.priority;
+            self.ready_push_back(id, priority);
+        } else if send.buffer.sent() < send.buffer.end() && send.blocked_at != Some(send.limit) {
+            send.blocked_at = Some(send.limit);
+            self.blocked_stream += 1;
+            self.control.insert(Control::StreamDataBlocked(id));
+        }
+    }
+
+    fn wake_writers(&mut self) {
+        if self.buffered >= self.send_window {
+            return;
+        }
+        while let Some(id) = self.writers.pop_front() {
+            let wake = self.send_mut(id).map_or(false, |s| {
+                if s.blocked {
+                    s.blocked = false;
+                    true
+                } else {
+                    false
+                }
+            });
+            if wake {
+                self.events.push_back(StreamEvent::Writable(id));
+            }
+        }
+    }
+
+    // Opens all peer streams up to `seq`. False means the stream was finished
+    // and dropped, so the frame is ignored.
+    fn resolve(&mut self, id: u64) -> Result<bool, u64> {
+        let dir = dir_of(id);
+        let idx = dir_index(dir);
+        let seq = id >> 2;
+        if id & 1 == initiator_bit(self.side) {
+            return if seq >= self.next_local[idx] {
+                Err(0x05)
+            } else {
+                Ok(self.streams.contains_key(&id))
+            };
+        }
+        if seq >= self.announced_streams[idx] {
+            return Err(0x04);
+        }
+        if seq >= self.next_peer[idx] {
+            let mut at = self.next_peer[idx];
+            while at <= seq {
+                let new_id = self.peer_id(dir, at);
+                let stream = match dir {
+                    Dir::Bi => Stream {
+                        send: Some(SendSide::new(self.peer_bidi_local)),
+                        recv: Some(RecvSide::new(self.local_bidi_remote)),
+                    },
+                    Dir::Uni => Stream {
+                        send: None,
+                        recv: Some(RecvSide::new(self.local_uni)),
+                    },
+                };
+                self.streams.insert(new_id, stream);
+                self.events.push_back(StreamEvent::Opened(dir));
+                at += 1;
+            }
+            self.next_peer[idx] = seq + 1;
+        }
+        Ok(self.streams.contains_key(&id))
+    }
+
+    pub fn read(&mut self, id: u64, out: &mut [u8]) -> Result<Read, ReadError> {
+        let window = self.recv_window(id);
+        let mut consumed = 0u64;
+        let mut need_max = false;
+        let mut ended_now = false;
+        let result = {
+            let Some(recv) = self.recv_mut(id) else {
+                return Err(self.missing_recv(id));
+            };
+            if recv.ended {
+                return Err(ReadError::Closed);
+            }
+            if let Some(code) = recv.reset {
+                recv.ended = true;
+                ended_now = true;
+                Err(ReadError::Reset(code))
+            } else if recv.buffer.readable() > 0 {
+                let n = recv.buffer.read(out);
+                consumed = n as u64;
+                if recv.final_size.is_none() && window > 0 {
+                    let gap = recv.limit.saturating_sub(recv.buffer.offset());
+                    if gap <= window / 2 {
+                        let next = recv.buffer.offset().saturating_add(window).min(MAX_VARINT);
+                        if next > recv.limit {
+                            recv.limit = next;
+                            need_max = true;
+                        }
+                    }
+                }
+                Ok(Read::Data(n))
+            } else if recv.buffer.finished() {
+                recv.ended = true;
+                ended_now = true;
+                Ok(Read::Finished)
+            } else {
+                Ok(Read::Blocked)
+            }
+        };
+        self.consume(consumed);
+        if need_max {
+            self.control.insert(Control::MaxStreamData(id));
+        }
+        if ended_now {
+            self.maybe_drop(id);
+        }
+        result
+    }
+
+    pub fn stop(&mut self, id: u64, code: u64) -> Result<(), ReadError> {
+        let mut release = 0u64;
+        let mut need_stop = false;
+        {
+            let Some(recv) = self.recv_mut(id) else {
+                return Err(self.missing_recv(id));
+            };
+            if recv.ended {
+                return Ok(());
+            }
+            recv.ended = true;
+            if recv.reset.is_none() {
+                release = recv.buffer.highest().saturating_sub(recv.buffer.offset());
+            }
+            if recv.reset.is_none() && recv.final_size.is_none() {
+                recv.stopped = Some(code);
+                need_stop = true;
+            }
+        }
+        self.consume(release);
+        if need_stop {
+            self.control.insert(Control::Stop(id));
+        }
+        self.maybe_drop(id);
+        Ok(())
+    }
+
+    pub fn write(&mut self, id: u64, data: &[u8]) -> Result<usize, WriteError> {
+        let avail = self.send_window.saturating_sub(self.buffered);
+        let mut accepted = 0usize;
+        let mut newly_blocked = false;
+        {
+            let Some(send) = self.send_mut(id) else {
+                return Err(self.missing_send(id));
+            };
+            if let Some(code) = send.stopped {
+                return Err(WriteError::Stopped(code));
+            }
+            if send.reset.is_some() || send.finished {
+                return Err(WriteError::Closed);
+            }
+            if !data.is_empty() {
+                if avail == 0 {
+                    if !send.blocked {
+                        send.blocked = true;
+                        newly_blocked = true;
+                    }
+                } else {
+                    accepted = (data.len() as u64).min(avail) as usize;
+                    send.buffer.write(&data[..accepted]);
+                }
+            }
+        }
+        if newly_blocked {
+            self.writers.push_back(id);
+        }
+        if accepted > 0 {
+            self.buffered = self.buffered.saturating_add(accepted as u64);
+            self.make_ready(id);
+        }
+        Ok(accepted)
+    }
+
+    pub fn finish(&mut self, id: u64) -> Result<(), WriteError> {
+        {
+            let Some(send) = self.send_mut(id) else {
+                return Err(self.missing_send(id));
+            };
+            if send.reset.is_some() || send.finished || send.stopped.is_some() || send.buffer.done()
+            {
+                return Err(WriteError::Closed);
+            }
+            send.buffer.finish();
+            send.finished = true;
+        }
+        self.make_ready(id);
+        Ok(())
+    }
+
+    pub fn reset(&mut self, id: u64, code: u64) -> Result<(), WriteError> {
+        let Some(send) = self.send_mut(id) else {
+            return Err(self.missing_send(id));
+        };
+        if send.reset.is_none() && !self.reset_send(id, code) {
+            return Err(WriteError::Closed);
+        }
+        Ok(())
+    }
+
+    // Drops what is buffered and queues RESET_STREAM. False when everything was
+    // already acknowledged or the stream was reset before.
+    fn reset_send(&mut self, id: u64, code: u64) -> bool {
+        let Some(send) = self.send_mut(id) else {
+            return false;
+        };
+        if send.reset.is_some() || send.buffer.done() {
+            return false;
+        }
+        let buffer = std::mem::replace(&mut send.buffer, SendBuffer::new());
+        let place = std::mem::replace(&mut send.place, Place::Idle);
+        let priority = send.priority;
+        send.blocked = false;
+        send.reset = Some(Reset {
+            code,
+            final_size: buffer.sent(),
+            acked: false,
+        });
+        if place == Place::Ready {
+            self.ready_remove(id, priority);
+        }
+        self.buffered -= buffer.buffered() as u64;
+        self.control.insert(Control::Reset(id));
+        self.wake_writers();
+        true
+    }
+
+    pub fn set_priority(&mut self, id: u64, priority: i32) -> Result<(), WriteError> {
+        let old_priority: i32;
+        let was_ready: bool;
+        {
+            let Some(send) = self.send_mut(id) else {
+                return Err(WriteError::InvalidStream);
+            };
+            old_priority = send.priority;
+            was_ready = send.place == Place::Ready;
+            send.priority = priority;
+        }
+        if was_ready {
+            self.ready_remove(id, old_priority);
+            self.ready_push_back(id, priority);
+        }
+        Ok(())
+    }
+
+    fn handle_stream(&mut self, s: &StreamFrame<'_>) -> Result<(), u64> {
+        let id = s.id;
+        if !self.resolve(id)? {
+            return Ok(());
+        }
+        let len = s.data.len() as u64;
+        let Some(end) = s.offset.checked_add(len) else {
+            return Err(0x07);
+        };
+        let old_received = self.conn_received;
+        let max_data = self.announced_data;
+        let growth: u64;
+        let release: u64;
+        let readable: bool;
+        let mut stop_cleared = false;
+        {
+            let Some(recv) = self.recv_mut(id) else {
+                return Err(0x05);
+            };
+            if let Some(size) = recv.final_size {
+                if end > size || (s.fin && end != size) {
+                    return Err(0x06);
+                }
+            } else if s.fin && end < recv.buffer.highest() {
+                return Err(0x06);
+            }
+            let potential = end.saturating_sub(recv.buffer.highest());
+            if end > recv.limit || potential > max_data.saturating_sub(old_received) {
+                return Err(0x03);
+            }
+            let old_readable = recv.buffer.readable();
+            let was_final = recv.final_size.is_some();
+            let had_reset = recv.reset.is_some();
+            growth = match recv.buffer.insert(s.offset, s.data, s.fin) {
+                Ok(g) => g,
+                Err(e) => {
+                    return Err(if e == crate::stream::StreamError::FinalSize {
+                        0x06
+                    } else {
+                        0x07
+                    });
+                }
+            };
+            if s.fin {
+                recv.final_size = Some(end);
+                if recv.stopped.is_some() {
+                    recv.stopped = None;
+                    stop_cleared = true;
+                }
+            }
+            let now_readable = recv.buffer.readable();
+            readable = !recv.ended
+                && recv.reset.is_none()
+                && ((old_readable == 0 && now_readable > 0)
+                    || (s.fin && !was_final && old_readable == 0 && now_readable == 0));
+            release = if recv.ended || had_reset { growth } else { 0 };
+        }
+        self.conn_received += growth;
+        self.consume(release);
+        if stop_cleared {
+            self.control.remove(&Control::Stop(id));
+        }
+        if readable {
+            self.events.push_back(StreamEvent::Readable(id));
+        }
+        self.maybe_drop(id);
+        Ok(())
+    }
+
+    fn handle_reset(&mut self, id: u64, code: u64, final_size: u64) -> Result<(), u64> {
+        if !self.resolve(id)? {
+            return Ok(());
+        }
+        let old_received = self.conn_received;
+        let max_data = self.announced_data;
+        let growth: u64;
+        let release: u64;
+        let readable: bool;
+        {
+            let Some(recv) = self.recv_mut(id) else {
+                return Err(0x05);
+            };
+            if let Some(size) = recv.final_size {
+                if size != final_size {
+                    return Err(0x06);
+                }
+            } else if final_size < recv.buffer.highest() {
+                return Err(0x06);
+            }
+            let potential = final_size.saturating_sub(recv.buffer.highest());
+            if final_size > recv.limit || potential > max_data.saturating_sub(old_received) {
+                return Err(0x03);
+            }
+            let was_ended = recv.ended;
+            let had_reset = recv.reset.is_some();
+            growth = match recv.buffer.reset(final_size) {
+                Ok(g) => g,
+                Err(e) => {
+                    return Err(if e == crate::stream::StreamError::FinalSize {
+                        0x06
+                    } else {
+                        0x07
+                    });
+                }
+            };
+            recv.final_size = Some(final_size);
+            recv.stopped = None;
+            if !had_reset {
+                recv.reset = Some(code);
+            }
+            readable = !had_reset && !was_ended;
+            release = if had_reset || was_ended {
+                growth
+            } else {
+                recv.buffer.highest().saturating_sub(recv.buffer.offset())
+            };
+        }
+        self.conn_received += growth;
+        self.consume(release);
+        self.control.remove(&Control::Stop(id));
+        if readable {
+            self.events.push_back(StreamEvent::Readable(id));
+        }
+        self.maybe_drop(id);
+        Ok(())
+    }
+
+    fn handle_stop_sending(&mut self, id: u64, code: u64) -> Result<(), u64> {
+        if !self.resolve(id)? {
+            return Ok(());
+        }
+        let Some(send) = self.send_mut(id) else {
+            return Err(0x05);
+        };
+        if send.stopped.is_none() {
+            send.stopped = Some(code);
+            self.events.push_back(StreamEvent::Stopped { id, code });
+            self.reset_send(id, code);
+        }
+        Ok(())
+    }
+
+    fn handle_max_stream_data(&mut self, id: u64, limit: u64) -> Result<(), u64> {
+        if !self.resolve(id)? {
+            return Ok(());
+        }
+        {
+            let Some(send) = self.send_mut(id) else {
+                return Err(0x05);
+            };
+            if limit > send.limit {
+                send.limit = limit;
+            }
+        }
+        self.control.remove(&Control::StreamDataBlocked(id));
+        self.make_ready(id);
+        Ok(())
+    }
+
+    pub fn on_frame(&mut self, frame: &Frame<'_>) -> Result<bool, u64> {
+        match frame {
+            Frame::Stream(s) => self.handle_stream(s)?,
+            Frame::ResetStream {
+                id,
+                code,
+                final_size,
+            } => {
+                self.handle_reset(*id, *code, *final_size)?;
+            }
+            Frame::StopSending { id, code } => self.handle_stop_sending(*id, *code)?,
+            Frame::MaxStreamData { id, limit } => self.handle_max_stream_data(*id, *limit)?,
+            Frame::MaxData(limit) => {
+                if *limit > self.peer_max_data {
+                    self.peer_max_data = *limit;
+                    self.control.remove(&Control::DataBlocked);
+                    for id in std::mem::take(&mut self.parked) {
+                        if self
+                            .send_mut(id)
+                            .map_or(false, |s| s.place == Place::Parked)
+                        {
+                            self.make_ready(id);
+                        }
+                    }
+                }
+            }
+            Frame::MaxStreams { bidi, limit } => {
+                let dir = if *bidi { Dir::Bi } else { Dir::Uni };
+                let idx = dir_index(dir);
+                if *limit > self.peer_streams[idx] {
+                    self.peer_streams[idx] = *limit;
+                    self.control.remove(&Control::StreamsBlocked(dir));
+                    if self.open_blocked[idx] && self.next_local[idx] < *limit {
+                        self.open_blocked[idx] = false;
+                        self.events.push_back(StreamEvent::Available(dir));
+                    }
+                }
+            }
+            Frame::StreamDataBlocked { .. }
+            | Frame::DataBlocked(_)
+            | Frame::StreamsBlocked { .. } => {}
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn pop_ready(&mut self) -> Option<(i32, u64)> {
+        let (&Reverse(priority), queue) = self.ready.iter_mut().next()?;
+        let id = queue.pop_front()?;
+        if queue.is_empty() {
+            self.ready.remove(&Reverse(priority));
+        }
+        Some((priority, id))
+    }
+
+    // May be true once when fill then writes nothing: a connection-blocked
+    // stream is parked and DATA_BLOCKED is queued for the next fill call.
+    pub fn pending(&self) -> bool {
+        !self.control.is_empty() || !self.ready.is_empty()
+    }
+
+    fn emit_controls(&mut self, out: &mut Vec<u8>, limit: usize, sent: &mut Vec<StreamRecord>) {
+        loop {
+            let Some(next) = self.control.iter().next().copied() else {
+                return;
+            };
+            match next {
+                Control::MaxData => {
+                    if !encode::numbers(out, limit, &[0x10, self.announced_data]) {
+                        return;
+                    }
+                    self.control.remove(&next);
+                    sent.push(StreamRecord::MaxData);
+                }
+                Control::MaxStreams(dir) => {
+                    let idx = dir_index(dir);
+                    let kind = if dir == Dir::Bi { 0x12u64 } else { 0x13u64 };
+                    if !encode::numbers(out, limit, &[kind, self.announced_streams[idx]]) {
+                        return;
+                    }
+                    self.control.remove(&next);
+                    sent.push(StreamRecord::MaxStreams(dir));
+                }
+                Control::MaxStreamData(id) => {
+                    let value = self
+                        .streams
+                        .get(&id)
+                        .and_then(|s| s.recv.as_ref())
+                        .and_then(|r| {
+                            if !r.ended && r.reset.is_none() && r.final_size.is_none() {
+                                Some(r.limit)
+                            } else {
+                                None
+                            }
+                        });
+                    match value {
+                        Some(v) => {
+                            if !encode::numbers(out, limit, &[0x11, id, v]) {
+                                return;
+                            }
+                            self.control.remove(&next);
+                            sent.push(StreamRecord::MaxStreamData(id));
+                        }
+                        None => {
+                            self.control.remove(&next);
+                        }
+                    }
+                }
+                Control::Reset(id) => {
+                    let value = self
+                        .streams
+                        .get(&id)
+                        .and_then(|s| s.send.as_ref())
+                        .and_then(|s| {
+                            s.reset
+                                .as_ref()
+                                .filter(|r| !r.acked)
+                                .map(|r| (r.code, r.final_size))
+                        });
+                    match value {
+                        Some((code, size)) => {
+                            if !encode::numbers(out, limit, &[0x04, id, code, size]) {
+                                return;
+                            }
+                            self.control.remove(&next);
+                            sent.push(StreamRecord::Reset(id));
+                        }
+                        None => {
+                            self.control.remove(&next);
+                        }
+                    }
+                }
+                Control::Stop(id) => {
+                    let value = self
+                        .streams
+                        .get(&id)
+                        .and_then(|s| s.recv.as_ref())
+                        .and_then(|r| r.stopped);
+                    match value {
+                        Some(code) => {
+                            if !encode::numbers(out, limit, &[0x05, id, code]) {
+                                return;
+                            }
+                            self.control.remove(&next);
+                            sent.push(StreamRecord::Stop(id));
+                        }
+                        None => {
+                            self.control.remove(&next);
+                        }
+                    }
+                }
+                Control::DataBlocked => {
+                    if !encode::numbers(out, limit, &[0x14, self.peer_max_data]) {
+                        return;
+                    }
+                    self.control.remove(&next);
+                }
+                Control::StreamDataBlocked(id) => {
+                    let value = self
+                        .streams
+                        .get(&id)
+                        .and_then(|s| s.send.as_ref())
+                        .and_then(|s| {
+                            if s.reset.is_none()
+                                && s.buffer.sent() < s.buffer.end()
+                                && s.buffer.sent() >= s.limit
+                            {
+                                Some(s.limit)
+                            } else {
+                                None
+                            }
+                        });
+                    match value {
+                        Some(v) => {
+                            if !encode::numbers(out, limit, &[0x15, id, v]) {
+                                return;
+                            }
+                            self.control.remove(&next);
+                        }
+                        None => {
+                            self.control.remove(&next);
+                        }
+                    }
+                }
+                Control::StreamsBlocked(dir) => {
+                    let idx = dir_index(dir);
+                    let kind = if dir == Dir::Bi { 0x16u64 } else { 0x17u64 };
+                    if !encode::numbers(out, limit, &[kind, self.peer_streams[idx]]) {
+                        return;
+                    }
+                    self.control.remove(&next);
+                }
+            }
+        }
+    }
+
+    pub fn fill(&mut self, out: &mut Vec<u8>, limit: usize, sent: &mut Vec<StreamRecord>) {
+        self.emit_controls(out, limit, sent);
+        while out.len() < limit {
+            let Some((priority, id)) = self.pop_ready() else {
+                return;
+            };
+            let credit = self.peer_max_data - self.conn_sent;
+            let Some(send) = self.send_mut(id) else {
+                continue;
+            };
+            let before = send.buffer.sent();
+            let allowed = send.limit.min(before.saturating_add(credit));
+            if !send.buffer.pending(allowed) {
+                send.place = Place::Parked;
+                self.parked.push(id);
+                if self.data_blocked_at != Some(self.peer_max_data) {
+                    self.data_blocked_at = Some(self.peer_max_data);
+                    self.blocked_connection += 1;
+                    self.control.insert(Control::DataBlocked);
+                }
+                continue;
+            }
+            // Room for the type, the ID, the largest possible offset and the length.
+            let room = limit - out.len();
+            let header = 1
+                + encode::varint_len(id)
+                + encode::varint_len(before)
+                + encode::varint_len(room as u64);
+            let Some(chunk) = room
+                .checked_sub(header)
+                .and_then(|max| send.buffer.poll(max, allowed))
+            else {
+                self.ready_push_front(id, priority);
+                return;
+            };
+            let growth = send.buffer.sent() - before;
+            encode::numbers(
+                out,
+                limit,
+                &[0x0e + chunk.fin as u64, id, chunk.offset, chunk.len as u64],
+            );
+            let start = out.len();
+            out.resize(start + chunk.len, 0);
+            send.buffer.copy(chunk.offset, &mut out[start..]);
+            send.place = Place::Idle;
+            self.conn_sent += growth;
+            sent.push(StreamRecord::Stream { id, chunk });
+            self.make_ready(id);
+        }
+    }
+
+    pub fn acked(&mut self, record: &StreamRecord) {
+        match *record {
+            StreamRecord::Stream { id, chunk } => {
+                let mut live = false;
+                let mut freed = 0u64;
+                let mut finished_now = false;
+                let mut removed = false;
+                let mut priority = 0i32;
+                if let Some(send) = self.send_mut(id) {
+                    if send.reset.is_none() {
+                        live = true;
+                        let before = send.buffer.buffered();
+                        let was_done = send.buffer.done();
+                        send.buffer.acked(&chunk);
+                        freed = before.saturating_sub(send.buffer.buffered()) as u64;
+                        finished_now = !was_done && send.buffer.done();
+                        if send.place == Place::Ready && !send.buffer.pending(send.limit) {
+                            send.place = Place::Idle;
+                            removed = true;
+                            priority = send.priority;
+                        }
+                    }
+                }
+                if live {
+                    self.buffered = self.buffered.saturating_sub(freed);
+                    if removed {
+                        self.ready_remove(id, priority);
+                    }
+                    if finished_now {
+                        self.events.push_back(StreamEvent::Finished(id));
+                    }
+                    self.wake_writers();
+                    self.maybe_drop(id);
+                }
+            }
+            StreamRecord::Reset(id) => {
+                let mut acked_now = false;
+                if let Some(send) = self.send_mut(id) {
+                    if let Some(reset) = send.reset.as_mut() {
+                        if !reset.acked {
+                            reset.acked = true;
+                            acked_now = true;
+                        }
+                    }
+                }
+                if acked_now {
+                    self.control.remove(&Control::Reset(id));
+                }
+                self.maybe_drop(id);
+            }
+            StreamRecord::Stop(id) => {
+                let mut stopped_now = false;
+                if let Some(recv) = self.recv_mut(id) {
+                    if recv.stopped.is_some() {
+                        recv.stopped = None;
+                        stopped_now = true;
+                    }
+                }
+                if stopped_now {
+                    self.control.remove(&Control::Stop(id));
+                }
+                self.maybe_drop(id);
+            }
+            StreamRecord::MaxData => {}
+            StreamRecord::MaxStreamData(_) => {}
+            StreamRecord::MaxStreams(_) => {}
+        }
+    }
+
+    pub fn lost(&mut self, record: &StreamRecord) {
+        match *record {
+            StreamRecord::Stream { id, chunk } => {
+                let mut live = false;
+                if let Some(send) = self.send_mut(id) {
+                    if send.reset.is_none() {
+                        send.buffer.lost(&chunk);
+                        live = true;
+                    }
+                }
+                if live {
+                    self.make_ready(id);
+                }
+            }
+            StreamRecord::Reset(id) => {
+                let resend = self
+                    .send_mut(id)
+                    .and_then(|s| s.reset.as_ref())
+                    .map_or(false, |r| !r.acked);
+                if resend {
+                    self.control.insert(Control::Reset(id));
+                }
+            }
+            StreamRecord::Stop(id) => {
+                if self.recv_mut(id).map_or(false, |r| r.stopped.is_some()) {
+                    self.control.insert(Control::Stop(id));
+                }
+            }
+            StreamRecord::MaxData => {
+                self.control.insert(Control::MaxData);
+            }
+            StreamRecord::MaxStreamData(id) => {
+                let resend = self
+                    .streams
+                    .get(&id)
+                    .and_then(|s| s.recv.as_ref())
+                    .map_or(false, |r| {
+                        !r.ended && r.reset.is_none() && r.final_size.is_none()
+                    });
+                if resend {
+                    self.control.insert(Control::MaxStreamData(id));
+                }
+            }
+            StreamRecord::MaxStreams(dir) => {
+                self.control.insert(Control::MaxStreams(dir));
+            }
+        }
+    }
+
+    pub fn active(&self) -> usize {
+        self.streams.len()
+    }
+
+    fn maybe_drop(&mut self, id: u64) {
+        let mut drop_it = false;
+        let mut ready = false;
+        let mut priority = 0i32;
+        if let Some(stream) = self.streams.get(&id) {
+            let send_done = match stream.send.as_ref() {
+                None => true,
+                Some(send) => match send.reset.as_ref() {
+                    Some(reset) => reset.acked,
+                    None => send.buffer.done(),
+                },
+            };
+            let recv_done = match stream.recv.as_ref() {
+                None => true,
+                Some(recv) => recv.ended && recv.final_size.is_some(),
+            };
+            drop_it = send_done && recv_done;
+            if let Some(send) = stream.send.as_ref() {
+                ready = send.place == Place::Ready;
+                priority = send.priority;
+            }
+        }
+        if !drop_it {
+            return;
+        }
+        if ready {
+            self.ready_remove(id, priority);
+        }
+        self.streams.remove(&id);
+        self.control.remove(&Control::Reset(id));
+        self.control.remove(&Control::Stop(id));
+        self.control.remove(&Control::MaxStreamData(id));
+        self.control.remove(&Control::StreamDataBlocked(id));
+        if id & 1 != initiator_bit(self.side) {
+            let dir = dir_of(id);
+            let idx = dir_index(dir);
+            if self.announced_streams[idx] < MAX_STREAM_COUNT {
+                self.announced_streams[idx] += 1;
+                self.control.insert(Control::MaxStreams(dir));
+            }
+        }
+    }
+}
