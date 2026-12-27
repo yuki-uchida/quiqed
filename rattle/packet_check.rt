@@ -1,0 +1,786 @@
+#![dialect(Rust)]
+mod core;
+mod packet;
+
+use crate::core::MAX_VARINT;
+use crate::packet::{
+    begin, begin_auto, choose_pn_len, decode_pn, encode_pn, parse, pn_len_from_first,
+    read_truncated_pn, write_retry, HeaderParams, PacketError, PacketType, AEAD_TAG_LEN,
+    MAX_CID_LEN, MAX_PACKET_NUMBER,
+};
+
+fn fill(
+    out: &mut [u8],
+    kind: PacketType,
+    dcid: &[u8],
+    scid: &[u8],
+    token: &[u8],
+    pn: u64,
+    pn_len: usize,
+    payload: &[u8],
+) -> usize {
+    let params = HeaderParams {
+        kind,
+        dcid,
+        scid,
+        token,
+        spin: false,
+        key_phase: false,
+    };
+    let mut writer = begin(out, &params, pn, pn_len, payload.len(), AEAD_TAG_LEN).unwrap();
+    writer.write(payload).unwrap();
+    writer.finish()
+}
+
+fn test_initial() {
+    let dcid = [0x83u8, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+    let scid = [0x01u8, 0x02, 0x03, 0x04];
+    let token = [0xaau8, 0xbb, 0xcc];
+    let params = HeaderParams {
+        kind: PacketType::Initial,
+        dcid: &dcid,
+        scid: &scid,
+        token: &token,
+        spin: false,
+        key_phase: false,
+    };
+    let mut buf = [0xa5u8; 128];
+    let mut writer = begin(&mut buf, &params, 1u64, 2, 5, AEAD_TAG_LEN).unwrap();
+    assert!(writer.pn_offset() == 24);
+    assert!(writer.pn_len() == 2);
+    assert!(writer.payload_offset() == 26);
+    assert!(writer.payload_len() == 5);
+    assert!(writer.packet_len() == 47);
+    assert!(writer.remaining() == 5);
+    writer.write(b"hello").unwrap();
+    assert!(writer.remaining() == 0);
+    assert!(writer.write(b"!").is_err());
+    let n = writer.finish();
+    assert!(n == 47);
+    assert!(buf[0] == 0xc1);
+    assert!(buf[1..5] == [0, 0, 0, 1]);
+    assert!(buf[5] == 8);
+    assert!(buf[6..14] == dcid);
+    assert!(buf[14] == 4);
+    assert!(buf[15..19] == scid);
+    assert!(buf[19] == 3);
+    assert!(buf[20..23] == token);
+    assert!(buf[23] == 23);
+    assert!(buf[24..26] == [0, 1]);
+    assert!(buf[26..31] == *b"hello");
+    assert!(buf[31..47] == [0u8; 16]);
+
+    let h = parse(&buf[..n], 0, 0).unwrap();
+    assert!(h.kind == PacketType::Initial);
+    assert!(h.first == 0xc1);
+    assert!(h.version == 1);
+    assert!(h.dcid == &dcid[..]);
+    assert!(h.scid == &scid[..]);
+    assert!(h.token == &token[..]);
+    assert!(h.integrity_tag.is_empty());
+    assert!(h.pn_len == 2);
+    assert!(h.pn_offset == 24);
+    assert!(h.payload_offset == 26);
+    assert!(h.packet_end == 47 && h.packet_end == n);
+    assert!(h.long_length == 23);
+    assert!(pn_len_from_first(h.first) == 2);
+
+    let truncated = read_truncated_pn(&buf[h.pn_offset..h.pn_offset + h.pn_len]).unwrap();
+    assert!(truncated == 1);
+    assert!(decode_pn(None, truncated, h.pn_len) == Some(1));
+    assert!(buf[h.payload_offset..h.packet_end - AEAD_TAG_LEN] == *b"hello");
+}
+
+fn test_long_variants() {
+    let empty: [u8; 0] = [];
+    let dcid = [0xaau8];
+    let mut buf = [0u8; 160];
+
+    // Initial with no token and a two-byte Length varint (1 + 70 + 16 = 87).
+    let params = HeaderParams {
+        kind: PacketType::Initial,
+        dcid: &dcid,
+        scid: &empty,
+        token: &empty,
+        spin: false,
+        key_phase: false,
+    };
+    let mut writer = begin(&mut buf, &params, 0u64, 1, 70, AEAD_TAG_LEN).unwrap();
+    assert!(writer.pn_offset() == 11);
+    assert!(writer.payload_offset() == 12);
+    assert!(writer.packet_len() == 98);
+    writer.write(b"x").unwrap();
+    let n = writer.finish();
+    assert!(n == 98);
+    assert!(buf[0] == 0xc0);
+    assert!(buf[5] == 1 && buf[6] == 0xaa);
+    assert!(buf[7] == 0 && buf[8] == 0);
+    assert!(buf[9] == 0x40 && buf[10] == 87);
+    assert!(buf[11] == 0);
+    assert!(buf[12] == b'x');
+    assert!(buf[13..98] == [0u8; 85]);
+    let h = parse(&buf[..n], 0, 0).unwrap();
+    assert!(h.kind == PacketType::Initial);
+    assert!(h.token.is_empty());
+    assert!(h.pn_offset == 11 && h.payload_offset == 12 && h.packet_end == 98);
+    assert!(h.long_length == 87);
+
+    // 0-RTT has Length directly after the connection IDs.
+    let dcid2 = [0x11u8, 0x22];
+    let scid2 = [0x33u8];
+    let params2 = HeaderParams {
+        kind: PacketType::ZeroRtt,
+        dcid: &dcid2,
+        scid: &scid2,
+        token: &empty,
+        spin: false,
+        key_phase: false,
+    };
+    let mut writer2 = begin(&mut buf, &params2, 0x1234u64, 2, 3, AEAD_TAG_LEN).unwrap();
+    assert!(writer2.pn_offset() == 11);
+    assert!(writer2.payload_offset() == 13);
+    assert!(writer2.packet_len() == 32);
+    writer2.write(b"abc").unwrap();
+    let n2 = writer2.finish();
+    assert!(n2 == 32);
+    assert!(buf[0] == 0xd1);
+    assert!(buf[10] == 21);
+    assert!(buf[11..13] == [0x12, 0x34]);
+    assert!(buf[13..16] == *b"abc");
+    assert!(buf[16..32] == [0u8; 16]);
+    let h2 = parse(&buf[..n2], 0, 0).unwrap();
+    assert!(h2.kind == PacketType::ZeroRtt);
+    assert!(h2.dcid == &dcid2[..]);
+    assert!(h2.scid == &scid2[..]);
+    assert!(h2.token.is_empty() && h2.integrity_tag.is_empty());
+    assert!(h2.pn_len == 2 && h2.pn_offset == 11 && h2.payload_offset == 13);
+    assert!(h2.packet_end == 32 && h2.long_length == 21);
+
+    // Handshake with zero-length CIDs and a four-byte packet number.
+    let params3 = HeaderParams {
+        kind: PacketType::Handshake,
+        dcid: &empty,
+        scid: &empty,
+        token: &empty,
+        spin: false,
+        key_phase: false,
+    };
+    let mut writer3 = begin(&mut buf, &params3, 0x01020304u64, 4, 2, AEAD_TAG_LEN).unwrap();
+    assert!(writer3.pn_offset() == 8);
+    assert!(writer3.payload_offset() == 12);
+    assert!(writer3.packet_len() == 30);
+    writer3.write(&[0x01, 0x02]).unwrap();
+    let n3 = writer3.finish();
+    assert!(n3 == 30);
+    assert!(buf[0] == 0xe3);
+    assert!(buf[1..5] == [0, 0, 0, 1]);
+    assert!(buf[5] == 0 && buf[6] == 0);
+    assert!(buf[7] == 22);
+    assert!(buf[8..12] == [0x01, 0x02, 0x03, 0x04]);
+    assert!(buf[12..14] == [0x01, 0x02]);
+    let h3 = parse(&buf[..n3], 0, 0).unwrap();
+    assert!(h3.kind == PacketType::Handshake);
+    assert!(h3.dcid.is_empty() && h3.scid.is_empty() && h3.token.is_empty());
+    assert!(h3.pn_len == 4 && h3.pn_offset == 8 && h3.payload_offset == 12);
+    assert!(h3.packet_end == 30 && h3.long_length == 22);
+
+    // Non-minimal varints for Token Length and Length must be accepted.
+    let wire = [
+        0xc0u8, 0, 0, 0, 1, 0, 0, 0x40, 0x03, 0xaa, 0xbb, 0xcc, 0x40, 0x02, 0x07, 0x11,
+    ];
+    let h4 = parse(&wire, 0, 0).unwrap();
+    assert!(h4.kind == PacketType::Initial);
+    assert!(h4.token == &[0xaa, 0xbb, 0xcc][..]);
+    assert!(h4.pn_offset == 14);
+    assert!(h4.payload_offset == 15);
+    assert!(h4.packet_end == 16);
+    assert!(h4.long_length == 2);
+    assert!(parse(&wire[..15], 0, 0) == Err(PacketError::Truncated));
+}
+
+fn test_short() {
+    let dcid = [0xdeu8, 0xad, 0xbe, 0xef];
+    let empty: [u8; 0] = [];
+    let params = HeaderParams {
+        kind: PacketType::Short,
+        dcid: &dcid,
+        scid: &empty,
+        token: &empty,
+        spin: true,
+        key_phase: true,
+    };
+    let mut buf = [0xeeu8; 64];
+    let mut writer = begin(&mut buf, &params, 0x3a5cu64, 2, 4, AEAD_TAG_LEN).unwrap();
+    assert!(writer.pn_offset() == 5);
+    assert!(writer.payload_offset() == 7);
+    assert!(writer.packet_len() == 27);
+    writer.write(b"data").unwrap();
+    let n = writer.finish();
+    assert!(n == 27);
+    assert!(buf[0] == 0x65);
+    assert!(buf[1..5] == dcid);
+    assert!(buf[5..7] == [0x3a, 0x5c]);
+    assert!(buf[7..11] == *b"data");
+    assert!(buf[11..27] == [0u8; 16]);
+    assert!(buf[27] == 0xee);
+    let h = parse(&buf[..n], 0, 4).unwrap();
+    assert!(h.kind == PacketType::Short);
+    assert!(h.first == 0x65);
+    assert!(h.version == 1);
+    assert!(h.dcid == &dcid[..]);
+    assert!(h.scid.is_empty() && h.token.is_empty() && h.integrity_tag.is_empty());
+    assert!(h.pn_len == 2 && h.pn_offset == 5 && h.payload_offset == 7);
+    assert!(h.packet_end == 27 && h.packet_end == n && h.long_length == 0);
+
+    // Absolute offsets inside a larger datagram and a zero-length DCID.
+    let mut datagram = [0u8; 48];
+    let base = 5usize;
+    let mut i = 0;
+    while i < n {
+        datagram[base + i] = buf[i];
+        i += 1;
+    }
+    let h2 = parse(&datagram[..base + n], base, 4).unwrap();
+    assert!(h2.kind == PacketType::Short);
+    assert!(h2.pn_offset == 10 && h2.payload_offset == 12);
+    assert!(h2.packet_end == 32);
+    assert!(h2.dcid == &dcid[..]);
+
+    let params0 = HeaderParams {
+        kind: PacketType::Short,
+        dcid: &empty,
+        scid: &empty,
+        token: &empty,
+        spin: false,
+        key_phase: false,
+    };
+    let mut small = [0u8; 32];
+    let mut writer0 = begin(&mut small, &params0, 0u64, 1, 2, AEAD_TAG_LEN).unwrap();
+    assert!(writer0.pn_offset() == 1);
+    assert!(writer0.payload_offset() == 2);
+    writer0.write(b"ok").unwrap();
+    let n0 = writer0.finish();
+    assert!(n0 == 20);
+    assert!(small[0] == 0x40);
+    assert!(small[1] == 0);
+    let h0 = parse(&small[..n0], 0, 0).unwrap();
+    assert!(h0.kind == PacketType::Short);
+    assert!(h0.dcid.is_empty() && h0.pn_offset == 1 && h0.payload_offset == 2);
+    assert!(h0.packet_end == 20);
+}
+
+fn test_coalesced() {
+    let dcid = [0x01u8, 0x02, 0x03, 0x04];
+    let scid = [0x05u8, 0x06];
+    let token = [0xaau8, 0xbb];
+    let empty: [u8; 0] = [];
+    let mut a = [0u8; 64];
+    let mut b = [0u8; 64];
+    let mut c = [0u8; 64];
+    let mut d = [0u8; 64];
+    let na = fill(&mut a, PacketType::Initial, &dcid, &scid, &token, 0, 1, b"i");
+    let nb = fill(&mut b, PacketType::ZeroRtt, &dcid, &scid, &empty, 1, 1, b"z");
+    let nc = fill(&mut c, PacketType::Handshake, &dcid, &scid, &empty, 2, 1, b"h");
+    let nd = fill(&mut d, PacketType::Short, &dcid, &empty, &empty, 3, 1, b"s");
+    assert!(na == 35 && nb == 32 && nc == 32 && nd == 23);
+
+    let mut datagram = [0u8; 160];
+    let o1 = 0usize;
+    let o2 = o1 + na;
+    let o3 = o2 + nb;
+    let o4 = o3 + nc;
+    let total = o4 + nd;
+    datagram[o1..o1 + na].copy_from_slice(&a[..na]);
+    datagram[o2..o2 + nb].copy_from_slice(&b[..nb]);
+    datagram[o3..o3 + nc].copy_from_slice(&c[..nc]);
+    datagram[o4..o4 + nd].copy_from_slice(&d[..nd]);
+    assert!(o2 == 35 && o3 == 67 && o4 == 99 && total == 122);
+
+    let h1 = parse(&datagram[..total], o1, 4).unwrap();
+    assert!(h1.kind == PacketType::Initial);
+    assert!(h1.token == &token[..]);
+    assert!(h1.pn_offset == 17 && h1.payload_offset == 18 && h1.packet_end == 35);
+    assert!(datagram[h1.pn_offset] == 0);
+    assert!(datagram[h1.payload_offset] == b'i');
+
+    let h2 = parse(&datagram[..total], o2, 4).unwrap();
+    assert!(h2.kind == PacketType::ZeroRtt);
+    assert!(h2.token.is_empty() && h2.dcid == &dcid[..] && h2.scid == &scid[..]);
+    assert!(h2.pn_offset == 49 && h2.payload_offset == 50 && h2.packet_end == 67);
+    assert!(datagram[h2.pn_offset] == 1);
+    assert!(datagram[h2.payload_offset] == b'z');
+
+    let h3 = parse(&datagram[..total], o3, 4).unwrap();
+    assert!(h3.kind == PacketType::Handshake);
+    assert!(h3.pn_offset == 81 && h3.payload_offset == 82 && h3.packet_end == 99);
+    assert!(datagram[h3.pn_offset] == 2);
+    assert!(datagram[h3.payload_offset] == b'h');
+
+    let h4 = parse(&datagram[..total], o4, 4).unwrap();
+    assert!(h4.kind == PacketType::Short);
+    assert!(h4.dcid == &dcid[..]);
+    assert!(h4.pn_offset == 104 && h4.payload_offset == 105);
+    assert!(h4.packet_end == 122 && h4.packet_end == total);
+    assert!(datagram[h4.pn_offset] == 3);
+    assert!(datagram[h4.payload_offset] == b's');
+
+    let mut at = 0usize;
+    let mut count = 0usize;
+    while at < total {
+        let h = parse(&datagram[..total], at, 4).unwrap();
+        assert!(h.packet_end > at);
+        at = h.packet_end;
+        count += 1;
+    }
+    assert!(count == 4 && at == total);
+
+    // A long Length that runs into the next packet area (or past the datagram) is truncated.
+    assert!(parse(&datagram[..35], 0, 0).unwrap().packet_end == 35);
+    assert!(parse(&datagram[..34], 0, 0) == Err(PacketError::Truncated));
+}
+
+fn test_protected_first_byte() {
+    let dcid = [1u8, 2, 3, 4];
+    let scid = [5u8, 6];
+    let token = [7u8, 8, 9];
+    let params = HeaderParams {
+        kind: PacketType::Initial,
+        dcid: &dcid,
+        scid: &scid,
+        token: &token,
+        spin: false,
+        key_phase: false,
+    };
+    let mut buf = [0u8; 128];
+    let mut writer = begin(&mut buf, &params, 0x1234u64, 2, 3, AEAD_TAG_LEN).unwrap();
+    assert!(writer.pn_offset() == 18);
+    assert!(writer.payload_offset() == 20);
+    assert!(writer.packet_len() == 39);
+    writer.write(b"abc").unwrap();
+    let n = writer.finish();
+    assert!(n == 39);
+    let clear = buf[0];
+    assert!(clear == 0xc1);
+    // Simulate the low nibble of a header protection mask (mask[0] & 0x0f).
+    let mask = 0xafu8;
+    let protected = clear ^ (mask & 0x0f);
+    assert!(protected == 0xce);
+    buf[0] = protected;
+
+    let h = parse(&buf[..n], 0, 0).unwrap();
+    assert!(h.kind == PacketType::Initial);
+    assert!(h.first == protected);
+    assert!(h.pn_len == 3);
+    assert!(h.pn_offset == 18);
+    assert!(h.payload_offset == 21);
+    assert!(h.packet_end == 39);
+    assert!(h.long_length == 21);
+
+    let u = h.with_unmasked_first(protected ^ (mask & 0x0f)).unwrap();
+    assert!(u.first == clear && u.pn_len == 2);
+    assert!(u.pn_offset == 18 && u.payload_offset == 20 && u.packet_end == 39);
+    assert!(u.long_length == h.long_length);
+    assert!(h.with_unmasked_first(clear | 0x08) == Err(PacketError::ReservedBits));
+    assert!(h.with_unmasked_first(0xd1) == Err(PacketError::FirstByte));
+
+    // A Length of one byte cannot hold a two-byte packet number after unmasking.
+    let one = [0xc0u8, 0, 0, 0, 1, 0, 0, 0, 1, 0];
+    let h1 = parse(&one, 0, 0).unwrap();
+    assert!(h1.packet_end == 10 && h1.long_length == 1);
+    assert!(h1.with_unmasked_first(0xc1) == Err(PacketError::Length));
+    assert!(h1.with_unmasked_first(0xc0).unwrap().payload_offset == 10);
+
+    // Short header: mask & 0x1f changes reserved bits, key phase and PN length, not spin.
+    let empty: [u8; 0] = [];
+    let short = HeaderParams {
+        kind: PacketType::Short,
+        dcid: &dcid,
+        scid: &empty,
+        token: &empty,
+        spin: true,
+        key_phase: true,
+    };
+    let mut sbuf = [0u8; 64];
+    let mut sw = begin(&mut sbuf, &short, 0x3a5cu64, 2, 4, AEAD_TAG_LEN).unwrap();
+    assert!(sw.pn_offset() == 5);
+    sw.write(b"data").unwrap();
+    let sn = sw.finish();
+    let sclear = sbuf[0];
+    assert!(sclear == 0x65);
+    let smask = 0x13u8;
+    let sprotected = sclear ^ (smask & 0x1f);
+    assert!(sprotected == 0x76);
+    sbuf[0] = sprotected;
+    let sh = parse(&sbuf[..sn], 0, 4).unwrap();
+    assert!(sh.kind == PacketType::Short);
+    assert!(sh.pn_len == 3 && sh.pn_offset == 5 && sh.payload_offset == 8);
+    assert!(sh.packet_end == sn);
+    let su = sh.with_unmasked_first(sprotected ^ (smask & 0x1f)).unwrap();
+    assert!(su.first == sclear && su.pn_len == 2);
+    assert!(su.payload_offset == 7 && su.packet_end == sn);
+    assert!(sh.with_unmasked_first(sclear | 0x08) == Err(PacketError::ReservedBits));
+    assert!(sh.with_unmasked_first(0x45) == Err(PacketError::FirstByte));
+
+    let sshort = [0x40u8, 0, 0, 0, 0, 0];
+    let sh1 = parse(&sshort, 0, 4).unwrap();
+    assert!(sh1.packet_end == 6 && sh1.pn_offset == 5);
+    assert!(sh1.with_unmasked_first(0x41) == Err(PacketError::Length));
+    assert!(sh1.with_unmasked_first(0x40).unwrap().payload_offset == 6);
+}
+
+fn test_retry_and_version_negotiation() {
+    let dcid = [1u8, 2, 3, 4];
+    let scid = [5u8, 6, 7, 8];
+    let token = b"retry-token";
+    let tag = [
+        0x10u8, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+        0x1e, 0x1f,
+    ];
+    let mut out = [0u8; 96];
+    let n = write_retry(&mut out, &dcid, &scid, token, &tag).unwrap();
+    assert!(n == 42);
+    assert!(out[0] == 0xf0);
+    assert!(out[1..5] == [0, 0, 0, 1]);
+    assert!(out[5] == 4 && out[6..10] == dcid);
+    assert!(out[10] == 4 && out[11..15] == scid);
+    assert!(out[15..26] == *b"retry-token");
+    assert!(out[26..42] == tag);
+    let h = parse(&out[..n], 0, 0).unwrap();
+    assert!(h.kind == PacketType::Retry);
+    assert!(h.first == 0xf0 && h.version == 1);
+    assert!(h.dcid == &dcid[..] && h.scid == &scid[..]);
+    assert!(h.token == &token[..] && h.integrity_tag == &tag[..]);
+    assert!(h.pn_len == 0 && h.pn_offset == 42 && h.payload_offset == 42);
+    assert!(h.packet_end == 42 && h.long_length == 0);
+    assert!(h.with_unmasked_first(0xf0) == Err(PacketError::UnsupportedPacket));
+
+    let empty: [u8; 0] = [];
+    let n0 = write_retry(&mut out, &empty, &empty, &empty, &tag).unwrap();
+    assert!(n0 == 23);
+    let h0 = parse(&out[..n0], 0, 0).unwrap();
+    assert!(h0.kind == PacketType::Retry && h0.token.is_empty());
+    assert!(h0.integrity_tag == &tag[..]);
+    assert!(parse(&out[..n0 - 1], 0, 0) == Err(PacketError::Truncated));
+    assert!(parse(&[0xf0, 0, 0, 0, 1, 0, 0], 0, 0) == Err(PacketError::Truncated));
+
+    let mut too_small = [0u8; 5];
+    assert!(write_retry(&mut too_small, &dcid, &scid, token, &tag) == Err(PacketError::Output));
+    assert!(write_retry(&mut out, &dcid, &scid, token, &tag[..15]) == Err(PacketError::Length));
+    let long_cid = [0u8; MAX_CID_LEN + 1];
+    assert!(write_retry(&mut out, &long_cid, &scid, token, &tag) == Err(PacketError::ConnectionId));
+    assert!(write_retry(&mut out, &dcid, &long_cid, token, &tag) == Err(PacketError::ConnectionId));
+
+    // Version Negotiation: version 0, Unused bits/fixed bit ignored, versions list multiple of 4.
+    let vn = [
+        0x8au8, 0, 0, 0, 0, 2, 0xaa, 0xbb, 1, 0xcc, 0, 0, 0, 1, 0x12, 0x34, 0x56, 0x78,
+    ];
+    let v = parse(&vn, 0, 0).unwrap();
+    assert!(v.kind == PacketType::VersionNegotiation);
+    assert!(v.first == 0x8a && v.version == 0);
+    assert!(v.dcid == &[0xaa, 0xbb][..] && v.scid == &[0xcc][..]);
+    assert!(v.token.is_empty() && v.integrity_tag.is_empty());
+    assert!(v.pn_len == 0 && v.pn_offset == 18 && v.payload_offset == 18);
+    assert!(v.packet_end == 18 && v.long_length == 0);
+    assert!(v.with_unmasked_first(0x8a) == Err(PacketError::UnsupportedPacket));
+    assert!(parse(&vn[..17], 0, 0) == Err(PacketError::Length));
+    let vn_empty = [0xcau8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let ve = parse(&vn_empty, 0, 0).unwrap();
+    assert!(ve.kind == PacketType::VersionNegotiation);
+    assert!(ve.packet_end == 11 && ve.dcid.is_empty() && ve.scid.is_empty());
+}
+
+fn test_packet_numbers() {
+    // RFC 9000 Appendix A.3 example.
+    assert!(decode_pn(Some(0xa82f30eau64), 0x9b32, 2) == Some(0xa82f9b32u64));
+    // First packet number in the space.
+    assert!(decode_pn(None, 0, 1) == Some(0));
+    assert!(decode_pn(None, 200, 1) == Some(200));
+    assert!(decode_pn(None, 255, 1) == Some(255));
+    assert!(decode_pn(None, 0x1234, 2) == Some(0x1234));
+    assert!(decode_pn(None, 0x01020304, 4) == Some(0x01020304));
+    // Wraps at 1, 2, 3 and 4 byte boundaries.
+    assert!(decode_pn(Some(0), 0, 1) == Some(0));
+    assert!(decode_pn(Some(0xff), 0, 1) == Some(0x100));
+    assert!(decode_pn(Some(0x1ff), 0, 1) == Some(0x200));
+    assert!(decode_pn(Some(0xffff), 0, 2) == Some(0x10000));
+    assert!(decode_pn(Some(0xffffff), 0, 3) == Some(0x1000000));
+    assert!(decode_pn(Some(0xffffffffu64), 0, 4) == Some(0x100000000u64));
+    // Half-window edges for an 8-bit packet number.
+    assert!(decode_pn(Some(127), 0, 1) == Some(256));
+    assert!(decode_pn(Some(127), 127, 1) == Some(127));
+    assert!(decode_pn(Some(127), 128, 1) == Some(128));
+    assert!(decode_pn(Some(0x1ff), 128, 1) == Some(640));
+    assert!(decode_pn(Some(0x1ff), 129, 1) == Some(385));
+    // Underflow guard: expected=1, candidate=200 is not shifted down without candidate>=256.
+    assert!(decode_pn(Some(0), 200, 1) == Some(200));
+    // Near the 2^62 ceiling the lower candidate must not wrap up into an invalid packet number.
+    let ceiling = 1u64 << 62;
+    assert!(decode_pn(Some(ceiling - 101), 0, 1) == Some(ceiling - 256));
+    assert!(decode_pn(Some(ceiling - 301), 0, 1) == Some(ceiling - 256));
+    assert!(decode_pn(Some(MAX_PACKET_NUMBER - 1), 255, 1) == Some(MAX_PACKET_NUMBER));
+    assert!(decode_pn(Some(MAX_PACKET_NUMBER), 255, 1) == Some(MAX_PACKET_NUMBER));
+    assert!(decode_pn(Some(MAX_PACKET_NUMBER), 0, 1).is_none());
+    assert!(decode_pn(Some(MAX_PACKET_NUMBER), 128, 1).is_none());
+    // Invalid lengths, truncated values and largest values.
+    assert!(decode_pn(None, 0, 0).is_none());
+    assert!(decode_pn(None, 0, 5).is_none());
+    assert!(decode_pn(None, 256, 1).is_none());
+    assert!(decode_pn(None, 65536, 2).is_none());
+    assert!(decode_pn(Some(MAX_PACKET_NUMBER + 1), 0, 1).is_none());
+    assert!(decode_pn(Some(ceiling), 0, 1).is_none());
+
+    assert!(read_truncated_pn(&[]).is_none());
+    assert!(read_truncated_pn(&[0x9b, 0x32]) == Some(0x9b32));
+    assert!(read_truncated_pn(&[1, 2, 3, 4]) == Some(0x01020304));
+    assert!(read_truncated_pn(&[1, 2, 3, 4, 5]).is_none());
+
+    // Appendix A.2 packet number length selection.
+    assert!(choose_pn_len(0, None) == Some(1));
+    assert!(choose_pn_len(127, None) == Some(1));
+    assert!(choose_pn_len(128, None) == Some(2));
+    assert!(choose_pn_len(128, Some(0)) == Some(1));
+    assert!(choose_pn_len(129, Some(0)) == Some(2));
+    assert!(choose_pn_len(32768, Some(0)) == Some(2));
+    assert!(choose_pn_len(32769, Some(0)) == Some(3));
+    assert!(choose_pn_len(8388608, Some(0)) == Some(3));
+    assert!(choose_pn_len(8388609, Some(0)) == Some(4));
+    assert!(choose_pn_len(2147483648, Some(0)) == Some(4));
+    assert!(choose_pn_len(2147483649, Some(0)).is_none());
+    assert!(choose_pn_len(0xac5c02, Some(0xabe8b3)) == Some(2));
+    assert!(choose_pn_len(0xace8fe, Some(0xabe8b3)) == Some(3));
+    assert!(choose_pn_len(MAX_PACKET_NUMBER, None).is_none());
+    assert!(choose_pn_len(MAX_PACKET_NUMBER, Some(0)).is_none());
+    assert!(choose_pn_len(MAX_PACKET_NUMBER, Some(MAX_PACKET_NUMBER)).is_none());
+    assert!(choose_pn_len(10, Some(10)).is_none());
+    assert!(choose_pn_len(10, Some(11)).is_none());
+    assert!(choose_pn_len(MAX_PACKET_NUMBER + 1, None).is_none());
+    assert!(choose_pn_len(10, Some(MAX_PACKET_NUMBER + 1)).is_none());
+
+    let mut out = [0xaau8; 4];
+    assert!(encode_pn(0x12345678u64, 4, &mut out) == Some(4));
+    assert!(out == [0x12, 0x34, 0x56, 0x78]);
+    assert!(encode_pn(0x12345678u64, 2, &mut out) == Some(2));
+    assert!(out[..2] == [0x56, 0x78]);
+    assert!(encode_pn(0x12345678u64, 1, &mut out) == Some(1));
+    assert!(out[0] == 0x78);
+    assert!(encode_pn(0x12345678u64, 0, &mut out).is_none());
+    assert!(encode_pn(0x12345678u64, 5, &mut out).is_none());
+    assert!(encode_pn(0x12345678u64, 4, &mut out[..3]).is_none());
+    assert!(encode_pn(MAX_PACKET_NUMBER + 1, 4, &mut out).is_none());
+
+    let len = choose_pn_len(0xac5c02, Some(0xabe8b3)).unwrap();
+    let mut wire = [0u8; 4];
+    assert!(encode_pn(0xac5c02, len, &mut wire).unwrap() == len);
+    let t = read_truncated_pn(&wire[..len]).unwrap();
+    assert!(t == 0x5c02);
+    assert!(decode_pn(Some(0xabe8b3), t, len) == Some(0xac5c02));
+}
+
+fn test_writer() {
+    let dcid = [9u8, 8, 7, 6];
+    let scid = [5u8, 4];
+    let empty: [u8; 0] = [];
+    let empty_long = [1u8; MAX_CID_LEN + 1];
+    let params = HeaderParams {
+        kind: PacketType::Handshake,
+        dcid: &dcid,
+        scid: &scid,
+        token: &empty,
+        spin: false,
+        key_phase: false,
+    };
+    let mut buf = [0u8; 80];
+    let mut writer = begin_auto(
+        &mut buf,
+        &params,
+        0xac5c02u64,
+        Some(0xabe8b3u64),
+        2,
+        AEAD_TAG_LEN,
+    )
+    .unwrap();
+    assert!(writer.pn_len() == 2);
+    assert!(writer.pn_offset() == 14);
+    assert!(writer.payload_offset() == 16);
+    assert!(writer.packet_len() == 34);
+    writer.write(b"xy").unwrap();
+    let n = writer.finish();
+    assert!(n == 34);
+    assert!(buf[0] == 0xe1);
+    assert!(buf[14..16] == [0x5c, 0x02]);
+    assert!(buf[16..18] == *b"xy");
+    let h = parse(&buf[..n], 0, 0).unwrap();
+    assert!(h.kind == PacketType::Handshake && h.pn_len == 2);
+    let trunc = read_truncated_pn(&buf[h.pn_offset..h.pn_offset + h.pn_len]).unwrap();
+    assert!(decode_pn(Some(0xabe8b3), trunc, h.pn_len) == Some(0xac5c02));
+
+    let mut auto0 = [0u8; 80];
+    let short = HeaderParams {
+        kind: PacketType::Short,
+        dcid: &dcid,
+        scid: &empty,
+        token: &empty,
+        spin: false,
+        key_phase: false,
+    };
+    let mut wa = begin_auto(&mut auto0, &short, 0u64, None, 1, AEAD_TAG_LEN).unwrap();
+    assert!(wa.pn_len() == 1 && wa.packet_len() == 23);
+    wa.write(b"a").unwrap();
+    let na = wa.finish();
+    assert!(na == 23 && auto0[0] == 0x40);
+    assert!(begin_auto(&mut auto0, &short, 10, Some(10), 1, AEAD_TAG_LEN).is_err());
+    assert!(begin_auto(&mut auto0, &short, MAX_PACKET_NUMBER + 1, None, 1, AEAD_TAG_LEN).is_err());
+
+    // Partial writes are zero-filled as PADDING; tag placeholder is zeroed too.
+    let mut pad = [0xeeu8; 40];
+    let mut wp = begin(&mut pad, &short, 7u64, 3, 6, AEAD_TAG_LEN).unwrap();
+    assert!(wp.pn_offset() == 5 && wp.payload_offset() == 8 && wp.packet_len() == 30);
+    wp.write(b"ab").unwrap();
+    assert!(wp.remaining() == 4);
+    assert!(wp.write(b"cdefg").is_err());
+    assert!(wp.remaining() == 4);
+    let np = wp.finish();
+    assert!(np == 30);
+    assert!(pad[0] == 0x42);
+    assert!(pad[5..8] == [0, 0, 7]);
+    assert!(pad[8] == b'a' && pad[9] == b'b');
+    assert!(pad[10..14] == [0u8; 4]);
+    assert!(pad[14..30] == [0u8; 16]);
+    assert!(pad[30] == 0xee);
+
+    // Constructor validation.
+    let mut small = [0u8; 10];
+    assert!(begin(&mut small, &params, 0, 1, 1, AEAD_TAG_LEN).err() == Some(PacketError::Output));
+    let no_token_params = HeaderParams {
+        kind: PacketType::Handshake,
+        dcid: &empty_long,
+        scid: &empty,
+        token: &empty,
+        spin: false,
+        key_phase: false,
+    };
+    assert!(begin(&mut buf, &no_token_params, 0, 1, 0, AEAD_TAG_LEN).err() == Some(PacketError::ConnectionId));
+    let long_scid = HeaderParams {
+        kind: PacketType::Handshake,
+        dcid: &empty,
+        scid: &empty_long,
+        token: &empty,
+        spin: false,
+        key_phase: false,
+    };
+    assert!(begin(&mut buf, &long_scid, 0, 1, 0, AEAD_TAG_LEN).err() == Some(PacketError::ConnectionId));
+    let short_scid = HeaderParams {
+        kind: PacketType::Short,
+        dcid: &empty,
+        scid: &scid,
+        token: &empty,
+        spin: false,
+        key_phase: false,
+    };
+    assert!(begin(&mut buf, &short_scid, 0, 1, 0, AEAD_TAG_LEN).err() == Some(PacketError::ConnectionId));
+    let bad_token = HeaderParams {
+        kind: PacketType::ZeroRtt,
+        dcid: &empty,
+        scid: &empty,
+        token: &scid,
+        spin: false,
+        key_phase: false,
+    };
+    assert!(begin(&mut buf, &bad_token, 0, 1, 0, AEAD_TAG_LEN).err() == Some(PacketError::Token));
+    let bad_token_hs = HeaderParams {
+        kind: PacketType::Handshake,
+        dcid: &empty,
+        scid: &empty,
+        token: &scid,
+        spin: false,
+        key_phase: false,
+    };
+    assert!(begin(&mut buf, &bad_token_hs, 0, 1, 0, AEAD_TAG_LEN).err() == Some(PacketError::Token));
+    let bad_token_short = HeaderParams {
+        kind: PacketType::Short,
+        dcid: &empty,
+        scid: &empty,
+        token: &scid,
+        spin: false,
+        key_phase: false,
+    };
+    assert!(begin(&mut buf, &bad_token_short, 0, 1, 0, AEAD_TAG_LEN).err() == Some(PacketError::Token));
+    let retry_params = HeaderParams {
+        kind: PacketType::Retry,
+        dcid: &empty,
+        scid: &empty,
+        token: &scid,
+        spin: false,
+        key_phase: false,
+    };
+    assert!(begin(&mut buf, &retry_params, 0, 1, 0, AEAD_TAG_LEN).err() == Some(PacketError::UnsupportedPacket));
+    let vn_params = HeaderParams {
+        kind: PacketType::VersionNegotiation,
+        dcid: &empty,
+        scid: &empty,
+        token: &empty,
+        spin: false,
+        key_phase: false,
+    };
+    assert!(begin(&mut buf, &vn_params, 0, 1, 0, AEAD_TAG_LEN).err() == Some(PacketError::UnsupportedPacket));
+    assert!(begin(&mut buf, &short, MAX_PACKET_NUMBER + 1, 1, 0, AEAD_TAG_LEN).err() == Some(PacketError::PacketNumber));
+    assert!(begin(&mut buf, &short, 0, 0, 0, AEAD_TAG_LEN).err() == Some(PacketError::PacketNumber));
+    assert!(begin(&mut buf, &short, 0, 5, 0, AEAD_TAG_LEN).err() == Some(PacketError::PacketNumber));
+    assert!(begin(&mut buf, &short, 0, 1, MAX_VARINT as usize, AEAD_TAG_LEN).err() == Some(PacketError::Length));
+    assert!(begin(&mut buf, &short, 0, 1, 1, MAX_VARINT as usize).err() == Some(PacketError::Length));
+}
+
+fn test_parse_errors() {
+    assert!(parse(&[], 0, 0) == Err(PacketError::Truncated));
+    let long = [0xc0u8, 0, 0, 0, 1];
+    assert!(parse(&long, 5, 0) == Err(PacketError::Truncated));
+    assert!(parse(&long, 9, 0) == Err(PacketError::Truncated));
+    assert!(parse(&[0xc0u8, 0, 0], 0, 0) == Err(PacketError::Truncated));
+    assert!(parse(&[0xc0u8, 0, 0, 0, 2], 0, 0) == Err(PacketError::UnsupportedVersion));
+    assert!(parse(&[0x80u8, 0, 0, 0, 1], 0, 0) == Err(PacketError::FixedBit));
+    assert!(parse(&[0x00u8, 0], 0, 0) == Err(PacketError::FixedBit));
+
+    // Long connection ID length, truncation, and missing fields.
+    assert!(parse(&[0xc0u8, 0, 0, 0, 1, 21], 0, 0) == Err(PacketError::ConnectionId));
+    assert!(parse(&[0xc0u8, 0, 0, 0, 1, 4, 1, 2], 0, 0) == Err(PacketError::Truncated));
+    assert!(parse(&[0xc0u8, 0, 0, 0, 1, 0, 21], 0, 0) == Err(PacketError::ConnectionId));
+    assert!(parse(&[0xc0u8, 0, 0, 0, 1, 0, 3, 1], 0, 0) == Err(PacketError::Truncated));
+    assert!(parse(&[0xe0u8, 0, 0, 0, 1, 0, 0], 0, 0) == Err(PacketError::Truncated));
+    assert!(parse(&[0xc0u8, 0, 0, 0, 1, 0, 0, 0x40], 0, 0) == Err(PacketError::Truncated));
+    assert!(parse(&[0xc0u8, 0, 0, 0, 1, 0, 0, 0x40, 5, 1, 2], 0, 0) == Err(PacketError::Truncated));
+    assert!(parse(&[0xe0u8, 0, 0, 0, 1, 0, 0, 0x40], 0, 0) == Err(PacketError::Truncated));
+    assert!(parse(&[0xe0u8, 0, 0, 0, 1, 0, 0, 0], 0, 0) == Err(PacketError::Length));
+    assert!(parse(&[0xe0u8, 0, 0, 0, 1, 0, 0, 2, 0], 0, 0) == Err(PacketError::Truncated));
+
+    // Short header errors.
+    assert!(parse(&[0x40u8, 0, 0, 0], 0, 21) == Err(PacketError::ConnectionId));
+    assert!(parse(&[0x40u8, 0, 0, 0, 0], 0, 4) == Err(PacketError::Truncated));
+    assert!(parse(&[0x40u8], 0, 0) == Err(PacketError::Truncated));
+    assert!(parse(&[0x40u8, 1, 2], 0, 4) == Err(PacketError::Truncated));
+
+    // Version Negotiation with a version list that is not a multiple of four.
+    let bad_vn = [0x80u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xaa];
+    assert!(parse(&bad_vn, 0, 0) == Err(PacketError::Length));
+}
+
+fn main() {
+    test_initial();
+    println!("initial ok");
+    test_long_variants();
+    println!("long variants ok");
+    test_short();
+    println!("short ok");
+    test_coalesced();
+    println!("coalesced ok");
+    test_protected_first_byte();
+    println!("protected first byte ok");
+    test_retry_and_version_negotiation();
+    println!("retry/version negotiation ok");
+    test_packet_numbers();
+    println!("packet numbers ok");
+    test_writer();
+    println!("writer ok");
+    test_parse_errors();
+    println!("parse errors ok");
+    println!("PACKET ok");
+}
