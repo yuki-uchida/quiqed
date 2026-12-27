@@ -2,6 +2,7 @@
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from pathlib import Path
@@ -15,6 +16,9 @@ def main():
             folder = shutil.copytree(ROOT / lang, Path(td) / lang)
             build(folder, lang, 700001, os.environ)
             print(lang, "matches the independent reference")
+        subprocess.run([sys.executable, ROOT / "proof/check_model.py",
+                        Path(td) / "rattle/driver.exe", Path(td) / "blood/driver.exe"],
+                       check=True)
     subprocess.run([TOOLS / "bin/blood.exe", "test"], cwd=ROOT / "blood", check=True,
                    env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"))
     subprocess.run([TOOLS / "antt-x86_64-windows/antt.exe", "check", "proof", "--no-cache"], cwd=ROOT, check=True)
