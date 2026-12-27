@@ -374,11 +374,13 @@ fn flow_directed() {
     peer.initial_max_stream_data_bidi_remote = 5;
     peer.initial_max_streams_bidi = 1;
 
-    // Stream send limit, blocked frame once per limit, MAX_STREAM_DATA.
+    // A write takes what the peer allows on the stream. The next one asks the peer for more,
+    // once per limit, and waits for MAX_STREAM_DATA.
     let mut s = Streams::new(Side::Client, &local, 100);
     s.set_peer(&peer);
     let id = s.open(Dir::Bi).unwrap();
-    assert!(s.write(id, b"0123456789").unwrap() == 10);
+    assert!(s.write(id, b"0123456789").unwrap() == 5);
+    assert!(s.blocked_stream == 0);
     let mut out: Vec<u8> = Vec::new();
     let mut recs: Vec<StreamRecord> = Vec::new();
     s.fill(&mut out, 100, &mut recs);
@@ -387,34 +389,48 @@ fn flow_directed() {
         StreamRecord::Stream { chunk, .. } => assert!(chunk.len == 5 && !chunk.fin),
         _ => assert!(false),
     }
-    assert!(s.pending());
+    assert!(!s.pending());
+    assert!(s.write(id, b"56789").unwrap() == 0);
+    assert!(s.write(id, b"56789").unwrap() == 0);
+    assert!(s.pending() && s.blocked_stream == 1);
     out.clear();
     recs.clear();
     s.fill(&mut out, 100, &mut recs);
-    assert!(recs.is_empty() && s.blocked_stream == 1);
+    assert!(recs.is_empty());
     let (frame, used) = crate::frames::parse(&out).unwrap();
     assert!(used == out.len());
     match frame {
         Frame::StreamDataBlocked { id: sid, limit } => assert!(sid == id && limit == 5),
         _ => assert!(false),
     }
-    assert!(!s.pending());
-    out.clear();
-    recs.clear();
-    s.fill(&mut out, 100, &mut recs);
-    assert!(out.is_empty() && s.blocked_stream == 1);
-    assert!(s.on_frame(&Frame::MaxStreamData { id, limit: 20 }).unwrap());
+    assert!(!s.pending() && s.event().is_none());
+    // An old limit changes nothing.
+    assert!(s.on_frame(&Frame::MaxStreamData { id, limit: 5 }).unwrap());
+    assert!(s.event().is_none());
+    assert!(s.on_frame(&Frame::MaxStreamData { id, limit: 8 }).unwrap());
+    assert!(s.event() == Some(StreamEvent::Writable(id)) && s.event().is_none());
+    assert!(s.write(id, b"56789").unwrap() == 3);
     out.clear();
     recs.clear();
     s.fill(&mut out, 100, &mut recs);
     assert!(recs.len() == 1);
     match recs[0] {
         StreamRecord::Stream { chunk, .. } => {
-            assert!(chunk.offset == 5 && chunk.len == 5 && !chunk.fin);
+            assert!(chunk.offset == 5 && chunk.len == 3 && !chunk.fin);
         }
         _ => assert!(false),
     }
     assert!(!s.pending());
+    // Nothing is said about a limit that was raised before the frame went out.
+    assert!(s.write(id, b"89").unwrap() == 0 && s.pending());
+    assert!(s.on_frame(&Frame::MaxStreamData { id, limit: 9 }).unwrap());
+    assert!(!s.pending() && s.blocked_stream == 2);
+    assert!(s.event() == Some(StreamEvent::Writable(id)));
+    // A reset ends the wait.
+    assert!(s.write(id, b"89").unwrap() == 1 && s.write(id, b"9").unwrap() == 0);
+    assert!(s.reset(id, 7) == Ok(()));
+    assert!(s.on_frame(&Frame::MaxStreamData { id, limit: 30 }).unwrap());
+    assert!(s.event().is_none());
 
     // Connection send limit, DATA_BLOCKED once per limit, MAX_DATA.
     let mut p2 = server_params();
@@ -937,7 +953,7 @@ fn perf_blocked() {
     while i < 10_000 {
         let id = s.open(Dir::Bi).unwrap();
         assert!(id == 4 * i);
-        assert!(s.write(id, b"x").unwrap() == 1);
+        assert!(s.write(id, b"x").unwrap() == 0);
         i += 1;
     }
     // Drain the per-stream STREAM_DATA_BLOCKED controls once.

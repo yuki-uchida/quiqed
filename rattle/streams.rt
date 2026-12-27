@@ -89,11 +89,12 @@ struct SendSide {
     finished: bool,
     reset: Option<Reset>,
     stopped: Option<u64>,
+    // A write found the send window full, or the limit of the peer reached.
     blocked: bool,
+    limited: bool,
     place: Place,
     // Whether `parked` names this stream. It may be ready again before that list is emptied.
     parked: bool,
-    blocked_at: Option<u64>,
 }
 
 struct RecvSide {
@@ -120,9 +121,9 @@ impl SendSide {
             reset: None,
             stopped: None,
             blocked: false,
+            limited: false,
             place: Place::Idle,
             parked: false,
-            blocked_at: None,
         }
     }
 }
@@ -405,8 +406,7 @@ impl Streams {
         }
     }
 
-    // Queues the stream when it has something its own limit allows. Otherwise tells
-    // the peer, once per limit, that this limit stops it.
+    // Queues the stream when it has something to send.
     fn make_ready(&mut self, id: u64) {
         let Some(send) = self.send_mut(id) else {
             return;
@@ -418,10 +418,6 @@ impl Streams {
             send.place = Place::Ready;
             let priority = send.priority;
             self.ready_push_back(id, priority);
-        } else if send.buffer.sent() < send.buffer.end() && send.blocked_at != Some(send.limit) {
-            send.blocked_at = Some(send.limit);
-            self.blocked_stream += 1;
-            self.control.insert(Control::StreamDataBlocked(id));
         }
     }
 
@@ -558,38 +554,36 @@ impl Streams {
         Ok(())
     }
 
+    // Takes no more than the peer allows on the stream, and no more than the send window
+    // holds for all of them. After Ok(0) a Writable event tells when to go on. The limit of
+    // the connection is shared out when packets are filled, so that it goes by priority.
     pub fn write(&mut self, id: u64, data: &[u8]) -> Result<usize, WriteError> {
-        let avail = self.send_window.saturating_sub(self.buffered);
-        let mut accepted = 0usize;
-        let mut newly_blocked = false;
-        {
-            let Some(send) = self.send_mut(id) else {
-                return Err(self.missing_send(id));
-            };
-            if let Some(code) = send.stopped {
-                return Err(WriteError::Stopped(code));
-            }
-            if send.reset.is_some() || send.finished {
-                return Err(WriteError::Closed);
-            }
-            if !data.is_empty() {
-                if avail == 0 {
-                    if !send.blocked {
-                        send.blocked = true;
-                        newly_blocked = true;
-                    }
-                } else {
-                    accepted = (data.len() as u64).min(avail) as usize;
-                    send.buffer.write(&data[..accepted]);
-                }
-            }
+        let window = self.send_window.saturating_sub(self.buffered);
+        let Some(send) = self.send_mut(id) else {
+            return Err(self.missing_send(id));
+        };
+        if let Some(code) = send.stopped {
+            return Err(WriteError::Stopped(code));
         }
-        if newly_blocked {
-            self.writers.push_back(id);
+        if send.reset.is_some() || send.finished {
+            return Err(WriteError::Closed);
         }
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let room = send.limit.saturating_sub(send.buffer.end());
+        let accepted = (data.len() as u64).min(window).min(room) as usize;
         if accepted > 0 {
+            send.buffer.write(&data[..accepted]);
             self.buffered = self.buffered.saturating_add(accepted as u64);
             self.make_ready(id);
+        } else if window == 0 {
+            if !std::mem::replace(&mut send.blocked, true) {
+                self.writers.push_back(id);
+            }
+        } else if !std::mem::replace(&mut send.limited, true) {
+            self.blocked_stream += 1;
+            self.control.insert(Control::StreamDataBlocked(id));
         }
         Ok(accepted)
     }
@@ -633,6 +627,7 @@ impl Streams {
         let place = std::mem::replace(&mut send.place, Place::Idle);
         let priority = send.priority;
         send.blocked = false;
+        send.limited = false;
         send.reset = Some(Reset {
             code,
             final_size: buffer.sent(),
@@ -811,16 +806,16 @@ impl Streams {
         if !self.resolve(id)? {
             return Ok(());
         }
-        {
-            let Some(send) = self.send_mut(id) else {
-                return Err(0x05);
-            };
-            if limit > send.limit {
-                send.limit = limit;
+        let Some(send) = self.send_mut(id) else {
+            return Err(0x05);
+        };
+        if limit > send.limit {
+            send.limit = limit;
+            if std::mem::replace(&mut send.limited, false) {
+                self.control.remove(&Control::StreamDataBlocked(id));
+                self.events.push_back(StreamEvent::Writable(id));
             }
         }
-        self.control.remove(&Control::StreamDataBlocked(id));
-        self.make_ready(id);
         Ok(())
     }
 
@@ -991,16 +986,7 @@ impl Streams {
                         .streams
                         .get(&id)
                         .and_then(|s| s.send.as_ref())
-                        .and_then(|s| {
-                            if s.reset.is_none()
-                                && s.buffer.sent() < s.buffer.end()
-                                && s.buffer.sent() >= s.limit
-                            {
-                                Some(s.limit)
-                            } else {
-                                None
-                            }
-                        });
+                        .and_then(|s| if s.limited { Some(s.limit) } else { None });
                     match value {
                         Some(v) => {
                             if !encode::numbers(out, limit, &[0x15, id, v]) {

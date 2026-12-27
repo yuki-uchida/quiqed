@@ -486,23 +486,21 @@ class CreditModel:
             delta = self.send_step(i, st.unsent)
             st.unsent -= delta
             out.append(f"S {i} {before} {st.s_sent}")
-            if st.unsent > 0 and st.s_sent >= st.s_limit:
-                stats["stopped_by_stream_limit"] += 1
-            elif st.unsent > 0 and self.sum_sent() >= self.s_max:
+            if st.unsent > 0 and self.sum_sent() >= self.s_max:
                 stats["stopped_by_conn_limit"] += 1
             if st.unsent > 0 and st.s_sent < st.s_limit:
                 self.ready.append(i)
         return out
 
     def write(self, i: int, k: int, stats: Counter) -> list[str]:
+        # Streams.write takes no more than the peer allows on the stream.
         st = self.streams[i]
-        stream_room = max(0, st.s_limit - st.s_sent)
-        conn_room = max(0, self.s_max - self.sum_sent())
-        if st.unsent + k > stream_room and stream_room <= conn_room:
+        accepted = min(k, st.s_limit - st.s_sent - st.unsent)
+        if accepted < k:
             stats["stopped_by_stream_limit"] += 1
-        elif st.unsent + k > conn_room and conn_room < stream_room:
+        st.unsent += accepted
+        if st.unsent > max(0, self.s_max - self.sum_sent()):
             stats["stopped_by_conn_limit"] += 1
-        st.unsent += k
         self.enqueue_ready(i)
         return self.flush_client(stats)
 
@@ -729,6 +727,14 @@ def mutate_lower_max_data(text: str) -> str:
     return text.replace(old, new)
 
 
+def mutate_ignore_stream_limit(text: str) -> str:
+    old = ".min(window).min(room)"
+    new = ".min(window)"
+    if text.count(old) != 1:
+        raise SetupError("mutation (d) target not found exactly once in streams.rt")
+    return text.replace(old, new)
+
+
 def compare_output(stdout: str, expected: list[str]) -> None:
     lines = stdout.splitlines()
     n = min(len(lines), len(expected))
@@ -756,6 +762,8 @@ def run_check(mutate: int = 0) -> Counter:
         source = mutate_count_whole_frame(source)
     elif mutate == 3:
         source = mutate_lower_max_data(source)
+    elif mutate == 4:
+        source = mutate_ignore_stream_limit(source)
     WORK.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="credit-check-", dir=WORK) as temp:
         root = Path(temp)
@@ -820,6 +828,7 @@ def main() -> int:
             (1, "(a) sender ignores the connection limit in fill"),
             (2, "(b) handle_stream counts the whole frame and not its growth"),
             (3, "(c) a lower MAX_DATA lowers the sender's limit"),
+            (4, "(d) write ignores the stream limit"),
         )
         for num, label in cases:
             try:

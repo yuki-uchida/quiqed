@@ -90,11 +90,12 @@ priv struct SendSide {
     finished: bool
     reset: Option<Reset>
     stopped: Option<u64>
+    // A write found the send window full, or the limit of the peer reached.
     blocked: bool
+    limited: bool
     place: Place
     // Whether `parked` names this stream. It may be ready again before that list is emptied.
     parked: bool
-    blocked_at: Option<u64>
 }
 
 priv struct RecvSide {
@@ -132,9 +133,9 @@ priv fn SendSide.new(limit: u64) -> SendSide {
         reset: .None,
         stopped: .None,
         blocked: false,
+        limited: false,
         place: .Idle,
         parked: false,
-        blocked_at: .None,
     }
 }
 
@@ -512,12 +513,6 @@ priv fn Streams.make_ready(mut s: Streams, id: u64) {
         s.streams[idx].send.place = Place.Ready
         let priority = s.streams[idx].send.priority
         s.ready_push_back(id, priority)
-    } else if s.streams[idx].send.buffer.sent() < s.streams[idx].send.buffer.end()
-        && s.streams[idx].send.blocked_at != .Some(limit)
-    {
-        s.streams[idx].send.blocked_at = .Some(limit)
-        s.blocked_stream += 1
-        s.control_insert(Control.StreamDataBlocked(id))
     }
 }
 
@@ -678,10 +673,10 @@ pub fn Streams.stop(mut s: Streams, id: u64, code: u64) -> () fails { ReadError 
     s.maybe_drop(id)
 }
 
+// Takes no more than the peer allows on the stream, and no more than the send window
+// holds for all of them. After 0 a Writable event tells when to go on.
 pub fn Streams.write(mut s: Streams, id: u64, data: [u8]) -> u64 fails { WriteError } {
-    let avail = std.u64.saturating_sub(s.send_window, s.buffered)
-    let accepted: u64 = 0
-    let newly_blocked = false
+    let window = std.u64.saturating_sub(s.send_window, s.buffered)
     let idx = match s.stream_index(id) {
         .Some(value) => value,
         .None => {
@@ -699,23 +694,24 @@ pub fn Streams.write(mut s: Streams, id: u64, data: [u8]) -> u64 fails { WriteEr
     if s.streams[idx].send.reset.is_some() || s.streams[idx].send.finished {
         fail WriteError.Closed
     }
-    if data.len() != 0 {
-        if avail == 0 {
-            if !s.streams[idx].send.blocked {
-                s.streams[idx].send.blocked = true
-                newly_blocked = true
-            }
-        } else {
-            accepted = mn(data.len(), avail)
-            s.streams[idx].send.buffer.write(data[..accepted])
-        }
+    if data.len() == 0 {
+        return 0
     }
-    if newly_blocked {
-        s.writers.push_back(id)
-    }
+    let room = std.u64.saturating_sub(s.streams[idx].send.limit, s.streams[idx].send.buffer.end())
+    let accepted = mn(mn(data.len(), window), room)
     if accepted > 0 {
+        s.streams[idx].send.buffer.write(data[..accepted])
         s.buffered = std.u64.saturating_add(s.buffered, accepted)
         s.make_ready(id)
+    } else if window == 0 {
+        if !s.streams[idx].send.blocked {
+            s.streams[idx].send.blocked = true
+            s.writers.push_back(id)
+        }
+    } else if !s.streams[idx].send.limited {
+        s.streams[idx].send.limited = true
+        s.blocked_stream += 1
+        s.control_insert(Control.StreamDataBlocked(id))
     }
     accepted
 }
@@ -781,6 +777,7 @@ priv fn Streams.reset_send(mut s: Streams, id: u64, code: u64) -> bool {
     s.streams[idx].send.buffer = quic_engine.buffers.SendBuffer.new()
     s.streams[idx].send.place = Place.Idle
     s.streams[idx].send.blocked = false
+    s.streams[idx].send.limited = false
     s.streams[idx].send.reset = .Some(Reset { code, final_size, acked: false })
     if place == Place.Ready {
         s.ready_remove(id, priority)
@@ -961,9 +958,12 @@ priv fn Streams.handle_max_stream_data(mut s: Streams, id: u64, limit: u64) -> (
     }
     if limit > s.streams[cut].send.limit {
         s.streams[cut].send.limit = limit
+        if s.streams[cut].send.limited {
+            s.streams[cut].send.limited = false
+            s.control_remove(Control.StreamDataBlocked(id))
+            s.events.push_back(StreamEvent.Writable(id))
+        }
     }
-    s.control_remove(Control.StreamDataBlocked(id))
-    s.make_ready(id)
 }
 
 pub fn Streams.on_frame(mut s: Streams, frame: quic_engine.frames.Frame) -> bool fails { FrameError } {
@@ -1121,11 +1121,7 @@ priv fn Streams.emit_controls(mut s: Streams, mut out: Vec<u8>, limit: u64, mut 
                 let value: Option<u64> = .None
                 let found = s.stream_index(id)
                 if found is .Some(idx) {
-                    if s.streams[idx].has_send
-                        && s.streams[idx].send.reset.is_none()
-                        && s.streams[idx].send.buffer.sent() < s.streams[idx].send.buffer.end()
-                        && s.streams[idx].send.buffer.sent() >= s.streams[idx].send.limit
-                    {
+                    if s.streams[idx].has_send && s.streams[idx].send.limited {
                         value = .Some(s.streams[idx].send.limit)
                     }
                 }
