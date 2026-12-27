@@ -35,12 +35,7 @@ impl<C: Crypto> Connection<C> {
             State::Closing { .. } => return self.transmit_close(out),
             _ => {}
         }
-        if self.keep_alive_due(now) {
-            self.keep_alive_ping = true;
-            if let Some(i) = self.config.keep_alive {
-                self.keep_alive_at = Some(now.saturating_add(i));
-            }
-        }
+        self.keep_alive(now);
         if let Some(route) = self.transmit_response(now, out) {
             return Some(route);
         }
@@ -85,9 +80,6 @@ impl<C: Crypto> Connection<C> {
             return None;
         }
         self.stats.sent_bytes = self.stats.sent_bytes.saturating_add(out.len() as u64);
-        if let Some(interval) = self.config.keep_alive {
-            self.keep_alive_at = Some(now.saturating_add(interval));
-        }
         route
     }
 
@@ -288,8 +280,7 @@ impl<C: Crypto> Connection<C> {
             }
         }
         // While the window is closed, ACKs wait for their own deadline.
-        self.window_open(id, 1)
-            && (self.other_content(id) || (id.level() == Level::OneRtt && self.keep_alive_due(now)))
+        self.window_open(id, 1) && (self.other_content(id) || self.ping_due(id))
     }
 
     fn record_sent(&mut self, id: SpaceId, now: u64, b: Built) {
@@ -331,11 +322,17 @@ impl<C: Crypto> Connection<C> {
         if let SpaceId::Path(path) = id {
             self.phase.packets = self.phase.packets.saturating_add(1);
             self.phase.start.entry(path).or_insert(pn);
-            if b.eliciting {
-                self.keep_alive_ping = false;
+            if let Some(p) = self.paths.get_mut(&path) {
+                if b.eliciting {
+                    p.ping_due = false;
+                }
+                if !b.off_route {
+                    p.keep_alive_at = self.config.keep_alive.map(|i| now.saturating_add(i));
+                }
             }
         }
     }
+
     // Appends a packet header at the current end of `out` and prepares to write frames.
     fn start_packet(
         &mut self,
@@ -475,7 +472,7 @@ impl<C: Crypto> Connection<C> {
             || self
                 .space(id)
                 .map_or(false, |s| s.probes > 0 || s.non_eliciting >= 32)
-            || (level == Level::OneRtt && self.keep_alive_ping);
+            || self.ping_due(id);
         let exp = self.local_params.ack_delay_exponent;
         let ack_path = if level == Level::OneRtt && self.multipath {
             Some(Self::path_id(id))
@@ -565,7 +562,7 @@ impl<C: Crypto> Connection<C> {
                 Some(s) => (s.probes, s.non_eliciting >= 32),
                 None => (0, false),
             };
-            if (probes > 0 || force_ping || (level == Level::OneRtt && self.keep_alive_ping))
+            if (probes > 0 || force_ping || self.ping_due(id))
                 && encode::numbers(out, data_limit, &[0x01])
             {
                 eliciting = true;
@@ -777,14 +774,30 @@ impl<C: Crypto> Connection<C> {
         }
     }
 
-    fn keep_alive_due(&self, now: u64) -> bool {
-        if self.keep_alive_ping {
-            return true;
+    fn ping_due(&self, id: SpaceId) -> bool {
+        match id {
+            SpaceId::Path(path) => self.paths.get(&path).map_or(false, |p| p.ping_due),
+            _ => false,
         }
+    }
+
+    // draft-21 section 5.9: every path is kept alive for itself, so that one that waits to
+    // take over keeps its place in middleboxes, and is known to be dead before it is needed.
+    // A suspect path has its own probes.
+    fn keep_alive(&mut self, now: u64) {
         if !self.handshake_complete || !self.tls.ready(Level::OneRtt) {
-            return false;
+            return;
         }
-        self.keep_alive_at.map_or(false, |at| at <= now)
+        let interval = match self.config.keep_alive {
+            Some(interval) => interval,
+            None => return,
+        };
+        for p in self.paths.values_mut() {
+            if p.usable() && p.keep_alive_at.map_or(false, |at| at <= now) {
+                p.ping_due = true;
+                p.keep_alive_at = Some(now.saturating_add(interval));
+            }
+        }
     }
 
     // RFC 9000 section 10.1: the idle period is at least three PTOs.
@@ -808,7 +821,9 @@ impl<C: Crypto> Connection<C> {
             best = include_min(best, Some(self.last_activity.saturating_add(period)));
         }
         if self.handshake_complete && self.tls.ready(Level::OneRtt) {
-            best = include_min(best, self.keep_alive_at);
+            for p in self.paths.values().filter(|p| p.usable()) {
+                best = include_min(best, p.keep_alive_at);
+            }
         }
         for id in [SpaceId::Initial, SpaceId::Handshake] {
             best = include_min(best, self.space_deadline(id));
@@ -968,16 +983,6 @@ impl<C: Crypto> Connection<C> {
         }
         for id in &spaces {
             self.expire_pto(*id, now);
-        }
-        if self.handshake_complete && self.tls.ready(Level::OneRtt) {
-            if let Some(at) = self.keep_alive_at {
-                if now >= at {
-                    if let Some(interval) = self.config.keep_alive {
-                        self.keep_alive_ping = true;
-                        self.keep_alive_at = Some(now.saturating_add(interval));
-                    }
-                }
-            }
         }
         self.pump_stream_events();
     }
@@ -1469,6 +1474,16 @@ impl<C: Crypto> Connection<C> {
 
     pub fn route(&self, path: u32) -> Option<u32> {
         self.paths.get(&path).map(|p| p.route)
+    }
+
+    // Whether the connection may still send to the route. The number of any other route is free
+    // for a new address.
+    pub fn uses_route(&self, route: u32) -> bool {
+        self.paths.values().any(|p| {
+            p.route == route
+                || p.prev_route == Some(route)
+                || p.response.map_or(false, |r| r.route == route)
+        })
     }
 
     // Number of sent packets still tracked in every space (for tests and diagnostics).

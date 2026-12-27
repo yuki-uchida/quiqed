@@ -26,6 +26,7 @@ use crate::connection::{
 use crate::connection_net::*;
 use crate::crypto::{Crypto, Level};
 use crate::fake_crypto::FakeCrypto;
+use crate::streams::Dir;
 
 fn mp_config(max_paths: u32) -> Config {
     let mut c = Config::new();
@@ -1243,6 +1244,46 @@ fn dead_path_is_closed_in_the_end() {
     assert!(app.client_log.closed == 0 && app.server_log.closed == 0);
 }
 
+// draft-21 section 5.9: a path without data is kept alive like the one that has it, and
+// its death shows before it is needed. Without the setting nothing is sent on it.
+fn idle_paths_are_kept_alive() {
+    for interval in [Some(1_000_000), None] {
+        let mut config = mp_config(2);
+        config.keep_alive = interval;
+        let mut p = pair_with(config, mp_config(2), 291);
+        let mut net = links2(5_000, 1_000_000, 40_000, 1_000_000);
+        let mut now = 0u64;
+        handshake_mp(&mut p, &mut net, &mut now);
+        assert!(p.client.open_path(now, 1) == Ok(1));
+        settle(&mut p, &mut net, &mut now, 500_000);
+        let sent = |p: &Pair| [0, 1].map(|path| stat(&p.client, path).bytes_sent);
+        let stream = p.client.streams().open(Dir::Uni).unwrap();
+        for busy in [true, false] {
+            let before = sent(&p);
+            for _ in 0..49 {
+                if busy {
+                    assert!(p.client.streams().write(stream, &[7; 100]) == Ok(100));
+                }
+                wake(&mut net, false, now);
+                settle(&mut p, &mut net, &mut now, 100_000);
+            }
+            let after = sent(&p);
+            for path in 0..2 {
+                let bytes = after[path] - before[path];
+                match (interval, path == 0 && busy) {
+                    (_, true) => assert!(bytes > 4_900),
+                    (Some(_), _) => assert!((4 * 25..8 * 60).contains(&bytes), "{}", bytes),
+                    (None, _) => assert!(bytes == 0, "{}", bytes),
+                }
+            }
+        }
+        net.links.get_mut(&1).unwrap().on(false);
+        settle(&mut p, &mut net, &mut now, 1_400_000);
+        assert!(stat(&p.client, 1).suspect == interval.is_some());
+        assert!(!stat(&p.client, 0).suspect);
+    }
+}
+
 // draft-21 sections 3.4 and 4.3: a closed path ID never comes back, as its packet numbers
 // would repeat, and an old PATH_STATUS does not undo a newer one.
 fn late_frames_change_nothing() {
@@ -1409,6 +1450,7 @@ fn main() {
     silent_paths_are_probed_often();
     dead_path_is_closed_in_the_end();
     late_frames_change_nothing();
+    idle_paths_are_kept_alive();
     control_frames_pass_a_transfer();
     closing_a_dead_path_is_no_delay();
     println!("multipath ok");

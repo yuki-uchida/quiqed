@@ -20,19 +20,20 @@ pub const PATH_UNSTABLE_OR_POOR: u64 = 0x3e76;
 
 // Handshake bytes buffered ahead of the read offset. RFC 9000 section 7.5 asks for at least 4096.
 pub const CRYPTO_LIMIT: u64 = 1 << 16;
-pub const PACKET_THRESHOLD: u64 = 3;
 pub const MAX_CID_LEN: usize = 20;
 
 #[derive(Clone)]
 pub struct Config {
     pub params: Params,
     pub mtu: usize,
-    // Microseconds between keep-alive PINGs; None disables them.
+    // A path that sends nothing for this many microseconds sends a PING; None disables that.
     pub keep_alive: Option<u64>,
     pub send_window: usize,
     // Byte bound of the outgoing and incoming DATAGRAM queues.
     pub datagram_buffer: usize,
     pub initial_rtt: u64,
+    // A packet counts as lost once this many later ones are acknowledged.
+    pub packet_threshold: u64,
     // RFC 9001 section 6 recommends a key update after 2^23 packets.
     pub key_update_after: u64,
     // Multipath is negotiated when both sides set at least 2.
@@ -57,6 +58,7 @@ impl Config {
             send_window: 1 << 20,
             datagram_buffer: 65536,
             initial_rtt: 333_000,
+            packet_threshold: 3,
             key_update_after: 1 << 23,
             max_paths: 1,
         }
@@ -266,9 +268,9 @@ pub struct PacketSpace {
 }
 
 impl PacketSpace {
-    pub fn new(at_once: bool, now: u64) -> Self {
+    pub fn new(at_once: bool, now: u64, config: &Config) -> Self {
         Self {
-            sent: SentPackets::new(PACKET_THRESHOLD),
+            sent: SentPackets::new(config.packet_threshold),
             received: Received::new(at_once),
             probes: 0,
             tracked: 0,
@@ -306,6 +308,8 @@ pub struct Path {
     pub suspect: bool,
     pub suspect_since: u64,
     pub last_received: u64,
+    pub keep_alive_at: Option<u64>,
+    pub ping_due: bool,
     pub lost_packets: u64,
     pub local_backup: bool,
     pub status_seq: u64,
@@ -333,7 +337,7 @@ impl Path {
             prev_route: None,
             bytes_received: 0,
             bytes_sent: 0,
-            space: PacketSpace::new(false, now),
+            space: PacketSpace::new(false, now, config),
             rtt: Rtt::new(config.initial_rtt),
             congestion: NewReno::new(config.mtu as u64),
             first_rtt_sample: None,
@@ -344,6 +348,8 @@ impl Path {
             suspect: false,
             suspect_since: 0,
             last_received: now,
+            keep_alive_at: config.keep_alive.map(|i| now.saturating_add(i)),
+            ping_due: false,
             lost_packets: 0,
             local_backup: false,
             status_seq: 0,
@@ -460,8 +466,6 @@ pub struct Connection<C: Crypto> {
     pub handshake_complete: bool,
     pub handshake_confirmed: bool,
     pub handshake_done_due: bool,
-    pub keep_alive_at: Option<u64>,
-    pub keep_alive_ping: bool,
     pub datagrams_blocked: bool,
     // Paths on which the close still has to go out.
     pub close_paths: Vec<u32>,
@@ -525,8 +529,9 @@ impl<C: Crypto> Connection<C> {
         let idle_timeout = local_params.max_idle_timeout.saturating_mul(1000);
         let send_window = config.send_window as u64;
         let mtu = config.mtu;
-        let keep_alive_at = config.keep_alive.map(|i| now.saturating_add(i));
         let peer_scid = ids.peer.clone();
+        let initial = PacketSpace::new(true, now, &config);
+        let handshake = PacketSpace::new(true, now, &config);
         let mut conn = Self {
             side,
             tls: crypto,
@@ -536,8 +541,8 @@ impl<C: Crypto> Connection<C> {
             peer_scid,
             peer_params: None,
             state: State::Handshaking,
-            initial: Some(PacketSpace::new(true, now)),
-            handshake: Some(PacketSpace::new(true, now)),
+            initial: Some(initial),
+            handshake: Some(handshake),
             paths,
             pending: BTreeMap::new(),
             multipath: false,
@@ -576,8 +581,6 @@ impl<C: Crypto> Connection<C> {
             handshake_complete: false,
             handshake_confirmed: false,
             handshake_done_due: false,
-            keep_alive_at,
-            keep_alive_ping: false,
             datagrams_blocked: false,
             close_paths: Vec::new(),
             close_seen: 0,

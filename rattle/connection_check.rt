@@ -928,6 +928,10 @@ fn spoofed_route_timeout_fallback() {
         p.server.route(0) == Some(9),
         "highest non-probing packet moves the path"
     );
+    assert!(
+        p.server.uses_route(9) && p.server.uses_route(0),
+        "the old route is kept until the new one is validated"
+    );
     let mut challenge: Vec<u8> = Vec::new();
     assert!(
         p.server.transmit(t0, &mut challenge) == Some(9),
@@ -967,6 +971,7 @@ fn spoofed_route_timeout_fallback() {
         p.server.route(0) == Some(0),
         "validation times out and falls back"
     );
+    assert!(p.server.uses_route(0) && !p.server.uses_route(9));
     assert!(t > t0 && t <= t0 + 4_000_000, "fallback after about 3 PTOs");
     let mut cl = EvLog::new();
     let mut sl = EvLog::new();
@@ -1208,6 +1213,25 @@ fn idle_dies_with_keep_alive() {
     assert!(sl.reason == Some(connection::Reason::TimedOut));
     assert!(cl.drained == 1 && sl.drained == 1);
     assert!(p.client.timeout().is_none() && p.server.timeout().is_none());
+}
+
+fn reordering_within_the_threshold_is_no_loss() {
+    let mut lost = Vec::new();
+    for threshold in [3, 1_000] {
+        let mut client = Config::new();
+        client.packet_threshold = threshold;
+        let mut p = pair_with(client, Config::new(), 381);
+        let mut net = Net::new(382);
+        net.delay = 50_000;
+        net.jitter = 3_000;
+        let mut now = 0u64;
+        settle(&mut p, &mut net, &mut now, 500_000);
+        let mut app = BulkApp::new(500_000, 0, 383);
+        run_net(&mut p, &mut net, &mut now, 20_000_000, &mut app);
+        assert!(app.server_done);
+        lost.push(p.client.stats().lost_packets);
+    }
+    assert!(lost[0] > 0 && lost[1] == 0, "{:?}", lost);
 }
 
 fn pto_retransmits_data() {
@@ -2285,8 +2309,10 @@ fn path_response_follows_the_challenge() {
         let mut probe = crafted(&mut p.client, crypto::Level::OneRtt, &[], &padded);
         let received = probe.len();
         p.server.receive(now, 6, &mut probe);
+        assert!(p.server.uses_route(6) && p.server.uses_route(0));
         let mut buf: Vec<u8> = Vec::new();
         assert!(p.server.transmit(now, &mut buf) == Some(6));
+        assert!(!p.server.uses_route(6));
         assert!(buf.len() == (3 * received).min(1200), "{} bytes", buf.len());
         assert!(p.server.route(0) == Some(0) && p.server.stats().in_flight == in_flight);
         while let Some(route) = p.server.transmit(now, &mut buf) {
@@ -2348,6 +2374,7 @@ fn main() {
     pto_backoff_resets();
     forgets_discarded_in_flight();
     idle_dies_with_keep_alive();
+    reordering_within_the_threshold_is_no_loss();
     pto_retransmits_data();
     window_does_not_grow_when_app_limited();
     stateless_reset_detected();
