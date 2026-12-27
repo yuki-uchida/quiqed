@@ -1,0 +1,159 @@
+use crate::core::{decode, encode, MAX_VARINT};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum StreamError {
+    Truncated,
+    WrongType,
+    Offset,
+    FlowControl,
+    FinalSize,
+    Conflict,
+    WrongStream,
+}
+
+pub struct StreamFrame<'a> {
+    pub id: u64,
+    pub offset: u64,
+    pub fin: bool,
+    pub data: &'a [u8],
+}
+
+fn number(input: &[u8], at: &mut usize) -> Result<u64, StreamError> {
+    let (n, used) = decode(&input[*at..]).ok_or(StreamError::Truncated)?;
+    *at += used;
+    Ok(n)
+}
+
+pub fn parse(input: &[u8]) -> Result<(StreamFrame<'_>, usize), StreamError> {
+    if input.is_empty() {
+        return Err(StreamError::Truncated);
+    }
+    let flags = input[0];
+    if flags < 8 || flags > 15 {
+        return Err(StreamError::WrongType);
+    }
+    let mut at = 1;
+    let id = number(input, &mut at)?;
+    let offset = if flags & 4 != 0 {
+        number(input, &mut at)?
+    } else {
+        0
+    };
+    let len = if flags & 2 != 0 {
+        number(input, &mut at)?
+    } else {
+        (input.len() - at) as u64
+    };
+    if len > MAX_VARINT - offset {
+        return Err(StreamError::Offset);
+    }
+    if len > (input.len() - at) as u64 {
+        return Err(StreamError::Truncated);
+    }
+    let end = at + len as usize;
+    Ok((
+        StreamFrame {
+            id,
+            offset,
+            fin: flags & 1 != 0,
+            data: &input[at..end],
+        },
+        end,
+    ))
+}
+
+pub fn write(frame: &StreamFrame<'_>, out: &mut [u8]) -> Option<usize> {
+    let len = frame.data.len() as u64;
+    if frame.offset > MAX_VARINT || len > MAX_VARINT - frame.offset {
+        return None;
+    }
+    let mut header = [0u8; 25];
+    header[0] = 14 + frame.fin as u8;
+    let mut used = 1;
+    for n in [frame.id, frame.offset, len] {
+        used += encode(n, &mut header[used..])?;
+    }
+    if out.len() < used || out.len() - used < frame.data.len() {
+        return None;
+    }
+    out[..used].copy_from_slice(&header[..used]);
+    let end = used + frame.data.len();
+    out[used..end].copy_from_slice(frame.data);
+    Some(end)
+}
+
+// One bounded stream. Retain prior bytes to check overlapping retransmissions.
+pub struct Receiver<'a> {
+    id: u64,
+    data: &'a mut [u8],
+    present: &'a mut [bool],
+    high: usize,
+    read: usize,
+    final_size: Option<usize>,
+}
+
+impl<'a> Receiver<'a> {
+    pub fn new(id: u64, data: &'a mut [u8], present: &'a mut [bool]) -> Option<Self> {
+        if id > MAX_VARINT || data.len() != present.len() {
+            return None;
+        }
+        for flag in present.iter_mut() {
+            *flag = false;
+        }
+        Some(Self {
+            id,
+            data,
+            present,
+            high: 0,
+            read: 0,
+            final_size: None,
+        })
+    }
+
+    pub fn receive(&mut self, frame: &StreamFrame<'_>) -> Result<&[u8], StreamError> {
+        if frame.id != self.id {
+            return Err(StreamError::WrongStream);
+        }
+        if frame.offset > MAX_VARINT || frame.data.len() as u64 > MAX_VARINT - frame.offset {
+            return Err(StreamError::Offset);
+        }
+        let end = frame.offset + frame.data.len() as u64;
+        if let Some(size) = self.final_size {
+            if end > size as u64 || (frame.fin && end != size as u64) {
+                return Err(StreamError::FinalSize);
+            }
+        }
+        if frame.fin && end < self.high as u64 {
+            return Err(StreamError::FinalSize);
+        }
+        if end > self.data.len() as u64 {
+            return Err(StreamError::FlowControl);
+        }
+        let start = frame.offset as usize;
+        let stop = end as usize;
+        for i in start..stop {
+            if self.present[i] && self.data[i] != frame.data[i - start] {
+                return Err(StreamError::Conflict);
+            }
+        }
+        if frame.fin {
+            self.final_size = Some(stop);
+        }
+        if stop > self.high {
+            self.high = stop;
+        }
+        for i in start..stop {
+            self.data[i] = frame.data[i - start];
+            self.present[i] = true;
+        }
+        let old = self.read;
+        while self.read < self.high && self.present[self.read] {
+            self.read += 1;
+        }
+        Ok(&self.data[old..self.read])
+    }
+
+    pub fn finished(&self) -> bool {
+        self.final_size == Some(self.read)
+    }
+}
