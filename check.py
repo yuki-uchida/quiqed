@@ -2,8 +2,8 @@
 
 python check.py            every module
 python check.py buffers    only rattle/buffers_check.rt
-python check.py --mutate buffers buffers.rt OLD NEW
-                           succeeds when the check notices OLD replaced by NEW
+python check.py --mutate buffers buffers.rt OLD NEW [FILE OLD NEW]...
+                           succeeds when the check notices every single replacement
 """
 import concurrent.futures
 import shutil
@@ -12,9 +12,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+import bench
+
 ROOT = Path(__file__).resolve().parent
 WORK = ROOT / ".work"
-RATTLE = ROOT / ".tools/rattle-x86_64-windows/build.cmd"
+RATTLE = bench.RATTLE / "build.cmd"
 DIALECT = "#![dialect(Rust)]"
 
 
@@ -33,8 +35,6 @@ def check(module, compiler, mutation=None):
             for source in (ROOT / "rattle").glob("*.rt"):
                 text = source.read_text(encoding="utf-8").replace(DIALECT, "", 1)
                 if mutation and source.name == mutation[0]:
-                    if text.count(mutation[1]) != 1:
-                        sys.exit(f"found {text.count(mutation[1])} times: {mutation[1]}")
                     text = text.replace(mutation[1], mutation[2])
                 (Path(td) / f"{source.stem}.rs").write_text(text, encoding="utf-8")
             built = run(["rustc", "--edition=2021", "-Adead_code", "-Cdebuginfo=0", "-Coverflow-checks=on",
@@ -53,14 +53,19 @@ def check(module, compiler, mutation=None):
 def main():
     WORK.mkdir(exist_ok=True)
     if sys.argv[1:2] == ["--mutate"]:
-        module, *mutation = sys.argv[2:]
-        if not (ROOT / "rattle" / mutation[0]).is_file():
-            sys.exit(f"no file rattle/{mutation[0]}")
-        error = check(module, "rustc", mutation)
-        if not error or error.startswith("build failed"):
-            sys.exit(f"not noticed: {mutation}\n{error or ''}")
-        print(f"{module} notices {mutation[1]!r} -> {mutation[2]!r}")
-        return
+        module, *rest = sys.argv[2:]
+        mutations = [rest[i:i + 3] for i in range(0, len(rest), 3)]
+        for name, old, _ in mutations:
+            found = (ROOT / "rattle" / name).read_text(encoding="utf-8").count(old)
+            if found != 1:
+                sys.exit(f"rattle/{name} contains {found} times: {old}")
+        missed = False
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            for m, error in zip(mutations, pool.map(lambda m: check(module, "rustc", m), mutations)):
+                noticed = error and not error.startswith("build failed")
+                missed |= not noticed
+                print("noticed" if noticed else f"NOT NOTICED {error or ''}", f"{m[1]!r} -> {m[2]!r}")
+        sys.exit(missed)
     known = sorted(p.stem.removesuffix("_check") for p in (ROOT / "rattle").glob("*_check.rt"))
     modules = sys.argv[1:] or known
     if not modules or set(modules) - set(known):

@@ -155,7 +155,8 @@ impl<C: Crypto> Connection<C> {
     pub fn on_timeout(&mut self, now: u64);
     pub fn event(&mut self) -> Option<Event>;
     pub fn streams(&mut self) -> &mut Streams;
-    pub fn send_datagram(&mut self, data: Vec<u8>) -> Result<(), DatagramError>;
+    // 送信待ちがいっぱいのとき、trueなら古いものから捨て、falseならErr(Full)を返す
+    pub fn send_datagram(&mut self, data: Vec<u8>, drop_oldest: bool) -> Result<(), DatagramError>;
     pub fn receive_datagram(&mut self) -> Option<Vec<u8>>;
     pub fn max_datagram(&self) -> Option<usize>;
     pub fn close(&mut self, now: u64, code: u64, reason: &[u8]);

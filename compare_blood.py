@@ -11,10 +11,12 @@ import sys
 import tempfile
 from pathlib import Path
 
+import bench
+
 ROOT = Path(__file__).resolve().parent
 WORK = ROOT / ".work"
-RATTLE = ROOT / ".tools/rattle-x86_64-windows/build.cmd"
-BLOOD = ROOT / ".tools/bin/blood.exe"
+RATTLE = bench.RATTLE / "build.cmd"
+BLOOD = bench.TOOLS / "bin/blood.exe"
 GROUPS = (
     "ranges ",
     "encode ",

@@ -1,0 +1,1186 @@
+// Sending side of the connection engine: packet assembly, timers, close and
+// the public driver API.
+use crate::buffers::SendBuffer;
+use crate::connection::*;
+use crate::core::MAX_VARINT;
+use crate::crypto::{Crypto, Level, Side};
+use crate::encode;
+use crate::packet;
+use crate::recovery::{NewReno, Rtt, Sent};
+use crate::streams::Streams;
+
+// A header, the longest ACK header and the tag; less room is not worth a packet.
+const MIN_ROOM: usize = 48;
+
+struct PacketStart {
+    pn: u64,
+    pn_len: usize,
+    start: usize,
+    header_len: usize,
+    pn_offset: usize,
+    len_at: usize,
+    length_width: usize,
+}
+
+impl<C: Crypto> Connection<C> {
+    pub fn transmit(&mut self, now: u64, out: &mut Vec<u8>) -> Option<u32> {
+        out.clear();
+        match &self.state {
+            State::Closed | State::Draining { .. } => return None,
+            State::Closing { .. } => return self.transmit_close(now, out),
+            _ => {}
+        }
+        if self.keep_alive_due(now) {
+            self.keep_alive_ping = true;
+            if let Some(i) = self.config.keep_alive {
+                self.keep_alive_at = Some(now.saturating_add(i));
+            }
+        }
+        let handshake_alive = self.handshake.is_some() && self.tls.ready(Level::Handshake);
+        // A client discards Initial keys when it first sends a Handshake packet.
+        let skip_initial =
+            self.side == Side::Client && handshake_alive && self.level_due(SpaceId::Handshake, now);
+        let coalesce_handshake =
+            self.side == Side::Server && handshake_alive && self.level_due(SpaceId::Handshake, now);
+        let mut route = None;
+        let mut initial_elicited = false;
+        // One datagram coalesces the handshake spaces and path 0.
+        for id in [SpaceId::Initial, SpaceId::Handshake, SpaceId::Path(0)] {
+            if id == SpaceId::Initial && skip_initial {
+                continue;
+            }
+            let sent = self.try_send_space(id, now, out, coalesce_handshake, &mut initial_elicited);
+            route = route.or(sent);
+        }
+        if route.is_none() {
+            out.clear();
+            return None;
+        }
+        self.stats.sent_bytes = self.stats.sent_bytes.saturating_add(out.len() as u64);
+        if let Some(interval) = self.config.keep_alive {
+            self.keep_alive_at = Some(now.saturating_add(interval));
+        }
+        route
+    }
+
+    fn try_send_space(
+        &mut self,
+        id: SpaceId,
+        now: u64,
+        out: &mut Vec<u8>,
+        coalesce_handshake: bool,
+        initial_elicited: &mut bool,
+    ) -> Option<u32> {
+        let level = id.level();
+        if !self.tls.ready(level) {
+            return None;
+        }
+        if level == Level::OneRtt && (!self.handshake_complete || self.tls.handshaking()) {
+            return None;
+        }
+        if !self.level_due(id, now) {
+            return None;
+        }
+        if level == Level::OneRtt {
+            self.issue_ids();
+        }
+        let start = out.len();
+        let mut room = self.config.mtu.saturating_sub(start);
+        let budget = self.anti_amplification_room(id).min(usize::MAX as u64) as usize;
+        let elicits = level == Level::Initial
+            && (self.crypto_streams[0].send.pending(MAX_VARINT)
+                || self.space(id).map_or(false, |s| s.probes > 0));
+        // RFC 9000 section 14.1: datagrams with an Initial packet have full size when the
+        // client sends them or when they elicit an acknowledgement.
+        let mut pad = match level {
+            Level::Initial => elicits || self.side == Side::Client,
+            Level::Handshake => *initial_elicited,
+            Level::OneRtt => false,
+        };
+        if elicits
+            && coalesce_handshake
+            && self.window_open(SpaceId::Handshake, 2)
+            && budget >= room
+        {
+            // The Handshake packet behind this one fills the datagram.
+            room = room.min(320);
+            pad = false;
+        }
+        if room.min(budget) < MIN_ROOM || (pad && budget < room) {
+            return None;
+        }
+        let open = self.window_open(id, 1);
+        let built = self.build(now, id, room.min(budget), pad, open, out)?;
+        if id == SpaceId::Initial && built.eliciting {
+            *initial_elicited = true;
+        }
+        let route = self.path_of(id).map(|p| p.route);
+        self.record_sent(id, now, built);
+        if id == SpaceId::Handshake && self.side == Side::Client {
+            self.discard(Level::Initial);
+        }
+        route
+    }
+
+    // Whether the congestion window takes this many full packets. Probes ignore it.
+    fn window_open(&self, id: SpaceId, packets: u64) -> bool {
+        let need = packets * self.config.mtu as u64;
+        self.space(id).map_or(false, |s| s.probes > 0)
+            || self
+                .path_of(id)
+                .map_or(false, |p| p.congestion.available() >= need)
+    }
+
+    fn anti_amplification_room(&self, id: SpaceId) -> u64 {
+        let p = match self.path_of(id) {
+            Some(p) => p,
+            None => return 0,
+        };
+        if self.side == Side::Client || p.validated {
+            return u64::MAX / 4;
+        }
+        p.bytes_received
+            .saturating_mul(3)
+            .saturating_sub(p.bytes_sent)
+    }
+
+    fn other_content(&self, id: SpaceId) -> bool {
+        if self.crypto_streams[level_index(id.level())]
+            .send
+            .pending(MAX_VARINT)
+        {
+            return true;
+        }
+        match id {
+            SpaceId::Path(_) => {
+                if self.handshake_done_due
+                    || !self.datagrams_out.is_empty()
+                    || self.streams.pending()
+                {
+                    return true;
+                }
+                if let Some(p) = self.path_of(id) {
+                    if p.response.is_some() || p.challenge_due || p.local_ids.missing() > 0 {
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn level_due(&self, id: SpaceId, now: u64) -> bool {
+        let space = match self.space(id) {
+            Some(s) => s,
+            None => return false,
+        };
+        if space.probes > 0 || space.received.deadline().map_or(false, |d| d <= now) {
+            return true;
+        }
+        // While the window is closed, ACKs wait for their own deadline.
+        self.window_open(id, 1)
+            && (self.other_content(id) || (id.level() == Level::OneRtt && self.keep_alive_due(now)))
+    }
+
+    fn record_sent(&mut self, id: SpaceId, now: u64, b: Built) {
+        if b.eliciting && !self.sent_since_recv {
+            self.last_activity = now;
+            self.sent_since_recv = true;
+        }
+        let bytes = if b.eliciting { b.len as u64 } else { 0 };
+        let pn = b.pn;
+        self.stats.sent_packets = self.stats.sent_packets.saturating_add(1);
+        let sent = Sent {
+            pn,
+            time: now,
+            bytes,
+            eliciting: b.eliciting,
+            payload: Payload {
+                records: b.records,
+                requeued: false,
+            },
+        };
+        if let Some(s) = self.space_mut(id) {
+            s.sent.record(sent);
+            if b.eliciting {
+                s.non_eliciting = 0;
+                if s.probes > 0 {
+                    s.probes -= 1;
+                }
+            } else {
+                s.non_eliciting = s.non_eliciting.saturating_add(1);
+            }
+        }
+        if let Some(p) = self.path_of_mut(id) {
+            p.bytes_sent = p.bytes_sent.saturating_add(b.len as u64);
+            p.congestion.on_sent(bytes);
+        }
+        if let SpaceId::Path(path) = id {
+            self.phase.packets = self.phase.packets.saturating_add(1);
+            self.phase.start.entry(path).or_insert(pn);
+            if b.eliciting {
+                self.keep_alive_ping = false;
+            }
+        }
+    }
+    // Appends a packet header at the current end of `out` and prepares to write frames.
+    fn start_packet(
+        &mut self,
+        id: SpaceId,
+        out: &mut Vec<u8>,
+        allow_update: bool,
+    ) -> Option<PacketStart> {
+        let start = out.len();
+        let level = id.level();
+        let length_width = if self.config.mtu < 16384 { 2 } else { 4 };
+        let mut key_phase = false;
+        if level == Level::OneRtt {
+            if allow_update {
+                let current = self.tls.key_phase();
+                if self.handshake_confirmed
+                    && self.phase.current == current
+                    && self.phase.acked
+                    && self.phase.packets >= self.config.key_update_after
+                    && self.tls.ready(Level::OneRtt)
+                {
+                    self.tls.update_keys();
+                }
+                let changed = self.tls.key_phase();
+                if self.phase.current != changed {
+                    self.phase.current = changed;
+                    self.phase.packets = 0;
+                    self.phase.acked = false;
+                    self.phase.start.clear();
+                    self.stats.key_updates = self.stats.key_updates.saturating_add(1);
+                }
+            }
+            key_phase = self.tls.key_phase();
+        }
+        let (pn, largest_acked) = {
+            let space = self.space(id)?;
+            (space.sent.next_pn()?, space.sent.largest_acked())
+        };
+        let pn_len = pn_len_for(pn, largest_acked);
+        let header = {
+            let dcid: &[u8] = if level == Level::Initial {
+                match self.paths.get(&0).and_then(|p| p.remote_ids.current()) {
+                    Some(cid) => cid,
+                    None => self.ids.original.as_slice(),
+                }
+            } else {
+                match self.path_of(id).and_then(|p| p.remote_ids.current()) {
+                    Some(cid) => cid,
+                    None => return None,
+                }
+            };
+            cut_header(
+                out,
+                level,
+                pn,
+                pn_len,
+                dcid,
+                &self.ids.local,
+                length_width,
+                key_phase,
+            )
+        };
+        let (header_len, pn_offset, len_at) = match header {
+            Some(h) => h,
+            None => {
+                out.truncate(start);
+                return None;
+            }
+        };
+        Some(PacketStart {
+            pn,
+            pn_len,
+            start,
+            header_len,
+            pn_offset,
+            len_at,
+            length_width,
+        })
+    }
+
+    // Pads the packet to the header protection sample, fixes the Length field and seals in place.
+    fn seal_packet(
+        &mut self,
+        level: Level,
+        pkt: &PacketStart,
+        limit: usize,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let need = pkt.start + pkt.header_len + 4usize.saturating_sub(pkt.pn_len);
+        if out.len() < need {
+            if need > limit {
+                out.truncate(pkt.start);
+                return false;
+            }
+            out.resize(need, 0);
+        }
+        if !finish_header(
+            out,
+            level,
+            pkt.start + pkt.header_len,
+            pkt.start + pkt.len_at,
+            pkt.length_width,
+            pkt.pn_len,
+        ) {
+            out.truncate(pkt.start);
+            return false;
+        }
+        if !self.seal_at(level, pkt.pn, pkt.start, pkt.pn_offset, out) {
+            out.truncate(pkt.start);
+            return false;
+        }
+        true
+    }
+
+    // Appends one packet for `id` at the current end of `out` and seals it in place.
+    fn build(
+        &mut self,
+        now: u64,
+        id: SpaceId,
+        room: usize,
+        pad: bool,
+        window_open: bool,
+        out: &mut Vec<u8>,
+    ) -> Option<Built> {
+        let pkt = self.start_packet(id, out, true)?;
+        let level = id.level();
+        let start = pkt.start;
+        let limit = start + room - 16;
+        // Only an ACK may leave while the congestion window is closed.
+        let data_limit = if window_open { limit } else { start };
+        let mut records: Vec<Record> = Vec::new();
+        let mut eliciting = false;
+        let mut wrote = false;
+        let mut validation_frame = false;
+        let other = self.other_content(id);
+        let sending_other = other
+            || self
+                .space(id)
+                .map_or(false, |s| s.probes > 0 || s.non_eliciting >= 32)
+            || (level == Level::OneRtt && self.keep_alive_ping);
+        let exp = self.local_params.ack_delay_exponent;
+        let ack_largest = {
+            let space = match self.space_mut(id) {
+                Some(s) => s,
+                None => {
+                    out.truncate(start);
+                    return None;
+                }
+            };
+            if space.received.pending()
+                && (sending_other || space.received.deadline().map_or(false, |d| d <= now))
+            {
+                space.received.write(out, limit, None, now, exp)
+            } else {
+                None
+            }
+        };
+        if let Some(largest) = ack_largest {
+            records.push(Record::Ack { space: id, largest });
+            wrote = true;
+        }
+        let idx = level_index(level);
+        while self.crypto_streams[idx].send.pending(MAX_VARINT) {
+            if !write_crypto_frame(
+                out,
+                data_limit,
+                &mut self.crypto_streams[idx].send,
+                level,
+                &mut records,
+            ) {
+                break;
+            }
+            eliciting = true;
+            wrote = true;
+        }
+        if let SpaceId::Path(path_id) = id {
+            if self.handshake_done_due && encode::numbers(out, data_limit, &[0x1e]) {
+                records.push(Record::HandshakeDone);
+                self.handshake_done_due = false;
+                eliciting = true;
+                wrote = true;
+            }
+            if let Some(p) = self.paths.get_mut(&path_id) {
+                if let Some(token) = p.response {
+                    if encode::path_response(out, data_limit, &token) {
+                        p.response = None;
+                        validation_frame = true;
+                        eliciting = true;
+                        wrote = true;
+                    }
+                }
+                if p.challenge_due {
+                    if let Some(token) = p.challenge {
+                        if encode::path_challenge(out, data_limit, &token) {
+                            p.challenge_due = false;
+                            records.push(Record::PathChallenge { path: path_id });
+                            validation_frame = true;
+                            eliciting = true;
+                            wrote = true;
+                        }
+                    }
+                }
+                while let Some(seq) = p.local_ids.write(out, data_limit, None) {
+                    records.push(Record::NewConnectionId {
+                        path: path_id,
+                        sequence: seq,
+                    });
+                    eliciting = true;
+                    wrote = true;
+                }
+                while let Some(seq) = p.remote_ids.write_retire(out, data_limit, None) {
+                    records.push(Record::RetireConnectionId {
+                        path: path_id,
+                        sequence: seq,
+                    });
+                    eliciting = true;
+                    wrote = true;
+                }
+            }
+            let mut popped_any = false;
+            loop {
+                let mut did = false;
+                let mut popped = 0usize;
+                if let Some(d) = self.datagrams_out.front() {
+                    let len = d.len() as u64;
+                    let frame_len = 1 + encode::varint_len(len);
+                    if out.len() + frame_len + d.len() <= data_limit
+                        && encode::numbers(out, data_limit, &[0x31, len])
+                    {
+                        out.extend_from_slice(&d[..]);
+                        popped = d.len();
+                        did = true;
+                    }
+                }
+                if !did {
+                    break;
+                }
+                self.datagrams_out.pop_front();
+                self.datagram_bytes_out = self.datagram_bytes_out.saturating_sub(popped);
+                popped_any = true;
+                eliciting = true;
+                wrote = true;
+            }
+            if popped_any
+                && self.datagrams_blocked
+                && self.datagram_bytes_out < self.config.datagram_buffer
+            {
+                self.datagrams_blocked = false;
+                self.events.push_back(Event::DatagramsUnblocked);
+            }
+            if out.len() < data_limit && self.streams.pending() {
+                let before = out.len();
+                self.fill_scratch.clear();
+                self.streams.fill(out, data_limit, &mut self.fill_scratch);
+                if out.len() > before {
+                    eliciting = true;
+                    wrote = true;
+                    for r in self.fill_scratch.drain(..) {
+                        records.push(Record::Stream(r));
+                    }
+                }
+            }
+        }
+        if !eliciting {
+            let (probes, force_ping) = match self.space(id) {
+                Some(s) => (s.probes, s.non_eliciting >= 32),
+                None => (0, false),
+            };
+            if (probes > 0 || force_ping || (level == Level::OneRtt && self.keep_alive_ping))
+                && encode::numbers(out, data_limit, &[0x01])
+            {
+                eliciting = true;
+                wrote = true;
+            }
+        }
+        if !wrote {
+            out.truncate(start);
+            return None;
+        }
+        // RFC 9000 sections 8.2.1 and 8.2.2: path validation shows that full datagrams get through.
+        let full = if pad {
+            limit
+        } else if validation_frame {
+            limit.min(1200 - 16)
+        } else {
+            0
+        };
+        if out.len() < full {
+            out.resize(full, 0);
+        }
+        if !self.seal_packet(level, &pkt, limit, out) {
+            out.truncate(start);
+            return None;
+        }
+        Some(Built {
+            pn: pkt.pn,
+            len: out.len() - start,
+            eliciting,
+            records,
+        })
+    }
+
+    // Seals the packet at out[start..] in place. Crypto::seal takes a whole packet
+    // as a Vec, so only a coalesced packet is staged; a lone packet is sealed as is.
+    fn seal_at(
+        &mut self,
+        level: Level,
+        pn: u64,
+        start: usize,
+        pn_offset: usize,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        if start == 0 {
+            return self.tls.seal(level, None, pn, pn_offset, out);
+        }
+        self.stage.clear();
+        self.stage.extend_from_slice(&out[start..]);
+        let ok = self.tls.seal(level, None, pn, pn_offset, &mut self.stage);
+        if ok {
+            out.truncate(start);
+            out.extend_from_slice(&self.stage);
+        }
+        ok
+    }
+    fn pto_deadline(&self, id: SpaceId) -> Option<u64> {
+        if !self.tls.ready(id.level()) {
+            return None;
+        }
+        // RFC 9002 section 6.2.1: the server may not be able to read 1-RTT packets yet.
+        if id.level() == Level::OneRtt && !self.handshake_confirmed {
+            return None;
+        }
+        let path = self.path_of(id)?;
+        let space = self.space(id)?;
+        let extra = if id.level() == Level::OneRtt {
+            self.peer_max_ack_delay()
+        } else {
+            0
+        };
+        let full = path
+            .rtt
+            .pto(extra)
+            .saturating_mul(1u64 << space.pto_count.min(16));
+        match space.sent.last_eliciting() {
+            Some(t) => Some(t.saturating_add(full)),
+            None => {
+                if self.side == Side::Client && !self.handshake_complete {
+                    let chosen = if self.handshake.is_some() && self.tls.ready(Level::Handshake) {
+                        SpaceId::Handshake
+                    } else {
+                        SpaceId::Initial
+                    };
+                    if id == chosen {
+                        Some(space.base.max(self.created_at).saturating_add(full))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn keep_alive_due(&self, now: u64) -> bool {
+        if self.keep_alive_ping {
+            return true;
+        }
+        if !self.handshake_complete || !self.tls.ready(Level::OneRtt) {
+            return false;
+        }
+        self.keep_alive_at.map_or(false, |at| at <= now)
+    }
+
+    // RFC 9000 section 10.1: the idle period is at least three PTOs.
+    fn idle_period(&self) -> u64 {
+        if self.idle_timeout == 0 {
+            return 0;
+        }
+        let pto3 = match self.paths.get(&0) {
+            Some(p) => p.rtt.pto(self.peer_max_ack_delay()).saturating_mul(3),
+            None => 0,
+        };
+        self.idle_timeout.max(pto3)
+    }
+
+    pub fn timeout(&self) -> Option<u64> {
+        match &self.state {
+            State::Closed => return None,
+            State::Closing { until, .. } | State::Draining { until } => return Some(*until),
+            _ => {}
+        }
+        let mut best: Option<u64> = None;
+        let period = self.idle_period();
+        if period > 0 {
+            best = include_min(best, Some(self.last_activity.saturating_add(period)));
+        }
+        if self.handshake_complete && self.tls.ready(Level::OneRtt) {
+            best = include_min(best, self.keep_alive_at);
+        }
+        for id in [SpaceId::Initial, SpaceId::Handshake] {
+            best = include_min(best, self.space_deadline(id));
+        }
+        for (path, p) in &self.paths {
+            best = include_min(best, self.space_deadline(SpaceId::Path(*path)));
+            best = include_min(best, p.challenge_deadline);
+        }
+        best
+    }
+
+    fn space_deadline(&self, id: SpaceId) -> Option<u64> {
+        let space = self.space(id)?;
+        let best = include_min(space.sent.loss_time(), self.pto_deadline(id));
+        include_min(best, space.received.deadline())
+    }
+
+    fn expire_pto(&mut self, id: SpaceId, now: u64) {
+        if !self.pto_deadline(id).map_or(false, |d| d <= now) {
+            return;
+        }
+        let picked: Vec<Record> = match self.space_mut(id) {
+            Some(space) => {
+                let mut picked = Vec::new();
+                let mut count = 0;
+                for pkt in space.sent.in_flight() {
+                    if count >= 2 {
+                        break;
+                    }
+                    if pkt.eliciting && !pkt.payload.requeued {
+                        pkt.payload.requeued = true;
+                        for r in &pkt.payload.records {
+                            picked.push(*r);
+                        }
+                        count += 1;
+                    }
+                }
+                picked
+            }
+            None => return,
+        };
+        if !picked.is_empty() {
+            self.requeue_records(&picked);
+        }
+        if let Some(s) = self.space_mut(id) {
+            s.pto_count = s.pto_count.saturating_add(1);
+            s.probes = 2;
+        }
+        if let SpaceId::Path(path_id) = id {
+            if let Some(p) = self.paths.get_mut(&path_id) {
+                if p.challenge.is_some() && !p.validated {
+                    if let Some(deadline) = p.challenge_deadline {
+                        if now < deadline {
+                            p.challenge_due = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn on_timeout(&mut self, now: u64) {
+        let until = match &self.state {
+            State::Closed => return,
+            State::Closing { until, .. } => Some(*until),
+            State::Draining { until } => Some(*until),
+            _ => None,
+        };
+        if let Some(end) = until {
+            if now >= end {
+                self.state = State::Closed;
+                self.events.push_back(Event::Drained);
+            }
+            return;
+        }
+        let period = self.idle_period();
+        if period > 0 && now >= self.last_activity.saturating_add(period) {
+            self.state = State::Closed;
+            self.events.push_back(Event::Closed(Reason::TimedOut));
+            self.events.push_back(Event::Drained);
+            return;
+        }
+        let failed_paths: Vec<u32> = self
+            .paths
+            .iter()
+            .filter(|(_, p)| p.challenge_deadline.map_or(false, |d| now >= d))
+            .map(|(id, _)| *id)
+            .collect();
+        for path in failed_paths {
+            self.path_validation_failed(path);
+        }
+        let mut spaces = vec![SpaceId::Initial, SpaceId::Handshake];
+        spaces.extend(self.paths.keys().map(|path| SpaceId::Path(*path)));
+        // Loss detection first in every space, as the loss timer has priority over PTO.
+        for id in &spaces {
+            self.detect_lost(*id, now);
+        }
+        for id in &spaces {
+            self.expire_pto(*id, now);
+        }
+        if self.handshake_complete && self.tls.ready(Level::OneRtt) {
+            if let Some(at) = self.keep_alive_at {
+                if now >= at {
+                    if let Some(interval) = self.config.keep_alive {
+                        self.keep_alive_ping = true;
+                        self.keep_alive_at = Some(now.saturating_add(interval));
+                    }
+                }
+            }
+        }
+        self.pump_stream_events();
+    }
+
+    pub fn migrate(&mut self, now: u64, path: u32, route: u32, received: u64) {
+        let initial_rtt = self.config.initial_rtt;
+        let mtu = self.config.mtu as u64;
+        let max_ack = self.peer_max_ack_delay();
+        let mut token = [0u8; 8];
+        self.tls.random(&mut token);
+        if let Some(p) = self.paths.get_mut(&path) {
+            if p.route == route {
+                return;
+            }
+            let old = p.route;
+            if p.validated {
+                p.prev_route = Some(old);
+            }
+            reset_route(p, route, initial_rtt, mtu);
+            p.validated = false;
+            p.bytes_received = received;
+            p.challenge = Some(token);
+            p.challenge_due = true;
+            p.challenge_deadline = Some(now.saturating_add(p.rtt.pto(max_ack).saturating_mul(3)));
+            p.remote_ids.switch();
+        }
+    }
+
+    fn path_validation_failed(&mut self, path: u32) {
+        let initial_rtt = self.config.initial_rtt;
+        let mtu = self.config.mtu as u64;
+        if let Some(p) = self.paths.get_mut(&path) {
+            p.challenge = None;
+            p.challenge_due = false;
+            p.challenge_deadline = None;
+            if let Some(prev) = p.prev_route {
+                reset_route(p, prev, initial_rtt, mtu);
+                p.validated = true;
+                p.prev_route = None;
+            } else {
+                p.validated = false;
+            }
+        }
+    }
+    pub fn close(&mut self, now: u64, code: u64, reason: &[u8]) {
+        match &self.state {
+            State::Closed | State::Closing { .. } | State::Draining { .. } => return,
+            _ => {}
+        }
+        self.begin_close(
+            now,
+            Close {
+                application: true,
+                code,
+                frame_type: None,
+                reason: reason.to_vec(),
+            },
+        );
+    }
+
+    pub fn begin_close(&mut self, now: u64, close: Close) {
+        let until = now.saturating_add(self.close_duration());
+        self.events
+            .push_back(Event::Closed(Reason::Local(close.clone())));
+        self.state = State::Closing { until, close };
+        self.close_due = true;
+        self.close_seen = 0;
+        self.close_replies = 0;
+    }
+
+    fn transmit_close(&mut self, now: u64, out: &mut Vec<u8>) -> Option<u32> {
+        if !self.close_due {
+            return None;
+        }
+        let close = match &self.state {
+            State::Closing { close, .. } => close.clone(),
+            _ => return None,
+        };
+        let route = self.paths.get(&0)?.route;
+        // RFC 9000 section 10.2.3: until the handshake is confirmed the peer may lack the newest
+        // keys, so every level that it may be able to read gets the close.
+        let handshake = self.handshake.is_some() && self.tls.ready(Level::Handshake);
+        let initial = self.initial.is_some() && !(self.side == Side::Client && handshake);
+        for (id, wanted) in [
+            (SpaceId::Initial, initial),
+            (SpaceId::Handshake, handshake),
+            (SpaceId::Path(0), self.handshake_complete),
+        ] {
+            if wanted && self.tls.ready(id.level()) {
+                self.build_close_packet(now, id, &close, out);
+            }
+        }
+        if out.is_empty() {
+            return None;
+        }
+        self.stats.sent_bytes = self.stats.sent_bytes.saturating_add(out.len() as u64);
+        self.close_due = false;
+        self.close_replies = self.close_replies.saturating_add(1);
+        Some(route)
+    }
+
+    fn build_close_packet(&mut self, now: u64, id: SpaceId, close: &Close, out: &mut Vec<u8>) {
+        let start = out.len();
+        let budget = self.anti_amplification_room(id).min(usize::MAX as u64) as usize;
+        let room = self.config.mtu.saturating_sub(start).min(budget);
+        if room < MIN_ROOM {
+            return;
+        }
+        let pkt = match self.start_packet(id, out, false) {
+            Some(p) => p,
+            None => return,
+        };
+        let limit = start + room - 16;
+        // Application closes are not allowed at the handshake levels, nor is their reason.
+        let hidden = close.application && id.level() != Level::OneRtt;
+        let written = if hidden {
+            encode::close(out, limit, false, APPLICATION_ERROR, 0, &[])
+        } else {
+            // Leave room for the packets of the other levels.
+            let short = if id.level() == Level::OneRtt {
+                limit
+            } else {
+                limit.min(start + 400)
+            };
+            encode::close(
+                out,
+                short,
+                close.application,
+                close.code,
+                close.frame_type.unwrap_or(0),
+                &close.reason,
+            )
+        };
+        if id == SpaceId::Initial && self.side == Side::Client {
+            out.resize(limit, 0);
+        }
+        if !written || !self.seal_packet(id.level(), &pkt, limit, out) {
+            out.truncate(start);
+            return;
+        }
+        let len = out.len() - start;
+        let sent = Sent {
+            pn: pkt.pn,
+            time: now,
+            bytes: 0,
+            eliciting: false,
+            payload: Payload {
+                records: Vec::new(),
+                requeued: false,
+            },
+        };
+        if let Some(s) = self.space_mut(id) {
+            s.sent.record(sent);
+        }
+        if let Some(p) = self.path_of_mut(id) {
+            p.bytes_sent = p.bytes_sent.saturating_add(len as u64);
+        }
+        self.stats.sent_packets = self.stats.sent_packets.saturating_add(1);
+    }
+
+    pub fn event(&mut self) -> Option<Event> {
+        self.pump_stream_events();
+        self.events.pop_front()
+    }
+
+    pub fn streams(&mut self) -> &mut Streams {
+        &mut self.streams
+    }
+
+    pub fn max_datagram(&self) -> Option<usize> {
+        let peer = self.peer_params.as_ref()?;
+        if peer.max_datagram_frame_size == 0 || self.local_params.max_datagram_frame_size == 0 {
+            return None;
+        }
+        let advertised = peer.max_datagram_frame_size;
+        let mut payload = advertised.saturating_sub(1);
+        let mut width = encode::varint_len(payload) as u64;
+        while 1 + width + payload > advertised && payload > 0 {
+            payload = advertised.saturating_sub(1 + width);
+            width = encode::varint_len(payload) as u64;
+        }
+        let remote_cid = self
+            .paths
+            .get(&0)
+            .map_or(0, |p| p.remote_ids.current().map_or(0, |c| c.len()));
+        // Short header with the longest packet number, tag, and a 4-byte length.
+        let overhead = 1 + remote_cid + 4 + 16 + 1 + 4;
+        let cap = (payload as usize).min(self.config.mtu.saturating_sub(overhead));
+        if cap == 0 {
+            None
+        } else {
+            Some(cap)
+        }
+    }
+
+    // A full queue drops its oldest datagrams for this one, or refuses it.
+    pub fn send_datagram(&mut self, data: Vec<u8>, drop_oldest: bool) -> Result<(), DatagramError> {
+        match &self.state {
+            State::Closed | State::Closing { .. } | State::Draining { .. } => {
+                return Err(DatagramError::Closed)
+            }
+            _ => {}
+        }
+        let cap = self.max_datagram().ok_or(DatagramError::Unsupported)?;
+        if data.len() > cap {
+            return Err(DatagramError::TooLarge);
+        }
+        while drop_oldest
+            && self.datagram_bytes_out.saturating_add(data.len()) > self.config.datagram_buffer
+        {
+            match self.datagrams_out.pop_front() {
+                Some(old) => {
+                    self.datagram_bytes_out = self.datagram_bytes_out.saturating_sub(old.len())
+                }
+                None => break,
+            }
+        }
+        if self.datagram_bytes_out.saturating_add(data.len()) > self.config.datagram_buffer {
+            self.datagrams_blocked = true;
+            return Err(DatagramError::Full);
+        }
+        self.datagram_bytes_out = self.datagram_bytes_out.saturating_add(data.len());
+        self.datagrams_out.push_back(data);
+        Ok(())
+    }
+
+    pub fn receive_datagram(&mut self) -> Option<Vec<u8>> {
+        let d = self.datagrams_in.pop_front()?;
+        self.datagram_bytes_in = self.datagram_bytes_in.saturating_sub(d.len());
+        Some(d)
+    }
+
+    pub fn open_path(&mut self, _now: u64, _route: u32) -> Result<u32, PathError> {
+        Err(PathError::Unavailable)
+    }
+
+    pub fn abandon_path(&mut self, _now: u64, _path: u32, _code: u64) -> Result<(), PathError> {
+        Err(PathError::Unavailable)
+    }
+
+    pub fn route(&self, path: u32) -> Option<u32> {
+        self.paths.get(&path).map(|p| p.route)
+    }
+
+    // Number of sent packets still tracked in every space (for tests and diagnostics).
+    pub fn sent_queued(&mut self) -> usize {
+        let mut total = 0usize;
+        for id in [SpaceId::Initial, SpaceId::Handshake] {
+            if let Some(s) = self.space_mut(id) {
+                total += s.sent.in_flight().count();
+            }
+        }
+        let mut cursor = 0u32;
+        loop {
+            let key = match self.paths.range(cursor..).next() {
+                Some((k, _)) => *k,
+                None => break,
+            };
+            if let Some(p) = self.paths.get_mut(&key) {
+                total += p.space.sent.in_flight().count();
+            }
+            match key.checked_add(1) {
+                Some(v) => cursor = v,
+                None => break,
+            }
+        }
+        total
+    }
+
+    pub fn stats(&self) -> Stats {
+        let mut stats = self.stats;
+        if let Some(p) = self.paths.get(&0) {
+            stats.rtt = p.rtt.smoothed;
+            stats.min_rtt = p.rtt.min;
+            stats.cwnd = p.congestion.window;
+            stats.in_flight = p.congestion.in_flight;
+        }
+        stats.sent_data_blocked = self.streams.blocked_connection;
+        stats.sent_stream_data_blocked = self.streams.blocked_stream;
+        stats
+    }
+}
+
+// Moves a path to another route, whose congestion control and RTT start afresh. Packets
+// already sent on the old route no longer count (RFC 9000 section 9.4).
+fn reset_route(p: &mut Path, route: u32, initial_rtt: u64, mtu: u64) {
+    p.route = route;
+    p.bytes_received = 0;
+    p.bytes_sent = 0;
+    p.rtt = Rtt::new(initial_rtt);
+    p.first_rtt_sample = None;
+    p.congestion = NewReno::new(mtu);
+    p.space.pto_count = 0;
+    p.space.probes = 0;
+    for packet in p.space.sent.in_flight() {
+        packet.bytes = 0;
+    }
+}
+
+fn include_min(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (Some(x), Some(y)) => Some(x.min(y)),
+    }
+}
+
+// Writes `value` as a fixed-width QUIC varint (RFC 9000 section 16).
+fn put_fixed(buf: &mut [u8], at: usize, value: u64, width: usize) {
+    let tag: u64 = match width {
+        1 => 0,
+        2 => 0x4000,
+        4 => 0x8000_0000,
+        _ => 0xc000_0000_0000_0000,
+    };
+    let v = value | tag;
+    for i in 0..width {
+        buf[at + i] = (v >> (8 * (width - 1 - i))) as u8;
+    }
+}
+
+fn pn_len_for(pn: u64, largest: Option<u64>) -> usize {
+    packet::choose_pn_len(pn, largest).unwrap_or(4)
+}
+
+// Appends an unprotected header to `out` and returns
+// (header length, packet number offset, Length field offset), relative to
+// the start of the packet. Long headers carry no token and a fixed-width Length.
+fn cut_header(
+    out: &mut Vec<u8>,
+    level: Level,
+    pn: u64,
+    pn_len: usize,
+    dcid: &[u8],
+    scid: &[u8],
+    length_width: usize,
+    key_phase: bool,
+) -> Option<(usize, usize, usize)> {
+    let start = out.len();
+    let low = (pn_len - 1) as u8;
+    let header_len;
+    let len_at;
+    if level == Level::OneRtt {
+        header_len = 1 + dcid.len() + pn_len;
+        len_at = 0;
+        out.resize(start + header_len, 0);
+        let mut first = 0x40 | low;
+        if key_phase {
+            first |= 0x04;
+        }
+        out[start] = first;
+        out[start + 1..start + 1 + dcid.len()].copy_from_slice(dcid);
+    } else {
+        let token = level == Level::Initial;
+        header_len = 1
+            + 4
+            + 1
+            + dcid.len()
+            + 1
+            + scid.len()
+            + if token { 1 } else { 0 }
+            + length_width
+            + pn_len;
+        out.resize(start + header_len, 0);
+        let kind = match level {
+            Level::Initial => 0xc0u8,
+            _ => 0xe0u8,
+        };
+        out[start] = kind | low;
+        out[start + 1] = 0;
+        out[start + 2] = 0;
+        out[start + 3] = 0;
+        out[start + 4] = 1;
+        let mut at = start + 5;
+        out[at] = dcid.len() as u8;
+        at += 1;
+        out[at..at + dcid.len()].copy_from_slice(dcid);
+        at += dcid.len();
+        out[at] = scid.len() as u8;
+        at += 1;
+        out[at..at + scid.len()].copy_from_slice(scid);
+        at += scid.len();
+        if token {
+            out[at] = 0;
+            at += 1;
+        }
+        len_at = at - start;
+    }
+    let pn_offset = header_len - pn_len;
+    for i in 0..pn_len {
+        let shift = 8 * (pn_len - 1 - i);
+        out[start + pn_offset + i] = ((pn >> shift) & 0xff) as u8;
+    }
+    Some((header_len, pn_offset, len_at))
+}
+
+fn finish_header(
+    out: &mut Vec<u8>,
+    level: Level,
+    header_abs: usize,
+    len_at_abs: usize,
+    length_width: usize,
+    pn_len: usize,
+) -> bool {
+    if level == Level::OneRtt {
+        return true;
+    }
+    let payload_len = out.len().saturating_sub(header_abs);
+    let value = payload_len as u64 + pn_len as u64 + 16;
+    let limit = match length_width {
+        1 => 1u64 << 6,
+        2 => 1u64 << 14,
+        4 => 1u64 << 30,
+        _ => 1u64 << 62,
+    };
+    if value >= limit {
+        return false;
+    }
+    put_fixed(out, len_at_abs, value, length_width);
+    true
+}
+
+// Appends one CRYPTO frame, writing the bytes straight into `out`.
+fn write_crypto_frame(
+    out: &mut Vec<u8>,
+    limit: usize,
+    buf: &mut SendBuffer,
+    level: Level,
+    records: &mut Vec<Record>,
+) -> bool {
+    let room = limit.saturating_sub(out.len());
+    // Longest header: type (1) + two 8-byte varints.
+    if room < 12 {
+        return false;
+    }
+    let max = room - 11;
+    let chunk = match buf.poll(max, MAX_VARINT) {
+        Some(c) => c,
+        None => return false,
+    };
+    let len = chunk.len as u64;
+    let at = out.len();
+    if !encode::numbers(out, at + room - chunk.len, &[0x06, chunk.offset, len]) {
+        buf.lost(&chunk);
+        return false;
+    }
+    let data_at = out.len();
+    out.resize(data_at + chunk.len, 0);
+    buf.copy(chunk.offset, &mut out[data_at..data_at + chunk.len]);
+    records.push(Record::Crypto { level, chunk });
+    true
+}

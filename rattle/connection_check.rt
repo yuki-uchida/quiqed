@@ -1,0 +1,2237 @@
+#![dialect(Rust)]
+mod acks;
+mod buffers;
+mod cids;
+mod connection;
+mod connection_net;
+mod connection_receive;
+mod connection_send;
+mod core;
+mod crypto;
+mod encode;
+mod fake_crypto;
+mod frames;
+mod packet;
+mod params;
+mod path_frames;
+mod ranges;
+mod recovery;
+mod stream;
+mod streams;
+
+use crate::connection::{Config, Connection, DatagramError, Event};
+use crate::connection_net::*;
+use crate::crypto::Crypto;
+use crate::fake_crypto::FakeCrypto;
+use std::collections::VecDeque;
+
+// A lossless, zero-delay exchange until neither side has anything left to send.
+fn run_lossless(p: &mut Pair, now: &mut u64, max_rounds: u32) -> u32 {
+    let mut to_client: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut to_server: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut rounds = 0;
+    loop {
+        while let Some(mut d) = to_server.pop_front() {
+            p.server.receive(*now, 0, &mut d);
+        }
+        while let Some(mut d) = to_client.pop_front() {
+            p.client.receive(*now, 0, &mut d);
+        }
+        let mut sent = false;
+        while p.client.transmit(*now, &mut buf).is_some() {
+            to_server.push_back(buf.clone());
+            sent = true;
+        }
+        while p.server.transmit(*now, &mut buf).is_some() {
+            to_client.push_back(buf.clone());
+            sent = true;
+        }
+        rounds += 1;
+        if !sent && to_client.is_empty() && to_server.is_empty() {
+            break;
+        }
+        assert!(rounds <= max_rounds, "exchange did not settle");
+        *now += 1;
+    }
+    rounds
+}
+
+fn next_event(conn: &mut Connection<FakeCrypto>) -> Option<Event> {
+    conn.event()
+}
+
+fn handshake_lossless() {
+    let mut p = pair(7);
+    let mut now = 0u64;
+    let rounds = run_lossless(&mut p, &mut now, 40);
+    assert!(rounds < 40);
+    let mut client_connected = false;
+    let mut server_connected = false;
+    while let Some(ev) = next_event(&mut p.client) {
+        if let Event::Connected = ev {
+            client_connected = true;
+        }
+    }
+    while let Some(ev) = next_event(&mut p.server) {
+        if let Event::Connected = ev {
+            server_connected = true;
+        }
+    }
+    assert!(client_connected, "client connected");
+    assert!(server_connected, "server connected");
+    let cs = p.client.stats();
+    let ss = p.server.stats();
+    assert!(cs.sent_packets >= 1 && cs.received_packets >= 1);
+    assert!(
+        ss.received_bytes >= 1200,
+        "server must receive padded Initial"
+    );
+    assert!(
+        ss.sent_bytes <= 3 * ss.received_bytes,
+        "server stayed within 3x"
+    );
+    assert!(p.client.timeout().is_some(), "idle timer is armed");
+    assert!(p.server.timeout().is_some(), "idle timer is armed");
+}
+
+fn assert_only_idle(log: &EvLog) {
+    match &log.reason {
+        None => {}
+        Some(connection::Reason::TimedOut) => {
+            assert!(log.drained == 1, "TimedOut is followed by Drained")
+        }
+        _ => assert!(false, "unexpected close reason"),
+    }
+}
+
+fn handshake_with_drops() {
+    for k in 1..=12u64 {
+        let mut p = pair(100 + k);
+        let mut net = Net::new(200 + k);
+        net.delay = 5_000;
+        net.drop_nth = Some(k);
+        let mut now = 0u64;
+        settle(&mut p, &mut net, &mut now, 4_000_000);
+        let mut cl = EvLog::new();
+        let mut sl = EvLog::new();
+        collect(&mut p.client, &mut cl);
+        collect(&mut p.server, &mut sl);
+        assert!(
+            cl.connected == 1,
+            "client connected when datagram {} dropped",
+            k
+        );
+        assert!(
+            sl.connected == 1,
+            "server connected when datagram {} dropped",
+            k
+        );
+        assert!(
+            cl.closed == 0 && sl.closed == 0,
+            "no close when datagram {} dropped",
+            k
+        );
+        assert!(
+            net.transmit_calls
+                <= net.datagrams_to_server * 30 + net.datagrams_to_client * 30 + 1000
+        );
+    }
+}
+
+fn forged_initial(dcid: &[u8], scid: &[u8], seed: u64) -> Vec<u8> {
+    let mut buf = vec![0u8; 1200];
+    let empty: [u8; 0] = [];
+    let params = packet::HeaderParams {
+        kind: packet::PacketType::Initial,
+        dcid,
+        scid,
+        token: &empty,
+        spin: false,
+        key_phase: false,
+    };
+    let mut writer = packet::begin(&mut buf, &params, 0, 2, 1100, 16).unwrap();
+    let mut rng = Rng::new(seed);
+    let mut garbage = [0u8; 1100];
+    for i in 0..garbage.len() {
+        garbage[i] = (rng.next() & 0xff) as u8;
+    }
+    writer.write(&garbage).unwrap();
+    let end = writer.finish();
+    buf.truncate(end);
+    buf
+}
+
+fn garbage_before_handshake() {
+    // A forged Initial with another source ID must not stick as the peer's CID.
+    let mut p = pair(31);
+    let client_local = cid(1, 8);
+    let original = cid(2, 8);
+    let fake = cid(9, 8);
+    let mut g1 = forged_initial(&original, &fake, 1);
+    p.server.receive(0, 0, &mut g1);
+    let mut g2 = forged_initial(&client_local, &fake, 2);
+    p.client.receive(0, 0, &mut g2);
+    let mut now = 0u64;
+    let changes_server = p.server.stats().received_packets;
+    let changes_client = p.client.stats().received_packets;
+    assert!(
+        changes_server == 0 && changes_client == 0,
+        "forged packets must not authenticate"
+    );
+    let rounds = run_lossless(&mut p, &mut now, 40);
+    assert!(rounds < 40);
+    let mut cl = EvLog::new();
+    let mut sl = EvLog::new();
+    collect(&mut p.client, &mut cl);
+    collect(&mut p.server, &mut sl);
+    assert!(
+        cl.connected == 1 && sl.connected == 1,
+        "real handshake survives forged Initials"
+    );
+    assert!(p.client.route(0) == Some(0) && p.server.route(0) == Some(0));
+}
+
+fn bulk_transfer(loss: u64, seed: u64, client_len: usize, server_len: usize) {
+    let mut p = pair(seed);
+    let mut net = Net::new(seed + 17);
+    net.delay = 10_000;
+    net.jitter = 4_000;
+    net.bandwidth = 1_000_000;
+    net.loss = loss;
+    net.dup = 30;
+    let mut app = BulkApp::new(client_len, server_len, seed);
+    let mut now = 0u64;
+    let until = 90_000_000u64;
+    run_net(&mut p, &mut net, &mut now, until, &mut app);
+    app.pump(&mut p, now);
+    assert!(
+        app.server_got == app.client_data,
+        "server content exact at {} permille loss",
+        loss
+    );
+    assert!(
+        app.client_got == app.server_data,
+        "client content exact at {} permille loss",
+        loss
+    );
+    assert!(
+        app.server_done && app.client_done,
+        "both streams finished at {} permille loss",
+        loss
+    );
+    assert!(app.client_log.connected == 1 && app.server_log.connected == 1);
+    for log in [&app.client_log, &app.server_log] {
+        assert_only_idle(log);
+    }
+    assert!(
+        net.transmit_calls < net.datagrams_to_server * 80 + net.datagrams_to_client * 80 + 2000
+    );
+}
+
+fn bulk_lossless() {
+    let mut p = pair(41);
+    let mut net = Net::new(42);
+    net.delay = 8_000;
+    net.bandwidth = 2_000_000;
+    let mut app = BulkApp::new(9_000, 7_000, 41);
+    let mut now = 0u64;
+    run_net(&mut p, &mut net, &mut now, 30_000_000, &mut app);
+    app.pump(&mut p, now);
+    assert!(app.server_got == app.client_data && app.client_got == app.server_data);
+    assert!(app.server_done && app.client_done);
+    assert!(
+        p.client.stats().lost_packets == 0,
+        "lossless client declares no loss"
+    );
+    assert!(
+        p.server.stats().lost_packets == 0,
+        "lossless server declares no loss"
+    );
+}
+
+struct RecvStream {
+    id: u64,
+    data: Vec<u8>,
+    done: bool,
+}
+
+struct ManyApp {
+    client_count: usize,
+    server_count: usize,
+    client_opened: usize,
+    server_opened: usize,
+    client_recv: Vec<RecvStream>,
+    server_recv: Vec<RecvStream>,
+    client_log: EvLog,
+    server_log: EvLog,
+}
+
+impl ManyApp {
+    fn new(client_count: usize, server_count: usize) -> Self {
+        Self {
+            client_count,
+            server_count,
+            client_opened: 0,
+            server_opened: 0,
+            client_recv: Vec::new(),
+            server_recv: Vec::new(),
+            client_log: EvLog::new(),
+            server_log: EvLog::new(),
+        }
+    }
+
+    fn drain(conn: &mut Connection<FakeCrypto>, log: &mut EvLog, opened: &mut Vec<RecvStream>) {
+        while let Some(ev) = conn.event() {
+            match ev {
+                Event::Stream(streams::StreamEvent::Opened(streams::Dir::Uni)) => {
+                    if let Some(id) = conn.streams().accept(streams::Dir::Uni) {
+                        opened.push(RecvStream {
+                            id,
+                            data: Vec::new(),
+                            done: false,
+                        });
+                    }
+                }
+                Event::Connected => log.connected += 1,
+                Event::Closed(reason) => {
+                    log.closed += 1;
+                    log.reason = Some(reason);
+                }
+                Event::Drained => log.drained += 1,
+                _ => {}
+            }
+        }
+    }
+
+    fn read_all(conn: &mut Connection<FakeCrypto>, streams: &mut Vec<RecvStream>) {
+        let mut buf = [0u8; 512];
+        for s in streams.iter_mut() {
+            if s.done {
+                continue;
+            }
+            loop {
+                match conn.streams().read(s.id, &mut buf) {
+                    Ok(streams::Read::Data(n)) => s.data.extend_from_slice(&buf[..n]),
+                    Ok(streams::Read::Finished) => {
+                        s.done = true;
+                        break;
+                    }
+                    Ok(streams::Read::Blocked) => break,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    fn open_and_write(
+        conn: &mut Connection<FakeCrypto>,
+        opened: &mut usize,
+        target: usize,
+        seed: u64,
+    ) {
+        while *opened < target {
+            let id = match conn.streams().open(streams::Dir::Uni) {
+                Some(v) => v,
+                None => break,
+            };
+            let seq = *opened;
+            let msg = pattern(seed + seq as u64, 16 + (seq * 7) % 29);
+            let mut off = 0;
+            let mut ok = true;
+            while off < msg.len() {
+                match conn.streams().write(id, &msg[off..]) {
+                    Ok(0) => {
+                        ok = false;
+                        break;
+                    }
+                    Ok(n) => off += n,
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            match conn.streams().finish(id) {
+                Ok(()) => {}
+                Err(_) => ok = false,
+            }
+            if !ok {
+                break;
+            }
+            *opened += 1;
+        }
+    }
+}
+
+impl App for ManyApp {
+    fn pump(&mut self, p: &mut Pair, _now: u64) {
+        ManyApp::drain(&mut p.client, &mut self.client_log, &mut self.client_recv);
+        ManyApp::drain(&mut p.server, &mut self.server_log, &mut self.server_recv);
+        ManyApp::open_and_write(
+            &mut p.client,
+            &mut self.client_opened,
+            self.client_count,
+            300,
+        );
+        ManyApp::open_and_write(
+            &mut p.server,
+            &mut self.server_opened,
+            self.server_count,
+            700,
+        );
+        ManyApp::read_all(&mut p.client, &mut self.client_recv);
+        ManyApp::read_all(&mut p.server, &mut self.server_recv);
+    }
+}
+
+fn many_small_streams() {
+    let mut p = pair(71);
+    let mut net = Net::new(72);
+    net.delay = 8_000;
+    net.jitter = 2_000;
+    net.bandwidth = 1_500_000;
+    net.loss = 5;
+    let mut app = ManyApp::new(30, 24);
+    let mut now = 0u64;
+    run_net(&mut p, &mut net, &mut now, 60_000_000, &mut app);
+    app.pump(&mut p, now);
+    assert!(
+        app.server_recv.len() == 30,
+        "server accepted all client uni streams"
+    );
+    assert!(
+        app.client_recv.len() == 24,
+        "client accepted all server uni streams"
+    );
+    for (idx, s) in app.server_recv.iter().enumerate() {
+        assert!(s.done, "client stream {} finished", idx);
+        assert!(s.id == 2 + 4 * idx as u64, "uni stream id order");
+        let expected = pattern(300 + idx as u64, 16 + (idx * 7) % 29);
+        assert!(s.data == expected, "client stream {} content exact", idx);
+    }
+    for (idx, s) in app.client_recv.iter().enumerate() {
+        assert!(s.done, "server stream {} finished", idx);
+        assert!(s.id == 3 + 4 * idx as u64, "server uni stream id order");
+        let expected = pattern(700 + idx as u64, 16 + (idx * 7) % 29);
+        assert!(s.data == expected, "server stream {} content exact", idx);
+    }
+    assert!(app.client_log.connected == 1 && app.server_log.connected == 1);
+}
+
+fn datagram_config(buffer: usize) -> Config {
+    let mut c = Config::new();
+    c.datagram_buffer = buffer;
+    c.params.max_datagram_frame_size = 1500;
+    c
+}
+
+struct DatagramApp {
+    payloads: Vec<Vec<u8>>,
+    next: usize,
+    received: Vec<Vec<u8>>,
+    client_log: EvLog,
+    server_log: EvLog,
+}
+
+impl DatagramApp {
+    fn new(payloads: Vec<Vec<u8>>) -> Self {
+        Self {
+            payloads,
+            next: 0,
+            received: Vec::new(),
+            client_log: EvLog::new(),
+            server_log: EvLog::new(),
+        }
+    }
+}
+
+impl App for DatagramApp {
+    fn pump(&mut self, p: &mut Pair, _now: u64) {
+        collect(&mut p.client, &mut self.client_log);
+        collect(&mut p.server, &mut self.server_log);
+        while let Some(d) = p.server.receive_datagram() {
+            self.received.push(d);
+        }
+        while self.next < self.payloads.len() {
+            match p
+                .client
+                .send_datagram(self.payloads[self.next].clone(), false)
+            {
+                Ok(()) => self.next += 1,
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+fn datagrams() {
+    let mut p = pair_with(datagram_config(65536), datagram_config(65536), 81);
+    let mut net = Net::new(82);
+    net.delay = 5_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 200_000);
+    let mut cl = EvLog::new();
+    let mut sl = EvLog::new();
+    collect(&mut p.client, &mut cl);
+    collect(&mut p.server, &mut sl);
+    assert!(cl.connected == 1 && sl.connected == 1);
+    let cap = p.client.max_datagram().expect("datagrams negotiated");
+    assert!(cap > 100 && p.server.max_datagram().is_some());
+    assert!(
+        p.client.send_datagram(pattern(1, cap + 1), false).is_err(),
+        "too large rejected"
+    );
+    let mut payloads: Vec<Vec<u8>> = Vec::new();
+    payloads.push(Vec::new());
+    payloads.push(vec![7]);
+    payloads.push(pattern(83, 10));
+    payloads.push(pattern(84, 100));
+    payloads.push(pattern(85, cap));
+    payloads.push(pattern(86, cap));
+    payloads.push(pattern(87, 3));
+    let mut app = DatagramApp::new(payloads.clone());
+    let until = now + 2_000_000;
+    run_net(&mut p, &mut net, &mut now, until, &mut app);
+    app.pump(&mut p, now);
+    assert!(
+        app.server_log.datagram_events >= 1,
+        "DatagramReceived emitted"
+    );
+    assert!(
+        app.received.len() == payloads.len(),
+        "all datagrams arrived"
+    );
+    for (a, b) in app.received.iter().zip(payloads.iter()) {
+        assert!(a == b, "datagram content exact");
+    }
+}
+
+fn datagrams_unsupported_and_full() {
+    let mut p = pair(88);
+    let mut net = Net::new(89);
+    net.delay = 5_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 200_000);
+    let mut cl = EvLog::new();
+    let mut sl = EvLog::new();
+    collect(&mut p.client, &mut cl);
+    collect(&mut p.server, &mut sl);
+    assert!(cl.connected == 1 && sl.connected == 1);
+    assert!(p.client.max_datagram().is_none());
+    assert!(p.client.send_datagram(vec![1, 2, 3], false) == Err(DatagramError::Unsupported));
+
+    let mut p = pair_with(datagram_config(100), datagram_config(100), 90);
+    let mut net = Net::new(91);
+    net.delay = 5_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 200_000);
+    collect(&mut p.client, &mut EvLog::new());
+    collect(&mut p.server, &mut EvLog::new());
+    let first = pattern(92, 40);
+    let second = pattern(93, 40);
+    assert!(p.client.send_datagram(first.clone(), false).is_ok());
+    assert!(p.client.send_datagram(second.clone(), false).is_ok());
+    assert!(p.client.send_datagram(pattern(94, 40), false) == Err(DatagramError::Full));
+    settle(&mut p, &mut net, &mut now, 500_000);
+    let mut cl = EvLog::new();
+    collect(&mut p.client, &mut cl);
+    assert!(cl.unblocked == 1, "DatagramsUnblocked after queue drains");
+    assert!(p.server.receive_datagram().unwrap() == first);
+    assert!(p.server.receive_datagram().unwrap() == second);
+    assert!(p.server.receive_datagram().is_none());
+    assert!(
+        p.client.send_datagram(pattern(95, 40), false).is_ok(),
+        "room again after drain"
+    );
+}
+
+fn datagrams_not_retransmitted() {
+    let mut p = pair_with(datagram_config(100000), datagram_config(100000), 96);
+    let mut net = Net::new(97);
+    net.delay = 8_000;
+    net.bandwidth = 1_000_000;
+    net.loss = 300;
+    let mut payloads: Vec<Vec<u8>> = Vec::new();
+    for i in 0..20u8 {
+        let mut d = pattern(600 + i as u64, 700);
+        d[0] = i;
+        payloads.push(d);
+    }
+    let mut app = DatagramApp::new(payloads.clone());
+    let mut now = 0u64;
+    run_net(&mut p, &mut net, &mut now, 8_000_000, &mut app);
+    app.pump(&mut p, now);
+    assert!(
+        app.received.len() < payloads.len(),
+        "some datagrams were lost"
+    );
+    assert!(app.received.len() >= 5, "some datagrams arrived");
+    let mut last = -1i32;
+    for d in &app.received {
+        let seq = d[0] as i32;
+        assert!(seq > last, "datagrams arrive once and in order");
+        assert!(d == &payloads[seq as usize], "datagram untouched");
+        last = seq;
+    }
+}
+
+fn idle_timeout() {
+    let mut cc = Config::new();
+    cc.params.max_idle_timeout = 2_000;
+    let mut sc = Config::new();
+    sc.params.max_idle_timeout = 6_000;
+    let mut p = pair_with(cc, sc, 101);
+    let mut net = Net::new(102);
+    net.delay = 5_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 100_000);
+    collect(&mut p.client, &mut EvLog::new());
+    collect(&mut p.server, &mut EvLog::new());
+    // Both use the smaller non-zero timeout: 2 seconds after the last activity.
+    settle(&mut p, &mut net, &mut now, 1_500_000);
+    let mut cl = EvLog::new();
+    let mut sl = EvLog::new();
+    collect(&mut p.client, &mut cl);
+    collect(&mut p.server, &mut sl);
+    assert!(
+        cl.closed == 0 && sl.closed == 0,
+        "not closed before the smaller idle timeout"
+    );
+    settle(&mut p, &mut net, &mut now, 1_000_000);
+    collect(&mut p.client, &mut cl);
+    collect(&mut p.server, &mut sl);
+    assert!(
+        cl.closed == 1 && sl.closed == 1,
+        "idle timeout closes both once"
+    );
+    assert!(cl.reason == Some(connection::Reason::TimedOut));
+    assert!(sl.reason == Some(connection::Reason::TimedOut));
+    assert!(cl.drained == 1 && sl.drained == 1);
+    assert!(p.client.timeout().is_none() && p.server.timeout().is_none());
+}
+
+fn keep_alive() {
+    let mut cc = Config::new();
+    cc.params.max_idle_timeout = 1_000;
+    cc.keep_alive = Some(200_000);
+    let mut sc = Config::new();
+    sc.params.max_idle_timeout = 1_000;
+    let mut p = pair_with(cc, sc, 103);
+    let mut net = Net::new(104);
+    net.delay = 5_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 100_000);
+    let mut cl = EvLog::new();
+    let mut sl = EvLog::new();
+    collect(&mut p.client, &mut cl);
+    collect(&mut p.server, &mut sl);
+    let before = p.client.stats().sent_packets;
+    settle(&mut p, &mut net, &mut now, 4_000_000);
+    collect(&mut p.client, &mut cl);
+    collect(&mut p.server, &mut sl);
+    assert!(
+        cl.closed == 0 && sl.closed == 0,
+        "keep-alive PINGs hold the connection open"
+    );
+    assert!(
+        p.client.stats().sent_packets > before + 5,
+        "keep-alive PINGs were sent"
+    );
+}
+
+fn application_close(server_starts: bool) {
+    let mut p = pair_with(config(105), config(105), 106);
+    let mut net = Net::new(107);
+    net.delay = 5_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 100_000);
+    collect(&mut p.client, &mut EvLog::new());
+    collect(&mut p.server, &mut EvLog::new());
+    if server_starts {
+        p.server.close(now, 7, b"bye");
+    } else {
+        p.client.close(now, 7, b"bye");
+    }
+    settle(&mut p, &mut net, &mut now, 2_000_000);
+    let mut cl = EvLog::new();
+    let mut sl = EvLog::new();
+    collect(&mut p.client, &mut cl);
+    collect(&mut p.server, &mut sl);
+    assert!(cl.closed == 1 && sl.closed == 1, "both sides close once");
+    assert!(cl.drained == 1 && sl.drained == 1, "both sides drain once");
+    let (local, peer) = if server_starts {
+        (&sl, &cl)
+    } else {
+        (&cl, &sl)
+    };
+    assert!(matches!(local.reason, Some(connection::Reason::Local(_))));
+    assert!(matches!(peer.reason, Some(connection::Reason::Peer(_))));
+    for log in [local, peer] {
+        let c = log.report().unwrap();
+        assert!(c.application && c.code == 7 && c.frame_type.is_none() && c.reason == b"bye");
+    }
+    assert!(p.client.timeout().is_none() && p.server.timeout().is_none());
+}
+
+fn closing_is_rate_limited() {
+    let mut p = pair(108);
+    let mut net = Net::new(109);
+    net.delay = 5_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 100_000);
+    collect(&mut p.client, &mut EvLog::new());
+    collect(&mut p.server, &mut EvLog::new());
+    p.client.close(now, 3, b"r");
+    let mut buf: Vec<u8> = Vec::new();
+    assert!(
+        p.client.transmit(now, &mut buf).is_some(),
+        "first close packet"
+    );
+    let mut replies = 0;
+    for _ in 0..20 {
+        let mut junk = vec![0x40u8; 40];
+        p.client.receive(now, 0, &mut junk);
+        if p.client.transmit(now, &mut buf).is_some() {
+            replies += 1;
+        }
+    }
+    assert!(replies >= 1, "closing answers incoming datagrams");
+    assert!(replies <= 9, "closing answers at a limited rate");
+    assert!(p.client.timeout().is_some());
+}
+
+fn early_close(server_side: bool) {
+    let mut p = pair(110);
+    let mut net = Net::new(111);
+    net.delay = 5_000;
+    let mut now = 0u64;
+    if server_side {
+        // Let the server read the client's Initial first, so both levels have keys.
+        let mut buf: Vec<u8> = Vec::new();
+        assert!(p.client.transmit(0, &mut buf).is_some());
+        let mut d = buf.clone();
+        p.server.receive(0, 0, &mut d);
+        p.server.close(0, 9, b"nope");
+        let mut close_datagram: Vec<u8> = Vec::new();
+        assert!(p.server.transmit(0, &mut close_datagram).is_some());
+        let first = packet::parse(&close_datagram, 0, 8).unwrap();
+        assert!(first.kind == packet::PacketType::Initial);
+        assert!(first.packet_end < close_datagram.len());
+        let second = packet::parse(&close_datagram, first.packet_end, 8).unwrap();
+        assert!(second.kind == packet::PacketType::Handshake);
+        assert!(second.packet_end == close_datagram.len());
+        let mut delivered = close_datagram.clone();
+        p.client.receive(0, 0, &mut delivered);
+        settle(&mut p, &mut net, &mut now, 4_000_000);
+    } else {
+        p.client.close(0, 5, b"early");
+        settle(&mut p, &mut net, &mut now, 4_000_000);
+    }
+    let mut cl = EvLog::new();
+    let mut sl = EvLog::new();
+    collect(&mut p.client, &mut cl);
+    collect(&mut p.server, &mut sl);
+    assert!(
+        cl.closed == 1 && sl.closed == 1,
+        "early close ends both sides once"
+    );
+    assert!(
+        cl.drained == 1 && sl.drained == 1,
+        "early close drains both sides once"
+    );
+    let (local, peer) = if server_side { (&sl, &cl) } else { (&cl, &sl) };
+    match &local.reason {
+        Some(connection::Reason::Local(c)) => {
+            assert!(c.application, "local application sees its own close");
+            assert!(c.code == if server_side { 9 } else { 5 });
+            if server_side {
+                assert!(c.reason == b"nope");
+            } else {
+                assert!(c.reason == b"early");
+            }
+        }
+        _ => assert!(false, "local close reason"),
+    }
+    match &peer.reason {
+        Some(connection::Reason::Peer(c)) => {
+            assert!(
+                !c.application,
+                "wire close before handshake is a transport close"
+            );
+            assert!(
+                c.code == 0x0c,
+                "early application close uses wire code 0x0c"
+            );
+            assert!(c.frame_type == Some(0));
+        }
+        _ => assert!(false, "peer close reason"),
+    }
+}
+
+fn amplification_limit() {
+    let mut p = pair(112);
+    let mut net = Net::new(113);
+    net.delay = 5_000;
+    net.block_client = true;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 5_000_000);
+    let ss = p.server.stats();
+    assert!(
+        ss.received_bytes == 1200,
+        "server only got the first Initial"
+    );
+    assert!(
+        ss.sent_bytes <= 3 * ss.received_bytes,
+        "server never exceeds 3x received"
+    );
+    assert!(ss.sent_bytes <= 3600);
+    assert!(net.bytes_from_server == ss.sent_bytes);
+    let mut cl = EvLog::new();
+    let mut sl = EvLog::new();
+    collect(&mut p.client, &mut cl);
+    collect(&mut p.server, &mut sl);
+    assert!(
+        sl.connected == 0,
+        "server cannot finish without client packets"
+    );
+    net.block_client = false;
+    settle(&mut p, &mut net, &mut now, 30_000_000);
+    collect(&mut p.client, &mut cl);
+    collect(&mut p.server, &mut sl);
+    assert!(
+        cl.connected == 1 && sl.connected == 1,
+        "client PTO probes unblock the server"
+    );
+    assert!(cl.closed == 0 && sl.closed == 0);
+}
+
+fn cid_exchange(limit: u64) {
+    let mut cc = Config::new();
+    cc.params.active_connection_id_limit = limit;
+    let mut sc = Config::new();
+    sc.params.active_connection_id_limit = limit;
+    let mut p = pair_with(cc, sc, 201);
+    let mut net = Net::new(202);
+    net.delay = 5_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 200_000);
+    let mut cl = EvLog::new();
+    let mut sl = EvLog::new();
+    collect(&mut p.client, &mut cl);
+    collect(&mut p.server, &mut sl);
+    let expected = limit.min(4).saturating_sub(1) as usize;
+    assert!(
+        cl.cids_issued.len() == expected,
+        "client issues IDs up to the peer limit"
+    );
+    assert!(
+        sl.cids_issued.len() == expected,
+        "server issues IDs up to the peer limit"
+    );
+    let mut unique: Vec<&Vec<u8>> = Vec::new();
+    for id in &cl.cids_issued {
+        assert!(!unique.contains(&id), "issued IDs are distinct");
+        unique.push(id);
+    }
+    assert!(cl.cids_retired.is_empty() && sl.cids_retired.is_empty());
+    assert!(cl.connected == 1 && sl.connected == 1);
+}
+
+fn route_change_mid_transfer(loss: u64, seed: u64) {
+    let mut p = pair_with(config(seed), config(seed), seed);
+    let mut net = Net::new(seed + 1);
+    net.delay = 20_000;
+    net.jitter = 2_000;
+    net.bandwidth = 250_000;
+    net.loss = loss;
+    net.dup = if loss > 0 { 20 } else { 0 };
+    net.route_change_at = Some((130_000, 5));
+    let mut app = BulkApp::new(24_000, 20_000, seed);
+    let mut now = 0u64;
+    run_net(&mut p, &mut net, &mut now, 120_000_000, &mut app);
+    app.pump(&mut p, now);
+    assert!(
+        app.server_got == app.client_data,
+        "server content exact across migration, loss {}",
+        loss
+    );
+    assert!(
+        app.client_got == app.server_data,
+        "client content exact across migration, loss {}",
+        loss
+    );
+    assert!(app.server_done && app.client_done);
+    assert!(
+        p.server.route(0) == Some(5),
+        "server follows the client's new route"
+    );
+    assert!(
+        p.client.route(0) == Some(0),
+        "client keeps talking to the same server route"
+    );
+    assert!(
+        app.client_log.cids_retired.len() >= 1,
+        "old peer CID retired on migration"
+    );
+    assert!(app.client_log.cids_retired.contains(&cid(1, 8)));
+    assert!(app.client_log.connected == 1 && app.server_log.connected == 1);
+    assert!(
+        net.transmit_calls < net.datagrams_to_server * 80 + net.datagrams_to_client * 80 + 3000
+    );
+}
+
+fn spoofed_route_in_transfer(seed: u64) {
+    let mut p = pair_with(config(seed), config(seed), seed);
+    let mut net = Net::new(seed + 1);
+    net.delay = 15_000;
+    net.jitter = 1_500;
+    net.bandwidth = 300_000;
+    net.dead_routes = vec![9];
+    net.spoof_route = 9;
+    net.spoof_at = Some(120_000);
+    let mut app = BulkApp::new(24_000, 20_000, seed);
+    let mut now = 0u64;
+    run_net(&mut p, &mut net, &mut now, 120_000_000, &mut app);
+    app.pump(&mut p, now);
+    assert!(app.server_got == app.client_data);
+    assert!(app.client_got == app.server_data);
+    assert!(app.server_done && app.client_done);
+    assert!(
+        net.emitted_dead > 0,
+        "server tried to answer on the spoofed route"
+    );
+    assert!(
+        p.server.route(0) == Some(0),
+        "server ends back on the validated route"
+    );
+}
+
+fn spoofed_route_timeout_fallback() {
+    let mut p = pair_with(config(310), config(310), 310);
+    let mut net = Net::new(311);
+    net.delay = 10_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 200_000);
+    collect(&mut p.client, &mut EvLog::new());
+    collect(&mut p.server, &mut EvLog::new());
+    let id = p.client.streams().open(streams::Dir::Uni).unwrap();
+    let msg = pattern(312, 900);
+    assert!(p.client.streams().write(id, &msg).is_ok());
+    assert!(p.client.streams().finish(id).is_ok());
+    let mut dg: Vec<u8> = Vec::new();
+    assert!(p.client.transmit(now, &mut dg).is_some());
+    let mut spoof = dg.clone();
+    let t0 = now;
+    p.server.receive(t0, 9, &mut spoof);
+    assert!(
+        p.server.route(0) == Some(9),
+        "highest non-probing packet moves the path"
+    );
+    let mut challenge: Vec<u8> = Vec::new();
+    assert!(
+        p.server.transmit(t0, &mut challenge) == Some(9),
+        "answer on the new route"
+    );
+    assert!(
+        challenge.len() >= 1200,
+        "PATH_CHALLENGE datagram is padded to 1200 bytes"
+    );
+    let mut challenge_copy = challenge.clone();
+    p.client.receive(t0, 0, &mut challenge_copy);
+    let mut response: Vec<u8> = Vec::new();
+    assert!(
+        p.client.transmit(t0, &mut response).is_some(),
+        "PATH_RESPONSE goes back"
+    );
+    assert!(
+        response.len() >= 1200,
+        "PATH_RESPONSE datagram is padded to 1200 bytes"
+    );
+    let mut t = t0;
+    loop {
+        let next = match p.server.timeout() {
+            Some(v) if v > t => v,
+            _ => break,
+        };
+        if next > t0 + 5_000_000 {
+            break;
+        }
+        t = next;
+        p.server.on_timeout(t);
+        if p.server.route(0) == Some(0) {
+            break;
+        }
+    }
+    assert!(
+        p.server.route(0) == Some(0),
+        "validation times out and falls back"
+    );
+    assert!(t > t0 && t <= t0 + 4_000_000, "fallback after about 3 PTOs");
+    let mut cl = EvLog::new();
+    let mut sl = EvLog::new();
+    collect(&mut p.client, &mut cl);
+    collect(&mut p.server, &mut sl);
+    assert!(
+        sl.closed == 0 && cl.closed == 0,
+        "fallback keeps the connection open"
+    );
+    // Traffic resumes on the restored route.
+    let mut net2 = Net::new(313);
+    net2.delay = 5_000;
+    net2.bandwidth = 1_000_000;
+    net2.jitter = 1_000;
+    let mut app = BulkApp::new(3_000, 2_000, 314);
+    let start = t;
+    let until = start + 30_000_000;
+    run_net(&mut p, &mut net2, &mut t, until, &mut app);
+    app.pump(&mut p, now);
+    assert!(app.server_got == app.client_data && app.client_got == app.server_data);
+    assert!(p.server.route(0) == Some(0));
+}
+
+fn key_update() {
+    let mut cc = config(320);
+    cc.key_update_after = 6;
+    let mut sc = config(320);
+    let mut p = pair_with(cc, sc, 320);
+    let mut net = Net::new(321);
+    net.delay = 8_000;
+    net.jitter = 500;
+    net.bandwidth = 1_500_000;
+    let mut app = BulkApp::new(24_000, 20_000, 320);
+    let mut now = 0u64;
+    run_net(&mut p, &mut net, &mut now, 60_000_000, &mut app);
+    app.pump(&mut p, now);
+    assert!(
+        app.server_got == app.client_data,
+        "server content exact across key update"
+    );
+    assert!(
+        app.client_got == app.server_data,
+        "client content exact across key update"
+    );
+    assert!(
+        p.client.stats().key_updates >= 1,
+        "client started a key update"
+    );
+    assert!(
+        p.server.stats().key_updates >= 1,
+        "server followed the key update"
+    );
+    assert!(app.client_log.connected == 1 && app.server_log.connected == 1);
+}
+
+fn injection_does_no_harm() {
+    let mut p = pair_with(config(330), config(330), 333);
+    let mut net = Net::new(331);
+    net.delay = 8_000;
+    net.jitter = 3_000;
+    net.bandwidth = 1_000_000;
+    net.loss = 20;
+    net.dup = 30;
+    net.inject_permille = 900;
+    let mut app = BulkApp::new(12_000, 10_000, 332);
+    let mut now = 0u64;
+    run_net(&mut p, &mut net, &mut now, 60_000_000, &mut app);
+    app.pump(&mut p, now);
+    assert!(
+        net.injected > 10,
+        "corrupted and garbage datagrams were injected"
+    );
+    assert!(
+        app.server_got == app.client_data,
+        "flipped/truncated/garbage packets have no effect on client data"
+    );
+    assert!(
+        app.client_got == app.server_data,
+        "flipped/truncated/garbage packets have no effect on server data"
+    );
+    assert!(app.server_done && app.client_done);
+    assert!(app.client_log.connected == 1 && app.server_log.connected == 1);
+    for log in [&app.client_log, &app.server_log] {
+        assert_only_idle(log);
+    }
+    assert!(
+        net.transmit_calls < net.datagrams_to_server * 100 + net.datagrams_to_client * 100 + 4000
+    );
+}
+
+fn randomized_network() {
+    for seed in 1..=32u64 {
+        let mut rng = Rng::new(seed * 7919 + 11);
+        let loss = rng.range(81);
+        let dup = rng.range(61);
+        let jitter = rng.range(6_001);
+        let delay = 3_000 + rng.range(12_001);
+        let bandwidth = 300_000 + rng.range(1_200_001);
+        let client_len = 1_500 + rng.range(200_000) as usize;
+        let server_len = 1_500 + rng.range(200_000) as usize;
+        let mut p = pair_with(config(seed * 13), config(seed * 17), seed * 19 + 3);
+        let mut net = Net::new(seed * 23 + 5);
+        net.loss = loss;
+        net.dup = dup;
+        net.jitter = jitter;
+        net.delay = delay;
+        net.bandwidth = bandwidth;
+        if seed % 3 == 0 {
+            net.inject_permille = 40 + rng.range(120);
+        }
+        let mut app = BulkApp::new(client_len, server_len, seed * 29);
+        let mut now = 0u64;
+        run_net(&mut p, &mut net, &mut now, 150_000_000, &mut app);
+        app.pump(&mut p, now);
+        assert!(
+            app.server_got == app.client_data,
+            "seed {} server content exact",
+            seed
+        );
+        assert!(
+            app.client_got == app.server_data,
+            "seed {} client content exact",
+            seed
+        );
+        assert!(
+            app.server_done && app.client_done,
+            "seed {} both streams finished",
+            seed
+        );
+        assert!(
+            app.client_log.connected == 1 && app.server_log.connected == 1,
+            "seed {} connected once",
+            seed
+        );
+        for log in [&app.client_log, &app.server_log] {
+            assert_only_idle(log);
+        }
+        assert!(
+            net.transmit_calls
+                < net.datagrams_to_server * 120 + net.datagrams_to_client * 120 + 5000,
+            "seed {} bounded transmit calls",
+            seed
+        );
+    }
+}
+
+fn pto_backoff_resets() {
+    let mut p = pair_with(config(360), config(360), 360);
+    let mut net = Net::new(361);
+    net.delay = 10_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 200_000);
+    collect(&mut p.client, &mut EvLog::new());
+    collect(&mut p.server, &mut EvLog::new());
+    let id = p.client.streams().open(streams::Dir::Bi).unwrap();
+    assert!(p.client.streams().write(id, &pattern(362, 200)).is_ok());
+    let t0 = now;
+    let mut dg1: Vec<u8> = Vec::new();
+    assert!(p.client.transmit(t0, &mut dg1).is_some());
+    let t1 = p.client.timeout().unwrap();
+    let gap1 = t1 - t0;
+    now = t1;
+    p.client.on_timeout(t1);
+    let mut dg2: Vec<u8> = Vec::new();
+    assert!(
+        p.client.transmit(t1, &mut dg2).is_some(),
+        "PTO probe goes out"
+    );
+    let arrive = t1 + 10_000;
+    let mut delivered = dg2.clone();
+    p.server.receive(arrive, 0, &mut delivered);
+    let ack_time = arrive + 30_000;
+    let mut ack: Vec<u8> = Vec::new();
+    assert!(p.server.transmit(ack_time, &mut ack).is_some());
+    now = ack_time + 5_000;
+    p.client.receive(now, 0, &mut ack);
+    let t3 = now;
+    assert!(p.client.streams().write(id, &pattern(363, 200)).is_ok());
+    let mut dg3: Vec<u8> = Vec::new();
+    assert!(p.client.transmit(t3, &mut dg3).is_some());
+    let t4 = p.client.timeout().unwrap();
+    let gap2 = t4 - t3;
+    assert!(gap1 > 0 && gap2 > 0);
+    assert!(
+        gap2 * 2 < gap1 * 3,
+        "PTO backoff resets after an acknowledgement: gap1 {} gap2 {}",
+        gap1,
+        gap2
+    );
+}
+
+fn forgets_discarded_in_flight() {
+    let mut p = pair(365);
+    let mut net = Net::new(366);
+    net.delay = 5_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 200_000);
+    let mut cl = EvLog::new();
+    let mut sl = EvLog::new();
+    collect(&mut p.client, &mut cl);
+    collect(&mut p.server, &mut sl);
+    assert!(cl.connected == 1 && sl.connected == 1);
+    assert!(
+        p.client.stats().in_flight == 0,
+        "client in_flight is zero once handshake packets are discarded"
+    );
+    assert!(
+        p.server.stats().in_flight == 0,
+        "server in_flight is zero once handshake packets are discarded"
+    );
+}
+
+fn idle_dies_with_keep_alive() {
+    let mut cc = Config::new();
+    cc.params.max_idle_timeout = 1_000;
+    cc.keep_alive = Some(200_000);
+    let mut sc = Config::new();
+    sc.params.max_idle_timeout = 1_000;
+    let mut p = pair_with(cc, sc, 367);
+    let mut net = Net::new(368);
+    net.delay = 5_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 200_000);
+    let mut cl = EvLog::new();
+    let mut sl = EvLog::new();
+    collect(&mut p.client, &mut cl);
+    collect(&mut p.server, &mut sl);
+    assert!(cl.connected == 1 && sl.connected == 1);
+    net.block_all = true;
+    settle(&mut p, &mut net, &mut now, 5_000_000);
+    collect(&mut p.client, &mut cl);
+    collect(&mut p.server, &mut sl);
+    assert!(
+        cl.closed == 1,
+        "client times out even though keep-alive PINGs are sent"
+    );
+    assert!(sl.closed == 1, "server times out when the link dies");
+    assert!(cl.reason == Some(connection::Reason::TimedOut));
+    assert!(sl.reason == Some(connection::Reason::TimedOut));
+    assert!(cl.drained == 1 && sl.drained == 1);
+    assert!(p.client.timeout().is_none() && p.server.timeout().is_none());
+}
+
+fn pto_retransmits_data() {
+    let mut p = pair_with(config(370), config(370), 371);
+    let mut net = Net::new(372);
+    net.delay = 5_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 200_000);
+    collect(&mut p.client, &mut EvLog::new());
+    collect(&mut p.server, &mut EvLog::new());
+    let id = p.client.streams().open(streams::Dir::Bi).unwrap();
+    let msg = pattern(373, 120);
+    assert!(p.client.streams().write(id, &msg).is_ok());
+    assert!(p.client.streams().finish(id).is_ok());
+    let mut first: Vec<u8> = Vec::new();
+    assert!(p.client.transmit(now, &mut first).is_some());
+    // Drop the only flight; when the PTO fires the probe must carry the stream data again.
+    let t1 = p.client.timeout().unwrap();
+    assert!(t1 > now);
+    now = t1;
+    p.client.on_timeout(now);
+    let mut probe: Vec<u8> = Vec::new();
+    assert!(p.client.transmit(now, &mut probe).is_some());
+    let mut delivered = probe.clone();
+    p.server.receive(now, 0, &mut delivered);
+    let sid = p
+        .server
+        .streams()
+        .accept(streams::Dir::Bi)
+        .expect("stream data comes back on the PTO probe");
+    let mut got = vec![0u8; 256];
+    let n = match p.server.streams().read(sid, &mut got) {
+        Ok(streams::Read::Data(n)) => n,
+        _ => 0,
+    };
+    assert!(
+        n == msg.len() && got[..n] == msg[..],
+        "PTO probe carried the real data"
+    );
+}
+
+fn window_does_not_grow_when_app_limited() {
+    let mut p = pair(374);
+    let mut net = Net::new(375);
+    net.delay = 5_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 200_000);
+    collect(&mut p.client, &mut EvLog::new());
+    collect(&mut p.server, &mut EvLog::new());
+    let before = p.client.stats().cwnd;
+    let id = p.client.streams().open(streams::Dir::Bi).unwrap();
+    for i in 0..12u8 {
+        assert!(p.client.streams().write(id, &[i; 20]).is_ok());
+        now += 1_000;
+        let mut dg: Vec<u8> = Vec::new();
+        assert!(p.client.transmit(now, &mut dg).is_some());
+        p.server.receive(now, 0, &mut dg);
+        now += 40_000;
+        let mut ack: Vec<u8> = Vec::new();
+        assert!(p.server.transmit(now, &mut ack).is_some());
+        p.client.receive(now, 0, &mut ack);
+    }
+    assert!(
+        p.client.stats().cwnd == before,
+        "congestion window stays at {} instead of {} when the app keeps it idle",
+        before,
+        p.client.stats().cwnd
+    );
+}
+
+fn stateless_reset_detected() {
+    let token = [0x5au8; 16];
+    let mut sc = Config::new();
+    sc.params.stateless_reset_token = Some(token);
+    let mut p = pair_with(Config::new(), sc, 380);
+    let mut net = Net::new(381);
+    net.delay = 5_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 200_000);
+    collect(&mut p.client, &mut EvLog::new());
+    collect(&mut p.server, &mut EvLog::new());
+    // Short header with an unknown destination CID, ending in the peer's reset token.
+    let mut dg = vec![0u8; 40];
+    dg[0] = 0x40;
+    dg[1..9].copy_from_slice(&cid(99, 8));
+    for i in 9..24 {
+        dg[i] = 0x11;
+    }
+    dg[24..40].copy_from_slice(&token);
+    p.client.receive(now, 0, &mut dg);
+    let mut cl = EvLog::new();
+    collect(&mut p.client, &mut cl);
+    assert!(
+        cl.closed == 1,
+        "Closed(Reset) is emitted as soon as the reset is seen"
+    );
+    assert!(cl.reason == Some(connection::Reason::Reset));
+    assert!(cl.drained == 0);
+    let mut out: Vec<u8> = Vec::new();
+    assert!(
+        p.client.transmit(now, &mut out).is_none(),
+        "draining sends nothing"
+    );
+    settle(&mut p, &mut net, &mut now, 4_000_000);
+    collect(&mut p.client, &mut cl);
+    assert!(
+        cl.closed == 1 && cl.drained == 1,
+        "Drained comes once after the draining period"
+    );
+    assert!(p.client.timeout().is_none());
+
+    // A short header with our CID whose payload fails to open also matches the token.
+    let mut sc2 = Config::new();
+    sc2.params.stateless_reset_token = Some(token);
+    let mut p2 = pair_with(Config::new(), sc2, 382);
+    let mut net2 = Net::new(383);
+    net2.delay = 5_000;
+    let mut now2 = 0u64;
+    settle(&mut p2, &mut net2, &mut now2, 200_000);
+    collect(&mut p2.client, &mut EvLog::new());
+    collect(&mut p2.server, &mut EvLog::new());
+    let local = cid(1, 8);
+    let mut bad = vec![0u8; 48];
+    bad[0] = 0x40;
+    bad[1..9].copy_from_slice(&local);
+    for i in 9..32 {
+        bad[i] = (i as u8).wrapping_mul(7);
+    }
+    bad[32..48].copy_from_slice(&token);
+    p2.client.receive(now2, 0, &mut bad);
+    let mut cl2 = EvLog::new();
+    collect(&mut p2.client, &mut cl2);
+    assert!(cl2.closed == 1 && cl2.reason == Some(connection::Reason::Reset));
+}
+
+fn incoming_datagram_queue_drops_oldest() {
+    let mut p = pair_with(datagram_config(100000), datagram_config(100), 390);
+    let mut net = Net::new(391);
+    net.delay = 5_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 200_000);
+    collect(&mut p.client, &mut EvLog::new());
+    collect(&mut p.server, &mut EvLog::new());
+    let a = pattern(392, 40);
+    let b = pattern(393, 40);
+    let c = pattern(394, 40);
+    assert!(p.client.send_datagram(a, false).is_ok());
+    assert!(p.client.send_datagram(b.clone(), false).is_ok());
+    assert!(p.client.send_datagram(c.clone(), false).is_ok());
+    settle(&mut p, &mut net, &mut now, 500_000);
+    assert!(
+        p.server.receive_datagram().unwrap() == b,
+        "oldest incoming datagram is dropped"
+    );
+    assert!(p.server.receive_datagram().unwrap() == c);
+    assert!(p.server.receive_datagram().is_none());
+}
+
+fn byte_at(seed: u64, i: usize) -> u8 {
+    let x = seed
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add((i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+    ((x ^ (x >> 29) ^ ((i as u64) >> 7)) & 0xff) as u8
+}
+
+struct OneWayApp {
+    total: usize,
+    sent: usize,
+    chunk: Vec<u8>,
+    chunk_base: usize,
+    stream: Option<u64>,
+    fin: bool,
+    recv_stream: Option<u64>,
+    got: usize,
+    content_ok: bool,
+    done: bool,
+    max_queued: usize,
+    client_log: EvLog,
+    server_log: EvLog,
+}
+
+impl OneWayApp {
+    fn new(total: usize) -> Self {
+        Self {
+            total,
+            sent: 0,
+            chunk: Vec::new(),
+            chunk_base: 0,
+            stream: None,
+            fin: false,
+            recv_stream: None,
+            got: 0,
+            content_ok: true,
+            done: false,
+            max_queued: 0,
+            client_log: EvLog::new(),
+            server_log: EvLog::new(),
+        }
+    }
+}
+
+impl App for OneWayApp {
+    fn pump(&mut self, p: &mut Pair, _now: u64) {
+        collect(&mut p.client, &mut self.client_log);
+        while let Some(ev) = p.server.event() {
+            match ev {
+                Event::Stream(streams::StreamEvent::Opened(streams::Dir::Bi)) => {
+                    if self.recv_stream.is_none() {
+                        self.recv_stream = p.server.streams().accept(streams::Dir::Bi);
+                    }
+                }
+                Event::Connected => self.server_log.connected += 1,
+                Event::Closed(reason) => {
+                    self.server_log.closed += 1;
+                    self.server_log.reason = Some(reason);
+                }
+                Event::Drained => self.server_log.drained += 1,
+                _ => {}
+            }
+        }
+        if self.stream.is_none() {
+            self.stream = p.client.streams().open(streams::Dir::Bi);
+        }
+        if let Some(id) = self.stream {
+            while self.sent < self.total {
+                if self.sent >= self.chunk_base + self.chunk.len() {
+                    let len = (self.total - self.sent).min(8192);
+                    self.chunk_base = self.sent;
+                    self.chunk.clear();
+                    for i in 0..len {
+                        self.chunk.push(byte_at(410, self.chunk_base + i));
+                    }
+                }
+                let at = self.sent - self.chunk_base;
+                match p.client.streams().write(id, &self.chunk[at..]) {
+                    Ok(0) => break,
+                    Ok(n) => self.sent += n,
+                    Err(_) => break,
+                }
+            }
+            if self.sent == self.total && !self.fin {
+                if p.client.streams().finish(id).is_ok() {
+                    self.fin = true;
+                }
+            }
+        }
+        if let Some(id) = self.recv_stream {
+            let mut buf = [0u8; 16384];
+            loop {
+                match p.server.streams().read(id, &mut buf) {
+                    Ok(streams::Read::Data(n)) => {
+                        for i in 0..n {
+                            if buf[i] != byte_at(410, self.got + i) {
+                                self.content_ok = false;
+                            }
+                        }
+                        self.got += n;
+                    }
+                    Ok(streams::Read::Finished) => {
+                        self.done = true;
+                        break;
+                    }
+                    Ok(streams::Read::Blocked) => break,
+                    Err(_) => break,
+                }
+            }
+        }
+        let queued = p.server.sent_queued();
+        if queued > self.max_queued {
+            self.max_queued = queued;
+        }
+    }
+}
+
+fn one_way_transfer_keeps_receiver_queue_bounded() {
+    let total = 20 * 1024 * 1024;
+    let mut cc = config(420);
+    cc.mtu = 12000;
+    let mut sc = config(420);
+    sc.mtu = 12000;
+    let mut p = pair_with(cc, sc, 421);
+    let mut net = Net::new(422);
+    net.delay = 5_000;
+    net.bandwidth = 50_000_000;
+    let mut app = OneWayApp::new(total);
+    let mut now = 0u64;
+    run_net(&mut p, &mut net, &mut now, 15_000_000, &mut app);
+    app.pump(&mut p, now);
+    assert!(
+        app.got == total && app.done,
+        "20 MB one-way stream arrived in full: {}",
+        app.got
+    );
+    assert!(app.content_ok, "20 MB one-way stream content exact");
+    assert!(app.client_log.connected == 1 && app.server_log.connected == 1);
+    assert!(
+        app.max_queued < 200,
+        "receiver kept at most {} sent packets tracked",
+        app.max_queued
+    );
+}
+
+struct MixedApp {
+    bulk: BulkApp,
+    seq: u8,
+    sent: u32,
+    received: Vec<Vec<u8>>,
+    first_got_at: Option<usize>,
+    done_at: Option<u64>,
+}
+
+impl MixedApp {
+    fn new(client_len: usize, seed: u64) -> Self {
+        Self {
+            bulk: BulkApp::new(client_len, 0, seed),
+            seq: 0,
+            sent: 0,
+            received: Vec::new(),
+            first_got_at: None,
+            done_at: None,
+        }
+    }
+}
+
+impl App for MixedApp {
+    fn pump(&mut self, p: &mut Pair, now: u64) {
+        self.bulk.pump(p, now);
+        while let Some(d) = p.server.receive_datagram() {
+            if self.first_got_at.is_none() {
+                self.first_got_at = Some(self.bulk.server_got.len());
+            }
+            self.received.push(d);
+        }
+        while self.sent < 40 {
+            let mut d = vec![self.seq; 80];
+            d[0] = self.seq;
+            match p.client.send_datagram(d, false) {
+                Ok(()) => {
+                    self.seq = self.seq.wrapping_add(1);
+                    self.sent += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        if self.bulk.server_done && self.bulk.client_done && self.done_at.is_none() {
+            self.done_at = Some(now);
+        }
+    }
+}
+
+fn datagrams_not_starved_by_streams() {
+    let mut p = pair_with(datagram_config(65536), datagram_config(65536), 395);
+    let mut net = Net::new(396);
+    net.delay = 8_000;
+    net.bandwidth = 1_000_000;
+    let mut app = MixedApp::new(20_000, 397);
+    let mut now = 0u64;
+    run_net(&mut p, &mut net, &mut now, 5_000_000, &mut app);
+    app.pump(&mut p, now);
+    assert!(
+        app.bulk.server_got == app.bulk.client_data && app.bulk.server_done && app.bulk.client_done
+    );
+    assert!(app.received.len() == 40, "all datagrams arrived");
+    for (i, d) in app.received.iter().enumerate() {
+        assert!(
+            d.len() == 80 && d[0] == i as u8 && d[79] == i as u8,
+            "datagram {} in order",
+            i
+        );
+    }
+    let first_at = app.first_got_at.unwrap();
+    assert!(
+        first_at < 20_000 / 2,
+        "first datagram arrived after only {} of 20000 bulk bytes",
+        first_at
+    );
+}
+
+struct ReadOneApp {
+    stream: Option<u64>,
+    got: Vec<u8>,
+    done: bool,
+    log: EvLog,
+}
+
+impl ReadOneApp {
+    fn new() -> Self {
+        Self {
+            stream: None,
+            got: Vec::new(),
+            done: false,
+            log: EvLog::new(),
+        }
+    }
+}
+
+impl App for ReadOneApp {
+    fn pump(&mut self, p: &mut Pair, _now: u64) {
+        while let Some(ev) = p.server.event() {
+            match ev {
+                Event::Stream(streams::StreamEvent::Opened(streams::Dir::Bi)) => {
+                    if self.stream.is_none() {
+                        self.stream = p.server.streams().accept(streams::Dir::Bi);
+                    }
+                }
+                Event::Connected => self.log.connected += 1,
+                Event::Closed(reason) => {
+                    self.log.closed += 1;
+                    self.log.reason = Some(reason);
+                }
+                Event::Drained => self.log.drained += 1,
+                _ => {}
+            }
+        }
+        while p.client.event().is_some() {}
+        if let Some(id) = self.stream {
+            let mut buf = [0u8; 512];
+            loop {
+                match p.server.streams().read(id, &mut buf) {
+                    Ok(streams::Read::Data(n)) => self.got.extend_from_slice(&buf[..n]),
+                    Ok(streams::Read::Finished) => {
+                        self.done = true;
+                        break;
+                    }
+                    Ok(streams::Read::Blocked) => break,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
+fn server_ignores_early_one_rtt() {
+    let mut p = pair_with(config(400), config(400), 401);
+    let mut buf: Vec<u8> = Vec::new();
+    assert!(p.client.transmit(0, &mut buf).is_some());
+    let mut initial = buf.clone();
+    p.server.receive(0, 0, &mut initial);
+    let mut server_dgs: Vec<Vec<u8>> = Vec::new();
+    while p.server.transmit(5_000, &mut buf).is_some() {
+        server_dgs.push(buf.clone());
+    }
+    assert!(!server_dgs.is_empty());
+    for dg in server_dgs.iter_mut() {
+        p.client.receive(10_000, 0, dg);
+    }
+    let mut cl = EvLog::new();
+    collect(&mut p.client, &mut cl);
+    assert!(
+        cl.connected == 1,
+        "client finishes its side of the handshake"
+    );
+    let mut fins: Vec<Vec<u8>> = Vec::new();
+    while p.client.transmit(10_000, &mut buf).is_some() {
+        fins.push(buf.clone());
+    }
+    assert!(
+        !fins.is_empty(),
+        "client sends its Finished handshake packets"
+    );
+    // Before the server receives Finished, the client already sends 1-RTT stream data.
+    let id = p.client.streams().open(streams::Dir::Bi).unwrap();
+    let msg = pattern(402, 200);
+    assert!(p.client.streams().write(id, &msg).is_ok());
+    assert!(p.client.streams().finish(id).is_ok());
+    let mut data_dgs: Vec<Vec<u8>> = Vec::new();
+    while p.client.transmit(10_000, &mut buf).is_some() {
+        data_dgs.push(buf.clone());
+    }
+    assert!(!data_dgs.is_empty());
+    let before = p.server.stats().received_packets;
+    for dg in data_dgs.iter_mut() {
+        p.server.receive(15_000, 0, dg);
+    }
+    assert!(
+        p.server.stats().received_packets == before,
+        "server drops 1-RTT packets before its handshake is complete"
+    );
+    assert!(
+        p.server.streams().accept(streams::Dir::Bi).is_none(),
+        "no stream from early 1-RTT data"
+    );
+    for dg in fins.iter_mut() {
+        p.server.receive(20_000, 0, dg);
+    }
+    let mut sl = EvLog::new();
+    collect(&mut p.server, &mut sl);
+    assert!(sl.connected == 1, "server completes once Finished arrives");
+    let mut net = Net::new(403);
+    net.delay = 5_000;
+    let mut now = 20_000u64;
+    let mut app = ReadOneApp::new();
+    let until = now + 10_000_000;
+    run_net(&mut p, &mut net, &mut now, until, &mut app);
+    app.pump(&mut p, now);
+    assert!(app.done, "stream finishes once the handshake is complete");
+    assert!(
+        app.got == msg,
+        "the 1-RTT data is retransmitted and arrives after the handshake"
+    );
+}
+
+fn duplicates_are_ignored() {
+    let mut p = pair_with(config(430), config(430), 431);
+    let mut net = Net::new(432);
+    net.delay = 5_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 200_000);
+    collect(&mut p.client, &mut EvLog::new());
+    collect(&mut p.server, &mut EvLog::new());
+    let id = p.client.streams().open(streams::Dir::Bi).unwrap();
+    let msg = pattern(433, 100);
+    assert!(p.client.streams().write(id, &msg).is_ok());
+    assert!(p.client.streams().finish(id).is_ok());
+    let mut dg: Vec<u8> = Vec::new();
+    assert!(p.client.transmit(now, &mut dg).is_some());
+    let mut first = dg.clone();
+    p.server.receive(now, 0, &mut first);
+    let before = p.server.stats().received_packets;
+    let mut duplicate = dg.clone();
+    p.server.receive(now + 1, 0, &mut duplicate);
+    assert!(
+        p.server.stats().received_packets == before,
+        "a replayed packet is rejected before its frames are handled"
+    );
+    let sid = p.server.streams().accept(streams::Dir::Bi).unwrap();
+    let mut got = vec![0u8; 256];
+    let n = match p.server.streams().read(sid, &mut got) {
+        Ok(streams::Read::Data(n)) => n,
+        _ => 0,
+    };
+    assert!(n == msg.len() && got[..n] == msg[..]);
+}
+
+fn window_fragment_sends_no_partial_packet() {
+    let mut p = pair_with(config(434), config(434), 435);
+    let mut net = Net::new(436);
+    net.delay = 5_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 200_000);
+    collect(&mut p.client, &mut EvLog::new());
+    collect(&mut p.server, &mut EvLog::new());
+    let window = p.client.stats().cwnd;
+    let id = p.client.streams().open(streams::Dir::Bi).unwrap();
+    // A first small packet leaves a window fragment smaller than a full packet.
+    assert!(p.client.streams().write(id, &pattern(437, 40)).is_ok());
+    let mut small: Vec<u8> = Vec::new();
+    assert!(p.client.transmit(now, &mut small).is_some());
+    let big = pattern(438, 60_000);
+    let mut off = 0;
+    while off < big.len() {
+        match p.client.streams().write(id, &big[off..]) {
+            Ok(0) => break,
+            Ok(n) => off += n,
+            Err(_) => break,
+        }
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut guard = 0;
+    while p.client.transmit(now, &mut buf).is_some() {
+        guard += 1;
+        assert!(guard < 50);
+    }
+    let in_flight = p.client.stats().in_flight;
+    assert!(
+        in_flight + 500 < window,
+        "left {} bytes of a {} byte window unsent instead of sending a partial packet",
+        window - in_flight,
+        window
+    );
+}
+
+// Large transfers fill the congestion window in both directions.
+fn bulk_both_ways(loss: u64, seed: u64, len: usize) {
+    let mut p = pair(seed);
+    let mut net = Net::new(seed + 1);
+    net.delay = 10_000;
+    net.jitter = if loss > 0 { 3_000 } else { 0 };
+    net.bandwidth = 4_000_000;
+    net.loss = loss;
+    let mut app = BulkApp::new(len, len, seed);
+    let mut now = 0u64;
+    run_net(&mut p, &mut net, &mut now, 200_000_000, &mut app);
+    app.pump(&mut p, now);
+    assert!(app.server_got == app.client_data && app.client_got == app.server_data);
+    assert!(app.server_done && app.client_done);
+    // Data and ACKs share packets, so acknowledging must not double the packet count.
+    let full = (len / 1100) as u64;
+    for stats in [p.client.stats(), p.server.stats()] {
+        assert!(
+            stats.sent_packets <= full * 8 / 5 + 60,
+            "{} packets sent for {} full ones",
+            stats.sent_packets,
+            full
+        );
+    }
+}
+
+fn finished_pair(seed: u64) -> (Pair, u64) {
+    let mut p = pair(seed);
+    let mut net = Net::new(seed + 1);
+    net.delay = 5_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 500_000);
+    collect(&mut p.client, &mut EvLog::new());
+    collect(&mut p.server, &mut EvLog::new());
+    (p, now)
+}
+
+// The client closes before it has sent the last message of its handshake.
+fn close_right_after_connecting() {
+    let mut p = pair(501);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut now = 0u64;
+    let mut log = EvLog::new();
+    while log.connected == 0 {
+        while p.client.transmit(now, &mut buf).is_some() {
+            p.server.receive(now, 0, &mut buf);
+        }
+        while p.server.transmit(now, &mut buf).is_some() {
+            p.client.receive(now, 0, &mut buf);
+        }
+        collect(&mut p.client, &mut log);
+        now += 1;
+        assert!(now < 100);
+    }
+    p.client.close(now, 7, b"done");
+    let mut net = Net::new(502);
+    net.delay = 5_000;
+    settle(&mut p, &mut net, &mut now, 3_000_000);
+    let mut server = EvLog::new();
+    collect(&mut p.server, &mut server);
+    match &server.reason {
+        Some(connection::Reason::Peer(c)) => assert!(c.code == 7 || c.code == 0xc),
+        _ => assert!(false, "the server hears about the close"),
+    }
+}
+
+// A long-header packet with the given payload, sealed with the sender's own keys.
+fn crafted(from: &mut Connection<FakeCrypto>, level: crypto::Level, payload: &[u8]) -> Vec<u8> {
+    let (kind, pn) = match level {
+        crypto::Level::Initial => (
+            packet::PacketType::Initial,
+            from.initial.as_ref().unwrap().sent.next_pn(),
+        ),
+        _ => (
+            packet::PacketType::Handshake,
+            from.handshake.as_ref().unwrap().sent.next_pn(),
+        ),
+    };
+    let pn = pn.unwrap();
+    let dcid = match from.paths.get(&0).unwrap().remote_ids.current() {
+        Some(id) => id.to_vec(),
+        None => from.ids.original.clone(),
+    };
+    let params = packet::HeaderParams {
+        kind,
+        dcid: &dcid,
+        scid: &from.ids.local,
+        token: &[],
+        spin: false,
+        key_phase: false,
+    };
+    let mut buf = vec![0u8; 1200];
+    let mut writer = packet::begin(&mut buf, &params, pn, 4, payload.len(), 16).unwrap();
+    writer.write(payload).unwrap();
+    let pn_offset = writer.pn_offset();
+    let end = writer.finish();
+    buf.truncate(end - 16);
+    assert!(from.tls.seal(level, None, pn, pn_offset, &mut buf));
+    buf
+}
+
+// The packet behind the close breaks a rule, which must not matter any more.
+fn nothing_follows_a_close() {
+    let mut p = pair(503);
+    let mut buf: Vec<u8> = Vec::new();
+    assert!(p.client.transmit(0, &mut buf).is_some());
+    p.server.receive(0, 0, &mut buf);
+    assert!(p.server.transmit(0, &mut buf).is_some());
+    p.client.receive(0, 0, &mut buf);
+    p.server.close(0, 9, b"");
+    assert!(p.server.transmit(0, &mut buf).is_some());
+    let handshake_done = [0x1eu8, 0, 0, 0, 0];
+    buf.extend_from_slice(&crafted(
+        &mut p.server,
+        crypto::Level::Handshake,
+        &handshake_done,
+    ));
+    p.client.receive(0, 0, &mut buf);
+    let mut log = EvLog::new();
+    collect(&mut p.client, &mut log);
+    assert!(log.closed == 1, "closed {} times", log.closed);
+    assert!(
+        p.client.transmit(0, &mut buf).is_none(),
+        "a draining connection stays silent"
+    );
+}
+
+fn short_initial_is_ignored() {
+    let mut p = pair(514);
+    let mut small = crafted(&mut p.client, crypto::Level::Initial, &[1, 0, 0, 0, 0]);
+    p.server.receive(0, 0, &mut small.clone());
+    assert!(p.server.stats().received_packets == 0);
+    // The same packet in a full datagram counts.
+    small.resize(1200, 0);
+    p.server.receive(0, 0, &mut small);
+    assert!(p.server.stats().received_packets == 1);
+}
+
+// After a long outage slow start has to reach half of the old window again.
+fn outage_keeps_the_threshold() {
+    let mut p = pair(504);
+    let mut net = Net::new(505);
+    net.delay = 10_000;
+    net.bandwidth = 3_000_000;
+    let mut app = BulkApp::new(3_000_000, 10, 506);
+    let mut now = 0u64;
+    run_net(&mut p, &mut net, &mut now, 400_000, &mut app);
+    let before = p.client.stats().cwnd;
+    assert!(before > 40_000, "window {}", before);
+    net.block_all = true;
+    run_net(&mut p, &mut net, &mut now, 2_400_000, &mut app);
+    net.block_all = false;
+    let mut waited = 0;
+    while p.client.stats().congestion_events == 0 {
+        let until = now + 100_000;
+        run_net(&mut p, &mut net, &mut now, until, &mut app);
+        waited += 1;
+        assert!(waited < 200);
+    }
+    let threshold = p
+        .client
+        .paths
+        .get(&0)
+        .unwrap()
+        .congestion
+        .threshold
+        .unwrap();
+    assert!(
+        threshold >= before / 3,
+        "threshold {} after a window of {}",
+        threshold,
+        before
+    );
+}
+
+// The server may send three times what it received, which is not a whole number of its datagrams.
+fn leftover_amplification_budget() {
+    let mut big = config(507);
+    big.mtu = 1350;
+    let mut p = pair_with(big, config(507), 507);
+    let mut buf: Vec<u8> = Vec::new();
+    assert!(p.client.transmit(0, &mut buf).is_some());
+    p.server.receive(0, 0, &mut buf);
+    let mut net = Net::new(508);
+    net.delay = 5_000;
+    // The first flight is lost and the server has only 450 bytes left for its probes.
+    while p.server.transmit(0, &mut buf).is_some() {}
+    let mut now = p.server.timeout().unwrap();
+    p.server.on_timeout(now);
+    while p.server.transmit(now, &mut buf).is_some() {
+        let kind = packet::parse(&buf, 0, 8).unwrap().kind;
+        assert!(
+            kind != packet::PacketType::Initial || buf.len() == 1200,
+            "{} bytes",
+            buf.len()
+        );
+    }
+    settle(&mut p, &mut net, &mut now, 20_000_000);
+    let mut client = EvLog::new();
+    let mut server = EvLog::new();
+    collect(&mut p.client, &mut client);
+    collect(&mut p.server, &mut server);
+    assert!(client.connected == 1 && server.connected == 1);
+}
+
+// Every datagram with an Initial packet from the client is 1200 bytes long, and the server insists on it.
+fn client_initials_are_padded() {
+    let mut p = pair(509);
+    let mut buf: Vec<u8> = Vec::new();
+    assert!(p.client.transmit(0, &mut buf).is_some());
+    p.server.receive(0, 0, &mut buf);
+    assert!(p.server.transmit(0, &mut buf).is_some());
+    let first = packet::parse(&buf, 0, 8).unwrap().packet_end;
+    // Only the Initial packet arrives, so the client can acknowledge nothing else.
+    let mut initial = buf[..first].to_vec();
+    p.client.receive(0, 0, &mut initial);
+    while p.client.transmit(0, &mut buf).is_some() {
+        let kind = packet::parse(&buf, 0, 8).unwrap().kind;
+        assert!(
+            kind != packet::PacketType::Initial || buf.len() >= 1200,
+            "{} bytes",
+            buf.len()
+        );
+    }
+}
+
+// Packets sent before an address change belong to the old route's congestion control.
+fn route_change_with_data_in_flight() {
+    let mut p = pair(510);
+    let mut net = Net::new(511);
+    net.delay = 20_000;
+    net.bandwidth = 2_000_000;
+    net.route_change_at = Some((300_000, 4));
+    let mut app = BulkApp::new(200_000, 600_000, 512);
+    let mut now = 0u64;
+    run_net(&mut p, &mut net, &mut now, 60_000_000, &mut app);
+    app.pump(&mut p, now);
+    assert!(app.server_got == app.client_data && app.client_got == app.server_data);
+    assert!(p.server.route(0) == Some(4));
+}
+
+// An acknowledgement of a packet from the old route says nothing about the new one's RTT.
+fn route_change_ignores_old_rtt() {
+    let (mut p, start) = finished_pair(515);
+    let id = p.server.streams().open(streams::Dir::Uni).unwrap();
+    let mut sent: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..2 {
+        assert!(p.server.streams().write(id, &[7; 50]).is_ok());
+        let mut buf: Vec<u8> = Vec::new();
+        assert!(p.server.transmit(start, &mut buf).is_some());
+        sent.push(buf);
+    }
+    let mut now = start;
+    for (i, datagram) in sent.iter_mut().enumerate() {
+        now += 10_000;
+        p.client.receive(now, 0, datagram);
+        now += 30_000;
+        let mut ack: Vec<u8> = Vec::new();
+        assert!(p.client.transmit(now, &mut ack).is_some());
+        p.server.receive(now, 4, &mut ack);
+        assert!(p.server.route(0) == Some(4));
+        let sample = p.server.paths.get(&0).unwrap().first_rtt_sample;
+        assert!(
+            sample.is_none(),
+            "sample from the old route after ACK {}",
+            i
+        );
+    }
+}
+
+fn lost_challenge_is_repeated() {
+    let (mut p, mut now) = finished_pair(516);
+    let up = p.client.streams().open(streams::Dir::Uni).unwrap();
+    assert!(p.client.streams().write(up, &[1; 600]).is_ok());
+    let mut buf: Vec<u8> = Vec::new();
+    assert!(p.client.transmit(now, &mut buf).is_some());
+    p.server.receive(now, 4, &mut buf);
+    assert!(p.server.transmit(now, &mut buf) == Some(4), "challenge");
+    // It is lost, the next packets arrive.
+    let id = p.server.streams().open(streams::Dir::Uni).unwrap();
+    for _ in 0..4 {
+        now += 100;
+        assert!(p.server.streams().write(id, &[7; 20]).is_ok());
+        assert!(p.server.transmit(now, &mut buf).is_some());
+        assert!(!p.server.paths.get(&0).unwrap().challenge_due);
+        p.client.receive(now, 0, &mut buf);
+    }
+    now += 100;
+    assert!(p.client.transmit(now, &mut buf).is_some());
+    p.server.receive(now, 4, &mut buf);
+    assert!(
+        p.server.paths.get(&0).unwrap().challenge_due,
+        "the lost challenge is sent again"
+    );
+}
+
+// The client has 1-RTT keys before it knows that the server can use them.
+fn no_probe_before_confirmation() {
+    let mut p = pair(517);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut log = EvLog::new();
+    assert!(p.client.transmit(0, &mut buf).is_some());
+    p.server.receive(0, 0, &mut buf);
+    while p.server.transmit(0, &mut buf).is_some() {
+        p.client.receive(0, 0, &mut buf);
+    }
+    collect(&mut p.client, &mut log);
+    assert!(log.connected == 1);
+    let id = p.client.streams().open(streams::Dir::Uni).unwrap();
+    assert!(p.client.streams().write(id, b"early").is_ok());
+    let mut now = 0;
+    for _ in 0..7 {
+        while p.client.transmit(now, &mut buf).is_some() {}
+        now = p.client.timeout().unwrap();
+        p.client.on_timeout(now);
+    }
+    assert!(p.client.paths.get(&0).unwrap().space.pto_count == 0);
+    assert!(
+        p.client.handshake.as_ref().unwrap().pto_count >= 3,
+        "the handshake is probed instead"
+    );
+}
+
+// An ACK that is due while the window is closed does not take data along.
+fn closed_window_sends_only_acks() {
+    let (mut p, mut now) = finished_pair(518);
+    let id = p.client.streams().open(streams::Dir::Uni).unwrap();
+    assert!(p.client.streams().write(id, &pattern(519, 200_000)).is_ok());
+    let mut buf: Vec<u8> = Vec::new();
+    while p.client.transmit(now, &mut buf).is_some() {}
+    let full = p.client.stats().in_flight;
+    let down = p.server.streams().open(streams::Dir::Uni).unwrap();
+    assert!(p.server.streams().write(down, b"hello").is_ok());
+    assert!(p.server.transmit(now, &mut buf).is_some());
+    p.client.receive(now, 0, &mut buf);
+    assert!(
+        p.client.transmit(now, &mut buf).is_none(),
+        "the ACK waits for its deadline"
+    );
+    now = p.client.timeout().unwrap();
+    p.client.on_timeout(now);
+    assert!(p.client.transmit(now, &mut buf).is_some());
+    assert!(buf.len() < 100 && p.client.stats().in_flight == full);
+}
+
+fn full_datagram_queue_can_drop_the_oldest() {
+    let mut client = datagram_config(100);
+    client.datagram_buffer = 100;
+    let mut p = pair_with(client, datagram_config(1000), 521);
+    let mut now = 0;
+    run_lossless(&mut p, &mut now, 40);
+    for i in 0..3u8 {
+        assert!(p.client.send_datagram(vec![i; 45], true).is_ok());
+    }
+    run_lossless(&mut p, &mut now, 40);
+    assert!(p.server.receive_datagram() == Some(vec![1; 45]));
+    assert!(p.server.receive_datagram() == Some(vec![2; 45]));
+    assert!(p.server.receive_datagram().is_none());
+}
+
+fn packets_without_frames_are_an_error() {
+    let (mut p, now) = finished_pair(513);
+    let dcid = p
+        .client
+        .paths
+        .get(&0)
+        .unwrap()
+        .remote_ids
+        .current()
+        .unwrap()
+        .to_vec();
+    let mut empty = vec![0x40u8 | 3];
+    empty.extend_from_slice(&dcid);
+    let pn = p
+        .client
+        .paths
+        .get(&0)
+        .unwrap()
+        .space
+        .sent
+        .next_pn()
+        .unwrap();
+    empty.extend_from_slice(&(pn as u32).to_be_bytes());
+    let pn_offset = 1 + dcid.len();
+    assert!(p
+        .client
+        .tls
+        .seal(crypto::Level::OneRtt, None, pn, pn_offset, &mut empty));
+    p.server.receive(now, 0, &mut empty);
+    let mut log = EvLog::new();
+    collect(&mut p.server, &mut log);
+    match &log.reason {
+        Some(connection::Reason::Local(c)) => assert!(c.code == connection::PROTOCOL_VIOLATION),
+        _ => assert!(false, "a packet without frames closes the connection"),
+    }
+}
+
+fn main() {
+    bulk_both_ways(0, 520, 800_000);
+    bulk_both_ways(10, 530, 800_000);
+    close_right_after_connecting();
+    nothing_follows_a_close();
+    outage_keeps_the_threshold();
+    leftover_amplification_budget();
+    client_initials_are_padded();
+    route_change_with_data_in_flight();
+    packets_without_frames_are_an_error();
+    short_initial_is_ignored();
+    route_change_ignores_old_rtt();
+    lost_challenge_is_repeated();
+    no_probe_before_confirmation();
+    closed_window_sends_only_acks();
+    full_datagram_queue_can_drop_the_oldest();
+    handshake_lossless();
+    handshake_with_drops();
+    garbage_before_handshake();
+    bulk_lossless();
+    bulk_transfer(2, 51, 9_000, 8_000);
+    bulk_transfer(10, 61, 9_000, 8_000);
+    many_small_streams();
+    datagrams();
+    datagrams_unsupported_and_full();
+    datagrams_not_retransmitted();
+    idle_timeout();
+    keep_alive();
+    application_close(false);
+    application_close(true);
+    closing_is_rate_limited();
+    early_close(false);
+    early_close(true);
+    amplification_limit();
+    cid_exchange(2);
+    cid_exchange(4);
+    cid_exchange(9);
+    route_change_mid_transfer(0, 210);
+    route_change_mid_transfer(30, 220);
+    spoofed_route_in_transfer(230);
+    spoofed_route_timeout_fallback();
+    key_update();
+    injection_does_no_harm();
+    randomized_network();
+    pto_backoff_resets();
+    forgets_discarded_in_flight();
+    idle_dies_with_keep_alive();
+    pto_retransmits_data();
+    window_does_not_grow_when_app_limited();
+    stateless_reset_detected();
+    incoming_datagram_queue_drops_oldest();
+    one_way_transfer_keeps_receiver_queue_bounded();
+    datagrams_not_starved_by_streams();
+    server_ignores_early_one_rtt();
+    duplicates_are_ignored();
+    window_fragment_sends_no_partial_packet();
+    println!("connection ok");
+}

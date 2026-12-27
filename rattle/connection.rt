@@ -1,0 +1,517 @@
+// QUIC connection engine: packets in, packets out, timers. No I/O, no clock.
+use std::collections::{BTreeMap, VecDeque};
+
+use crate::acks::Received;
+use crate::buffers::{Chunk, RecvBuffer, SendBuffer};
+use crate::cids::{LocalIds, RemoteIds};
+use crate::crypto::{Crypto, Level, Side};
+use crate::params::Params;
+use crate::recovery::{NewReno, Rtt, SentPackets};
+use crate::streams::{StreamEvent, StreamRecord, Streams};
+
+pub const NO_ERROR: u64 = 0x0;
+pub const APPLICATION_ERROR: u64 = 0xc;
+pub const CRYPTO_BUFFER_EXCEEDED: u64 = 0xd;
+pub const FRAME_ENCODING_ERROR: u64 = 0x7;
+pub const TRANSPORT_PARAMETER_ERROR: u64 = 0x8;
+pub const PROTOCOL_VIOLATION: u64 = 0xa;
+
+// Bound on all handshake bytes of one level.
+pub const CRYPTO_LIMIT: u64 = 1 << 20;
+pub const PACKET_THRESHOLD: u64 = 3;
+pub const MAX_CID_LEN: usize = 20;
+
+#[derive(Clone)]
+pub struct Config {
+    pub params: Params,
+    pub mtu: usize,
+    // Microseconds between keep-alive PINGs; None disables them.
+    pub keep_alive: Option<u64>,
+    pub send_window: usize,
+    // Byte bound of the outgoing and incoming DATAGRAM queues.
+    pub datagram_buffer: usize,
+    pub initial_rtt: u64,
+    // RFC 9001 section 6 recommends a key update after 2^23 packets.
+    pub key_update_after: u64,
+}
+
+impl Config {
+    pub fn new() -> Self {
+        let mut params = Params::new();
+        params.max_idle_timeout = 30_000;
+        params.initial_max_data = 1 << 20;
+        params.initial_max_stream_data_bidi_local = 1 << 20;
+        params.initial_max_stream_data_bidi_remote = 1 << 20;
+        params.initial_max_stream_data_uni = 1 << 20;
+        params.initial_max_streams_bidi = 64;
+        params.initial_max_streams_uni = 64;
+        params.active_connection_id_limit = 4;
+        Self {
+            params,
+            mtu: 1200,
+            keep_alive: None,
+            send_window: 1 << 20,
+            datagram_buffer: 65536,
+            initial_rtt: 333_000,
+            key_update_after: 1 << 23,
+        }
+    }
+
+    // Our transport parameters with the connection IDs filled in.
+    pub fn params_for(&self, side: Side, ids: &Ids) -> Params {
+        let mut p = self.params.clone();
+        p.original_dcid = match side {
+            Side::Client => None,
+            Side::Server => Some(ids.original.clone()),
+        };
+        p.initial_source_cid = Some(ids.local.clone());
+        p.retry_source_cid = None;
+        p.initial_max_path_id = None;
+        p
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Ids {
+    // Our source connection ID. The peer sends it as the destination CID.
+    pub local: Vec<u8>,
+    // The destination CID the client chose for its first Initial packets.
+    pub original: Vec<u8>,
+    // The peer's source connection ID when already known (always on a server).
+    pub peer: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Close {
+    pub application: bool,
+    pub code: u64,
+    pub frame_type: Option<u64>,
+    pub reason: Vec<u8>,
+}
+
+pub enum Event {
+    Connected,
+    Closed(Reason),
+    Drained,
+    Stream(StreamEvent),
+    DatagramReceived,
+    DatagramsUnblocked,
+    CidIssued(Vec<u8>),
+    CidRetired(Vec<u8>),
+    PathAvailable,
+    PathOpened(u32),
+    PathClosed { path: u32, code: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reason {
+    Local(Close),
+    Peer(Close),
+    TimedOut,
+    Reset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatagramError {
+    Unsupported,
+    TooLarge,
+    Full,
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathError {
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stats {
+    pub rtt: u64,
+    pub min_rtt: u64,
+    pub cwnd: u64,
+    pub mtu: usize,
+    pub sent_bytes: u64,
+    pub sent_packets: u64,
+    pub received_bytes: u64,
+    pub received_packets: u64,
+    pub lost_packets: u64,
+    pub lost_bytes: u64,
+    pub congestion_events: u64,
+    pub sent_stream_data_blocked: u64,
+    pub sent_data_blocked: u64,
+    pub received_max_stream_data: u64,
+    pub received_stream_data_blocked: u64,
+    pub received_data_blocked: u64,
+    pub received_reset_stream: u64,
+    pub received_stop_sending: u64,
+    pub key_updates: u64,
+    pub in_flight: u64,
+}
+
+impl Stats {
+    fn new(mtu: usize) -> Self {
+        Self {
+            rtt: 0,
+            min_rtt: 0,
+            cwnd: 0,
+            mtu,
+            sent_bytes: 0,
+            sent_packets: 0,
+            received_bytes: 0,
+            received_packets: 0,
+            lost_packets: 0,
+            lost_bytes: 0,
+            congestion_events: 0,
+            sent_stream_data_blocked: 0,
+            sent_data_blocked: 0,
+            received_max_stream_data: 0,
+            received_stream_data_blocked: 0,
+            received_data_blocked: 0,
+            received_reset_stream: 0,
+            received_stop_sending: 0,
+            key_updates: 0,
+            in_flight: 0,
+        }
+    }
+}
+
+// Names one packet number space. Paths are numbered from 0, and only
+// handshake frames use the packet number space of path 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SpaceId {
+    Initial,
+    Handshake,
+    Path(u32),
+}
+
+impl SpaceId {
+    pub fn level(self) -> Level {
+        match self {
+            SpaceId::Initial => Level::Initial,
+            SpaceId::Handshake => Level::Handshake,
+            SpaceId::Path(_) => Level::OneRtt,
+        }
+    }
+}
+
+// What a sent packet remembers so acknowledgement or loss can hand it back.
+#[derive(Clone, Copy)]
+pub enum Record {
+    Crypto { level: Level, chunk: Chunk },
+    Stream(StreamRecord),
+    Ack { space: SpaceId, largest: u64 },
+    PathChallenge { path: u32 },
+    HandshakeDone,
+    NewConnectionId { path: u32, sequence: u64 },
+    RetireConnectionId { path: u32, sequence: u64 },
+}
+
+pub struct Payload {
+    pub records: Vec<Record>,
+    // Records already handed back by a PTO probe, so loss must not repeat it.
+    pub requeued: bool,
+}
+
+pub struct PacketSpace {
+    pub sent: SentPackets<Payload>,
+    pub received: Received,
+    // Probes owed after PTO expiry.
+    pub probes: u8,
+    // Consecutive packets sent without an ack-eliciting frame.
+    pub non_eliciting: u32,
+    // Time the PTO counts from when nothing is in flight.
+    pub base: u64,
+    pub pto_count: u32,
+}
+
+impl PacketSpace {
+    fn new(at_once: bool, now: u64) -> Self {
+        Self {
+            sent: SentPackets::new(PACKET_THRESHOLD),
+            received: Received::new(at_once),
+            probes: 0,
+            non_eliciting: 0,
+            base: now,
+            pto_count: 0,
+        }
+    }
+}
+
+pub struct CryptoStream {
+    pub send: SendBuffer,
+    pub recv: RecvBuffer,
+}
+
+pub struct Path {
+    pub id: u32,
+    pub route: u32,
+    pub local_ids: LocalIds,
+    pub remote_ids: RemoteIds,
+    pub validated: bool,
+    // Last validated route to fall back to when a new address fails validation.
+    pub prev_route: Option<u32>,
+    pub bytes_received: u64,
+    pub bytes_sent: u64,
+    pub space: PacketSpace,
+    pub rtt: Rtt,
+    pub congestion: NewReno,
+    pub first_rtt_sample: Option<u64>,
+    pub challenge: Option<[u8; 8]>,
+    pub challenge_due: bool,
+    pub challenge_deadline: Option<u64>,
+    pub response: Option<[u8; 8]>,
+}
+
+// Key phase state is shared by all paths (RFC 9001 section 6).
+#[derive(Clone)]
+pub struct KeyPhase {
+    pub current: bool,
+    pub packets: u64,
+    pub acked: bool,
+    // First packet number sent in the current phase on each path.
+    pub start: BTreeMap<u32, u64>,
+}
+
+pub enum State {
+    Handshaking,
+    Connected,
+    Closing { until: u64, close: Close },
+    Draining { until: u64 },
+    Closed,
+}
+
+pub struct Connection<C: Crypto> {
+    pub side: Side,
+    pub tls: C,
+    pub config: Config,
+    pub local_params: Params,
+    pub ids: Ids,
+    pub peer_scid: Option<Vec<u8>>,
+    pub peer_params: Option<Params>,
+    pub state: State,
+    pub initial: Option<PacketSpace>,
+    pub handshake: Option<PacketSpace>,
+    pub paths: BTreeMap<u32, Path>,
+    // Every local connection ID we still accept, mapped to its path.
+    pub local_cids: BTreeMap<Vec<u8>, u32>,
+    pub crypto_streams: [CryptoStream; 3],
+    pub streams: Streams,
+    pub fill_scratch: Vec<StreamRecord>,
+    pub stage: Vec<u8>,
+    pub datagrams_in: VecDeque<Vec<u8>>,
+    pub datagrams_out: VecDeque<Vec<u8>>,
+    pub datagram_bytes_in: usize,
+    pub datagram_bytes_out: usize,
+    pub events: VecDeque<Event>,
+    pub created_at: u64,
+    pub last_activity: u64,
+    // Whether an ack-eliciting packet was sent since the last received packet.
+    pub sent_since_recv: bool,
+    pub idle_timeout: u64,
+    pub handshake_complete: bool,
+    pub handshake_confirmed: bool,
+    pub handshake_done_due: bool,
+    pub keep_alive_at: Option<u64>,
+    pub keep_alive_ping: bool,
+    pub datagrams_blocked: bool,
+    pub close_due: bool,
+    pub close_seen: u64,
+    pub close_replies: u64,
+    pub phase: KeyPhase,
+    pub stats: Stats,
+}
+
+pub fn level_index(level: Level) -> usize {
+    match level {
+        Level::Initial => 0,
+        Level::Handshake => 1,
+        Level::OneRtt => 2,
+    }
+}
+
+pub struct Built {
+    pub pn: u64,
+    pub len: usize,
+    pub eliciting: bool,
+    pub records: Vec<Record>,
+}
+
+pub struct PacketInfo {
+    pub space: SpaceId,
+    pub highest: bool,
+    pub non_probing: bool,
+}
+
+impl<C: Crypto> Connection<C> {
+    pub fn client(config: Config, crypto: C, ids: Ids, route: u32, now: u64) -> Self {
+        Self::new(Side::Client, config, crypto, ids, route, now)
+    }
+
+    pub fn server(config: Config, crypto: C, ids: Ids, route: u32, now: u64) -> Self {
+        Self::new(Side::Server, config, crypto, ids, route, now)
+    }
+
+    fn new(side: Side, config: Config, crypto: C, ids: Ids, route: u32, now: u64) -> Self {
+        let local_params = config.params_for(side, &ids);
+        let first_remote = ids.peer.clone();
+        let mut local_ids = LocalIds::new(Some(ids.local.clone()));
+        local_ids.set_limit(local_params.active_connection_id_limit);
+        let path = Path {
+            id: 0,
+            route,
+            local_ids,
+            remote_ids: RemoteIds::new(first_remote, local_params.active_connection_id_limit),
+            validated: side == Side::Client,
+            prev_route: None,
+            bytes_received: 0,
+            bytes_sent: 0,
+            space: PacketSpace::new(false, now),
+            rtt: Rtt::new(config.initial_rtt),
+            congestion: NewReno::new(config.mtu as u64),
+            first_rtt_sample: None,
+            challenge: None,
+            challenge_due: false,
+            challenge_deadline: None,
+            response: None,
+        };
+        let mut paths = BTreeMap::new();
+        paths.insert(0, path);
+        let mut local_cids = BTreeMap::new();
+        local_cids.insert(ids.local.clone(), 0);
+        let idle_timeout = local_params.max_idle_timeout.saturating_mul(1000);
+        let send_window = config.send_window as u64;
+        let mtu = config.mtu;
+        let keep_alive_at = config.keep_alive.map(|i| now.saturating_add(i));
+        let peer_scid = ids.peer.clone();
+        let mut conn = Self {
+            side,
+            tls: crypto,
+            config,
+            local_params: local_params.clone(),
+            ids,
+            peer_scid,
+            peer_params: None,
+            state: State::Handshaking,
+            initial: Some(PacketSpace::new(true, now)),
+            handshake: Some(PacketSpace::new(true, now)),
+            paths,
+            local_cids,
+            crypto_streams: [
+                CryptoStream {
+                    send: SendBuffer::new(),
+                    recv: RecvBuffer::new(),
+                },
+                CryptoStream {
+                    send: SendBuffer::new(),
+                    recv: RecvBuffer::new(),
+                },
+                CryptoStream {
+                    send: SendBuffer::new(),
+                    recv: RecvBuffer::new(),
+                },
+            ],
+            streams: Streams::new(side, &local_params, send_window),
+            fill_scratch: Vec::new(),
+            stage: Vec::new(),
+            datagrams_in: VecDeque::new(),
+            datagrams_out: VecDeque::new(),
+            datagram_bytes_in: 0,
+            datagram_bytes_out: 0,
+            events: VecDeque::new(),
+            created_at: now,
+            last_activity: now,
+            sent_since_recv: false,
+            idle_timeout,
+            handshake_complete: false,
+            handshake_confirmed: false,
+            handshake_done_due: false,
+            keep_alive_at,
+            keep_alive_ping: false,
+            datagrams_blocked: false,
+            close_due: false,
+            close_seen: 0,
+            close_replies: 0,
+            phase: KeyPhase {
+                current: false,
+                packets: 0,
+                acked: false,
+                start: BTreeMap::new(),
+            },
+            stats: Stats::new(mtu),
+        };
+        conn.drain_crypto();
+        conn
+    }
+
+    pub fn space(&self, id: SpaceId) -> Option<&PacketSpace> {
+        match id {
+            SpaceId::Initial => self.initial.as_ref(),
+            SpaceId::Handshake => self.handshake.as_ref(),
+            SpaceId::Path(path) => self.paths.get(&path).map(|p| &p.space),
+        }
+    }
+
+    pub fn space_mut(&mut self, id: SpaceId) -> Option<&mut PacketSpace> {
+        match id {
+            SpaceId::Initial => self.initial.as_mut(),
+            SpaceId::Handshake => self.handshake.as_mut(),
+            SpaceId::Path(path) => self.paths.get_mut(&path).map(|p| &mut p.space),
+        }
+    }
+
+    pub fn path_of(&self, id: SpaceId) -> Option<&Path> {
+        match id {
+            SpaceId::Path(path) => self.paths.get(&path),
+            _ => self.paths.get(&0),
+        }
+    }
+
+    pub fn path_of_mut(&mut self, id: SpaceId) -> Option<&mut Path> {
+        match id {
+            SpaceId::Path(path) => self.paths.get_mut(&path),
+            _ => self.paths.get_mut(&0),
+        }
+    }
+
+    pub fn path_id(id: SpaceId) -> u32 {
+        match id {
+            SpaceId::Path(path) => path,
+            _ => 0,
+        }
+    }
+
+    pub fn drain_crypto(&mut self) {
+        while let Some((level, data)) = self.tls.write() {
+            self.crypto_streams[level_index(level)].send.write(&data);
+        }
+    }
+
+    pub fn pump_stream_events(&mut self) {
+        while let Some(ev) = self.streams.event() {
+            self.events.push_back(Event::Stream(ev));
+        }
+    }
+
+    // Forgets the keys, packets and handshake bytes of a level that is no longer needed.
+    pub fn discard(&mut self, level: Level) {
+        let space = match level {
+            Level::Initial => self.initial.take(),
+            Level::Handshake => self.handshake.take(),
+            Level::OneRtt => None,
+        };
+        let mut space = match space {
+            Some(s) => s,
+            None => return,
+        };
+        if let Some(p) = self.paths.get_mut(&0) {
+            for packet in space.sent.take_all() {
+                p.congestion.forget(packet.bytes);
+            }
+        }
+        self.tls.discard(level);
+        self.crypto_streams[level_index(level)] = CryptoStream {
+            send: SendBuffer::new(),
+            recv: RecvBuffer::new(),
+        };
+    }
+}

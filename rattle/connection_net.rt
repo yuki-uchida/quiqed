@@ -1,0 +1,754 @@
+// A simulated network with two connections for the checks: loss, duplication,
+// jitter, bandwidth, address changes and forged datagrams, all from one seed.
+use crate::connection::{Close, Config, Connection, Event, Ids, Reason};
+use crate::crypto::Side;
+use crate::fake_crypto::FakeCrypto;
+use crate::{params, streams};
+pub fn cid(seed: u8, len: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..len {
+        out.push(seed.wrapping_mul(31).wrapping_add(i as u8).wrapping_add(1));
+    }
+    out
+}
+
+pub fn config(_seed: u64) -> Config {
+    let mut c = Config::new();
+    c.params.max_idle_timeout = 30_000;
+    c
+}
+
+pub struct Pair {
+    pub client: Connection<FakeCrypto>,
+    pub server: Connection<FakeCrypto>,
+}
+
+pub fn pair_with(client_config: Config, server_config: Config, seed: u64) -> Pair {
+    let client_ids = Ids {
+        local: cid(1, 8),
+        original: cid(2, 8),
+        peer: None,
+    };
+    let server_ids = Ids {
+        local: cid(3, 8),
+        original: cid(2, 8),
+        peer: Some(cid(1, 8)),
+    };
+    let cp = client_config.params_for(Side::Client, &client_ids);
+    let sp = server_config.params_for(Side::Server, &server_ids);
+    let client_crypto = FakeCrypto::new(
+        Side::Client,
+        params::encode(&cp),
+        &client_ids.original,
+        seed,
+    );
+    let server_crypto = FakeCrypto::new(
+        Side::Server,
+        params::encode(&sp),
+        &server_ids.original,
+        seed,
+    );
+    Pair {
+        client: Connection::client(client_config, client_crypto, client_ids, 0, 0),
+        server: Connection::server(server_config, server_crypto, server_ids, 0, 0),
+    }
+}
+
+pub fn pair(seed: u64) -> Pair {
+    pair_with(config(seed), config(seed), seed)
+}
+
+pub struct Rng {
+    pub s: u64,
+}
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            s: seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407),
+        }
+    }
+    pub fn next(&mut self) -> u64 {
+        self.s = self
+            .s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.s >> 11
+    }
+    pub fn range(&mut self, n: u64) -> u64 {
+        if n == 0 {
+            0
+        } else {
+            self.next() % n
+        }
+    }
+}
+
+pub const INF: u64 = u64::MAX / 4;
+
+pub struct Flight {
+    pub at: u64,
+    pub to_server: bool,
+    pub route: u32,
+    pub data: Vec<u8>,
+}
+
+pub struct Net {
+    pub rng: Rng,
+    pub delay: u64,
+    pub jitter: u64,
+    pub loss: u64,
+    pub dup: u64,
+    pub bandwidth: u64,
+    pub client_route: u32,
+    pub dead_routes: Vec<u32>,
+    pub drop_nth: Option<u64>,
+    pub block_client: bool,
+    pub block_all: bool,
+    pub route_change_at: Option<(u64, u32)>,
+    pub spoof_at: Option<u64>,
+    pub spoof_route: u32,
+    pub emitted_dead: u64,
+    pub captured: Vec<Vec<u8>>,
+    pub inject_permille: u64,
+    pub injected: u64,
+    pub sent_count: u64,
+    pub flights: Vec<Flight>,
+    pub client_try: u64,
+    pub server_try: u64,
+    pub client_busy: u64,
+    pub server_busy: u64,
+    pub transmit_calls: u64,
+    pub bytes_to_server: u64,
+    pub bytes_from_server: u64,
+    pub datagrams_to_server: u64,
+    pub datagrams_to_client: u64,
+    pub dropped_to_server: u64,
+    pub dropped_to_client: u64,
+}
+
+impl Net {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            rng: Rng::new(seed),
+            delay: 0,
+            jitter: 0,
+            loss: 0,
+            dup: 0,
+            bandwidth: 0,
+            client_route: 0,
+            dead_routes: Vec::new(),
+            drop_nth: None,
+            block_client: false,
+            block_all: false,
+            route_change_at: None,
+            spoof_at: None,
+            spoof_route: 9,
+            emitted_dead: 0,
+            captured: Vec::new(),
+            inject_permille: 0,
+            injected: 0,
+            sent_count: 0,
+            flights: Vec::new(),
+            client_try: 0,
+            server_try: 0,
+            client_busy: 0,
+            server_busy: 0,
+            transmit_calls: 0,
+            bytes_to_server: 0,
+            bytes_from_server: 0,
+            datagrams_to_server: 0,
+            datagrams_to_client: 0,
+            dropped_to_server: 0,
+            dropped_to_client: 0,
+        }
+    }
+
+    pub fn emit(&mut self, now: u64, from_server: bool, route: u32, data: &[u8], serial: u64) {
+        self.sent_count += 1;
+        let mut drop = false;
+        if let Some(n) = self.drop_nth {
+            if n == self.sent_count {
+                drop = true;
+            }
+        }
+        if !drop && self.loss > 0 && self.rng.range(1000) < self.loss {
+            drop = true;
+        }
+        if from_server && self.dead_routes.contains(&route) {
+            self.emitted_dead += 1;
+            drop = true;
+        }
+        if !from_server && self.block_client && self.sent_count > 1 {
+            drop = true;
+        }
+        if self.block_all {
+            drop = true;
+        }
+        if drop {
+            if from_server {
+                self.dropped_to_client += 1;
+            } else {
+                self.dropped_to_server += 1;
+            }
+            return;
+        }
+        let base = now.saturating_add(serial).saturating_add(self.delay);
+        let extra = if self.jitter > 0 {
+            self.rng.range(self.jitter + 1)
+        } else {
+            0
+        };
+        let at = base.saturating_add(extra);
+        let to_server = !from_server;
+        let recv_route = if to_server { self.client_route } else { 0 };
+        self.captured.push(data.to_vec());
+        if self.captured.len() > 12 {
+            self.captured.remove(0);
+        }
+        self.flights.push(Flight {
+            at,
+            to_server,
+            route: recv_route,
+            data: data.to_vec(),
+        });
+        if self.dup > 0 && self.rng.range(1000) < self.dup {
+            let late = 1 + self.rng.range(20_000);
+            self.flights.push(Flight {
+                at: at.saturating_add(late),
+                to_server,
+                route: recv_route,
+                data: data.to_vec(),
+            });
+        }
+        if self.inject_permille > 0
+            && !self.captured.is_empty()
+            && self.rng.range(1000) < self.inject_permille
+        {
+            let pick = self.rng.range(self.captured.len() as u64) as usize;
+            let mut bad = self.captured[pick].clone();
+            let to_bad_server = self.rng.range(2) == 0;
+            let kind = self.rng.range(3);
+            if bad.is_empty() {
+                bad.push(self.rng.next() as u8);
+            }
+            match kind {
+                0 => {
+                    let flips = 1 + self.rng.range(4);
+                    for _ in 0..flips {
+                        let pos = self.rng.range(bad.len() as u64) as usize;
+                        let bit = self.rng.range(8);
+                        bad[pos] ^= 1u8 << bit;
+                    }
+                }
+                1 => {
+                    let keep = self.rng.range(bad.len() as u64 + 1) as usize;
+                    bad.truncate(keep);
+                }
+                _ => {
+                    let len = 1 + self.rng.range(1200) as usize;
+                    bad = vec![0u8; len];
+                    for i in 0..len {
+                        bad[i] = (self.rng.next() & 0xff) as u8;
+                    }
+                }
+            }
+            let late = 1 + self.rng.range(30_000);
+            let bad_route = if to_bad_server { self.client_route } else { 0 };
+            self.injected += 1;
+            self.flights.push(Flight {
+                at: at.saturating_add(late),
+                to_server: to_bad_server,
+                route: bad_route,
+                data: bad,
+            });
+        }
+    }
+
+    pub fn inject(&mut self, at: u64, to_server: bool, route: u32, data: Vec<u8>) {
+        self.flights.push(Flight {
+            at,
+            to_server,
+            route,
+            data,
+        });
+    }
+}
+
+pub trait App {
+    fn pump(&mut self, p: &mut Pair, now: u64);
+}
+
+pub struct NoApp;
+impl App for NoApp {
+    fn pump(&mut self, _p: &mut Pair, _now: u64) {}
+}
+
+pub fn wake(net: &mut Net, is_server: bool, now: u64) {
+    let busy = if is_server {
+        net.server_busy
+    } else {
+        net.client_busy
+    };
+    let when = if now >= busy { now } else { busy };
+    if is_server {
+        net.server_try = net.server_try.min(when);
+    } else {
+        net.client_try = net.client_try.min(when);
+    }
+}
+
+// The bytes in flight are exactly those of the packets still tracked.
+pub fn check_bookkeeping(conn: &mut Connection<FakeCrypto>) {
+    let mut tracked = 0u64;
+    for space in [conn.initial.as_mut(), conn.handshake.as_mut()] {
+        if let Some(space) = space {
+            for packet in space.sent.in_flight() {
+                tracked += packet.bytes;
+            }
+        }
+    }
+    if let Some(path) = conn.paths.get_mut(&0) {
+        for packet in path.space.sent.in_flight() {
+            tracked += packet.bytes;
+        }
+        assert!(
+            path.congestion.in_flight == tracked,
+            "{} bytes counted in flight, {} tracked",
+            path.congestion.in_flight,
+            tracked
+        );
+    }
+}
+
+pub fn run_net<A: App>(p: &mut Pair, net: &mut Net, now: &mut u64, until: u64, app: &mut A) {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut guard = 0u64;
+    loop {
+        guard += 1;
+        assert!(guard < 200_000, "network did not settle");
+        if let Some((t, r)) = net.route_change_at {
+            if *now >= t {
+                net.client_route = r;
+                net.route_change_at = None;
+            }
+        }
+        // Deliver everything due now, in arrival order.
+        let mut due: Vec<Flight> = Vec::new();
+        let mut i = 0;
+        while i < net.flights.len() {
+            if net.flights[i].at <= *now {
+                due.push(net.flights.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        while !due.is_empty() {
+            let mut best = 0;
+            for j in 1..due.len() {
+                if due[j].at < due[best].at {
+                    best = j;
+                }
+            }
+            let f = due.remove(best);
+            let mut data = f.data;
+            let len = data.len() as u64;
+            if f.to_server {
+                net.datagrams_to_server += 1;
+                net.bytes_to_server += len;
+                p.server.receive(*now, f.route, &mut data);
+                wake(net, true, *now);
+            } else {
+                net.datagrams_to_client += 1;
+                p.client.receive(*now, 0, &mut data);
+                wake(net, false, *now);
+            }
+            app.pump(p, *now);
+        }
+        let client_deadline = p.client.timeout();
+        if let Some(d) = client_deadline {
+            if d <= *now {
+                p.client.on_timeout(*now);
+                wake(net, false, *now);
+            }
+        }
+        let server_deadline = p.server.timeout();
+        if let Some(d) = server_deadline {
+            if d <= *now {
+                p.server.on_timeout(*now);
+                wake(net, true, *now);
+            }
+        }
+        app.pump(p, *now);
+        wake(net, false, *now);
+        wake(net, true, *now);
+        // Transmit from each side that is due.
+        for side in 0..2 {
+            let is_server = side == 1;
+            let mut calls = 0u32;
+            loop {
+                let try_at = if is_server {
+                    net.server_try
+                } else {
+                    net.client_try
+                };
+                if try_at > *now {
+                    break;
+                }
+                let busy = if is_server {
+                    net.server_busy
+                } else {
+                    net.client_busy
+                };
+                if *now < busy {
+                    if is_server {
+                        net.server_try = busy;
+                    } else {
+                        net.client_try = busy;
+                    }
+                    break;
+                }
+                let result = if is_server {
+                    p.server.transmit(*now, &mut buf)
+                } else {
+                    p.client.transmit(*now, &mut buf)
+                };
+                calls += 1;
+                net.transmit_calls += 1;
+                assert!(calls <= 128, "transmit must not busy-loop");
+                match result {
+                    Some(route) => {
+                        let len = buf.len() as u64;
+                        assert!(len > 0, "transmit must not return an empty datagram");
+                        let serial = if net.bandwidth > 0 {
+                            (len * 1_000_000 + net.bandwidth - 1) / net.bandwidth
+                        } else {
+                            0
+                        };
+                        if is_server {
+                            net.bytes_from_server += len;
+                            net.server_busy = *now + serial;
+                            net.server_try = net.server_busy;
+                            net.emit(*now, true, route, &buf, serial);
+                        } else {
+                            net.client_busy = *now + serial;
+                            net.client_try = net.client_busy;
+                            net.emit(*now, false, route, &buf, serial);
+                            if let Some(t) = net.spoof_at {
+                                if *now >= t && buf.len() > 20 {
+                                    net.spoof_at = None;
+                                    let lead = (net.delay / 2).max(1);
+                                    let copy = buf.clone();
+                                    net.flights.push(Flight {
+                                        at: *now + serial + lead,
+                                        to_server: true,
+                                        route: net.spoof_route,
+                                        data: copy,
+                                    });
+                                }
+                            }
+                        }
+                        if serial > 0 {
+                            break;
+                        }
+                    }
+                    None => {
+                        if is_server {
+                            net.server_try = INF;
+                        } else {
+                            net.client_try = INF;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        check_bookkeeping(&mut p.client);
+        check_bookkeeping(&mut p.server);
+        // With nothing left to send, a deadline that has passed would make a driver spin.
+        if net.client_try == INF {
+            assert!(
+                p.client.timeout().map_or(true, |d| d > *now),
+                "client deadline is in the past"
+            );
+        }
+        if net.server_try == INF {
+            assert!(
+                p.server.timeout().map_or(true, |d| d > *now),
+                "server deadline is in the past"
+            );
+        }
+        app.pump(p, *now);
+        // Next strictly later event; a flight due at `now` keeps the clock here once.
+        let mut t = until;
+        let mut flight_now = false;
+        for f in &net.flights {
+            if f.at <= *now {
+                flight_now = true;
+            }
+            if f.at < t {
+                t = f.at;
+            }
+        }
+        if let Some(d) = p.client.timeout() {
+            if d > *now && d < t {
+                t = d;
+            }
+        }
+        if let Some(d) = p.server.timeout() {
+            if d > *now && d < t {
+                t = d;
+            }
+        }
+        if net.client_try > *now && net.client_try < t {
+            t = net.client_try;
+        }
+        if net.server_try > *now && net.server_try < t {
+            t = net.server_try;
+        }
+        if let Some((when, _)) = net.route_change_at {
+            if when > *now && when < t {
+                t = when;
+            }
+        }
+        if flight_now {
+            t = *now;
+        }
+        if t > *now {
+            *now = t;
+        }
+        if *now >= until {
+            break;
+        }
+    }
+}
+
+pub struct EvLog {
+    pub connected: u32,
+    pub closed: u32,
+    pub drained: u32,
+    pub reason: Option<Reason>,
+    pub cids_issued: Vec<Vec<u8>>,
+    pub cids_retired: Vec<Vec<u8>>,
+    pub datagram_events: u32,
+    pub unblocked: u32,
+}
+
+impl EvLog {
+    pub fn new() -> Self {
+        Self {
+            connected: 0,
+            closed: 0,
+            drained: 0,
+            reason: None,
+            cids_issued: Vec::new(),
+            cids_retired: Vec::new(),
+            datagram_events: 0,
+            unblocked: 0,
+        }
+    }
+
+    pub fn report(&self) -> Option<Close> {
+        match &self.reason {
+            Some(Reason::Local(c)) | Some(Reason::Peer(c)) => Some(c.clone()),
+            _ => None,
+        }
+    }
+}
+
+pub fn collect(conn: &mut Connection<FakeCrypto>, log: &mut EvLog) {
+    while let Some(ev) = conn.event() {
+        match ev {
+            Event::Connected => log.connected += 1,
+            Event::Closed(reason) => {
+                log.closed += 1;
+                log.reason = Some(reason);
+            }
+            Event::Drained => log.drained += 1,
+            Event::CidIssued(id) => log.cids_issued.push(id),
+            Event::CidRetired(id) => log.cids_retired.push(id),
+            Event::DatagramReceived => log.datagram_events += 1,
+            Event::DatagramsUnblocked => log.unblocked += 1,
+            _ => {}
+        }
+    }
+}
+
+pub fn settle(p: &mut Pair, net: &mut Net, now: &mut u64, seconds_us: u64) {
+    let until = now.saturating_add(seconds_us);
+    let mut app = NoApp;
+    run_net(p, net, now, until, &mut app);
+}
+
+pub struct BulkApp {
+    pub client_data: Vec<u8>,
+    pub server_data: Vec<u8>,
+    pub client_off: usize,
+    pub server_off: usize,
+    pub client_fin: bool,
+    pub server_fin: bool,
+    pub client_stream: Option<u64>,
+    pub server_stream: Option<u64>,
+    pub client_recv: Option<u64>,
+    pub server_recv: Option<u64>,
+    pub client_got: Vec<u8>,
+    pub server_got: Vec<u8>,
+    pub client_done: bool,
+    pub server_done: bool,
+    pub client_log: EvLog,
+    pub server_log: EvLog,
+}
+
+pub fn pattern(seed: u64, len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    let mut x = seed.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(1);
+    for i in 0..len {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        out[i] = ((x >> 33) & 0xff) as u8 ^ (i as u8).rotate_left(3);
+    }
+    out
+}
+
+impl BulkApp {
+    pub fn new(client_len: usize, server_len: usize, seed: u64) -> Self {
+        Self {
+            client_data: pattern(seed, client_len),
+            server_data: pattern(seed + 100, server_len),
+            client_off: 0,
+            server_off: 0,
+            client_fin: false,
+            server_fin: false,
+            client_stream: None,
+            server_stream: None,
+            client_recv: None,
+            server_recv: None,
+            client_got: Vec::new(),
+            server_got: Vec::new(),
+            client_done: false,
+            server_done: false,
+            client_log: EvLog::new(),
+            server_log: EvLog::new(),
+        }
+    }
+
+    pub fn drain_events(
+        conn: &mut Connection<FakeCrypto>,
+        log: &mut EvLog,
+        opened: &mut Option<u64>,
+    ) {
+        while let Some(ev) = conn.event() {
+            match ev {
+                Event::Stream(streams::StreamEvent::Opened(streams::Dir::Bi)) => {
+                    if opened.is_none() {
+                        *opened = conn.streams().accept(streams::Dir::Bi);
+                    }
+                }
+                Event::Connected => log.connected += 1,
+                Event::Closed(reason) => {
+                    log.closed += 1;
+                    log.reason = Some(reason);
+                }
+                Event::Drained => log.drained += 1,
+                Event::CidIssued(id) => log.cids_issued.push(id),
+                Event::CidRetired(id) => log.cids_retired.push(id),
+                Event::PathOpened(_) | Event::PathAvailable | Event::PathClosed { .. } => {}
+                Event::DatagramReceived => log.datagram_events += 1,
+                Event::DatagramsUnblocked => log.unblocked += 1,
+                _ => {}
+            }
+        }
+    }
+
+    pub fn write_side(
+        conn: &mut Connection<FakeCrypto>,
+        stream: Option<u64>,
+        data: &[u8],
+        off: &mut usize,
+        fin: &mut bool,
+    ) {
+        let id = match stream {
+            Some(v) => v,
+            None => return,
+        };
+        while *off < data.len() {
+            match conn.streams().write(id, &data[*off..]) {
+                Ok(0) => break,
+                Ok(n) => *off += n,
+                Err(_) => return,
+            }
+        }
+        if *off == data.len() && !*fin {
+            match conn.streams().finish(id) {
+                Ok(()) => *fin = true,
+                Err(_) => {}
+            }
+        }
+    }
+
+    pub fn read_side(
+        conn: &mut Connection<FakeCrypto>,
+        stream: Option<u64>,
+        got: &mut Vec<u8>,
+        done: &mut bool,
+    ) {
+        let id = match stream {
+            Some(v) => v,
+            None => return,
+        };
+        let mut buf = [0u8; 4096];
+        loop {
+            match conn.streams().read(id, &mut buf) {
+                Ok(streams::Read::Data(n)) => got.extend_from_slice(&buf[..n]),
+                Ok(streams::Read::Finished) => {
+                    *done = true;
+                    break;
+                }
+                Ok(streams::Read::Blocked) => break,
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+impl App for BulkApp {
+    fn pump(&mut self, p: &mut Pair, _now: u64) {
+        BulkApp::drain_events(&mut p.client, &mut self.client_log, &mut self.client_recv);
+        BulkApp::drain_events(&mut p.server, &mut self.server_log, &mut self.server_recv);
+        if self.client_stream.is_none() {
+            self.client_stream = p.client.streams().open(streams::Dir::Bi);
+        }
+        if self.server_stream.is_none() {
+            self.server_stream = p.server.streams().open(streams::Dir::Bi);
+        }
+        BulkApp::write_side(
+            &mut p.client,
+            self.client_stream,
+            &self.client_data,
+            &mut self.client_off,
+            &mut self.client_fin,
+        );
+        BulkApp::write_side(
+            &mut p.server,
+            self.server_stream,
+            &self.server_data,
+            &mut self.server_off,
+            &mut self.server_fin,
+        );
+        BulkApp::read_side(
+            &mut p.server,
+            self.server_recv,
+            &mut self.server_got,
+            &mut self.server_done,
+        );
+        BulkApp::read_side(
+            &mut p.client,
+            self.client_recv,
+            &mut self.client_got,
+            &mut self.client_done,
+        );
+    }
+}
