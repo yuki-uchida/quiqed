@@ -1,0 +1,211 @@
+use crate::encode;
+use crate::ranges::RangeSet;
+use std::collections::VecDeque;
+
+// Transport error codes used by connection ID handling.
+const FRAME_ENCODING: u64 = 0x07;
+const CONNECTION_ID_LIMIT: u64 = 0x09;
+const PROTOCOL_VIOLATION: u64 = 0x0a;
+
+// IDs we keep valid for the peer at a time, whatever larger limit it allows.
+const MAX_ISSUED: u64 = 4;
+// Runs of sequence numbers remembered to recognise a repeated frame.
+const MAX_RANGES: usize = 64;
+
+// Connection IDs given to the peer for one path. A sequence number below `next`
+// that is not in `active` was retired.
+pub struct LocalIds {
+    next: u64,
+    limit: u64,
+    active: Vec<LocalId>,
+}
+
+struct LocalId {
+    sequence: u64,
+    id: Vec<u8>,
+    token: [u8; 16],
+    unsent: bool,
+}
+
+impl LocalIds {
+    pub fn new(first: Option<Vec<u8>>) -> Self {
+        let mut ids = Self { next: 0, limit: 2, active: Vec::new() };
+        if let Some(id) = first {
+            ids.issue(id, [0u8; 16]);
+            ids.active[0].unsent = false;
+        }
+        ids
+    }
+
+    pub fn set_limit(&mut self, limit: u64) {
+        self.limit = limit;
+    }
+
+    pub fn missing(&self) -> u64 {
+        self.limit.min(MAX_ISSUED).saturating_sub(self.active.len() as u64)
+    }
+
+    pub fn issue(&mut self, id: Vec<u8>, token: [u8; 16]) {
+        self.active.push(LocalId { sequence: self.next, id, token, unsent: true });
+        self.next += 1;
+    }
+
+    pub fn write(&mut self, out: &mut Vec<u8>, limit: usize, path: Option<u32>) -> Option<u64> {
+        let at = self.active.iter().position(|e| e.unsent)?;
+        let entry = &mut self.active[at];
+        if !encode::new_connection_id(out, limit, path, entry.sequence, 0, &entry.id, &entry.token) {
+            return None;
+        }
+        entry.unsent = false;
+        Some(entry.sequence)
+    }
+
+    pub fn lost(&mut self, sequence: u64) {
+        if let Some(at) = self.active.iter().position(|e| e.sequence == sequence) {
+            self.active[at].unsent = true;
+        }
+    }
+
+    // `used` is the ID the packet with the frame was sent to.
+    pub fn retire(&mut self, sequence: u64, used: &[u8]) -> Result<Option<Vec<u8>>, u64> {
+        if sequence >= self.next {
+            return Err(PROTOCOL_VIOLATION);
+        }
+        match self.active.iter().position(|e| e.sequence == sequence) {
+            None => Ok(None),
+            Some(at) if self.active[at].id.as_slice() == used => Err(PROTOCOL_VIOLATION),
+            Some(at) => Ok(Some(self.active.remove(at).id)),
+        }
+    }
+}
+
+// Connection IDs received from the peer for one path. The first active one is in
+// use; the others are spare.
+pub struct RemoteIds {
+    limit: u64,
+    active: Vec<RemoteId>,
+    seen: RangeSet,
+    seen_from: u64,
+    retire_prior_to: u64,
+    unsent: VecDeque<u64>,
+}
+
+struct RemoteId {
+    sequence: u64,
+    id: Vec<u8>,
+    token: Option<[u8; 16]>,
+}
+
+impl RemoteIds {
+    pub fn new(first: Option<Vec<u8>>, limit: u64) -> Self {
+        let mut ids = Self {
+            limit,
+            active: Vec::new(),
+            seen: RangeSet::new(),
+            seen_from: 0,
+            retire_prior_to: 0,
+            unsent: VecDeque::new(),
+        };
+        if let Some(id) = first {
+            ids.replace_first(id, None);
+        }
+        ids
+    }
+
+    pub fn replace_first(&mut self, id: Vec<u8>, token: Option<[u8; 16]>) {
+        if let Some(at) = self.active.iter().position(|e| e.sequence == 0) {
+            self.active[at].id = id;
+            self.active[at].token = token;
+        } else if !self.seen.contains(0) {
+            self.seen.insert(0, 1);
+            self.active.push(RemoteId { sequence: 0, id, token });
+        }
+    }
+
+    // After an error the connection has to be closed.
+    pub fn add(&mut self, sequence: u64, retire_prior_to: u64, id: &[u8], token: &[u8]) -> Result<(), u64> {
+        if id.is_empty() || id.len() > 20 || token.len() != 16 || retire_prior_to > sequence {
+            return Err(FRAME_ENCODING);
+        }
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(token);
+        let token = Some(bytes);
+        let mut i = 0;
+        while i < self.active.len() {
+            let entry = &self.active[i];
+            let same = entry.id.as_slice() == id;
+            if same != (entry.sequence == sequence) || (same && entry.token != token) {
+                return Err(PROTOCOL_VIOLATION);
+            }
+            i += 1;
+        }
+        if sequence >= self.seen_from && !self.seen.contains(sequence) {
+            self.seen.insert(sequence, sequence + 1);
+            if let Some(from) = self.seen.keep_highest(MAX_RANGES) {
+                self.seen_from = self.seen_from.max(from);
+            }
+            self.active.push(RemoteId { sequence, id: id.to_vec(), token });
+        }
+        self.retire_prior_to = self.retire_prior_to.max(retire_prior_to);
+        i = 0;
+        while i < self.active.len() {
+            if self.active[i].sequence < self.retire_prior_to {
+                self.unsent.push_back(self.active.remove(i).sequence);
+            } else {
+                i += 1;
+            }
+        }
+        if self.active.len() as u64 > self.limit || self.unsent.len() as u64 > 4 * self.limit {
+            return Err(CONNECTION_ID_LIMIT);
+        }
+        Ok(())
+    }
+
+    pub fn current(&self) -> Option<&[u8]> {
+        self.active.first().map(|e| e.id.as_slice())
+    }
+
+    pub fn switch(&mut self) -> bool {
+        if self.active.len() < 2 {
+            return false;
+        }
+        self.unsent.push_back(self.active.remove(0).sequence);
+        true
+    }
+
+    // Compared without an early exit, so that timing tells nothing about the token.
+    pub fn is_reset(&self, token: &[u8]) -> bool {
+        let known = match self.active.first() {
+            Some(RemoteId { token: Some(known), .. }) => known,
+            _ => return false,
+        };
+        if token.len() != 16 {
+            return false;
+        }
+        let mut difference = 0;
+        let mut i = 0;
+        while i < 16 {
+            difference |= known[i] ^ token[i];
+            i += 1;
+        }
+        difference == 0
+    }
+
+    pub fn write_retire(&mut self, out: &mut Vec<u8>, limit: usize, path: Option<u32>) -> Option<u64> {
+        let sequence = *self.unsent.front()?;
+        let written = match path {
+            Some(path) => encode::numbers(out, limit, &[0x3e79, path as u64, sequence]),
+            None => encode::numbers(out, limit, &[0x19, sequence]),
+        };
+        if !written {
+            return None;
+        }
+        self.unsent.pop_front()
+    }
+
+    pub fn lost_retire(&mut self, sequence: u64) {
+        if !self.unsent.contains(&sequence) {
+            self.unsent.push_back(sequence);
+        }
+    }
+}

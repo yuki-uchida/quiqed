@@ -1,0 +1,491 @@
+#![dialect(Rust)]
+mod core;
+mod packet;
+mod crypto;
+mod fake_crypto;
+
+use crate::crypto::{Crypto, Level, Side};
+use crate::fake_crypto::FakeCrypto;
+use crate::packet::{begin, HeaderParams, PacketType, AEAD_TAG_LEN};
+
+fn rnd(seed: &mut u64, limit: u64) -> u64 {
+    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    (*seed >> 33) % limit
+}
+
+fn same(a: &[u8], b: &[u8]) {
+    assert!(a.len() == b.len());
+    let mut i = 0;
+    while i < a.len() {
+        assert!(a[i] == b[i]);
+        i += 1;
+    }
+}
+
+fn make(
+    kind: PacketType,
+    pn: u64,
+    pn_len: usize,
+    payload: &[u8],
+    key_phase: bool,
+) -> (Vec<u8>, usize) {
+    let dcid = [0xa1u8, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x18];
+    let scid = [0x11u8, 0x22, 0x33, 0x44];
+    let empty: [u8; 0] = [];
+    let params = HeaderParams {
+        kind,
+        dcid: &dcid,
+        scid: if kind == PacketType::Short {
+            &empty[..]
+        } else {
+            &scid[..]
+        },
+        token: &empty[..],
+        spin: false,
+        key_phase,
+    };
+    let mut out = vec![0u8; 512 + payload.len()];
+    let mut writer = begin(&mut out, &params, pn, pn_len, payload.len(), AEAD_TAG_LEN).unwrap();
+    let pno = writer.pn_offset();
+    writer.write(payload).unwrap();
+    let n = writer.finish();
+    (out[..n - AEAD_TAG_LEN].to_vec(), pno)
+}
+
+fn kind_of(level: Level) -> PacketType {
+    match level {
+        Level::Initial => PacketType::Initial,
+        Level::Handshake => PacketType::Handshake,
+        Level::OneRtt => PacketType::Short,
+    }
+}
+
+fn deliver(peer: &mut FakeCrypto, level: Level, data: &[u8], seed: &mut u64) {
+    assert!(peer.read(level, &[]).is_ok());
+    let mut at = 0usize;
+    while at < data.len() {
+        let mut take = 1 + rnd(seed, 19) as usize;
+        if take > data.len() - at {
+            take = data.len() - at;
+        }
+        assert!(peer.read(level, &data[at..at + take]).is_ok());
+        at += take;
+    }
+}
+
+fn exchange(client: &mut FakeCrypto, server: &mut FakeCrypto, seed: &mut u64) {
+    let mut rounds = 0;
+    loop {
+        let mut any = false;
+        loop {
+            match client.write() {
+                Some((level, data)) => {
+                    any = true;
+                    deliver(server, level, &data, seed);
+                }
+                None => break,
+            }
+        }
+        loop {
+            match server.write() {
+                Some((level, data)) => {
+                    any = true;
+                    deliver(client, level, &data, seed);
+                }
+                None => break,
+            }
+        }
+        if !any {
+            break;
+        }
+        rounds += 1;
+        assert!(rounds < 20);
+    }
+}
+
+fn handshake() {
+    let dcid = [0x83u8, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+    let cp = b"client transport params".to_vec();
+    let sp = b"server transport params!".to_vec();
+    let mut seed = 0x2026_1228u64;
+    let mut round = 0;
+    while round < 12 {
+        let crypto_seed = seed;
+        let mut client = FakeCrypto::new(Side::Client, cp.clone(), &dcid, crypto_seed);
+        let mut server = FakeCrypto::new(Side::Server, sp.clone(), &dcid, crypto_seed);
+        assert!(client.ready(Level::Initial) && !client.ready(Level::Handshake) && !client.ready(Level::OneRtt));
+        assert!(server.ready(Level::Initial) && !server.ready(Level::Handshake) && !server.ready(Level::OneRtt));
+        assert!(client.handshaking() && server.handshaking());
+        assert!(client.peer_params().is_none() && server.peer_params().is_none());
+        assert!(server.write().is_none());
+        assert!(!client.key_phase() && !server.key_phase());
+
+        let hello = client.write().unwrap();
+        assert!(hello.0 == Level::Initial);
+        deliver(&mut server, hello.0, &hello.1, &mut seed);
+        assert!(server.ready(Level::Handshake) && !server.ready(Level::OneRtt) && server.handshaking());
+        assert!(server.peer_params() == Some(cp.clone()));
+
+        let sh = server.write().unwrap();
+        assert!(sh.0 == Level::Initial);
+        deliver(&mut client, sh.0, &sh.1, &mut seed);
+        assert!(client.ready(Level::Handshake) && !client.ready(Level::OneRtt) && client.handshaking());
+        assert!(client.peer_params().is_none());
+
+        let flight = server.write().unwrap();
+        assert!(flight.0 == Level::Handshake);
+        assert!(flight.1.len() >= 2990 && flight.1.len() <= 3010);
+        assert!(server.ready(Level::OneRtt));
+        deliver(&mut client, flight.0, &flight.1, &mut seed);
+        assert!(client.ready(Level::OneRtt) && !client.handshaking());
+        assert!(client.peer_params() == Some(sp.clone()));
+        assert!(server.handshaking());
+
+        let fin = client.write().unwrap();
+        assert!(fin.0 == Level::Handshake);
+        deliver(&mut server, fin.0, &fin.1, &mut seed);
+        assert!(!server.handshaking());
+        assert!(client.write().is_none());
+
+        let ticket = server.write().unwrap();
+        assert!(ticket.0 == Level::OneRtt && ticket.1.len() == 100);
+        deliver(&mut client, ticket.0, &ticket.1, &mut seed);
+        assert!(client.write().is_none() && server.write().is_none());
+        assert!(client.peer_params() == Some(sp.clone()));
+        assert!(server.peer_params() == Some(cp.clone()));
+
+        // Every level in both directions.
+        let levels = [Level::Initial, Level::Handshake, Level::OneRtt];
+        let mut li = 0;
+        while li < 3 {
+            let level = levels[li];
+            let payload = b"roundtrip payload bytes that are long enough";
+            let (mut wire, pno) = make(kind_of(level), 0x1234, 2, payload, false);
+            let plain_first = wire[0];
+            assert!(client.seal(level, None, 0x1234, pno, &mut wire));
+            let wire_len = wire.len();
+            let mut inbound = wire.clone();
+            let opened = server.open(level, None, Some(0x1234), pno, &mut inbound).unwrap();
+            assert!(opened.pn == 0x1234 && opened.first == plain_first);
+            assert!(opened.start == pno + 2 && opened.end == wire_len - AEAD_TAG_LEN);
+            same(&inbound[opened.start..opened.end], payload);
+            same(&inbound[opened.end..], &wire[wire_len - AEAD_TAG_LEN..]);
+
+            let (mut wire2, pno2) = make(kind_of(level), 0x1235, 2, payload, false);
+            assert!(server.seal(level, None, 0x1235, pno2, &mut wire2));
+            let mut inbound2 = wire2.clone();
+            let opened2 = client.open(level, None, Some(0x1234), pno2, &mut inbound2).unwrap();
+            assert!(opened2.pn == 0x1235);
+            same(&inbound2[opened2.start..opened2.end], payload);
+            li += 1;
+        }
+        // The sealed short header was actually protected.
+        let (mut short, spo) = make(PacketType::Short, 7, 2, b"protect me well enough", false);
+        let plain_first = short[0];
+        let plain_pn = short[spo..spo + 2].to_vec();
+        assert!(client.seal(Level::OneRtt, None, 7, spo, &mut short));
+        assert!(short[0] != plain_first || short[spo..spo + 2] != plain_pn[..]);
+
+        round += 1;
+    }
+    println!("handshake ok");
+}
+
+fn key_updates() {
+    let dcid = [1u8, 2, 3, 4, 5, 6, 7, 8];
+    let mut seed = 0xABCDu64;
+    let mut client = FakeCrypto::new(Side::Client, b"cp".to_vec(), &dcid, 77);
+    let mut server = FakeCrypto::new(Side::Server, b"sp".to_vec(), &dcid, 77);
+    exchange(&mut client, &mut server, &mut seed);
+    assert!(!client.key_phase() && !server.key_phase());
+
+    // A forged next-phase packet must not move the receiver.
+    let (mut p1, o1) = make(PacketType::Short, 1, 1, b"old phase packet one", false);
+    assert!(client.seal(Level::OneRtt, None, 1, o1, &mut p1));
+    client.update_keys();
+    assert!(client.key_phase());
+    let (mut p2, o2) = make(PacketType::Short, 2, 1, b"new phase packet two", true);
+    assert!(client.seal(Level::OneRtt, None, 2, o2, &mut p2));
+    let mut forged = p2.clone();
+    let last = forged.len() - 1;
+    forged[last] ^= 1;
+    assert!(server.open(Level::OneRtt, None, Some(1), o2, &mut forged).is_none());
+    assert!(!server.key_phase());
+    let mut q1 = p1.clone();
+    assert!(server.open(Level::OneRtt, None, Some(0), o1, &mut q1).is_some());
+    assert!(!server.key_phase());
+    let mut q2 = p2.clone();
+    assert!(server.open(Level::OneRtt, None, Some(1), o2, &mut q2).is_some());
+    assert!(server.key_phase());
+    // A late packet of the previous phase is still opened, without moving back.
+    let mut late = p1.clone();
+    let got = server.open(Level::OneRtt, None, Some(2), o1, &mut late).unwrap();
+    assert!(got.pn == 1);
+    same(&late[got.start..got.end], b"old phase packet one");
+    assert!(server.key_phase());
+    let mut late2 = p1.clone();
+    assert!(server.open(Level::OneRtt, None, Some(2), o1, &mut late2).is_some());
+    assert!(server.key_phase());
+
+    // The server starts the next update; old phase true packets are late.
+    let (mut old, oo) = make(PacketType::Short, 2, 1, b"old true phase packet", true);
+    assert!(server.seal(Level::OneRtt, Some(1), 2, oo, &mut old));
+    server.update_keys();
+    assert!(!server.key_phase());
+    let (mut fresh, fo) = make(PacketType::Short, 3, 1, b"fresh false phase pkt", false);
+    assert!(server.seal(Level::OneRtt, Some(1), 3, fo, &mut fresh));
+    let mut qf = fresh.clone();
+    assert!(client.open(Level::OneRtt, Some(1), Some(2), fo, &mut qf).is_some());
+    assert!(!client.key_phase());
+    let mut qo = old.clone();
+    let got2 = client.open(Level::OneRtt, Some(1), Some(3), oo, &mut qo).unwrap();
+    assert!(got2.pn == 2);
+    same(&qo[got2.start..got2.end], b"old true phase packet");
+    assert!(!client.key_phase());
+
+    // A path that has not received anything in the current phase follows
+    // from the next key and still accepts previous-phase packets on it.
+    let (mut p_a, o_a) = make(PacketType::Short, 5, 1, b"path two old packet", false);
+    assert!(client.seal(Level::OneRtt, Some(2), 5, o_a, &mut p_a));
+    client.update_keys();
+    assert!(client.key_phase());
+    let (mut p_b, o_b) = make(PacketType::Short, 6, 1, b"path one new packet", true);
+    assert!(client.seal(Level::OneRtt, Some(1), 6, o_b, &mut p_b));
+    let mut qb = p_b.clone();
+    assert!(server.open(Level::OneRtt, Some(1), Some(3), o_b, &mut qb).is_some());
+    let mut qa = p_a.clone();
+    let got3 = server.open(Level::OneRtt, Some(2), Some(4), o_a, &mut qa).unwrap();
+    assert!(got3.pn == 5);
+    same(&qa[got3.start..got3.end], b"path two old packet");
+
+    // No 1-RTT keys means key updates do nothing.
+    let mut fresh_client = FakeCrypto::new(Side::Client, Vec::new(), &dcid, 1);
+    fresh_client.update_keys();
+    assert!(!fresh_client.key_phase());
+    println!("key updates ok");
+}
+
+fn fresh_pair() -> (FakeCrypto, FakeCrypto) {
+    let dcid = [9u8, 8, 7, 6, 5, 4, 3, 2];
+    let mut seed = 1234u64;
+    let mut client = FakeCrypto::new(Side::Client, b"cp".to_vec(), &dcid, 555);
+    let mut server = FakeCrypto::new(Side::Server, b"sp".to_vec(), &dcid, 555);
+    exchange(&mut client, &mut server, &mut seed);
+    (client, server)
+}
+
+fn wrong_cases() {
+    let (mut client, mut server) = fresh_pair();
+    let payload = b"wrong case payload bytes";
+    let (mut p, pno) = make(PacketType::Short, 5, 2, payload, false);
+    assert!(client.seal(Level::OneRtt, Some(1), 5, pno, &mut p));
+    let mut q = p.clone();
+    assert!(server.open(Level::OneRtt, Some(1), Some(4), pno, &mut q).is_some());
+    let mut q = p.clone();
+    assert!(server.open(Level::OneRtt, Some(2), Some(4), pno, &mut q).is_none());
+    let mut q = p.clone();
+    assert!(server.open(Level::OneRtt, None, Some(4), pno, &mut q).is_none());
+
+    // None and Some(0) are the same path.
+    let (mut p0, pno0) = make(PacketType::Short, 6, 2, payload, false);
+    assert!(client.seal(Level::OneRtt, None, 6, pno0, &mut p0));
+    let mut q = p0.clone();
+    assert!(server.open(Level::OneRtt, Some(0), Some(5), pno0, &mut q).is_some());
+    let (mut p0b, pno0b) = make(PacketType::Short, 7, 2, payload, false);
+    assert!(client.seal(Level::OneRtt, Some(0), 7, pno0b, &mut p0b));
+    let mut q = p0b.clone();
+    assert!(server.open(Level::OneRtt, None, Some(6), pno0b, &mut q).is_some());
+
+    // Wrong direction and wrong levels.
+    let (mut pd, pnod) = make(PacketType::Short, 8, 2, payload, false);
+    assert!(client.seal(Level::OneRtt, None, 8, pnod, &mut pd));
+    let mut q = pd.clone();
+    assert!(client.open(Level::OneRtt, None, Some(7), pnod, &mut q).is_none());
+    let mut q = pd.clone();
+    assert!(server.open(Level::Initial, None, Some(7), pnod, &mut q).is_none());
+    let mut q = pd.clone();
+    assert!(server.open(Level::Handshake, None, Some(7), pnod, &mut q).is_none());
+
+    let (mut pi, poi) = make(PacketType::Initial, 1, 2, payload, false);
+    assert!(client.seal(Level::Initial, None, 1, poi, &mut pi));
+    let mut q = pi.clone();
+    assert!(server.open(Level::Handshake, None, None, poi, &mut q).is_none());
+    let mut q = pi.clone();
+    assert!(server.open(Level::OneRtt, None, None, poi, &mut q).is_none());
+    let mut q = pi.clone();
+    assert!(client.open(Level::Initial, None, None, poi, &mut q).is_none());
+
+    let (mut ph, poh) = make(PacketType::Handshake, 2, 2, payload, false);
+    assert!(client.seal(Level::Handshake, None, 2, poh, &mut ph));
+    let mut q = ph.clone();
+    assert!(server.open(Level::Initial, None, None, poh, &mut q).is_none());
+    let mut q = ph.clone();
+    assert!(server.open(Level::OneRtt, None, Some(7), poh, &mut q).is_none());
+    let mut q = ph.clone();
+    assert!(client.open(Level::Handshake, None, None, poh, &mut q).is_none());
+
+    // Wrong packet number reconstruction and encoded number mismatch.
+    let (mut pn1, pno1) = make(PacketType::Short, 5, 1, payload, false);
+    assert!(client.seal(Level::OneRtt, None, 5, pno1, &mut pn1));
+    let mut q = pn1.clone();
+    assert!(server.open(Level::OneRtt, None, Some(300), pno1, &mut q).is_none());
+    let mut q = pn1.clone();
+    let got = server.open(Level::OneRtt, None, None, pno1, &mut q).unwrap();
+    assert!(got.pn == 5);
+    let (mut mismatch, pnom) = make(PacketType::Short, 5, 1, payload, false);
+    assert!(!client.seal(Level::OneRtt, None, 6, pnom, &mut mismatch));
+
+    // A different connection cannot open these packets.
+    let dcid2 = [42u8, 1, 2, 3, 4, 5, 6, 7];
+    let mut seed2 = 77u64;
+    let mut c2 = FakeCrypto::new(Side::Client, b"cp".to_vec(), &dcid2, 999);
+    let mut s2 = FakeCrypto::new(Side::Server, b"sp".to_vec(), &dcid2, 999);
+    exchange(&mut c2, &mut s2, &mut seed2);
+    let (mut px, pxo) = make(PacketType::Short, 1, 2, payload, false);
+    assert!(c2.seal(Level::OneRtt, None, 1, pxo, &mut px));
+    let mut q = px.clone();
+    assert!(s2.open(Level::OneRtt, None, None, pxo, &mut q).is_some());
+    let mut q = px.clone();
+    assert!(server.open(Level::OneRtt, None, None, pxo, &mut q).is_none());
+    println!("wrong cases ok");
+}
+
+fn flip_and_truncate() {
+    let (mut client, mut server) = fresh_pair();
+    let payload = b"short header payload long enough for the sample";
+    let (mut wire, pno) = make(PacketType::Short, 0x1234, 2, payload, false);
+    assert!(client.seal(Level::OneRtt, None, 0x1234, pno, &mut wire));
+    let original = wire.clone();
+    let mut idx = 0usize;
+    while idx < original.len() {
+        let mut bit = 0usize;
+        while bit < 8 {
+            let mut q = original.clone();
+            q[idx] ^= (1u32 << bit) as u8;
+            assert!(
+                server.open(Level::OneRtt, None, Some(0x1234), pno, &mut q).is_none(),
+                "flip at {} bit {} was accepted",
+                idx,
+                bit
+            );
+            bit += 1;
+        }
+        idx += 1;
+    }
+    let mut cut = 0usize;
+    while cut < original.len() {
+        let mut q = original[..cut].to_vec();
+        assert!(server.open(Level::OneRtt, None, Some(0x1234), pno, &mut q).is_none());
+        cut += 1;
+    }
+    // Seal refuses short packets, missing keys and bad offsets.
+    let mut tiny = vec![0x40u8, 0, 0, 1];
+    assert!(!client.seal(Level::OneRtt, None, 0, 1, &mut tiny));
+    let mut empty: Vec<u8> = Vec::new();
+    assert!(!client.seal(Level::OneRtt, None, 0, 0, &mut empty));
+    assert!(!client.seal(Level::OneRtt, None, 0, usize::MAX, &mut empty));
+    let mut one = vec![0x40u8];
+    assert!(!client.seal(Level::OneRtt, None, 0, 1, &mut one));
+    let mut no_keys = FakeCrypto::new(Side::Client, Vec::new(), &[1u8, 2], 3);
+    let (mut w, wo) = make(PacketType::Handshake, 1, 1, payload, false);
+    assert!(!no_keys.seal(Level::Handshake, None, 1, wo, &mut w));
+    assert!(no_keys.open(Level::Handshake, None, None, wo, &mut w).is_none());
+    // Opening with extreme offsets and tiny packets never panics.
+    let mut e: Vec<u8> = Vec::new();
+    assert!(server.open(Level::OneRtt, None, None, 0, &mut e).is_none());
+    assert!(server.open(Level::OneRtt, None, None, usize::MAX, &mut e).is_none());
+    let mut oneb = vec![0x40u8];
+    assert!(server.open(Level::OneRtt, None, None, 1, &mut oneb).is_none());
+    println!("flip and truncate ok");
+}
+
+fn garbage_and_errors() {
+    let dcid = [1u8, 2, 3, 4];
+    let (mut client, mut server) = fresh_pair();
+    let mut seed = 0xDEAD_BEEF_1234u64;
+    let mut round = 0;
+    while round < 250 {
+        let lvl = match rnd(&mut seed, 3) {
+            0 => Level::Initial,
+            1 => Level::Handshake,
+            _ => Level::OneRtt,
+        };
+        let n = rnd(&mut seed, 48) as usize;
+        let mut data: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < n {
+            data.push(rnd(&mut seed, 256) as u8);
+            i += 1;
+        }
+        let _r1 = client.read(lvl, &data);
+        let _r2 = server.read(lvl, &data);
+        let len = rnd(&mut seed, 64) as usize;
+        let mut p: Vec<u8> = Vec::new();
+        i = 0;
+        while i < len {
+            p.push(rnd(&mut seed, 256) as u8);
+            i += 1;
+        }
+        let off = match rnd(&mut seed, 5) {
+            0 => 0usize,
+            1 => usize::MAX,
+            2 => p.len(),
+            3 => p.len() + 7,
+            _ => rnd(&mut seed, 70) as usize,
+        };
+        let largest = if rnd(&mut seed, 2) == 0 {
+            None
+        } else {
+            Some(rnd(&mut seed, 1_000_000))
+        };
+        let _o1 = client.open(lvl, None, largest, off, &mut p);
+        let mut p2 = p.clone();
+        let _o2 = server.open(lvl, Some(1), largest, off, &mut p2);
+        let _s1 = client.seal(lvl, None, rnd(&mut seed, 1_000_000), off, &mut p);
+        let _s2 = server.seal(lvl, Some(0), rnd(&mut seed, 1_000_000), off, &mut p2);
+        round += 1;
+    }
+
+    // seeded random: different per side, repeatable.
+    let mut c = FakeCrypto::new(Side::Client, Vec::new(), &dcid, 42);
+    let mut s = FakeCrypto::new(Side::Server, Vec::new(), &dcid, 42);
+    let mut a = [0u8; 32];
+    let mut b = [0u8; 32];
+    c.random(&mut a);
+    s.random(&mut b);
+    assert!(a != b);
+    let mut c2 = FakeCrypto::new(Side::Client, Vec::new(), &dcid, 42);
+    let mut a2 = [0u8; 32];
+    c2.random(&mut a2);
+    assert!(a == a2);
+
+    // Handshake failure and unexpected messages.
+    let mut f = FakeCrypto::new(Side::Server, Vec::new(), &dcid, 5);
+    f.fail_handshake();
+    assert!(f.read(Level::Initial, &[]) == Err(0x100 + 40));
+    assert!(f.read(Level::Initial, &[]).is_ok());
+    assert!(f.read(Level::Initial, &[3u8, 0, 0, 0]) == Err(0x100 + 10));
+    assert!(f.read(Level::Initial, &[1u8, 0, 0, 0]) == Err(0x100 + 10));
+    assert!(f.read(Level::Handshake, &[4u8, 0, 0, 0]) == Err(0x100 + 10));
+    let mut cl = FakeCrypto::new(Side::Client, Vec::new(), &dcid, 5);
+    assert!(cl.read(Level::Handshake, &[2u8, 0, 0, 0]) == Err(0x100 + 10));
+    assert!(cl.read(Level::Initial, &[2u8, 0, 0, 0]) == Err(0x100 + 10));
+    assert!(cl.read(Level::Initial, &[1u8, 0, 0, 0]) == Err(0x100 + 10));
+    // Discard forgets keys for good.
+    server.discard(Level::OneRtt);
+    assert!(!server.ready(Level::OneRtt));
+    let (mut pw, pwo) = make(PacketType::Short, 1, 1, b"after discard payload", false);
+    assert!(!server.seal(Level::OneRtt, None, 1, pwo, &mut pw));
+    let mut q = pw.clone();
+    assert!(server.open(Level::OneRtt, None, None, pwo, &mut q).is_none());
+    println!("garbage and errors ok");
+}
+
+fn main() {
+    handshake();
+    key_updates();
+    wrong_cases();
+    flip_and_truncate();
+    garbage_and_errors();
+    println!("fake_crypto ok");
+}

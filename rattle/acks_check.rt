@@ -1,0 +1,388 @@
+#![dialect(Rust)]
+mod acks;
+mod core;
+mod encode;
+mod frames;
+mod path_frames;
+mod ranges;
+mod stream;
+
+use crate::acks::Received;
+use crate::frames::{parse, Ack, Frame};
+use crate::path_frames::{parse as parse_path, PathFrame};
+
+fn ack_ranges(ack: &Ack<'_>) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    let mut it = ack.ranges();
+    while let Some(r) = it.next() {
+        out.push((r.smallest, r.largest));
+    }
+    out
+}
+
+fn expect_ack(out: &[u8], largest: u64, delay: u64, ranges: &[(u64, u64)]) {
+    match parse(out).unwrap().0 {
+        Frame::Ack(ack) => {
+            assert!(ack.largest == largest);
+            assert!(ack.delay == delay);
+            let got = ack_ranges(&ack);
+            assert!(got.len() == ranges.len());
+            let mut i = 0;
+            while i < ranges.len() {
+                assert!(got[i] == ranges[i]);
+                i += 1;
+            }
+        }
+        _ => assert!(false),
+    }
+}
+
+fn directed() {
+    let mut r = Received::new(false);
+    assert!(r.largest().is_none() && !r.pending() && r.deadline().is_none());
+    assert!(r.is_new(0) && r.is_new(100));
+    let mut out = Vec::new();
+    assert!(r.write(&mut out, 100, None, 50, 3).is_none());
+    assert!(out.is_empty());
+
+    // Non-eliciting packets never set a deadline and never make it pending.
+    r.record(0, false, 10, 25);
+    assert!(!r.is_new(0) && r.largest() == Some(0));
+    assert!(!r.pending() && r.deadline().is_none());
+
+    // First eliciting packet waits max_ack_delay.
+    r.record(1, true, 20, 25);
+    assert!(r.pending() && r.deadline() == Some(45) && r.largest() == Some(1));
+    // Second eliciting packet sends at once; deadline never moves later.
+    r.record(2, true, 30, 25);
+    assert!(r.pending() && r.deadline() == Some(30));
+    // A late second packet does not move an earlier deadline later.
+    let mut r2 = Received::new(false);
+    r2.record(0, true, 10, 25);
+    assert!(r2.deadline() == Some(35));
+    r2.record(1, true, 50, 25);
+    assert!(r2.deadline() == Some(35));
+
+    // Write: ACK frame, delay from arrival of the largest, clears pending and deadline.
+    out.clear();
+    let got = r.write(&mut out, 100, None, 130, 1).unwrap();
+    assert!(got == 2);
+    expect_ack(&out, 2, 50, &[(0, 2)]);
+    assert!(!r.pending() && r.deadline().is_none());
+    assert!(r.largest() == Some(2));
+
+    // Non-eliciting after write does not make it pending.
+    r.record(3, false, 140, 25);
+    assert!(!r.pending() && r.deadline().is_none());
+    out.clear();
+    assert!(r.write(&mut out, 100, None, 140 + 64, 1).unwrap() == 3);
+    expect_ack(&out, 3, 32, &[(0, 3)]);
+    assert!(!r.pending() && r.deadline().is_none());
+
+    // Out of order: smaller than the largest -> immediate.
+    let mut o = Received::new(false);
+    o.record(3, true, 10, 25);
+    assert!(o.deadline() == Some(35));
+    out.clear();
+    assert!(o.write(&mut out, 100, None, 10, 0).unwrap() == 3);
+    o.record(1, true, 200, 25);
+    assert!(o.deadline() == Some(200) && o.pending());
+    out.clear();
+    assert!(o.write(&mut out, 100, None, 201, 0).unwrap() == 3);
+    // Gap directly below: 5 skips 4 -> immediate.
+    o.record(5, true, 210, 25);
+    assert!(o.deadline() == Some(210));
+    out.clear();
+    assert!(o.write(&mut out, 100, None, 211, 0).unwrap() == 5);
+    // Filling next number is in order -> delayed.
+    o.record(6, true, 220, 25);
+    assert!(o.deadline() == Some(245));
+    // A packet lower than the largest arriving after write -> immediate.
+    o.record(4, true, 225, 25);
+    assert!(o.deadline() == Some(225));
+
+    // at_once: every eliciting packet is immediate, non-eliciting is not.
+    let mut q = Received::new(true);
+    q.record(0, true, 10, 25);
+    assert!(q.deadline() == Some(10));
+    let mut q2 = Received::new(true);
+    q2.record(0, false, 10, 25);
+    assert!(q2.deadline().is_none() && !q2.pending());
+    q2.record(1, true, 12, 25);
+    assert!(q2.deadline() == Some(12));
+
+    // Delay uses arrival of largest, even if a smaller number arrived later.
+    let mut d = Received::new(false);
+    d.record(10, false, 100, 25);
+    d.record(5, false, 200, 25);
+    out.clear();
+    assert!(d.write(&mut out, 100, None, 300, 1).unwrap() == 10);
+    expect_ack(&out, 10, 100, &[(10, 10), (5, 5)]);
+    // Huge exponent does not panic and yields zero delay.
+    out.clear();
+    assert!(d.write(&mut out, 100, None, 300, 64).unwrap() == 10);
+    expect_ack(&out, 10, 0, &[(10, 10), (5, 5)]);
+    // now before arrival saturates.
+    out.clear();
+    assert!(d.write(&mut out, 100, None, 50, 0).unwrap() == 10);
+    expect_ack(&out, 10, 0, &[(10, 10), (5, 5)]);
+
+    // PATH_ACK frame for a path.
+    out.clear();
+    assert!(d.write(&mut out, 100, Some(3), 300, 2).unwrap() == 10);
+    match parse_path(&out).unwrap().0 {
+        PathFrame::Ack { path, ack } => {
+            assert!(path == 3);
+            assert!(ack.largest == 10 && ack.delay == 50);
+            assert!(ack_ranges(&ack) == vec![(10, 10), (5, 5)]);
+        }
+        _ => assert!(false),
+    }
+
+    // Too small a limit: None and out unchanged, pending kept.
+    let mut t = Received::new(false);
+    t.record(7, true, 10, 25);
+    let mut buf: Vec<u8> = Vec::new();
+    buf.push(0xaa);
+    assert!(t.write(&mut buf, 1, None, 10, 0).is_none());
+    assert!(buf.len() == 1 && buf[0] == 0xaa);
+    assert!(t.pending() && t.deadline() == Some(35));
+    assert!(t.write(&mut buf, 100, None, 10, 0).unwrap() == 7);
+
+    // Only highest ranges are kept, floor rises to the dropped bound.
+    let mut k = Received::new(true);
+    let mut n = 0u64;
+    while n < 66 {
+        k.record(n * 2, false, 100, 25);
+        n += 1;
+    }
+    // Ranges 0,2,...,130 -> 66 ranges, lowest two ([0,1),[2,3)) dropped, floor 3.
+    assert!(!k.is_new(0) && !k.is_new(1) && !k.is_new(2));
+    assert!(k.is_new(3));
+    assert!(k.is_new(1) == false && k.is_new(2) == false);
+    assert!(!k.is_new(4) && !k.is_new(130) && k.largest() == Some(130));
+    assert!(k.is_new(131));
+    out.clear();
+    assert!(k.write(&mut out, 2000, None, 100, 0).unwrap() == 130);
+    match parse(&out).unwrap().0 {
+        Frame::Ack(ack) => {
+            let rs = ack_ranges(&ack);
+            assert!(rs.len() == 64);
+            assert!(ack.largest == 130);
+            assert!(rs[0] == (130, 130));
+            assert!(rs[63] == (4, 4));
+        }
+        _ => assert!(false),
+    }
+
+    // confirmed: removes below largest, raises floor, keeps largest.
+    let mut c = Received::new(false);
+    c.record(0, false, 1, 25);
+    c.record(1, false, 1, 25);
+    c.record(2, false, 1, 25);
+    c.record(4, false, 1, 25);
+    c.record(5, false, 1, 25);
+    c.confirmed(2);
+    assert!(!c.is_new(0) && !c.is_new(1) && !c.is_new(2));
+    assert!(c.is_new(3) && !c.is_new(4) && !c.is_new(5));
+    let mut out2 = Vec::new();
+    assert!(c.write(&mut out2, 100, None, 1, 0).unwrap() == 5);
+    expect_ack(&out2, 5, 0, &[(4, 5), (2, 2)]);
+    c.confirmed(5);
+    assert!(!c.is_new(0) && !c.is_new(4) && !c.is_new(5));
+    assert!(!c.is_new(3) && c.is_new(6));
+    let mut out3 = Vec::new();
+    assert!(c.write(&mut out3, 100, None, 1, 0).unwrap() == 5);
+    expect_ack(&out3, 5, 0, &[(5, 5)]);
+    c.confirmed(10);
+    assert!(!c.is_new(0) && !c.is_new(9) && c.is_new(10) && !c.is_new(5));
+    let mut out4 = Vec::new();
+    assert!(c.write(&mut out4, 100, None, 1, 0).is_none());
+    assert!(out4.is_empty());
+
+    // Extreme inputs do not panic.
+    let mut e = Received::new(false);
+    e.record(u64::MAX, true, 0, 0);
+    e.record(u64::MAX - 1, true, 0, 0);
+    assert!(e.largest() == Some(u64::MAX - 1));
+    let mut b = Vec::new();
+    assert!(e.write(&mut b, usize::MAX, None, u64::MAX, 0).is_none());
+    assert!(b.is_empty());
+    let mut z = Received::new(true);
+    z.record(0, true, u64::MAX, u64::MAX);
+    assert!(z.deadline() == Some(u64::MAX));
+    let mut bz = Vec::new();
+    assert!(z.write(&mut bz, 100, None, 0, 0).unwrap() == 0);
+    assert!(z.write(&mut bz, 0, None, 0, 0).is_none());
+}
+
+fn rnd(seed: &mut u64, limit: u64) -> u64 {
+    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    (*seed >> 33) % limit
+}
+
+fn has(list: &Vec<u64>, n: u64) -> bool {
+    let mut i = 0;
+    while i < list.len() {
+        if list[i] == n {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn add_number(list: &mut Vec<u64>, n: u64) {
+    let mut at = 0;
+    while at < list.len() && list[at] < n {
+        at += 1;
+    }
+    list.insert(at, n);
+}
+
+fn drop_below(list: &mut Vec<u64>, bound: u64) {
+    let mut i = 0;
+    while i < list.len() {
+        if list[i] >= bound {
+            break;
+        }
+        i += 1;
+    }
+    list.drain(0..i);
+}
+
+fn check_model_ack(ack: &Ack<'_>, seen: &Vec<u64>, largest: u64, delay: u64) {
+    assert!(ack.largest == largest);
+    assert!(ack.delay == delay);
+    let mut it = ack.ranges();
+    let mut at = seen.len();
+    while let Some(r) = it.next() {
+        let mut v = r.largest;
+        loop {
+            assert!(at > 0);
+            at -= 1;
+            assert!(seen[at] == v);
+            if v == r.smallest {
+                break;
+            }
+            v -= 1;
+        }
+    }
+    assert!(at == 0);
+}
+
+fn random_model() {
+    let mut seed = 0x2026_1228u64;
+    let mut round = 0;
+    while round < 30 {
+        let at_once = round % 3 == 0;
+        let mut model = Received::new(at_once);
+        let mut seen: Vec<u64> = Vec::new();
+        let mut floor = 0u64;
+        let mut largest: Option<u64> = None;
+        let mut arrived = 0u64;
+        let mut eliciting = 0u64;
+        let mut deadline: Option<u64> = None;
+        let mut now = 0u64;
+        let mut step = 0;
+        while step < 700 {
+            now += rnd(&mut seed, 6);
+            let action = rnd(&mut seed, 100);
+            if action < 55 {
+                let pn = rnd(&mut seed, 40);
+                let elicit = rnd(&mut seed, 3) != 0;
+                let max_delay = 1 + rnd(&mut seed, 20);
+                let fresh = pn >= floor && !has(&seen, pn);
+                assert!(model.is_new(pn) == fresh);
+                if fresh {
+                    let out_of_order = match largest {
+                        Some(h) => pn != h + 1,
+                        None => false,
+                    };
+                    add_number(&mut seen, pn);
+                    if largest.map_or(true, |h| pn > h) {
+                        largest = Some(pn);
+                        arrived = now;
+                    }
+                    if elicit {
+                        eliciting += 1;
+                        let due = if at_once || eliciting >= 2 || out_of_order {
+                            now
+                        } else {
+                            now + max_delay
+                        };
+                        deadline = Some(match deadline {
+                            Some(d) => d.min(due),
+                            None => due,
+                        });
+                    }
+                    model.record(pn, elicit, now, max_delay);
+                } else {
+                    // Duplicate delivery: record ignores it.
+                    model.record(pn, elicit, now, max_delay);
+                }
+            } else if action < 75 {
+                let exp = rnd(&mut seed, 5);
+                let use_path = rnd(&mut seed, 2) == 0;
+                let pid = rnd(&mut seed, 5) as u32;
+                let path = if use_path { Some(pid) } else { None };
+                let mut out = Vec::new();
+                if seen.is_empty() {
+                    assert!(model.write(&mut out, 500, path, now, exp).is_none());
+                    assert!(out.is_empty());
+                } else {
+                    let last = *seen.last().unwrap();
+                    let delay = (now - arrived) >> exp;
+                    let got = model.write(&mut out, 500, path, now, exp).unwrap();
+                    assert!(got == last);
+                    if use_path {
+                        match parse_path(&out).unwrap().0 {
+                            PathFrame::Ack { path: p, ack } => {
+                                assert!(p == pid);
+                                check_model_ack(&ack, &seen, last, delay);
+                            }
+                            _ => assert!(false),
+                        }
+                    } else {
+                        match parse(&out).unwrap().0 {
+                            Frame::Ack(ack) => check_model_ack(&ack, &seen, last, delay),
+                            _ => assert!(false),
+                        }
+                    }
+                    eliciting = 0;
+                    deadline = None;
+                }
+            } else if action < 85 {
+                let target = rnd(&mut seed, 45);
+                model.confirmed(target);
+                drop_below(&mut seen, target);
+                if target > floor {
+                    floor = target;
+                }
+            } else {
+                let pn = rnd(&mut seed, 50);
+                let fresh = pn >= floor && !has(&seen, pn);
+                assert!(model.is_new(pn) == fresh);
+            }
+            assert!(model.largest() == largest);
+            assert!(model.pending() == (eliciting > 0));
+            assert!(model.deadline() == deadline);
+            if step % 40 == 0 {
+                let mut p = 0u64;
+                while p < 45 {
+                    let fresh = p >= floor && !has(&seen, p);
+                    assert!(model.is_new(p) == fresh);
+                    p += 1;
+                }
+            }
+            step += 1;
+        }
+        round += 1;
+    }
+}
+
+fn main() {
+    directed();
+    random_model();
+    println!("acks ok");
+}

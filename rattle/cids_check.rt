@@ -1,0 +1,297 @@
+#![dialect(Rust)]
+mod cids;
+mod core;
+mod encode;
+mod frames;
+mod path_frames;
+mod ranges;
+mod stream;
+
+use crate::cids::{LocalIds, RemoteIds};
+use crate::frames::{parse, Frame};
+use crate::path_frames::{parse as parse_path, PathFrame};
+
+fn tok(seed: u8) -> [u8; 16] {
+    let mut t = [0u8; 16];
+    let mut i = 0;
+    while i < 16 {
+        t[i] = seed.wrapping_add(i as u8);
+        i += 1;
+    }
+    t
+}
+
+fn same(a: &[u8], b: &[u8]) {
+    assert!(a.len() == b.len());
+    let mut i = 0;
+    while i < a.len() {
+        assert!(a[i] == b[i]);
+        i += 1;
+    }
+}
+
+fn local_directed() {
+    // Path 0: sequence 0 comes from the handshake and is not sent as a frame.
+    let mut l = LocalIds::new(Some(vec![0xaa]));
+    assert!(l.missing() == 1);
+    assert!(l.write(&mut Vec::new(), 100, None).is_none());
+    l.issue(vec![0xbb, 0xcc], tok(1));
+    assert!(l.missing() == 0);
+    let mut out = Vec::new();
+    assert!(l.write(&mut out, 100, None) == Some(1));
+    match parse(&out).unwrap().0 {
+        Frame::NewConnectionId {
+            sequence,
+            retire_prior,
+            cid,
+            reset_token,
+        } => {
+            assert!(sequence == 1 && retire_prior == 0);
+            same(cid, &[0xbb, 0xcc]);
+            same(reset_token, &tok(1));
+        }
+        _ => assert!(false),
+    }
+    assert!(l.write(&mut out, 100, None).is_none());
+    l.lost(1);
+    out.clear();
+    assert!(l.write(&mut out, 100, None) == Some(1));
+    l.lost(77);
+    assert!(l.write(&mut out, 100, None).is_none());
+
+    // New path: sequence 0 is issued by a frame.
+    let mut p = LocalIds::new(None);
+    assert!(p.missing() == 2);
+    assert!(p.write(&mut Vec::new(), 100, Some(4)).is_none());
+    p.issue(vec![1, 2, 3], tok(2));
+    let mut out = Vec::new();
+    assert!(p.write(&mut out, 100, Some(4)) == Some(0));
+    match parse_path(&out).unwrap().0 {
+        PathFrame::NewConnectionId {
+            path,
+            sequence,
+            retire_prior_to,
+            id,
+            token,
+        } => {
+            assert!(path == 4 && sequence == 0 && retire_prior_to == 0);
+            same(id, &[1, 2, 3]);
+            same(token, &tok(2));
+        }
+        _ => assert!(false),
+    }
+    // Too small limit leaves out unchanged and the ID still marked.
+    let mut keep = Vec::new();
+    keep.push(0x55);
+    p.issue(vec![9], tok(3));
+    assert!(p.write(&mut keep, 1, None).is_none());
+    assert!(keep.len() == 1 && keep[0] == 0x55);
+    assert!(p.write(&mut keep, 100, None) == Some(1));
+
+    // retire errors and results.
+    let mut r = LocalIds::new(Some(vec![0x10]));
+    r.issue(vec![0x11], tok(4));
+    // Cannot retire the ID used to carry the frame.
+    assert!(r.retire(1, &[0x11]).err() == Some(0x0a));
+    // Never issued sequence.
+    assert!(r.retire(2, &[0x99]).err() == Some(0x0a));
+    assert!(r.retire(0, &[0x99]).unwrap() == Some(vec![0x10]));
+    assert!(r.missing() == 1);
+    // Already retired: None.
+    assert!(r.retire(0, &[0x99]).unwrap().is_none());
+    // lost after retirement does not mark it again.
+    r.lost(0);
+    assert!(r.write(&mut Vec::new(), 100, None) == Some(1));
+
+    // Limits: default 2, cap at 4, slots free on retirement.
+    let mut q = LocalIds::new(None);
+    assert!(q.missing() == 2);
+    q.set_limit(10);
+    assert!(q.missing() == 4);
+    q.issue(vec![0], tok(0));
+    q.issue(vec![1], tok(1));
+    q.issue(vec![2], tok(2));
+    q.issue(vec![3], tok(3));
+    assert!(q.missing() == 0);
+    q.set_limit(1);
+    assert!(q.missing() == 0);
+    assert!(q.retire(2, &[9]).unwrap() == Some(vec![2]));
+    q.set_limit(4);
+    assert!(q.missing() == 1);
+}
+
+fn remote_basic() {
+    // Validate frame fields and errors.
+    let mut r = RemoteIds::new(Some(vec![0xa0]), 2);
+    same(r.current().unwrap(), &[0xa0]);
+    let t1 = tok(10);
+    let t2 = tok(20);
+    assert!(r.add(1, 0, &[], &t1).err() == Some(0x07));
+    let big = [7u8; 21];
+    assert!(r.add(1, 0, &big, &t1).err() == Some(0x07));
+    assert!(r.add(1, 2, &[0xa1], &t1).err() == Some(0x07));
+    assert!(r.add(1, 0, &[0xa1], &t1[..15]).err() == Some(0x07));
+    assert!(r.add(1, 0, &[0xa1], &t1).is_ok());
+
+    // Same sequence with another ID or token.
+    assert!(r.add(1, 0, &[0xa2], &t1).err() == Some(0x0a));
+    assert!(r.add(1, 0, &[0xa1], &t2).err() == Some(0x0a));
+    // Same ID under another sequence.
+    assert!(r.add(2, 0, &[0xa1], &t2).err() == Some(0x0a));
+    assert!(r.add(2, 0, &[0xa0], &t2).err() == Some(0x0a));
+    // Repeated identical frame does nothing.
+    assert!(r.add(1, 0, &[0xa1], &t1).is_ok());
+    assert!(r.write_retire(&mut Vec::new(), 100, None).is_none());
+    // More than limit active IDs.
+    assert!(r.add(2, 0, &[0xa2], &t2).err() == Some(0x09));
+    same(r.current().unwrap(), &[0xa0]);
+    // Limit counts after retirements: replacing all active IDs is fine.
+    assert!(r.add(1, 1, &[0xa1], &t1).is_ok());
+    assert!(r.add(2, 2, &[0xa2], &t2).is_ok());
+    // IDs below retire_prior_to are retired and current moves to lowest left.
+    same(r.current().unwrap(), &[0xa2]);
+    let mut out = Vec::new();
+    assert!(r.write_retire(&mut out, 100, None) == Some(0));
+    match parse(&out).unwrap().0 {
+        Frame::RetireConnectionId(seq) => assert!(seq == 0),
+        _ => assert!(false),
+    }
+    out.clear();
+    assert!(r.write_retire(&mut out, 100, None) == Some(1));
+    match parse(&out).unwrap().0 {
+        Frame::RetireConnectionId(seq) => assert!(seq == 1),
+        _ => assert!(false),
+    }
+    assert!(r.write_retire(&mut out, 100, None).is_none());
+    // lost_retire marks it again, once.
+    r.lost_retire(0);
+    r.lost_retire(0);
+    out.clear();
+    assert!(r.write_retire(&mut out, 100, None) == Some(0));
+    assert!(r.write_retire(&mut out, 100, None).is_none());
+    r.lost_retire(99);
+
+    // Late frame below the highest retire_prior_to is retired at once.
+    let mut late = RemoteIds::new(Some(vec![0xb0]), 4);
+    assert!(late.add(3, 3, &[0xb3], &t1).is_ok());
+    same(late.current().unwrap(), &[0xb3]);
+    assert!(late.add(1, 0, &[0xb1], &t2).is_ok());
+    let mut out = Vec::new();
+    assert!(late.write_retire(&mut out, 100, None) == Some(0));
+    out.clear();
+    assert!(late.write_retire(&mut out, 100, None) == Some(1));
+    // Repeating it now does nothing.
+    out.clear();
+    assert!(late.add(1, 0, &[0xb1], &t2).is_ok());
+    assert!(late.write_retire(&mut out, 100, None).is_none());
+}
+
+fn remote_more() {
+    // switch, is_reset, retire frames.
+    let mut s = RemoteIds::new(Some(vec![0]), 3);
+    assert!(!s.switch());
+    same(s.current().unwrap(), &[0]);
+    let t1 = tok(1);
+    let t2 = tok(2);
+    assert!(s.add(1, 0, &[1], &t1).is_ok());
+    assert!(s.add(2, 0, &[2], &t2).is_ok());
+    // Active but never used: not a reset token yet.
+    assert!(!s.is_reset(&t1));
+    assert!(!s.is_reset(&t2));
+    assert!(s.switch());
+    same(s.current().unwrap(), &[1]);
+    assert!(s.is_reset(&t1));
+    assert!(!s.is_reset(&t2));
+    let mut bad = t1;
+    bad[0] ^= 1;
+    assert!(!s.is_reset(&bad));
+    let mut bad = t1;
+    bad[8] ^= 1;
+    assert!(!s.is_reset(&bad));
+    let mut bad = t1;
+    bad[15] ^= 1;
+    assert!(!s.is_reset(&bad));
+    assert!(!s.is_reset(&t1[..15]));
+    let mut longer = [0u8; 17];
+    longer[..16].copy_from_slice(&t1);
+    assert!(!s.is_reset(&longer));
+    let mut out = Vec::new();
+    assert!(s.write_retire(&mut out, 100, None) == Some(0));
+    assert!(s.switch());
+    same(s.current().unwrap(), &[2]);
+    assert!(!s.is_reset(&t1));
+    assert!(s.is_reset(&t2));
+    assert!(!s.switch());
+    out.clear();
+    assert!(s.write_retire(&mut out, 100, None) == Some(1));
+
+    // replace_first replaces sequence 0 and its reset token.
+    let mut rf = RemoteIds::new(Some(vec![1, 1]), 2);
+    rf.replace_first(vec![9, 9], Some(t1));
+    same(rf.current().unwrap(), &[9, 9]);
+    assert!(rf.is_reset(&t1));
+    let mut wrong = t1;
+    wrong[3] ^= 2;
+    assert!(!rf.is_reset(&wrong));
+    assert!(!rf.switch());
+
+    let mut rf2 = RemoteIds::new(None, 2);
+    assert!(rf2.current().is_none());
+    assert!(!rf2.switch());
+    rf2.replace_first(vec![7], Some(t2));
+    same(rf2.current().unwrap(), &[7]);
+    assert!(rf2.is_reset(&t2));
+
+    // PATH_RETIRE_CONNECTION_ID and small limit.
+    let mut pp = RemoteIds::new(Some(vec![0]), 2);
+    assert!(pp.add(1, 1, &[1], &t1).is_ok());
+    let mut buf = Vec::new();
+    buf.push(0x77);
+    assert!(pp.write_retire(&mut buf, 1, Some(6)).is_none());
+    assert!(buf.len() == 1 && buf[0] == 0x77);
+    let mut out2 = Vec::new();
+    assert!(pp.write_retire(&mut out2, 100, Some(6)) == Some(0));
+    match parse_path(&out2).unwrap().0 {
+        PathFrame::RetireConnectionId { path, sequence } => {
+            assert!(path == 6 && sequence == 0);
+        }
+        _ => assert!(false),
+    }
+    pp.lost_retire(0);
+    out2.clear();
+    assert!(pp.write_retire(&mut out2, 100, Some(6)) == Some(0));
+
+    // A repeated frame does not bring back an ID given up by switch.
+    let mut again = RemoteIds::new(Some(vec![0]), 3);
+    assert!(again.add(1, 0, &[1], &t1).is_ok());
+    assert!(again.add(2, 0, &[2], &t2).is_ok());
+    assert!(again.switch());
+    assert!(again.switch());
+    assert!(again.add(1, 0, &[1], &t1).is_ok());
+    assert!(!again.switch());
+    same(again.current().unwrap(), &[2]);
+
+    // At most 4 * limit retired sequences wait for their frame, and there is no
+    // limit on how many are retired as long as the frames are sent.
+    let mut w = RemoteIds::new(Some(vec![0]), 1);
+    let mut out = Vec::new();
+    let mut seq = 1u64;
+    while seq <= 200 {
+        assert!(w.add(seq, seq, &[1, seq as u8], &tok(seq as u8)).is_ok());
+        assert!(w.write_retire(&mut out, 10000, None) == Some(seq - 1));
+        seq += 1;
+    }
+    while seq <= 204 {
+        assert!(w.add(seq, seq, &[1, seq as u8], &tok(seq as u8)).is_ok());
+        same(w.current().unwrap(), &[1, seq as u8]);
+        seq += 1;
+    }
+    assert!(w.add(205, 205, &[1, 205], &tok(205)).err() == Some(0x09));
+}
+
+fn main() {
+    local_directed();
+    remote_basic();
+    remote_more();
+    println!("cids ok");
+}

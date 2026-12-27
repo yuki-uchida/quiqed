@@ -54,6 +54,8 @@ def main():
     WORK.mkdir(exist_ok=True)
     if sys.argv[1:2] == ["--mutate"]:
         module, *mutation = sys.argv[2:]
+        if not (ROOT / "rattle" / mutation[0]).is_file():
+            sys.exit(f"no file rattle/{mutation[0]}")
         error = check(module, "rustc", mutation)
         if not error or error.startswith("build failed"):
             sys.exit(f"not noticed: {mutation}\n{error or ''}")
