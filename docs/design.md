@@ -18,6 +18,7 @@ params.rt        トランスポートパラメーター
 path_frames.rt   MPQUIC draft-21のフレーム
 encode.rt        QUIC v1のフレーム書き出し
 ranges.rt        パケット番号とバイト位置の区間集合
+crypto.rt        TLSとの境界（トレイト）
 packet / frames / stream / core    既存の読み書き
 ```
 
@@ -80,15 +81,55 @@ impl SentPackets<T> {
     pub fn take_all(&mut self) -> Vec<Sent<T>>;
 }
 
+// crypto.rt（実装済み）: TLSとの境界。Level、Side、Opened、Cryptoトレイト
+
+// streams.rt
+pub enum Dir { Bi, Uni }
+pub enum StreamEvent { Opened(Dir), Available(Dir), Readable(u64), Writable(u64), Stopped { id: u64, code: u64 }, Finished(u64) }
+impl Streams {
+    pub fn new(side: Side, local: &Params, send_window: u64) -> Self;
+    pub fn set_peer(&mut self, peer: &Params);
+    // アプリケーション側
+    pub fn open(&mut self, dir: Dir) -> Option<u64>;
+    pub fn accept(&mut self, dir: Dir) -> Option<u64>;
+    pub fn write(&mut self, id: u64, data: &[u8]) -> Result<usize, WriteError>;
+    pub fn finish(&mut self, id: u64) -> Result<(), WriteError>;
+    pub fn reset(&mut self, id: u64, code: u64) -> Result<(), WriteError>;
+    pub fn set_priority(&mut self, id: u64, priority: i32) -> Result<(), WriteError>;
+    pub fn read(&mut self, id: u64, out: &mut [u8]) -> Result<Read, ReadError>;
+    pub fn stop(&mut self, id: u64, code: u64) -> Result<(), ReadError>;
+    pub fn event(&mut self) -> Option<StreamEvent>;
+    // パケット側
+    pub fn on_frame(&mut self, frame: &Frame<'_>) -> Result<bool, u64>; // Errはトランスポートエラーコード
+    pub fn pending(&self) -> bool;
+    pub fn fill(&mut self, out: &mut Vec<u8>, limit: usize, sent: &mut Vec<StreamRecord>);
+    pub fn acked(&mut self, record: &StreamRecord);
+    pub fn lost(&mut self, record: &StreamRecord);
+}
+
 // connection.rt
-pub trait Crypto {
-    fn read(&mut self, level: Level, data: &[u8]) -> Result<(), u64>;
-    fn write(&mut self) -> Option<(Level, Vec<u8>)>;
-    fn ready(&self, level: Level) -> bool;
-    fn seal(&mut self, level: Level, path: Option<u32>, pn: u64, pn_offset: usize, packet: &mut Vec<u8>) -> bool;
-    fn open(&mut self, level: Level, path: Option<u32>, largest: Option<u64>, pn_offset: usize, packet: &mut [u8]) -> Option<Opened>;
+pub enum Event { Connected, Closed(Close), Stream(StreamEvent), DatagramReceived, DatagramsUnblocked,
+                 CidIssued(Vec<u8>), CidRetired(Vec<u8>), PathAvailable, PathOpened(u32), PathClosed { path: u32, code: u64 } }
+impl<C: Crypto> Connection<C> {
+    pub fn client(config: Config, crypto: C, ids: Ids, route: u32, now: u64) -> Self;
+    pub fn server(config: Config, crypto: C, ids: Ids, route: u32, now: u64) -> Self;
+    pub fn receive(&mut self, now: u64, route: u32, datagram: &mut [u8]);
+    pub fn transmit(&mut self, now: u64, out: &mut Vec<u8>) -> Option<u32>; // 1データグラムと送信先のroute
+    pub fn timeout(&self) -> Option<u64>;
+    pub fn on_timeout(&mut self, now: u64);
+    pub fn event(&mut self) -> Option<Event>;
+    pub fn streams(&mut self) -> &mut Streams;
+    pub fn send_datagram(&mut self, data: Vec<u8>) -> Result<(), DatagramError>;
+    pub fn receive_datagram(&mut self) -> Option<Vec<u8>>;
+    pub fn max_datagram(&self) -> Option<usize>;
+    pub fn close(&mut self, now: u64, code: u64, reason: &[u8]);
+    pub fn open_path(&mut self, now: u64, route: u32) -> Result<u32, PathError>;
+    pub fn abandon_path(&mut self, now: u64, path: u32, code: u64) -> Result<(), PathError>;
+    pub fn stats(&self) -> Stats;
 }
 ```
+
+失われた制御フレームは、フレームそのものではなく「最新の値をもう一度送る必要がある」という状態に戻す。古い上限や取り消された状態を再送しないため。`StreamRecord`と接続側の記録は、どの状態を送ったかだけを持つ。
 
 ## 経路
 
