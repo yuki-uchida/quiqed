@@ -38,14 +38,7 @@ impl Rtt {
             self.variance = latest / 2;
             return;
         }
-        self.min = self.min.min(latest);
-        // Adjust only if the result stays at or above min_rtt. The two checks
-        // avoid overflowing min + ack_delay.
-        let adjusted = if latest >= ack_delay && latest - ack_delay >= self.min {
-            latest - ack_delay
-        } else {
-            latest
-        };
+        let adjusted = self.adjust(latest, ack_delay);
         let diff = self.smoothed.abs_diff(adjusted);
         // Integer (3 * variance + diff) / 4 and (7 * smoothed + adjusted) / 8,
         // split into quotients and remainders so large values cannot overflow.
@@ -53,6 +46,27 @@ impl Rtt {
         self.variance = (v / 4) * 3 + diff / 4 + ((v % 4) * 3 + (diff % 4)) / 4;
         let s = self.smoothed;
         self.smoothed = (s / 8) * 7 + adjusted / 8 + ((s % 8) * 7 + (adjusted % 8)) / 8;
+    }
+
+    fn adjust(&mut self, latest: u64, ack_delay: u64) -> u64 {
+        self.min = self.min.min(latest);
+        // Adjust only if the result stays at or above min_rtt. The two checks
+        // avoid overflowing min + ack_delay.
+        if latest >= ack_delay && latest - ack_delay >= self.min {
+            latest - ack_delay
+        } else {
+            latest
+        }
+    }
+
+    // Starts again from this sample, when those before it are too old to say much.
+    pub fn restart(&mut self, latest: u64, ack_delay: u64) {
+        if !self.sampled {
+            return self.update(latest, ack_delay);
+        }
+        self.latest = latest;
+        self.smoothed = self.adjust(latest, ack_delay);
+        self.variance = self.smoothed / 2;
     }
 
     pub fn sampled(&self) -> bool {
@@ -161,6 +175,63 @@ impl NewReno {
 
     pub fn available(&self) -> u64 {
         self.window.saturating_sub(self.in_flight)
+    }
+}
+
+// What a path may send at once is its share of this time, in full packets within bounds: enough
+// that coarse timers do not slow it down.
+const BURST_TIME: u64 = 10_000;
+const MIN_BURST: u64 = 10;
+const MAX_BURST: u64 = 256;
+
+// Spreads the packets of a path over its round trips, RFC 9002 section 7.7. Sending uses up
+// credit, which comes back at 5/4 of a congestion window per round trip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pacer {
+    credit: u64,
+    updated: u64,
+    mtu: u64,
+}
+
+impl Pacer {
+    pub fn new(mtu: u64) -> Self {
+        Self {
+            credit: mtu.saturating_mul(MIN_BURST),
+            updated: 0,
+            mtu,
+        }
+    }
+
+    fn burst(&self, window: u64, rtt: u64) -> u64 {
+        let share = window.saturating_mul(BURST_TIME) / rtt.max(1);
+        share
+            .max(self.mtu.saturating_mul(MIN_BURST))
+            .min(self.mtu.saturating_mul(MAX_BURST))
+    }
+
+    // Bytes that may go now.
+    pub fn credit(&self, now: u64, window: u64, rtt: u64) -> u64 {
+        let elapsed = now.saturating_sub(self.updated);
+        let earned =
+            elapsed.saturating_mul(window).saturating_mul(5) / rtt.saturating_mul(4).max(1);
+        self.credit
+            .saturating_add(earned)
+            .min(self.burst(window, rtt))
+    }
+
+    pub fn on_sent(&mut self, bytes: u64, now: u64, window: u64, rtt: u64) {
+        self.credit = self.credit(now, window, rtt).saturating_sub(bytes);
+        self.updated = now;
+    }
+
+    // When a quarter of a burst may go. Waiting for single packets would take a timer for each.
+    pub fn ready_at(&self, window: u64, rtt: u64) -> u64 {
+        let target = (self.burst(window, rtt) / 4).max(self.mtu);
+        let missing = target.saturating_sub(self.credit);
+        let rate = window.saturating_mul(5).max(1);
+        let time = missing.saturating_mul(rtt.saturating_mul(4));
+        let rest = if time % rate == 0 { 0 } else { 1 };
+        self.updated.saturating_add(time / rate + rest)
     }
 }
 
@@ -308,6 +379,11 @@ impl<T> SentPackets<T> {
 
     pub fn loss_time(&self) -> Option<u64> {
         self.loss_time
+    }
+
+    // When the packet was sent that has waited longest for an answer.
+    pub fn first_eliciting(&self) -> Option<u64> {
+        self.packets.iter().find(|p| p.eliciting).map(|p| p.time)
     }
 
     pub fn last_eliciting(&self) -> Option<u64> {

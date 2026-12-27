@@ -2073,6 +2073,83 @@ fn route_change_with_data_in_flight() {
     assert!(p.server.route(0) == Some(4));
 }
 
+// RFC 9002 section 7.7: a window full of data does not leave at once, but within a round trip.
+fn a_window_is_spread_over_a_round_trip() {
+    let mut p = pair(541);
+    let mut net = Net::new(542);
+    net.delay = 25_000;
+    net.bandwidth = 20_000_000;
+    let mut now = 0u64;
+    let mut app = BulkApp::new(0, 500_000, 543);
+    run_net(&mut p, &mut net, &mut now, 3_000_000, &mut app);
+    let stats = p.server.stats();
+    assert!(stats.cwnd > 200_000 && stats.in_flight == 0, "{:?}", stats);
+    let id = p.server.streams().open(streams::Dir::Uni).unwrap();
+    let data = pattern(1, stats.cwnd as usize * 9 / 10);
+    assert!(p.server.streams().write(id, &data) == Ok(data.len()));
+    let start = now;
+    let mut took = 0;
+    let mut most = 0;
+    let mut buf: Vec<u8> = Vec::new();
+    while p.server.streams().pending() {
+        let mut burst = 0;
+        while p.server.transmit(now, &mut buf).is_some() {
+            burst += buf.len() as u64;
+        }
+        assert!(burst > 0);
+        most = most.max(burst);
+        took = now - start;
+        let next = p.server.timeout().unwrap();
+        assert!(next > now);
+        now = next;
+    }
+    assert!(most <= stats.cwnd * 11_000 / stats.rtt, "{} at once", most);
+    assert!(took > stats.rtt / 2 && took < stats.rtt, "{} us", took);
+
+    // With nothing left to send there is nothing to wait for.
+    now = start + took;
+    while p.server.paths[&0].credit(now) >= 1_200 {
+        assert!(p.server.streams().write(id, &[1; 1_000]) == Ok(1_000));
+        while p.server.transmit(now, &mut buf).is_some() {}
+    }
+    assert!(!p.server.streams().pending() && p.server.paths[&0].paced_until.is_none());
+
+    // A new address has a pacer of its own, so nothing delays the PATH_CHALLENGE to it.
+    let mut moved = Vec::new();
+    let ping = p.client.streams().open(streams::Dir::Uni).unwrap();
+    assert!(p.client.streams().write(ping, &[1]) == Ok(1));
+    assert!(p.client.transmit(now, &mut moved).is_some());
+    p.server.receive(now, 9, &mut moved);
+    assert!(p.server.transmit(now, &mut buf) == Some(9));
+}
+
+// RFC 9002 section 7.8: waiting for the pacer is no lack of data, so the window grows.
+fn the_window_grows_under_the_pacer() {
+    let mut p = pair(551);
+    let mut net = Net::new(552);
+    net.delay = 50_000;
+    net.bandwidth = 20_000_000;
+    let mut now = 0u64;
+    let mut app = BulkApp::new(0, 500_000, 553);
+    run_net(&mut p, &mut net, &mut now, 3_000_000, &mut app);
+    let before = p.server.stats().cwnd;
+    let id = p.server.streams().open(streams::Dir::Uni).unwrap();
+    let mut buf: Vec<u8> = Vec::new();
+    for (data, grows) in [(5_000, false), (before as usize, true)] {
+        assert!(p.server.streams().write(id, &vec![1; data]) == Ok(data));
+        while p.server.transmit(now, &mut buf).is_some() {
+            p.client.receive(now, 0, &mut buf);
+        }
+        let sent = p.server.stats().in_flight;
+        assert!(sent > 4_000 && sent < before / 4);
+        while p.client.transmit(now, &mut buf).is_some() {
+            p.server.receive(now, 0, &mut buf);
+        }
+        let grown = p.server.stats().cwnd > before;
+        assert!(grown == grows, "{} bytes of {}", sent, before);
+    }
+}
+
 // An acknowledgement of a packet from the old route says nothing about the new one's RTT.
 fn route_change_ignores_old_rtt() {
     let (mut p, start) = finished_pair(515);
@@ -2339,6 +2416,8 @@ fn main() {
     path_response_follows_the_challenge();
     short_initial_is_ignored();
     route_change_ignores_old_rtt();
+    a_window_is_spread_over_a_round_trip();
+    the_window_grows_under_the_pacer();
     lost_challenge_is_repeated();
     no_probe_before_confirmation();
     closed_window_sends_only_acks();

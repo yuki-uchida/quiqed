@@ -7,7 +7,7 @@ use crate::core::MAX_VARINT;
 use crate::crypto::{Crypto, Level, Side};
 use crate::encode;
 use crate::packet;
-use crate::recovery::{NewReno, Rtt, Sent};
+use crate::recovery::{NewReno, Pacer, Rtt, Sent};
 use crate::streams::Streams;
 
 // A header, the longest ACK header and the tag; less room is not worth a packet.
@@ -36,6 +36,9 @@ impl<C: Crypto> Connection<C> {
             _ => {}
         }
         self.keep_alive(now);
+        for p in self.paths.values_mut() {
+            p.paced_until = None;
+        }
         if let Some(route) = self.transmit_response(now, out) {
             return Some(route);
         }
@@ -77,6 +80,7 @@ impl<C: Crypto> Connection<C> {
         }
         if route.is_none() {
             out.clear();
+            self.wait_for_pacer(now);
             return None;
         }
         self.stats.sent_bytes = self.stats.sent_bytes.saturating_add(out.len() as u64);
@@ -155,7 +159,7 @@ impl<C: Crypto> Connection<C> {
         };
         if elicits
             && coalesce_handshake
-            && self.window_open(SpaceId::Handshake, 2)
+            && self.window_open(SpaceId::Handshake, 2, now)
             && budget >= room
         {
             // The Handshake packet behind this one fills the datagram.
@@ -165,7 +169,7 @@ impl<C: Crypto> Connection<C> {
         if room.min(budget) < MIN_ROOM || (pad && budget < room) {
             return None;
         }
-        let open = self.window_open(id, 1);
+        let open = self.window_open(id, 1, now);
         let built = self.build(now, id, room.min(budget), pad, open, out)?;
         if id == SpaceId::Initial && built.eliciting {
             *initial_elicited = true;
@@ -178,13 +182,38 @@ impl<C: Crypto> Connection<C> {
         route
     }
 
-    // Whether the congestion window takes this many full packets. Probes ignore it.
-    fn window_open(&self, id: SpaceId, packets: u64) -> bool {
+    // Whether congestion window and pacer let this many full packets go. Probes ignore them.
+    fn window_open(&self, id: SpaceId, packets: u64, now: u64) -> bool {
         let need = packets * self.config.mtu as u64;
         self.space(id).map_or(false, |s| s.probes > 0)
-            || self
+            || self.path_of(id).map_or(false, |p| {
+                p.congestion.available() >= need && p.credit(now) >= need
+            })
+    }
+
+    fn held_by_pacer(&self, p: &Path, now: u64) -> bool {
+        let need = self.config.mtu as u64;
+        p.congestion.available() >= need && p.credit(now) < need
+    }
+
+    // Nothing can be sent at this time. Notes when paths can go on that only their pacer stops.
+    fn wait_for_pacer(&mut self, now: u64) {
+        let mut spaces = vec![SpaceId::Initial, SpaceId::Handshake];
+        spaces.extend(self.paths.keys().map(|path| SpaceId::Path(*path)));
+        for id in spaces {
+            let held = self
                 .path_of(id)
-                .map_or(false, |p| p.congestion.available() >= need)
+                .map_or(false, |p| self.held_by_pacer(p, now));
+            if !held || self.space(id).is_none() {
+                continue;
+            }
+            if !self.other_content(id, now) && !self.ping_due(id) {
+                continue;
+            }
+            if let Some(p) = self.path_of_mut(id) {
+                p.paced_until = Some(p.pacer.ready_at(p.congestion.window, p.rtt.smoothed));
+            }
+        }
     }
 
     fn anti_amplification_room(&self, id: SpaceId) -> u64 {
@@ -219,12 +248,27 @@ impl<C: Crypto> Connection<C> {
         }
     }
 
+    // Whether the path gets such content now. While a faster path only waits for its pacer,
+    // that one will send it sooner.
+    fn takes_data(&self, path: u32, now: u64) -> bool {
+        let rtt = match self.paths.get(&path) {
+            Some(p) => p.rtt.smoothed,
+            None => return false,
+        };
+        self.carries_data(path)
+            && !self.paths.iter().any(|(id, p)| {
+                (p.rtt.smoothed, *id) < (rtt, path)
+                    && self.held_by_pacer(p, now)
+                    && self.carries_data(*id)
+            })
+    }
+
     // ACKs of a path that cannot send them itself go to the others.
     fn acks_elsewhere(p: &Path) -> bool {
         (p.suspect || p.abandon_code.is_some()) && p.space.received.pending()
     }
 
-    fn other_content(&self, id: SpaceId) -> bool {
+    fn other_content(&self, id: SpaceId, now: u64) -> bool {
         let crypto = self.crypto_streams[level_index(id.level())]
             .send
             .pending(MAX_VARINT);
@@ -244,7 +288,7 @@ impl<C: Crypto> Connection<C> {
             }
             _ => return false,
         }
-        self.carries_data(path)
+        self.takes_data(path, now)
             && (crypto
                 || self.handshake_done_due
                 || !self.datagrams_out.is_empty()
@@ -280,7 +324,7 @@ impl<C: Crypto> Connection<C> {
             }
         }
         // While the window is closed, ACKs wait for their own deadline.
-        self.window_open(id, 1) && (self.other_content(id) || self.ping_due(id))
+        self.window_open(id, 1, now) && (self.other_content(id, now) || self.ping_due(id))
     }
 
     fn record_sent(&mut self, id: SpaceId, now: u64, b: Built) {
@@ -318,6 +362,8 @@ impl<C: Crypto> Connection<C> {
         if let Some(p) = self.path_of_mut(id) {
             p.bytes_sent = p.bytes_sent.saturating_add(len);
             p.congestion.on_sent(bytes);
+            p.pacer
+                .on_sent(bytes, now, p.congestion.window, p.rtt.smoothed);
         }
         if let SpaceId::Path(path) = id {
             self.phase.packets = self.phase.packets.saturating_add(1);
@@ -329,6 +375,25 @@ impl<C: Crypto> Connection<C> {
                 if !b.off_route {
                     p.keep_alive_at = self.config.keep_alive.map(|i| now.saturating_add(i));
                 }
+            }
+            if bytes > 0 && self.multipath {
+                self.measure_idle_paths(path, now);
+            }
+        }
+    }
+
+    // A path that filled its queue and then lost all traffic to another one would keep the RTT
+    // of that moment and never be chosen again. While there is something to send, a PING asks
+    // how it does now.
+    fn measure_idle_paths(&mut self, busy: u32, now: u64) {
+        for (id, p) in &mut self.paths {
+            if *id != busy
+                && p.usable()
+                && !p.backup()
+                && now.saturating_sub(p.last_rtt_sample) >= RTT_AGE
+                && p.space.sent.first_eliciting().is_none()
+            {
+                p.ping_due = true;
             }
         }
     }
@@ -467,7 +532,7 @@ impl<C: Crypto> Connection<C> {
         let mut eliciting = false;
         let mut wrote = false;
         let mut validation_frame = false;
-        let other = self.other_content(id);
+        let other = self.other_content(id, now);
         let sending_other = other
             || self
                 .space(id)
@@ -505,7 +570,7 @@ impl<C: Crypto> Connection<C> {
             _ => None,
         };
         let data_ok = match id {
-            SpaceId::Path(path) => self.carries_data(path),
+            SpaceId::Path(path) => self.takes_data(path, now),
             _ => true,
         };
         if let (Some(path), true) = (own, data_ok) {
@@ -753,7 +818,16 @@ impl<C: Crypto> Connection<C> {
             // Look often which of them is back.
             full = full.min(pto.max(PATH_PROBE));
         }
-        match space.sent.last_eliciting() {
+        // RFC 9002 counts from the last packet, so that steady traffic puts the PTO off until
+        // the window is full. With another path at hand that is too long to stay on a dead one:
+        // there the PTO counts from when nothing but silence followed.
+        let mut since = space.sent.last_eliciting();
+        if let (SpaceId::Path(own), Some(first)) = (id, space.sent.first_eliciting()) {
+            if path.usable() && self.multipath && self.replaceable(own) {
+                since = since.map(|last| last.min(first.max(path.last_received)));
+            }
+        }
+        match since {
             Some(t) => Some(t.saturating_add(full)),
             None => {
                 if self.side == Side::Client && !self.handshake_complete {
@@ -825,6 +899,9 @@ impl<C: Crypto> Connection<C> {
                 best = include_min(best, p.keep_alive_at);
             }
         }
+        for p in self.paths.values() {
+            best = include_min(best, p.paced_until);
+        }
         for id in [SpaceId::Initial, SpaceId::Handshake] {
             best = include_min(best, self.space_deadline(id));
         }
@@ -843,8 +920,17 @@ impl<C: Crypto> Connection<C> {
 
     fn space_deadline(&self, id: SpaceId) -> Option<u64> {
         let space = self.space(id)?;
+        if self.held_by_peer(id) {
+            return space.sent.loss_time();
+        }
         let best = include_min(space.sent.loss_time(), self.pto_deadline(id));
         include_min(best, space.received.deadline())
+    }
+
+    // Whether the server must hear more from an address that is not validated yet before it
+    // can send again (RFC 9002 section 6.2.2.1).
+    fn held_by_peer(&self, id: SpaceId) -> bool {
+        self.anti_amplification_room(id) < MIN_ROOM as u64
     }
 
     fn expire_pto(&mut self, id: SpaceId, now: u64) {
@@ -1536,6 +1622,7 @@ fn reset_route(p: &mut Path, route: u32, initial_rtt: u64, mtu: u64) {
     p.rtt = Rtt::new(initial_rtt);
     p.first_rtt_sample = None;
     p.congestion = NewReno::new(mtu);
+    p.pacer = Pacer::new(mtu);
     p.space.pto_count = 0;
     p.space.probes = 0;
     for packet in p.space.sent.in_flight() {

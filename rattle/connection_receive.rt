@@ -710,6 +710,7 @@ impl<C: Crypto> Connection<C> {
                 .map(|pkt| pkt.time);
             if let Some(sent_at) = sent_at {
                 let latest = now.saturating_sub(sent_at);
+                let multipath = self.multipath;
                 let mut delay = 0u64;
                 let sampled = self.path_of(space).map_or(false, |p| p.rtt.sampled());
                 if space.level() == Level::OneRtt && sampled {
@@ -721,7 +722,12 @@ impl<C: Crypto> Connection<C> {
                     delay = raw.min(self.peer_max_ack_delay());
                 }
                 if let Some(p) = self.path_of_mut(space) {
-                    p.rtt.update(latest, delay);
+                    if multipath && now.saturating_sub(p.last_rtt_sample) >= RTT_AGE {
+                        p.rtt.restart(latest, delay);
+                    } else {
+                        p.rtt.update(latest, delay);
+                    }
+                    p.last_rtt_sample = now;
                     if p.first_rtt_sample.is_none() {
                         p.first_rtt_sample = Some(now);
                     }
@@ -740,7 +746,8 @@ impl<C: Crypto> Connection<C> {
                     p.congestion.window
                 };
                 let margin = 3u64.saturating_mul(self.config.mtu as u64);
-                p.congestion.in_flight.saturating_add(margin) >= bound
+                // RFC 9002 section 7.8: waiting for the pacer is no lack of data.
+                p.paced_until.is_some() || p.congestion.in_flight.saturating_add(margin) >= bound
             }
             None => false,
         };

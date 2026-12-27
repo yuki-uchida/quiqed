@@ -3,7 +3,9 @@ mod ranges;
 mod recovery;
 
 use crate::ranges::RangeSet;
-use crate::recovery::{persistent_congestion, NewReno, Rtt, Sent, SentPackets, GRANULARITY};
+use crate::recovery::{
+    persistent_congestion, NewReno, Pacer, Rtt, Sent, SentPackets, GRANULARITY,
+};
 
 struct Rng {
     seed: u64,
@@ -701,8 +703,73 @@ fn test_random() {
     }
 }
 
+fn test_restart() {
+    let mut rtt = Rtt::new(333_000);
+    rtt.restart(100_000, 90_000);
+    assert!(rtt.sampled() && rtt.smoothed == 100_000 && rtt.min == 100_000);
+    let mut i = 0;
+    while i < 50 {
+        rtt.update(20_000, 0);
+        i += 1;
+    }
+    rtt.update(400_000, 0);
+    // The new sample counts alone, less the delay of the peer, but never below the minimum.
+    rtt.restart(45_000, 25_000);
+    assert!(rtt.smoothed == 20_000 && rtt.variance == 10_000 && rtt.latest == 45_000);
+    rtt.restart(30_000, 25_000);
+    assert!(rtt.smoothed == 30_000 && rtt.min == 20_000);
+    rtt.restart(10_000, 0);
+    assert!(rtt.smoothed == 10_000 && rtt.min == 10_000);
+}
+
+fn test_pacer() {
+    // 3 bytes per microsecond, and a burst of 10 ms of the window.
+    let (window, rtt) = (120_000, 50_000);
+    let mut pacer = Pacer::new(1_200);
+    assert!(pacer.credit(7, window, rtt) == 12_021);
+    assert!(pacer.credit(1_000_000_000, window, rtt) == 24_000);
+    pacer.on_sent(24_000, 1_000_000, window, rtt);
+    assert!(pacer.credit(1_000_000, window, rtt) == 0);
+    assert!(pacer.credit(1_000_399, window, rtt) == 1_197);
+    assert!(pacer.credit(1_000_400, window, rtt) == 1_200);
+    assert!(pacer.ready_at(window, rtt) == 1_002_000);
+    // More than there was, as probes may send, does not count against what follows.
+    pacer.on_sent(50_000, 1_001_000, window, rtt);
+    assert!(pacer.credit(1_001_000, window, rtt) == 0);
+
+    // Within a round trip a window and a quarter go out, and the first burst.
+    let mut now = 5_000_000;
+    let mut sent = 0;
+    while now < 5_000_000 + rtt {
+        if pacer.credit(now, window, rtt) >= 1_200 {
+            pacer.on_sent(1_200, now, window, rtt);
+            sent += 1_200;
+        } else {
+            now = pacer.ready_at(window, rtt);
+            assert!(pacer.credit(now, window, rtt) >= 6_000);
+            assert!(pacer.credit(now - 1, window, rtt) < 6_000);
+        }
+    }
+    assert!(sent >= 150_000 && sent <= 24_000 + 150_000 + 6_000);
+
+    // Bounds: ten packets on a slow path, 256 on a fast one.
+    let later = u64::MAX;
+    assert!(pacer.credit(later, 12_000, 10_000_000) == 12_000);
+    assert!(pacer.credit(later, 1 << 40, 1) == 256 * 1_200);
+    assert!(pacer.credit(later, u64::MAX, 0) == 256 * 1_200);
+    // Rounding up at rates below a byte per microsecond.
+    let mut slow = Pacer::new(1_200);
+    slow.on_sent(12_000, 0, 12_000, 333_000);
+    let at = slow.ready_at(12_000, 333_000);
+    assert!(slow.credit(at, 12_000, 333_000) >= 3_000);
+    assert!(slow.credit(at - 1, 12_000, 333_000) < 3_000);
+    assert!(slow.ready_at(1, u64::MAX) > at);
+}
+
 fn main() {
     test_rtt();
+    test_restart();
+    test_pacer();
     test_newreno();
     test_avoidance_keeps_the_rest();
     test_loss_thresholds();

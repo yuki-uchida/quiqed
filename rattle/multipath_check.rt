@@ -26,7 +26,7 @@ use crate::connection::{
 use crate::connection_net::*;
 use crate::crypto::{Crypto, Level};
 use crate::fake_crypto::FakeCrypto;
-use crate::streams::Dir;
+use crate::streams::{Dir, Read};
 
 fn mp_config(max_paths: u32) -> Config {
     let mut c = Config::new();
@@ -380,14 +380,6 @@ fn link_stop_case(mode: u8) {
     let start = now;
     run_net(&mut p, &mut net, &mut now, start + 200_000, &mut app);
     app.pump(&mut p, now);
-    let pto0 = p
-        .client
-        .paths
-        .get(&0)
-        .unwrap()
-        .rtt
-        .pto(25_000)
-        .max(p.server.paths.get(&0).unwrap().rtt.pto(25_000));
     let rtt1 = p
         .client
         .paths
@@ -417,6 +409,11 @@ fn link_stop_case(mode: u8) {
             assert!(marked, "suspicion marks the packets it requeued");
         }
     }
+    // Path 0 keeps the RTT it had when the last answer came. That one was under way for up to
+    // a round trip after the last data arrived.
+    let rtts = [&p.client.paths[&0].rtt, &p.server.paths[&0].rtt];
+    let pto0 = rtts.map(|r| r.smoothed + r.pto(25_000));
+    let pto0 = pto0[0].max(pto0[1]);
     let limit = pto0 + rtt1;
     assert!(
         app.max_s_gap <= limit,
@@ -1273,6 +1270,8 @@ fn idle_paths_are_kept_alive() {
                 match (interval, path == 0 && busy) {
                     (_, true) => assert!(bytes > 4_900),
                     (Some(_), _) => assert!((4 * 25..8 * 60).contains(&bytes), "{}", bytes),
+                    // Without the setting only transfers ask for the RTT of the other path.
+                    (None, _) if busy => assert!((4 * 25..5 * 60).contains(&bytes), "{}", bytes),
                     (None, _) => assert!(bytes == 0, "{}", bytes),
                 }
             }
@@ -1282,6 +1281,107 @@ fn idle_paths_are_kept_alive() {
         assert!(stat(&p.client, 1).suspect == interval.is_some());
         assert!(!stat(&p.client, 0).suspect);
     }
+}
+
+// Packets that follow each other do not put off the moment at which silence is noticed, however
+// much the congestion window would still take.
+fn a_cut_is_noticed_under_steady_traffic() {
+    let (mut p, mut net, mut now) = two_path_net(301, 10_000, 10_000_000, 25_000, 10_000_000);
+    let stream = p.client.streams().open(Dir::Uni).unwrap();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut written = 0usize;
+    let mut arrived = 0usize;
+    let mut read = |p: &mut Pair| {
+        let mut n = 0;
+        while let Ok(Read::Data(got)) = p.server.streams().read(stream, &mut buf) {
+            n += got;
+        }
+        n
+    };
+    // A burst, after which the window has room for seconds of what follows.
+    while written < 4_000_000 {
+        written += p.client.streams().write(stream, &[1; 100_000]).unwrap_or(0);
+        wake(&mut net, false, now);
+        settle(&mut p, &mut net, &mut now, 5_000);
+        arrived += read(&mut p);
+    }
+    settle(&mut p, &mut net, &mut now, 300_000);
+    arrived += read(&mut p);
+    let mut limit = 0;
+    let mut last = now;
+    let mut longest = 0;
+    for step in 0..600 {
+        if step == 200 {
+            net.links.get_mut(&0).unwrap().on(false);
+            let path = &p.client.paths[&0];
+            assert!(path.congestion.window > 200_000);
+            assert!(
+                path.congestion.in_flight > 3_000,
+                "the fast path is in use again after the burst"
+            );
+            let rtt = &path.rtt;
+            limit = rtt.pto(25_000) + 25_000 + 10_000;
+            longest = 0;
+        }
+        assert!(p.client.streams().write(stream, &[2; 1_000]) == Ok(1_000));
+        written += 1_000;
+        wake(&mut net, false, now);
+        settle(&mut p, &mut net, &mut now, 5_000);
+        let n = read(&mut p);
+        if n > 0 {
+            arrived += n;
+            longest = longest.max(now - last);
+            last = now;
+        }
+    }
+    settle(&mut p, &mut net, &mut now, 100_000);
+    arrived += read(&mut p);
+    assert!(arrived == written, "{} of {}", arrived, written);
+    assert!(
+        longest <= limit,
+        "{} us without data, {} expected",
+        longest,
+        limit
+    );
+}
+
+// What the fast path sends a moment later arrives sooner than what the slow one sends now.
+fn the_slow_path_does_not_fill_in_for_the_pacer() {
+    let (mut p, mut net, mut now) = two_path_net(311, 30_000, 20_000_000, 60_000, 20_000_000);
+    let mut app = Track::new(300_000, 0, 312);
+    let limit = now + 20_000_000;
+    track_done(&mut p, &mut net, &mut now, &mut app, limit);
+    settle(&mut p, &mut net, &mut now, 1_500_000);
+    let stream = p.client.streams().open(Dir::Uni).unwrap();
+    assert!(p.client.streams().write(stream, &[3; 1_000_000]) == Ok(1_000_000));
+    let window = p.client.paths[&0].congestion.window;
+    assert!(window > 100_000 && window < 900_000, "{}", window);
+    assert!(p.client.paths[&0].rtt.smoothed < p.client.paths[&1].rtt.smoothed);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut waits = 0;
+    let mut helped = 0;
+    for _ in 0..50 {
+        while let Some(route) = p.client.transmit(now, &mut buf) {
+            // A PING asks for the RTT of the other path, once.
+            if route == 1 && buf.len() > 100 {
+                assert!(p.client.paths[&0].congestion.available() < 1_200);
+                helped += 1;
+            }
+        }
+        if helped > 0 {
+            break;
+        }
+        let next = p.client.timeout().unwrap();
+        assert!(next > now);
+        now = next;
+        waits += 1;
+    }
+    assert!(
+        waits > 3 && helped > 0,
+        "{} waits, {} packets",
+        waits,
+        helped
+    );
 }
 
 // draft-21 sections 3.4 and 4.3: a closed path ID never comes back, as its packet numbers
@@ -1451,6 +1551,8 @@ fn main() {
     dead_path_is_closed_in_the_end();
     late_frames_change_nothing();
     idle_paths_are_kept_alive();
+    a_cut_is_noticed_under_steady_traffic();
+    the_slow_path_does_not_fill_in_for_the_pacer();
     control_frames_pass_a_transfer();
     closing_a_dead_path_is_no_delay();
     println!("multipath ok");

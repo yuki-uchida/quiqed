@@ -6,7 +6,7 @@ use crate::buffers::{Chunk, RecvBuffer, SendBuffer};
 use crate::cids::{LocalIds, RemoteIds};
 use crate::crypto::{Crypto, Level, Side};
 use crate::params::Params;
-use crate::recovery::{NewReno, Rtt, SentPackets};
+use crate::recovery::{NewReno, Pacer, Rtt, SentPackets};
 use crate::streams::{StreamEvent, StreamRecord, Streams};
 
 pub const NO_ERROR: u64 = 0x0;
@@ -21,6 +21,8 @@ pub const PATH_UNSTABLE_OR_POOR: u64 = 0x3e76;
 // Handshake bytes buffered ahead of the read offset. RFC 9000 section 7.5 asks for at least 4096.
 pub const CRYPTO_LIMIT: u64 = 1 << 16;
 pub const MAX_CID_LEN: usize = 20;
+// An RTT measured longer ago is no base for choosing between paths, in microseconds.
+pub const RTT_AGE: u64 = 1_000_000;
 
 #[derive(Clone)]
 pub struct Config {
@@ -299,7 +301,11 @@ pub struct Path {
     pub space: PacketSpace,
     pub rtt: Rtt,
     pub congestion: NewReno,
+    pub pacer: Pacer,
+    // Until when only the pacer holds back what the path has to send.
+    pub paced_until: Option<u64>,
     pub first_rtt_sample: Option<u64>,
+    pub last_rtt_sample: u64,
     pub challenge: Option<[u8; 8]>,
     pub challenge_due: bool,
     pub challenge_deadline: Option<u64>,
@@ -340,7 +346,10 @@ impl Path {
             space: PacketSpace::new(false, now, config),
             rtt: Rtt::new(config.initial_rtt),
             congestion: NewReno::new(config.mtu as u64),
+            pacer: Pacer::new(config.mtu as u64),
+            paced_until: None,
             first_rtt_sample: None,
+            last_rtt_sample: now,
             challenge: None,
             challenge_due: false,
             challenge_deadline: None,
@@ -377,6 +386,12 @@ impl Path {
             && !self.suspect
             && self.abandon_code.is_none()
             && self.remote_ids.current().is_some()
+    }
+
+    // Bytes that the pacer lets go now.
+    pub fn credit(&self, now: u64) -> u64 {
+        self.pacer
+            .credit(now, self.congestion.window, self.rtt.smoothed)
     }
 
     pub fn backup(&self) -> bool {
