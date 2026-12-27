@@ -1,0 +1,3489 @@
+-- Nonce: the life of path IDs and packet numbers for one end of a
+-- multipath QUIC connection, so that no AEAD nonce is ever used twice.
+-- The open/pending lists are the state; started and sealed are ghost lists
+-- read only by the theorems.
+from std.Bool use Bool, false, true, false≢true, true≢false, cond, not, ◌&&◌, ◌||◌, and-false
+from std.Nat use ℕ, suc, zero, one, ◌≤◌, ◌<◌, ◌+◌, zero-le, suc-le-suc, le_refl, le_trans,
+  le_of_suc-le-suc, le_step, le_of_lt, le_of_eq, eq-or-lt_of_le, le-suc,
+  not-suc-le-zero, not-suc-le_self, lt_of_not-le, lt_of_lt_of_le, not-le_of_lt, max, suc-ne-zero,
+  le-max_left, le-max_right, add_comm, add_assoc, add_right_cancel, add-le-add_iff_right,
+  le-add_right, zero-add, suc-add, add-le-add
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Logic use inl, inr, ◌⊎◌
+
+-- Boolean facts.
+
+-- x || false is x.
+or-right-false : (x : Bool) → (x || false) ≡ x
+or-right-false true = refl
+or-right-false false = refl
+
+-- A true left operand makes a disjunction true.
+or-true-left : (a b : Bool) → a ≡ true → (a || b) ≡ true
+or-true-left true b h = refl
+or-true-left false b h = absurd (false≢true h)
+
+-- A true right operand makes a disjunction true.
+or-true-right : (a b : Bool) → b ≡ true → (a || b) ≡ true
+or-true-right true b h = refl
+or-true-right false b h = h
+
+-- A false disjunction has a false left operand.
+or-false-left : (a b : Bool) → (a || b) ≡ false → a ≡ false
+or-false-left true b h = absurd (true≢false h)
+or-false-left false b h = refl
+
+-- A false disjunction has a false right operand.
+or-false-right : (a b : Bool) → (a || b) ≡ false → b ≡ false
+or-false-right true b h = absurd (true≢false h)
+or-false-right false b h = h
+
+-- A true disjunction with a false left operand has a true right operand.
+or-false-left-true : (a b : Bool) → a ≡ false → (a || b) ≡ true → b ≡ true
+or-false-left-true true b h hh = absurd (true≢false h)
+or-false-left-true false b h hh = hh
+
+-- A true disjunction with a false right operand has a true left operand.
+or-true-right-false : (a b : Bool) → b ≡ false → (a || b) ≡ true → a ≡ true
+or-true-right-false true true h hh = absurd (true≢false h)
+or-true-right-false true false h hh = refl
+or-true-right-false false true h hh = absurd (true≢false h)
+or-true-right-false false false h hh = absurd (false≢true hh)
+
+-- A true conjunction has a true left operand.
+and-true-left : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and-true-left true b h = refl
+and-true-left false b h = absurd (false≢true h)
+
+-- A true conjunction has a true right operand.
+and-true-right : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and-true-right true b h = h
+and-true-right false b h = absurd (false≢true h)
+
+-- A conjunction of two true tests is true.
+and-true-intro : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+and-true-intro a b ha hb =
+  subst (λ x. (x && b) ≡ true) (sym ha)
+    (subst (λ y. (true && y) ≡ true) (sym hb) refl)
+
+-- A false left operand makes a conjunction false.
+and-false-left-false : (a b : Bool) → a ≡ false → (a && b) ≡ false
+and-false-left-false a b h =
+  subst (λ x. (x && b) ≡ false) (sym h) refl
+
+-- A false right operand makes a conjunction false.
+and-false-right-false : (a b : Bool) → b ≡ false → (a && b) ≡ false
+and-false-right-false a b h =
+  subst (λ x. (a && x) ≡ false) (sym h) (and-false a)
+
+-- A negation is false exactly when its operand is true.
+not-false-is-true : (b : Bool) → not b ≡ false → b ≡ true
+not-false-is-true true h = refl
+not-false-is-true false h = absurd (true≢false h)
+
+-- A negation is true exactly when its operand is false.
+not-true-is-false : (b : Bool) → not b ≡ true → b ≡ false
+not-true-is-false true h = absurd (false≢true h)
+not-true-is-false false h = refl
+
+-- A Boolean that is not true is false.
+not-true-is-false-b : (b : Bool) → (b ≡ true → ⊥) → b ≡ false
+not-true-is-false-b true h = absurd (h refl)
+not-true-is-false-b false h = refl
+
+-- A Boolean that is not false is true.
+not-false-is-true-b : (b : Bool) → (b ≡ false → ⊥) → b ≡ true
+not-false-is-true-b true h = refl
+not-false-is-true-b false h = absurd (h refl)
+
+-- Natural numbers.
+
+-- Structural equality test.
+equal : ℕ → ℕ → Bool
+equal zero zero = true
+equal zero (suc b) = false
+equal (suc a) zero = false
+equal (suc a) (suc b) = equal a b
+
+equal-refl : (n : ℕ) → equal n n ≡ true
+unfolding equal
+equal-refl zero = refl
+equal-refl (suc n) = equal-refl n
+
+equal-sound : (m n : ℕ) → equal m n ≡ true → m ≡ n
+unfolding equal
+equal-sound zero zero h = refl
+equal-sound zero (suc n) h = absurd (false≢true h)
+equal-sound (suc m) zero h = absurd (false≢true h)
+equal-sound (suc m) (suc n) h = ap suc (equal-sound m n h)
+
+equal-ne-sound : (m n : ℕ) → equal m n ≡ false → (m ≡ n → ⊥)
+equal-ne-sound m n h e = true≢false (sym (subst (λ x. equal m x ≡ true) e (equal-refl m)) ∙ h)
+
+-- Boolean test for a ≤ b.
+leB : ℕ → ℕ → Bool
+leB zero m = true
+leB (suc n) zero = false
+leB (suc n) (suc m) = leB n m
+
+leB-sound : (a b : ℕ) → leB a b ≡ true → a ≤ b
+unfolding leB
+leB-sound zero b h = zero-le
+leB-sound (suc a) zero h = absurd (false≢true h)
+leB-sound (suc a) (suc b) h = suc-le-suc (leB-sound a b h)
+
+leB-complete : (a b : ℕ) → a ≤ b → leB a b ≡ true
+unfolding leB
+leB-complete zero b h = refl
+leB-complete (suc a) zero h = absurd (not-suc-le-zero h)
+leB-complete (suc a) (suc b) h = leB-complete a b (le_of_suc-le-suc h)
+
+leB-false-of-lt : (a b : ℕ) → b < a → leB a b ≡ false
+leB-false-of-lt a b h =
+  not-true-is-false-b (leB a b) (λ e. not-le_of_lt h (leB-sound a b e))
+
+leB-refl : (n : ℕ) → leB n n ≡ true
+unfolding leB
+leB-refl zero = refl
+leB-refl (suc n) = leB-refl n
+
+-- leB strict tests: ltB a b says a < b.
+ltB : ℕ → ℕ → Bool
+ltB a b = leB (suc a) b
+
+ltB-sound : (a b : ℕ) → ltB a b ≡ true → a < b
+unfolding ltB
+ltB-sound a b h = leB-sound (suc a) b h
+
+ltB-complete : (a b : ℕ) → a < b → ltB a b ≡ true
+unfolding ltB
+ltB-complete a b h = leB-complete (suc a) b h
+
+ltB-unseen : (a b : ℕ) → ltB a b ≡ true → equal b a ≡ false
+unfolding ltB
+ltB-unseen a b h =
+  not-true-is-false-b (equal b a) (λ e.
+    not-suc-le_self b (subst (λ x. suc x ≤ b) (sym (equal-sound b a e)) (leB-sound (suc a) b h)))
+
+ltB-step : (a b : ℕ) → ltB a b ≡ true → ltB a (suc b) ≡ true
+unfolding ltB
+ltB-step a b h = leB-complete (suc a) (suc b) (le_step (leB-sound (suc a) b h))
+
+ltB-suc : (a : ℕ) → ltB a (suc a) ≡ true
+unfolding ltB
+ltB-suc a = leB-refl (suc a)
+
+ltB-le : (a b : ℕ) → ltB a b ≡ true → leB a b ≡ true
+ltB-le a b h = leB-complete a b (le_of_lt (ltB-sound a b h))
+
+-- A finite list of natural numbers.
+
+data Nats : Type 0 where
+  nil : Nats
+  cons : ℕ → Nats → Nats
+
+-- Whether n occurs in a list.
+seen : ℕ → Nats → Bool
+seen n nil = false
+seen n (cons x xs) = equal n x || seen n xs
+
+-- How many times n occurs in a list.
+countN : ℕ → Nats → ℕ
+countN n nil = zero
+countN n (cons x xs) = cond (equal n x) (suc (countN n xs)) (countN n xs)
+
+-- Remove every occurrence of n.
+removeN : ℕ → Nats → Nats
+removeN n nil = nil
+removeN n (cons x xs) = cond (equal n x) (removeN n xs) (cons x (removeN n xs))
+
+-- Number of entries in a list.
+lengthN : Nats → ℕ
+lengthN nil = zero
+lengthN (cons x xs) = suc (lengthN xs)
+
+-- Seen-list membership.
+seen-self : (n : ℕ) → (s : Nats) → seen n (cons n s) ≡ true
+unfolding seen
+seen-self n s =
+  subst (λ b. (b || seen n s) ≡ true) (sym (equal-refl n)) refl
+
+seen-weaken : (n m : ℕ) → (s : Nats) → seen n s ≡ true → seen n (cons m s) ≡ true
+unfolding seen
+seen-weaken n m s h = or-true-right (equal n m) (seen n s) h
+
+seen-more-false : (n x : ℕ) → (xs : Nats) → equal n x ≡ false →
+    seen n (cons x xs) ≡ seen n xs
+unfolding seen
+seen-more-false n x xs h =
+  subst (λ b. (b || seen n xs) ≡ seen n xs) (sym h) refl
+
+seen-more-true : (n x : ℕ) → (xs : Nats) → equal n x ≡ true →
+    seen n (cons x xs) ≡ true
+unfolding seen
+seen-more-true n x xs h =
+  subst (λ b. (b || seen n xs) ≡ true) (sym h) refl
+
+seen-false-cons : (n x : ℕ) → (xs : Nats) → seen n (cons x xs) ≡ false →
+    equal n x ≡ false × seen n xs ≡ false
+unfolding seen
+seen-false-cons n x xs h =
+  (or-false-left (equal n x) (seen n xs) h, or-false-right (equal n x) (seen n xs) h)
+
+seen-ne-head : (n x : ℕ) → (xs : Nats) → seen n (cons x xs) ≡ true →
+    equal n x ≡ false → seen n xs ≡ true
+unfolding seen
+seen-ne-head n x xs h he =
+  or-false-left-true (equal n x) (seen n xs) he h
+
+seen-ne-head-false : (n x : ℕ) → (xs : Nats) → seen n (cons x xs) ≡ false →
+    seen n xs ≡ false
+unfolding seen
+seen-ne-head-false n x xs h = or-false-right (equal n x) (seen n xs) h
+
+seen-zero-cons : (n : ℕ) → (xs : Nats) → equal n zero ≡ true →
+    seen n (cons zero xs) ≡ true
+seen-zero-cons n xs h = seen-more-true n zero xs h
+
+-- Count of an absent number is zero.
+countN-zero-unseen : (n : ℕ) → (s : Nats) → seen n s ≡ false → countN n s ≡ zero
+unfolding seen countN
+countN-zero-unseen n nil h = refl
+countN-zero-unseen n (cons x xs) h =
+  subst (λ b. cond b (suc (countN n xs)) (countN n xs) ≡ zero)
+    (sym (or-false-left (equal n x) (seen n xs) h))
+    (countN-zero-unseen n xs (or-false-right (equal n x) (seen n xs) h))
+
+countN-more-true : (n x : ℕ) → (xs : Nats) → equal n x ≡ true →
+    countN n (cons x xs) ≡ suc (countN n xs)
+unfolding countN
+countN-more-true n x xs h =
+  subst (λ b. cond b (suc (countN n xs)) (countN n xs) ≡ suc (countN n xs)) (sym h) refl
+
+countN-more-false : (n x : ℕ) → (xs : Nats) → equal n x ≡ false →
+    countN n (cons x xs) ≡ countN n xs
+unfolding countN
+countN-more-false n x xs h =
+  subst (λ b. cond b (suc (countN n xs)) (countN n xs) ≡ countN n xs) (sym h) refl
+
+-- A zero count means the number is not seen.
+countN-zero-unseen' : (n : ℕ) → (s : Nats) → countN n s ≡ zero → seen n s ≡ false
+unfolding countN seen
+countN-zero-unseen' n nil h = refl
+countN-zero-unseen' n (cons x xs) h =
+  cond-zero-helper (equal n x) refl h
+    (λ hc. countN-zero-unseen' n xs hc)
+  where
+    cond-zero-helper : (b : Bool) → b ≡ equal n x →
+        cond b (suc (countN n xs)) (countN n xs) ≡ zero →
+        (countN n xs ≡ zero → seen n xs ≡ false) →
+        (b || seen n xs) ≡ false
+    cond-zero-helper true he hz ih = absurd (suc-ne-zero (countN n xs) hz)
+    cond-zero-helper false he hz ih =
+      subst (λ r2. (false || r2) ≡ false) (sym (ih hz)) refl
+
+-- A seen number has a positive count.
+seen-countN-pos : (n : ℕ) → (s : Nats) → seen n s ≡ true → countN n s ≡ zero → ⊥
+seen-countN-pos n s hseen hzero =
+  true≢false (sym hseen ∙ countN-zero-unseen' n s hzero)
+
+le-zero-eq : (n : ℕ) → n ≤ zero → n ≡ zero
+le-zero-eq zero h = refl
+le-zero-eq (suc n) h = absurd (not-suc-le-zero h)
+
+count-eq-one : (c : ℕ) → c ≤ one → (c ≡ zero → ⊥) → c ≡ one
+count-eq-one zero hle hzero = absurd (hzero refl)
+count-eq-one (suc c) hle hzero =
+  ap suc (le-zero-eq c (le_of_suc-le-suc hle))
+
+-- Removing n leaves no n.
+countN-removeN : (n : ℕ) → (s : Nats) → countN n (removeN n s) ≡ zero
+unfolding removeN countN
+countN-removeN n nil = refl
+countN-removeN n (cons x xs) =
+  helper (equal n x) refl (countN-removeN n xs)
+  where
+    helper : (b : Bool) → b ≡ equal n x →
+        countN n (removeN n xs) ≡ zero →
+        countN n (cond b (removeN n xs) (cons x (removeN n xs))) ≡ zero
+    helper true he ih = ih
+    helper false he ih =
+      subst (λ z. z ≡ zero) (sym (countN-more-false n x (removeN n xs) (sym he))) ih
+
+-- Removing n never makes n seen.
+seen-removeN-false : (n : ℕ) → (s : Nats) → seen n (removeN n s) ≡ false
+seen-removeN-false n s =
+  countN-zero-unseen' n (removeN n s) (countN-removeN n s)
+
+-- Consing the same head preserves equality of counts of n.
+countN-cons-cong : (n x : ℕ) → (a b : Nats) → countN n a ≡ countN n b →
+    countN n (cons x a) ≡ countN n (cons x b)
+unfolding countN
+countN-cons-cong n x a b e =
+  helper (equal n x) refl
+  where
+    helper : (beq : Bool) → beq ≡ equal n x →
+        cond beq (suc (countN n a)) (countN n a) ≡
+        cond beq (suc (countN n b)) (countN n b)
+    helper true hb = ap suc e
+    helper false hb = e
+
+-- Removing m does not change the count of a different n.
+countN-removeN-other : (n m : ℕ) → equal n m ≡ false → (s : Nats) →
+    countN n (removeN m s) ≡ countN n s
+unfolding removeN countN
+countN-removeN-other n m hnm nil = refl
+countN-removeN-other n m hnm (cons x xs) =
+  helper (equal m x) refl (countN-removeN-other n m hnm xs)
+  where
+    helper : (b : Bool) → b ≡ equal m x →
+        countN n (removeN m xs) ≡ countN n xs →
+        countN n (cond b (removeN m xs) (cons x (removeN m xs))) ≡
+        countN n (cons x xs)
+    helper true he ih =
+      ih ∙ sym (countN-more-false n x xs hnx)
+      where
+        e_mx : m ≡ x
+        e_mx = equal-sound m x (sym he)
+        hnx : equal n x ≡ false
+        hnx = subst (λ k. equal n k ≡ false) e_mx hnm
+    helper false he ih =
+      countN-cons-cong n x (removeN m xs) xs ih
+
+-- Removing a number never increases a count.
+countN-removeN-le : (n m : ℕ) → (s : Nats) →
+    countN n (removeN m s) ≤ countN n s
+countN-removeN-le n m s =
+  helper (equal n m) refl
+  where
+    helper : (b : Bool) → b ≡ equal n m →
+        countN n (removeN m s) ≤ countN n s
+    helper true he =
+      subst (λ k. countN k (removeN m s) ≤ countN k s)
+        (sym (equal-sound n m (sym he)))
+        (subst (λ z. z ≤ countN m s) (sym (countN-removeN m s)) zero-le)
+    helper false he =
+      le_of_eq (countN-removeN-other n m (sym he) s)
+
+-- No number occurs more than once in the list.
+Nodup : Nats → Type 0
+Nodup l = (n : ℕ) → countN n l ≤ one
+
+nodup-nil : Nodup nil
+unfolding countN Nodup
+nodup-nil n = zero-le
+
+nodup-remove : (m : ℕ) → (l : Nats) → Nodup l → Nodup (removeN m l)
+unfolding Nodup
+nodup-remove m l h n = le_trans (countN-removeN-le n m l) (h n)
+
+nodup-cons : (x : ℕ) → (xs : Nats) → Nodup xs → seen x xs ≡ false →
+    Nodup (cons x xs)
+unfolding Nodup
+nodup-cons x xs hx hs n =
+  helper (equal n x) refl
+  where
+    helper : (b : Bool) → b ≡ equal n x → countN n (cons x xs) ≤ one
+    helper true he =
+      subst (λ k. countN k (cons x xs) ≤ one)
+        (sym (equal-sound n x (sym he))) eqOne
+      where
+        eqOne : countN x (cons x xs) ≤ one
+        eqOne =
+          subst (λ z. z ≤ one)
+            (sym (countN-more-true x x xs (equal-refl x) ∙
+                   ap suc (countN-zero-unseen x xs hs)))
+            (le_refl one)
+    helper false he =
+      subst (λ z. z ≤ one) (sym (countN-more-false n x xs (sym he))) (hx n)
+
+-- A seen number in a nodup list occurs exactly once.
+countN-one-of-seen : (n : ℕ) → (s : Nats) → Nodup s → seen n s ≡ true →
+    countN n s ≡ one
+unfolding Nodup
+countN-one-of-seen n s hnod hseen =
+  count-eq-one (countN n s) (hnod n) (λ hz. seen-countN-pos n s hseen hz)
+
+-- Length after removing one occurrence equals length before minus one.
+lengthN-removeN-add : (x : ℕ) → (s : Nats) →
+    lengthN s ≡ lengthN (removeN x s) + countN x s
+unfolding removeN countN lengthN
+lengthN-removeN-add x nil = refl
+lengthN-removeN-add x (cons h t) =
+  helper (equal x h) refl (lengthN-removeN-add x t)
+  where
+    helper : (b : Bool) → b ≡ equal x h →
+        lengthN t ≡ lengthN (removeN x t) + countN x t →
+        suc (lengthN t) ≡
+        lengthN (cond b (removeN x t) (cons h (removeN x t))) +
+        cond b (suc (countN x t)) (countN x t)
+    helper true he ih = ap suc ih
+    helper false he ih =
+      ap suc ih ∙ sym (suc-add (lengthN (removeN x t)) (countN x t))
+
+-- Equal numbers with equal on either side.
+
+equal-false-sym : (a b : ℕ) → equal a b ≡ false → equal b a ≡ false
+equal-false-sym a b h =
+  not-true-is-false-b (equal b a)
+    (λ e. equal-ne-sound a b h (sym (equal-sound b a e)))
+
+equal-false-step : (a b c : ℕ) → equal a b ≡ false → equal b c ≡ true →
+    equal a c ≡ false
+equal-false-step a b c hab hbc =
+  not-true-is-false-b (equal a c)
+    (λ e. equal-ne-sound a b hab
+      (equal-sound a c e ∙ sym (equal-sound b c hbc)))
+
+-- The open paths.
+
+data Entry : Type 0 where
+  entry : ℕ → ℕ → Bool → Entry
+
+data OpenList : Type 0 where
+  noOpen : OpenList
+  openMore : Entry → OpenList → OpenList
+
+-- Whether path p is open.
+openHas : ℕ → OpenList → Bool
+openHas p noOpen = false
+openHas p (openMore (entry q n a) rest) = equal p q || openHas p rest
+
+-- The next packet number of p (zero when p is not open).
+nextOf : ℕ → OpenList → ℕ
+nextOf p noOpen = zero
+nextOf p (openMore (entry q n a) rest) = cond (equal p q) n (nextOf p rest)
+
+-- Whether p is open and marked abandoned (false when p is not open).
+abandonedOf : ℕ → OpenList → Bool
+abandonedOf p noOpen = false
+abandonedOf p (openMore (entry q n a) rest) = cond (equal p q) a (abandonedOf p rest)
+
+-- Whether p is open and not abandoned, so that it may seal.
+openActive : ℕ → OpenList → Bool
+openActive p ol = openHas p ol && not (abandonedOf p ol)
+
+-- Mark p abandoned.
+markAbandoned : ℕ → OpenList → OpenList
+markAbandoned p noOpen = noOpen
+markAbandoned p (openMore (entry q n a) rest) =
+  cond (equal p q) (openMore (entry q n true) rest)
+    (openMore (entry q n a) (markAbandoned p rest))
+
+-- Remove p from the open paths.
+removeOpen : ℕ → OpenList → OpenList
+removeOpen p noOpen = noOpen
+removeOpen p (openMore (entry q n a) rest) =
+  cond (equal p q) (removeOpen p rest)
+    (openMore (entry q n a) (removeOpen p rest))
+
+-- Take one more packet number for p.
+bump : ℕ → OpenList → OpenList
+bump p noOpen = noOpen
+bump p (openMore (entry q n a) rest) =
+  cond (equal p q) (openMore (entry q (suc n) a) rest)
+    (openMore (entry q n a) (bump p rest))
+
+-- The sealed packets (ghost).
+
+data Seal : Type 0 where
+  seal : ℕ → ℕ → ℕ → Seal
+
+data SealList : Type 0 where
+  noSeal : SealList
+  sealMore : Seal → SealList → SealList
+
+-- Whether path p at packet number n occurs among the seals.
+sealSeen : ℕ → ℕ → SealList → Bool
+sealSeen p n noSeal = false
+sealSeen p n (sealMore (seal ph q k) rest) =
+  (equal p q && equal n k) || sealSeen p n rest
+
+-- How many seals path p has at packet number n.
+countSeal : ℕ → ℕ → SealList → ℕ
+countSeal p n noSeal = zero
+countSeal p n (sealMore (seal ph q k) rest) =
+  cond (equal p q)
+    (cond (equal n k) (suc (countSeal p n rest)) (countSeal p n rest))
+    (countSeal p n rest)
+
+-- Whether any seal belongs to path p.
+sealHasPath : ℕ → SealList → Bool
+sealHasPath p noSeal = false
+sealHasPath p (sealMore (seal ph q k) rest) = equal p q || sealHasPath p rest
+
+-- Whether path p has no seal at or above number n.
+belowB : ℕ → ℕ → SealList → Bool
+belowB p n noSeal = true
+belowB p n (sealMore (seal ph q k) rest) =
+  cond (equal p q) (leB (suc k) n) true && belowB p n rest
+
+-- The state: prepared limit, local limit, peer limit, pending IDs, open
+-- paths, key phase, started IDs (ghost), sealed packets (ghost).
+data State : Type 0 where
+  state : ℕ → ℕ → ℕ → Nats → OpenList → ℕ → Nats → SealList → State
+
+preparedOf : State → ℕ
+preparedOf (state pr l pm pe o ph st sl) = pr
+
+localMaxOf : State → ℕ
+localMaxOf (state pr l pm pe o ph st sl) = l
+
+peerMaxOf : State → ℕ
+peerMaxOf (state pr l pm pe o ph st sl) = pm
+
+pendingOf : State → Nats
+pendingOf (state pr l pm pe o ph st sl) = pe
+
+openOf : State → OpenList
+openOf (state pr l pm pe o ph st sl) = o
+
+phaseOf : State → ℕ
+phaseOf (state pr l pm pe o ph st sl) = ph
+
+startedOf : State → Nats
+startedOf (state pr l pm pe o ph st sl) = st
+
+sealedOf : State → SealList
+sealedOf (state pr l pm pe o ph st sl) = sl
+
+-- Initial state: path 0 open with number 0, nothing pending or sealed.
+initial : ℕ → ℕ → State
+initial l p =
+  state zero l p nil (openMore (entry zero zero false) noOpen) zero nil noSeal
+
+-- Events of one end of the connection.
+data Event : Type 0 where
+  prepare : Event
+  peerFrame : ℕ → Event
+  raise : ℕ → Event
+  start : ℕ → Event
+  seal : ℕ → Event
+  update : Event
+  abandon : ℕ → Event
+  finish : ℕ → Event
+
+-- Apply one event.
+step : Event → State → State
+step prepare (state pr l pm pe o ph st sl) =
+  cond (leB (suc pr) l && leB (suc pr) pm)
+    (state (suc pr) l pm (cond (seen (suc pr) pe) pe (cons (suc pr) pe)) o ph st sl)
+    (state pr l pm pe o ph st sl)
+step (peerFrame p) (state pr l pm pe o ph st sl) =
+  cond (leB p l && leB (suc pr) p && not (seen p pe))
+    (state pr l pm (cons p pe) o ph st sl)
+    (state pr l pm pe o ph st sl)
+step (raise n) (state pr l pm pe o ph st sl) =
+  state pr l (max pm n) pe o ph st sl
+step (start p) (state pr l pm pe o ph st sl) =
+  cond (seen p pe && leB p pr)
+    (state pr l pm (removeN p pe) (openMore (entry p zero false) o) ph (cons p st) sl)
+    (state pr l pm pe o ph st sl)
+step (seal p) (state pr l pm pe o ph st sl) =
+  cond (openActive p o)
+    (state pr l pm pe (bump p o) ph st
+      (sealMore (seal ph p (nextOf p o)) sl))
+    (state pr l pm pe o ph st sl)
+step update (state pr l pm pe o ph st sl) =
+  state pr l pm pe o (suc ph) st sl
+step (abandon p) (state pr l pm pe o ph st sl) =
+  state pr l pm pe (markAbandoned p o) ph st sl
+step (finish p) (state pr l pm pe o ph st sl) =
+  cond (openHas p o && abandonedOf p o)
+    (state pr (suc l) pm pe (removeOpen p o) ph st sl)
+    (state pr l pm pe o ph st sl)
+
+-- Finite event list and its run.
+data EventList : Type 0 where
+  finishList : EventList
+  later : Event → EventList → EventList
+
+run : EventList → State → State
+run finishList s = s
+run (later e es) s = run es (step e s)
+
+-- Open-list facts.
+
+openHas-remove-self : (p : ℕ) → (ol : OpenList) →
+    openHas p (removeOpen p ol) ≡ false
+unfolding removeOpen openHas
+openHas-remove-self p noOpen = refl
+openHas-remove-self p (openMore (entry x n a) rest) =
+  helper (equal p x) refl (openHas-remove-self p rest)
+  where
+    helper : (b : Bool) → b ≡ equal p x →
+        openHas p (removeOpen p rest) ≡ false →
+        openHas p (cond b (removeOpen p rest)
+          (openMore (entry x n a) (removeOpen p rest))) ≡ false
+    helper true he ih = ih
+    helper false he ih =
+      subst (λ b2. (b2 || openHas p (removeOpen p rest)) ≡ false)
+        he ih
+
+openHas-remove-other : (p q : ℕ) → (ol : OpenList) → equal p q ≡ false →
+    openHas p (removeOpen q ol) ≡ openHas p ol
+unfolding removeOpen openHas
+openHas-remove-other p q noOpen h = refl
+openHas-remove-other p q (openMore (entry x n a) rest) hpq =
+  helper (equal q x) refl (openHas-remove-other p q rest hpq)
+  where
+    helper : (b : Bool) → b ≡ equal q x →
+        openHas p (removeOpen q rest) ≡ openHas p rest →
+        openHas p (cond b (removeOpen q rest)
+          (openMore (entry x n a) (removeOpen q rest))) ≡
+        (equal p x || openHas p rest)
+    helper true he ih =
+      helperTrue (subst (λ k. equal p k ≡ false)
+        (equal-sound q x (sym he)) hpq)
+      where
+        helperTrue : equal p x ≡ false →
+            openHas p (removeOpen q rest) ≡
+            (equal p x || openHas p rest)
+        helperTrue hpx =
+          ih ∙ sym (subst (λ b2. (b2 || openHas p rest) ≡ openHas p rest)
+            (sym hpx) refl)
+    helper false he ih =
+      subst (λ z. (equal p x || z) ≡ (equal p x || openHas p rest))
+        (sym ih) refl
+
+openHas-remove-false : (p q : ℕ) → (ol : OpenList) → equal p q ≡ false →
+    openHas p (removeOpen q ol) ≡ false → openHas p ol ≡ false
+openHas-remove-false p q ol hpq h =
+  subst (λ z. z ≡ false) (openHas-remove-other p q ol hpq) h
+
+-- Conditional facts.
+cond-snd-cong : (c : Bool) → (k a b : ℕ) → a ≡ b → cond c k a ≡ cond c k b
+cond-snd-cong true k a b e = refl
+cond-snd-cong false k a b e = e
+
+cond-snd-cong-b : (c : Bool) → (k a b : Bool) → a ≡ b → cond c k a ≡ cond c k b
+cond-snd-cong-b true k a b e = refl
+cond-snd-cong-b false k a b e = e
+
+cond-both-cong : (c : Bool) → (k1 k2 a1 a2 : ℕ) → k1 ≡ k2 → a1 ≡ a2 →
+    cond c k1 a1 ≡ cond c k2 a2
+cond-both-cong true k1 k2 a1 a2 ek ea = ek
+cond-both-cong false k1 k2 a1 a2 ek ea = ea
+
+cond-false-eq : (c : Bool) → c ≡ false → (k a : ℕ) → cond c k a ≡ a
+cond-false-eq c h k a =
+  subst (λ c2. cond c2 k a ≡ a) (sym h) refl
+
+cond-false-eq-b : (c : Bool) → c ≡ false → (k a : Bool) → cond c k a ≡ a
+cond-false-eq-b c h k a =
+  subst (λ c2. cond c2 k a ≡ a) (sym h) refl
+
+cond-true-eq : (c : Bool) → c ≡ true → (k a : ℕ) → cond c k a ≡ k
+cond-true-eq c h k a =
+  subst (λ c2. cond c2 k a ≡ k) (sym h) refl
+
+cond-true-eq-b : (c : Bool) → c ≡ true → (k a : Bool) → cond c k a ≡ k
+cond-true-eq-b c h k a =
+  subst (λ c2. cond c2 k a ≡ k) (sym h) refl
+
+cond-true-snd : (k a : ℕ) → cond true k a ≡ k
+cond-true-snd k a = refl
+
+-- Removing q does not change the next number of another path p.
+nextOf-remove-other : (p q : ℕ) → (ol : OpenList) → equal p q ≡ false →
+    nextOf p (removeOpen q ol) ≡ nextOf p ol
+unfolding removeOpen nextOf
+nextOf-remove-other p q noOpen h = refl
+nextOf-remove-other p q (openMore (entry x n a) rest) hpq =
+  helper (equal q x) refl (nextOf-remove-other p q rest hpq)
+  where
+    helper : (b : Bool) → b ≡ equal q x →
+        nextOf p (removeOpen q rest) ≡ nextOf p rest →
+        nextOf p (cond b (removeOpen q rest)
+          (openMore (entry x n a) (removeOpen q rest))) ≡
+        cond (equal p x) n (nextOf p rest)
+    helper true he ih =
+      helperTrue (subst (λ k. equal p k ≡ false)
+        (equal-sound q x (sym he)) hpq)
+      where
+        helperTrue : equal p x ≡ false →
+            nextOf p (removeOpen q rest) ≡ cond (equal p x) n (nextOf p rest)
+        helperTrue hpx =
+          ih ∙ sym (cond-false-eq (equal p x) hpx n (nextOf p rest))
+    helper false he ih =
+      cond-snd-cong (equal p x) n (nextOf p (removeOpen q rest)) (nextOf p rest) ih
+
+-- Removing p leaves no abandoned flag for p.
+abandonedOf-remove-self : (p : ℕ) → (ol : OpenList) →
+    abandonedOf p (removeOpen p ol) ≡ false
+unfolding removeOpen abandonedOf
+abandonedOf-remove-self p noOpen = refl
+abandonedOf-remove-self p (openMore (entry x n a) rest) =
+  helper (equal p x) refl (abandonedOf-remove-self p rest)
+  where
+    helper : (b : Bool) → b ≡ equal p x →
+        abandonedOf p (removeOpen p rest) ≡ false →
+        abandonedOf p (cond b (removeOpen p rest)
+          (openMore (entry x n a) (removeOpen p rest))) ≡ false
+    helper true he ih = ih
+    helper false he ih =
+      subst (λ b2. cond b2 a (abandonedOf p (removeOpen p rest)) ≡ false)
+        he ih
+
+-- Removing q does not change the abandoned flag of another path p.
+abandonedOf-remove-other : (p q : ℕ) → (ol : OpenList) → equal p q ≡ false →
+    abandonedOf p (removeOpen q ol) ≡ abandonedOf p ol
+unfolding removeOpen abandonedOf
+abandonedOf-remove-other p q noOpen h = refl
+abandonedOf-remove-other p q (openMore (entry x n a) rest) hpq =
+  helper (equal q x) refl (abandonedOf-remove-other p q rest hpq)
+  where
+    helper : (b : Bool) → b ≡ equal q x →
+        abandonedOf p (removeOpen q rest) ≡ abandonedOf p rest →
+        abandonedOf p (cond b (removeOpen q rest)
+          (openMore (entry x n a) (removeOpen q rest))) ≡
+        cond (equal p x) a (abandonedOf p rest)
+    helper true he ih =
+      helperTrue (subst (λ k. equal p k ≡ false)
+        (equal-sound q x (sym he)) hpq)
+      where
+        helperTrue : equal p x ≡ false →
+            abandonedOf p (removeOpen q rest) ≡
+            cond (equal p x) a (abandonedOf p rest)
+        helperTrue hpx =
+          ih ∙ sym (cond-false-eq-b (equal p x) hpx a (abandonedOf p rest))
+    helper false he ih =
+      cond-snd-cong-b (equal p x) a
+        (abandonedOf p (removeOpen q rest)) (abandonedOf p rest) ih
+
+-- Boolean congruence.
+and-cong-left : (a b c : Bool) → a ≡ c → (a && b) ≡ (c && b)
+and-cong-left a b c h =
+  subst (λ z. (z && b) ≡ (c && b)) (sym h) refl
+
+and-cong-right : (a b c : Bool) → b ≡ c → (a && b) ≡ (a && c)
+and-cong-right a b c h =
+  subst (λ z. (a && b) ≡ (a && z)) h refl
+
+not-cong : (a b : Bool) → a ≡ b → not a ≡ not b
+not-cong a b h = subst (λ z. not a ≡ not z) h refl
+
+openActive-cong : (p q : ℕ) → (ol1 ol2 : OpenList) →
+    openHas p ol1 ≡ openHas q ol2 →
+    abandonedOf p ol1 ≡ abandonedOf q ol2 →
+    openActive p ol1 ≡ openActive q ol2
+unfolding openActive
+openActive-cong p q ol1 ol2 hh ha =
+  subst (λ z. (z && not (abandonedOf p ol1)) ≡
+      (openHas q ol2 && not (abandonedOf q ol2))) (sym hh)
+    (subst (λ z. (openHas q ol2 && not (abandonedOf p ol1)) ≡
+        (openHas q ol2 && z))
+      (not-cong (abandonedOf p ol1) (abandonedOf q ol2) ha) refl)
+
+-- Marking abandoned keeps which paths are open.
+mark-openHas : (q p : ℕ) → (ol : OpenList) →
+    openHas q (markAbandoned p ol) ≡ openHas q ol
+unfolding markAbandoned openHas
+mark-openHas q p noOpen = refl
+mark-openHas q p (openMore (entry x n a) rest) =
+  helper (equal p x) refl (mark-openHas q p rest)
+  where
+    helper : (b : Bool) → b ≡ equal p x →
+        openHas q (markAbandoned p rest) ≡ openHas q rest →
+        openHas q (cond b (openMore (entry x n true) rest)
+          (openMore (entry x n a) (markAbandoned p rest))) ≡
+        (equal q x || openHas q rest)
+    helper true he ih = refl
+    helper false he ih =
+      subst (λ z. (equal q x || z) ≡ (equal q x || openHas q rest))
+        (sym ih) refl
+
+-- Marking abandoned keeps the next number.
+mark-next : (q p : ℕ) → (ol : OpenList) →
+    nextOf q (markAbandoned p ol) ≡ nextOf q ol
+unfolding markAbandoned nextOf
+mark-next q p noOpen = refl
+mark-next q p (openMore (entry x n a) rest) =
+  helper (equal p x) refl (mark-next q p rest)
+  where
+    helper : (b : Bool) → b ≡ equal p x →
+        nextOf q (markAbandoned p rest) ≡ nextOf q rest →
+        nextOf q (cond b (openMore (entry x n true) rest)
+          (openMore (entry x n a) (markAbandoned p rest))) ≡
+        cond (equal q x) n (nextOf q rest)
+    helper true he ih = refl
+    helper false he ih =
+      cond-snd-cong (equal q x) n (nextOf q (markAbandoned p rest)) (nextOf q rest) ih
+
+-- Marking p abandoned makes its flag true when p is open.
+mark-abandoned-self : (p : ℕ) → (ol : OpenList) →
+    openHas p ol ≡ true → abandonedOf p (markAbandoned p ol) ≡ true
+unfolding markAbandoned openHas abandonedOf
+mark-abandoned-self p noOpen h = absurd (false≢true h)
+mark-abandoned-self p (openMore (entry x n a) rest) h =
+  helper (equal p x) refl (mark-abandoned-self p rest)
+  where
+    restOpen : equal p x ≡ false → openHas p rest ≡ true
+    restOpen hpx =
+      or-false-left-true (equal p x) (openHas p rest) hpx h
+
+    helper : (b : Bool) → b ≡ equal p x →
+        (openHas p rest ≡ true → abandonedOf p (markAbandoned p rest) ≡ true) →
+        abandonedOf p (cond b (openMore (entry x n true) rest)
+          (openMore (entry x n a) (markAbandoned p rest))) ≡ true
+    helper true he ih =
+      subst (λ b2. cond b2 true (abandonedOf p rest) ≡ true) he refl
+    helper false he ih =
+      subst (λ z. z ≡ true)
+        (sym (cond-false-eq-b (equal p x) (sym he) a
+          (abandonedOf p (markAbandoned p rest))))
+        (ih (restOpen (sym he)))
+
+-- Marking p abandoned does not change the flag of another path q.
+mark-abandoned-other : (q p : ℕ) → (ol : OpenList) → equal q p ≡ false →
+    abandonedOf q (markAbandoned p ol) ≡ abandonedOf q ol
+unfolding markAbandoned abandonedOf
+mark-abandoned-other q p noOpen h = refl
+mark-abandoned-other q p (openMore (entry x n a) rest) hqp =
+  helper (equal p x) refl (mark-abandoned-other q p rest hqp)
+  where
+    helper : (b : Bool) → b ≡ equal p x →
+        abandonedOf q (markAbandoned p rest) ≡ abandonedOf q rest →
+        abandonedOf q (cond b (openMore (entry x n true) rest)
+          (openMore (entry x n a) (markAbandoned p rest))) ≡
+        cond (equal q x) a (abandonedOf q rest)
+    helper true he ih =
+      helperTrue (equal-false-step q p x hqp (sym he))
+      where
+        helperTrue : equal q x ≡ false →
+            abandonedOf q (openMore (entry x n true) rest) ≡
+            cond (equal q x) a (abandonedOf q rest)
+        helperTrue hqx =
+          subst (λ b2. cond b2 true (abandonedOf q rest) ≡
+              cond b2 a (abandonedOf q rest)) (sym hqx) refl
+    helper false he ih =
+      cond-snd-cong-b (equal q x) a
+        (abandonedOf q (markAbandoned p rest)) (abandonedOf q rest) ih
+
+-- Taking a packet number keeps which paths are open and their flags.
+bump-openHas : (q p : ℕ) → (ol : OpenList) →
+    openHas q (bump p ol) ≡ openHas q ol
+unfolding bump openHas
+bump-openHas q p noOpen = refl
+bump-openHas q p (openMore (entry x n a) rest) =
+  helper (equal p x) refl (bump-openHas q p rest)
+  where
+    helper : (b : Bool) → b ≡ equal p x →
+        openHas q (bump p rest) ≡ openHas q rest →
+        openHas q (cond b (openMore (entry x (suc n) a) rest)
+          (openMore (entry x n a) (bump p rest))) ≡
+        (equal q x || openHas q rest)
+    helper true he ih = refl
+    helper false he ih =
+      subst (λ z. (equal q x || z) ≡ (equal q x || openHas q rest))
+        (sym ih) refl
+
+bump-abandoned : (q p : ℕ) → (ol : OpenList) →
+    abandonedOf q (bump p ol) ≡ abandonedOf q ol
+unfolding bump abandonedOf
+bump-abandoned q p noOpen = refl
+bump-abandoned q p (openMore (entry x n a) rest) =
+  helper (equal p x) refl (bump-abandoned q p rest)
+  where
+    helper : (b : Bool) → b ≡ equal p x →
+        abandonedOf q (bump p rest) ≡ abandonedOf q rest →
+        abandonedOf q (cond b (openMore (entry x (suc n) a) rest)
+          (openMore (entry x n a) (bump p rest))) ≡
+        cond (equal q x) a (abandonedOf q rest)
+    helper true he ih = refl
+    helper false he ih =
+      cond-snd-cong-b (equal q x) a
+        (abandonedOf q (bump p rest)) (abandonedOf q rest) ih
+
+-- Sealing on p takes exactly the next number of p.
+bump-next-self : (p : ℕ) → (ol : OpenList) → openHas p ol ≡ true →
+    nextOf p (bump p ol) ≡ suc (nextOf p ol)
+unfolding bump nextOf openHas
+bump-next-self p noOpen h = absurd (false≢true h)
+bump-next-self p (openMore (entry x n a) rest) h =
+  helper (equal p x) refl
+    (λ hrest. bump-next-self p rest hrest)
+  where
+    helper : (b : Bool) → b ≡ equal p x →
+        (openHas p rest ≡ true → nextOf p (bump p rest) ≡ suc (nextOf p rest)) →
+        nextOf p (cond b (openMore (entry x (suc n) a) rest)
+          (openMore (entry x n a) (bump p rest))) ≡
+        suc (cond (equal p x) n (nextOf p rest))
+    helper true he ih =
+      subst (λ b2. cond b2 (suc n) (nextOf p rest) ≡
+          suc (cond b2 n (nextOf p rest))) he refl
+    helper false he ih =
+      helperFalse (sym he) (or-false-left-true (equal p x) (openHas p rest) (sym he) h)
+      where
+        helperFalse : equal p x ≡ false → openHas p rest ≡ true →
+            nextOf p (openMore (entry x n a) (bump p rest)) ≡
+            suc (cond (equal p x) n (nextOf p rest))
+        helperFalse hpx hrest =
+          cond-false-eq (equal p x) hpx n (nextOf p (bump p rest)) ∙
+          ih hrest ∙
+          ap suc (sym (cond-false-eq (equal p x) hpx n (nextOf p rest)))
+
+-- Taking a number on p does not change the next number of another path q.
+bump-next-other : (q p : ℕ) → (ol : OpenList) → equal q p ≡ false →
+    nextOf q (bump p ol) ≡ nextOf q ol
+unfolding bump nextOf
+bump-next-other q p noOpen h = refl
+bump-next-other q p (openMore (entry x n a) rest) hqp =
+  helper (equal p x) refl (bump-next-other q p rest hqp)
+  where
+    helper : (b : Bool) → b ≡ equal p x →
+        nextOf q (bump p rest) ≡ nextOf q rest →
+        nextOf q (cond b (openMore (entry x (suc n) a) rest)
+          (openMore (entry x n a) (bump p rest))) ≡
+        cond (equal q x) n (nextOf q rest)
+    helper true he ih =
+      helperTrue (equal-false-step q p x hqp (sym he))
+      where
+        helperTrue : equal q x ≡ false →
+            nextOf q (openMore (entry x (suc n) a) rest) ≡
+            cond (equal q x) n (nextOf q rest)
+        helperTrue hqx =
+          cond-false-eq (equal q x) hqx (suc n) (nextOf q rest) ∙
+          sym (cond-false-eq (equal q x) hqx n (nextOf q rest))
+    helper false he ih =
+      cond-snd-cong (equal q x) n
+        (nextOf q (bump p rest)) (nextOf q rest) ih
+
+-- Seal-list counts.
+
+countSeal-zero-unseen : (p n : ℕ) → (sl : SealList) →
+    sealSeen p n sl ≡ false → countSeal p n sl ≡ zero
+unfolding countSeal sealSeen
+countSeal-zero-unseen p n noSeal h = refl
+countSeal-zero-unseen p n (sealMore (seal ph q k) rest) h =
+  helper (equal p q) refl (equal n k) refl
+    (countSeal-zero-unseen p n rest) h
+  where
+    helper : (bp : Bool) → bp ≡ equal p q → (bn : Bool) → bn ≡ equal n k →
+        (sealSeen p n rest ≡ false → countSeal p n rest ≡ zero) →
+        ((equal p q && equal n k) || sealSeen p n rest) ≡ false →
+        cond bp
+          (cond bn (suc (countSeal p n rest)) (countSeal p n rest))
+          (countSeal p n rest) ≡ zero
+    helper true hbp true hbn ih h =
+      absurd (true≢false hpairT)
+      where
+        hpair : (equal p q && equal n k) ≡ false
+        hpair = or-false-left (equal p q && equal n k) (sealSeen p n rest) h
+        hpairT : (true && true) ≡ false
+        hpairT =
+          subst (λ a. (true && a) ≡ false) (sym hbn)
+            (subst (λ a. (a && equal n k) ≡ false) (sym hbp) hpair)
+    helper true hbp false hbn ih h =
+      cond-true-eq true refl
+        (cond false (suc (countSeal p n rest)) (countSeal p n rest))
+        (countSeal p n rest) ∙
+      cond-false-eq false refl
+        (suc (countSeal p n rest)) (countSeal p n rest) ∙
+      ih (or-false-right (equal p q && equal n k) (sealSeen p n rest) h)
+    helper false hbp true hbn ih h =
+      cond-false-eq false refl
+        (cond (equal n k) (suc (countSeal p n rest)) (countSeal p n rest))
+        (countSeal p n rest) ∙
+      ih (or-false-right (equal p q && equal n k) (sealSeen p n rest) h)
+    helper false hbp false hbn ih h =
+      cond-false-eq false refl
+        (cond (equal n k) (suc (countSeal p n rest)) (countSeal p n rest))
+        (countSeal p n rest) ∙
+      ih (or-false-right (equal p q && equal n k) (sealSeen p n rest) h)
+
+-- Count after adding a matching seal.
+countSeal-add-same : (p n p0 n0 ph : ℕ) → (sl : SealList) →
+    equal p p0 ≡ true → equal n n0 ≡ true →
+    countSeal p n (sealMore (seal ph p0 n0) sl) ≡ suc (countSeal p n sl)
+unfolding countSeal
+countSeal-add-same p n p0 n0 ph sl hp hn =
+  cond-true-eq (equal p p0) hp
+    (cond (equal n n0) (suc (countSeal p n sl)) (countSeal p n sl))
+    (countSeal p n sl) ∙
+  cond-true-eq (equal n n0) hn (suc (countSeal p n sl)) (countSeal p n sl)
+
+countSeal-add-same-path : (p n p0 n0 ph : ℕ) → (sl : SealList) →
+    equal p p0 ≡ true → equal n n0 ≡ false →
+    countSeal p n (sealMore (seal ph p0 n0) sl) ≡ countSeal p n sl
+unfolding countSeal
+countSeal-add-same-path p n p0 n0 ph sl hp hn =
+  cond-true-eq (equal p p0) hp
+    (cond (equal n n0) (suc (countSeal p n sl)) (countSeal p n sl))
+    (countSeal p n sl) ∙
+  cond-false-eq (equal n n0) hn (suc (countSeal p n sl)) (countSeal p n sl)
+
+countSeal-add-other-path : (p n p0 n0 ph : ℕ) → (sl : SealList) →
+    equal p p0 ≡ false →
+    countSeal p n (sealMore (seal ph p0 n0) sl) ≡ countSeal p n sl
+unfolding countSeal
+countSeal-add-other-path p n p0 n0 ph sl hp =
+  cond-false-eq (equal p p0) hp
+    (cond (equal n n0) (suc (countSeal p n sl)) (countSeal p n sl))
+    (countSeal p n sl)
+
+countSeal-add-le : (p n p0 n0 ph : ℕ) → (sl : SealList) →
+    countSeal p n sl ≤ one →
+    (equal p p0 ≡ true → equal n n0 ≡ true → countSeal p n sl ≡ zero) →
+    countSeal p n (sealMore (seal ph p0 n0) sl) ≤ one
+countSeal-add-le p n p0 n0 ph sl hle hzero =
+  helper (equal p p0) refl (equal n n0) refl
+  where
+    helper : (bp : Bool) → bp ≡ equal p p0 → (bn : Bool) → bn ≡ equal n n0 →
+        countSeal p n (sealMore (seal ph p0 n0) sl) ≤ one
+    helper true hbp true hbn =
+      subst (λ z. z ≤ one)
+        (sym (countSeal-add-same p n p0 n0 ph sl (sym hbp) (sym hbn)))
+        (subst (λ z. suc z ≤ one)
+          (sym (hzero (sym hbp) (sym hbn))) (le_refl one))
+    helper true hbp false hbn =
+      subst (λ z. z ≤ one)
+        (sym (countSeal-add-same-path p n p0 n0 ph sl (sym hbp) (sym hbn)))
+        hle
+    helper false hbp true hbn =
+      subst (λ z. z ≤ one)
+        (sym (countSeal-add-other-path p n p0 n0 ph sl (sym hbp))) hle
+    helper false hbp false hbn =
+      subst (λ z. z ≤ one)
+        (sym (countSeal-add-other-path p n p0 n0 ph sl (sym hbp))) hle
+
+-- How many seals belong to a path, ignoring phase and number.
+countPath : ℕ → SealList → ℕ
+countPath p noSeal = zero
+countPath p (sealMore (seal ph q k) rest) =
+  cond (equal p q) (suc (countPath p rest)) (countPath p rest)
+
+countPath-same : (p q ph k : ℕ) → (sl : SealList) → equal p q ≡ true →
+    countPath p (sealMore (seal ph q k) sl) ≡ suc (countPath p sl)
+unfolding countPath
+countPath-same p q ph k sl h =
+  cond-true-eq (equal p q) h (suc (countPath p sl)) (countPath p sl)
+
+countPath-other : (p q ph k : ℕ) → (sl : SealList) → equal p q ≡ false →
+    countPath p (sealMore (seal ph q k) sl) ≡ countPath p sl
+unfolding countPath
+countPath-other p q ph k sl h =
+  cond-false-eq (equal p q) h (suc (countPath p sl)) (countPath p sl)
+
+-- Boolean disjunction elimination.
+or-true-cases : (a b : Bool) → (a || b) ≡ true →
+    (a ≡ true → ⊥) → (b ≡ true → ⊥) → ⊥
+or-true-cases true b h fa fb = fa refl
+or-true-cases false b h fa fb =
+  fb (or-false-left-true false b refl h)
+
+or-false-intro : (a b : Bool) → a ≡ false → b ≡ false → (a || b) ≡ false
+or-false-intro true b ha hb = absurd (true≢false ha)
+or-false-intro false b ha hb = hb
+
+-- A seen seal makes its path present.
+sealHasPath-of-sealSeen : (p n : ℕ) → (sl : SealList) →
+    sealSeen p n sl ≡ true → sealHasPath p sl ≡ true
+unfolding sealSeen sealHasPath
+sealHasPath-of-sealSeen p n noSeal h = absurd (false≢true h)
+sealHasPath-of-sealSeen p n (sealMore (seal ph q k) rest) h =
+  helper (equal p q) refl h (sealHasPath-of-sealSeen p n rest)
+  where
+    helper : (bp : Bool) → bp ≡ equal p q →
+        ((equal p q && equal n k) || sealSeen p n rest) ≡ true →
+        (sealSeen p n rest ≡ true → sealHasPath p rest ≡ true) →
+        (equal p q || sealHasPath p rest) ≡ true
+    helper true hbp hh ih =
+      or-true-left (equal p q) (sealHasPath p rest) (sym hbp)
+    helper false hbp hh ih =
+      helperFalse (sym hbp) (or-false-left-true
+        (equal p q && equal n k) (sealSeen p n rest) hpair hh)
+      where
+        hpair : (equal p q && equal n k) ≡ false
+        hpair = and-false-left-false (equal p q) (equal n k) (sym hbp)
+
+        helperFalse : equal p q ≡ false → sealSeen p n rest ≡ true →
+            (equal p q || sealHasPath p rest) ≡ true
+        helperFalse hpq hrest =
+          subst (λ z. (z || sealHasPath p rest) ≡ true)
+            (sym hpq) (ih hrest)
+
+-- No path in the list means the boundary zero is below every seal.
+belowB-zero-of-no-path : (p : ℕ) → (sl : SealList) →
+    sealHasPath p sl ≡ false → belowB p zero sl ≡ true
+unfolding sealHasPath belowB
+belowB-zero-of-no-path p noSeal h = refl
+belowB-zero-of-no-path p (sealMore (seal ph q k) rest) h =
+  and-true-intro (cond (equal p q) (leB (suc k) zero) true)
+    (belowB p zero rest)
+    hcond (belowB-zero-of-no-path p rest hrest)
+  where
+    hpq : equal p q ≡ false
+    hpq = or-false-left (equal p q) (sealHasPath p rest) h
+    hrest : sealHasPath p rest ≡ false
+    hrest = or-false-right (equal p q) (sealHasPath p rest) h
+    hcond : cond (equal p q) (leB (suc k) zero) true ≡ true
+    hcond = subst (λ z. cond z (leB (suc k) zero) true ≡ true)
+      (sym hpq) refl
+
+-- The boundary grows by one without losing any seal below it.
+belowB-mono : (p n : ℕ) → (sl : SealList) →
+    belowB p n sl ≡ true → belowB p (suc n) sl ≡ true
+unfolding belowB
+belowB-mono p n noSeal h = refl
+belowB-mono p n (sealMore (seal ph q k) rest) h =
+  helper (equal p q) refl (belowB-mono p n rest)
+  where
+    leB-suc-right : (a b : ℕ) → leB a b ≡ true → leB a (suc b) ≡ true
+    leB-suc-right a b hab = leB-complete a (suc b) (le_step (leB-sound a b hab))
+
+    hHead : cond (equal p q) (leB (suc k) n) true ≡ true
+    hHead = and-true-left _ _ h
+    hRest : belowB p n rest ≡ true
+    hRest = and-true-right _ _ h
+
+    helper : (b : Bool) → b ≡ equal p q →
+        (belowB p n rest ≡ true → belowB p (suc n) rest ≡ true) →
+        belowB p (suc n) (sealMore (seal ph q k) rest) ≡ true
+    helper true he ih =
+      and-true-intro
+        (cond (equal p q) (leB (suc k) (suc n)) true)
+        (belowB p (suc n) rest)
+        hcond (ih hRest)
+      where
+        hcond : cond (equal p q) (leB (suc k) (suc n)) true ≡ true
+        hcond =
+          cond-true-eq-b (equal p q) (sym he)
+            (leB (suc k) (suc n)) true ∙
+          leB-suc-right (suc k) n
+            (subst (λ b2. cond b2 (leB (suc k) n) true ≡ true)
+              (sym he) hHead)
+    helper false he ih =
+      and-true-intro
+        (cond (equal p q) (leB (suc k) (suc n)) true)
+        (belowB p (suc n) rest)
+        hcond (ih hRest)
+      where
+        hcond : cond (equal p q) (leB (suc k) (suc n)) true ≡ true
+        hcond =
+          cond-false-eq-b (equal p q) (sym he)
+            (leB (suc k) (suc n)) true
+
+-- A seal below n is below n + 1.
+belowB-add-self : (p n ph : ℕ) → (sl : SealList) →
+    belowB p n sl ≡ true →
+    belowB p (suc n) (sealMore (seal ph p n) sl) ≡ true
+unfolding belowB
+belowB-add-self p n ph sl h =
+  and-true-intro
+    (cond (equal p p) (leB (suc n) (suc n)) true)
+    (belowB p (suc n) sl)
+    hcond (belowB-mono p n sl h)
+  where
+    hcond : cond (equal p p) (leB (suc n) (suc n)) true ≡ true
+    hcond =
+      cond-true-eq-b (equal p p) (equal-refl p)
+        (leB (suc n) (suc n)) true ∙
+      leB-refl (suc n)
+
+-- A seal on another path does not move the boundary.
+belowB-add-other : (q p m n ph : ℕ) → (sl : SealList) →
+    equal q p ≡ false → belowB q m sl ≡ true →
+    belowB q m (sealMore (seal ph p n) sl) ≡ true
+unfolding belowB
+belowB-add-other q p m n ph sl hqp h =
+  and-true-intro
+    (cond (equal q p) (leB (suc n) m) true)
+    (belowB q m sl)
+    hcond h
+  where
+    hcond : cond (equal q p) (leB (suc n) m) true ≡ true
+    hcond =
+      cond-false-eq-b (equal q p) hqp (leB (suc n) m) true
+
+-- Below the boundary means not seen.
+belowB-unseen : (p n : ℕ) → (sl : SealList) →
+    belowB p n sl ≡ true → sealSeen p n sl ≡ false
+unfolding belowB sealSeen ltB leB
+belowB-unseen p n noSeal h = refl
+belowB-unseen p n (sealMore (seal ph q k) rest) h =
+  helper (equal p q) refl (belowB-unseen p n rest)
+  where
+    hHead : cond (equal p q) (leB (suc k) n) true ≡ true
+    hHead = and-true-left _ _ h
+    hRest : belowB p n rest ≡ true
+    hRest = and-true-right _ _ h
+
+    helper : (b : Bool) → b ≡ equal p q →
+        (belowB p n rest ≡ true → sealSeen p n rest ≡ false) →
+        ((equal p q && equal n k) || sealSeen p n rest) ≡ false
+    helper true he ih =
+      or-false-intro (equal p q && equal n k) (sealSeen p n rest)
+        hpair (ih hRest)
+      where
+        hlt : leB (suc k) n ≡ true
+        hlt =
+          subst (λ b2. cond b2 (leB (suc k) n) true ≡ true)
+            (sym he) hHead
+        hpair : (equal p q && equal n k) ≡ false
+        hpair =
+          subst (λ b2. (b2 && equal n k) ≡ false) he
+            (and-false-right-false true (equal n k)
+              (ltB-unseen k n hlt))
+    helper false he ih =
+      or-false-intro (equal p q && equal n k) (sealSeen p n rest)
+        hpair (ih hRest)
+      where
+        hpair : (equal p q && equal n k) ≡ false
+        hpair =
+          and-false-left-false (equal p q) (equal n k) (sym he)
+
+-- All elements of a list are between one and n.
+allIn : ℕ → Nats → Bool
+allIn n nil = true
+allIn n (cons x xs) = leB (suc zero) x && (leB x n && allIn n xs)
+
+allIn-eq-cons : (n x : ℕ) → (xs : Nats) →
+    allIn n (cons x xs) ≡ (leB (suc zero) x && (leB x n && allIn n xs))
+unfolding allIn
+allIn-eq-cons n x xs = refl
+
+allIn-head : (n x : ℕ) → (xs : Nats) → allIn n (cons x xs) ≡ true →
+    leB (suc zero) x ≡ true × leB x n ≡ true × allIn n xs ≡ true
+allIn-head n x xs h =
+  ( and-true-left (leB (suc zero) x) (leB x n && allIn n xs) hconj
+  , and-true-left (leB x n) (allIn n xs)
+      (and-true-right (leB (suc zero) x) (leB x n && allIn n xs) hconj)
+  , and-true-right (leB x n) (allIn n xs)
+      (and-true-right (leB (suc zero) x) (leB x n && allIn n xs) hconj) )
+  where
+    hconj : (leB (suc zero) x && (leB x n && allIn n xs)) ≡ true
+    hconj = subst (λ z. z ≡ true) (allIn-eq-cons n x xs) h
+
+allIn-cons : (n x : ℕ) → (xs : Nats) →
+    leB (suc zero) x ≡ true → leB x n ≡ true → allIn n xs ≡ true →
+    allIn n (cons x xs) ≡ true
+allIn-cons n x xs hp hl ht =
+  subst (λ z. z ≡ true) (sym (allIn-eq-cons n x xs))
+    (and-true-intro (leB (suc zero) x) (leB x n && allIn n xs) hp
+      (and-true-intro (leB x n) (allIn n xs) hl ht))
+
+leB-pred-not : (x n : ℕ) → leB x (suc n) ≡ true → equal (suc n) x ≡ false →
+    leB x n ≡ true
+leB-pred-not x n hle heq =
+  helper (eq-or-lt_of_le (leB-sound x (suc n) hle))
+  where
+    helper : (x ≡ suc n) ⊎ (x < suc n) → leB x n ≡ true
+    helper (inl e) = absurd (equal-ne-sound (suc n) x heq (sym e))
+    helper (inr l) = leB-complete x n (le_of_suc-le-suc l)
+
+allIn-remove : (n x : ℕ) → (l : Nats) → allIn n l ≡ true →
+    allIn n (removeN x l) ≡ true
+unfolding removeN allIn
+allIn-remove n x nil h = refl
+allIn-remove n x (cons y ys) h =
+  helper (equal x y) refl (allIn-remove n x ys htail)
+  where
+    hd : leB (suc zero) y ≡ true × leB y n ≡ true × allIn n ys ≡ true
+    hd = allIn-head n y ys h
+    hpos : leB (suc zero) y ≡ true
+    hpos = hd.0
+    hle : leB y n ≡ true
+    hle = hd.1
+    htail : allIn n ys ≡ true
+    htail = hd.2
+
+    helper : (b : Bool) → b ≡ equal x y →
+        allIn n (removeN x ys) ≡ true →
+        allIn n (cond b (removeN x ys) (cons y (removeN x ys))) ≡ true
+    helper true he ih = ih
+    helper false he ih =
+      allIn-cons n y (removeN x ys) hpos hle ih
+
+allIn-pred : (n : ℕ) → (l : Nats) → allIn (suc n) l ≡ true →
+    seen (suc n) l ≡ false → allIn n l ≡ true
+unfolding allIn equal seen
+allIn-pred n nil h hs = refl
+allIn-pred n (cons x xs) h hs =
+  allIn-cons n x xs hpos hxle (allIn-pred n xs htail hxs)
+  where
+    hd : leB (suc zero) x ≡ true × leB x (suc n) ≡ true × allIn (suc n) xs ≡ true
+    hd = allIn-head (suc n) x xs h
+    hpos : leB (suc zero) x ≡ true
+    hpos = hd.0
+    hle : leB x (suc n) ≡ true
+    hle = hd.1
+    htail : allIn (suc n) xs ≡ true
+    htail = hd.2
+    hxle : leB x n ≡ true
+    hxle = leB-pred-not x n hle (or-false-left (equal (suc n) x)
+      (seen (suc n) xs) hs)
+    hxs : seen (suc n) xs ≡ false
+    hxs = or-false-right (equal (suc n) x) (seen (suc n) xs) hs
+
+-- A nodup list of numbers in one to n has at most n entries.
+length-le-of-allIn : (n : ℕ) → (l : Nats) → Nodup l → allIn n l ≡ true →
+    lengthN l ≤ n
+unfolding Nodup allIn lengthN countN
+length-le-of-allIn zero nil hnod h = zero-le
+length-le-of-allIn zero (cons x xs) hnod h =
+  absurd (not-suc-le-zero hposZero)
+  where
+    hd : leB (suc zero) x ≡ true × leB x zero ≡ true × allIn zero xs ≡ true
+    hd = allIn-head zero x xs h
+    hpos : suc zero ≤ x
+    hpos = leB-sound (suc zero) x hd.0
+    hx0 : x ≡ zero
+    hx0 = le-zero-eq x (leB-sound x zero hd.1)
+    hposZero : suc zero ≤ zero
+    hposZero = subst (λ k. suc zero ≤ k) hx0 hpos
+length-le-of-allIn (suc m) nil hnod h = zero-le
+length-le-of-allIn (suc m) (cons x xs) hnod h =
+  helper (seen (suc m) (cons x xs)) refl
+    (λ l nod inn. length-le-of-allIn m l nod inn)
+    (λ hs. helperTrue (λ l nod inn. length-le-of-allIn m l nod inn) hs)
+  where
+    hd : leB (suc zero) x ≡ true × leB x (suc m) ≡ true × allIn (suc m) xs ≡ true
+    hd = allIn-head (suc m) x xs h
+    hpos : leB (suc zero) x ≡ true
+    hpos = hd.0
+    hle : leB x (suc m) ≡ true
+    hle = hd.1
+    htail : allIn (suc m) xs ≡ true
+    htail = hd.2
+    hnodT : Nodup (cons x xs)
+    hnodT = hnod
+
+    helper : (b : Bool) → b ≡ seen (suc m) (cons x xs) →
+        ((l : Nats) → Nodup l → allIn m l ≡ true → lengthN l ≤ m) →
+        (seen (suc m) (cons x xs) ≡ true → lengthN (cons x xs) ≤ suc m) →
+        lengthN (cons x xs) ≤ suc m
+    helper false he rec special =
+      le_step (rec (cons x xs) hnodT (allIn-pred m (cons x xs) h (sym he)))
+    helper true he rec special = special (sym he)
+
+    helperTrue : ((l : Nats) → Nodup l → allIn m l ≡ true → lengthN l ≤ m) →
+        seen (suc m) (cons x xs) ≡ true →
+        lengthN (cons x xs) ≤ suc m
+    helperTrue rec hseen =
+      subst (λ z. z ≤ suc m) (sym eqLen) (suc-le-suc len')
+      where
+        l' : Nats
+        l' = removeN (suc m) (cons x xs)
+        nod' : Nodup l'
+        nod' = nodup-remove (suc m) (cons x xs) hnodT
+        in' : allIn m l' ≡ true
+        in' = allIn-pred m l' (allIn-remove (suc m) (suc m) (cons x xs) h)
+          (seen-removeN-false (suc m) (cons x xs))
+        len' : lengthN l' ≤ m
+        len' = rec l' nod' in'
+        oneCount : countN (suc m) (cons x xs) ≡ one
+        oneCount = countN-one-of-seen (suc m) (cons x xs) hnodT hseen
+        eqLen : lengthN (cons x xs) ≡ suc (lengthN l')
+        eqLen =
+          lengthN-removeN-add (suc m) (cons x xs) ∙
+          subst (λ z. lengthN l' + z ≡ suc (lengthN l')) (sym oneCount) refl
+
+-- Open-list length and per-path entry count.
+openLength : OpenList → ℕ
+openLength noOpen = zero
+openLength (openMore e rest) = suc (openLength rest)
+
+openCount : ℕ → OpenList → ℕ
+openCount p noOpen = zero
+openCount p (openMore (entry q n a) rest) =
+  cond (equal p q) (suc (openCount p rest)) (openCount p rest)
+
+-- Removing p removes exactly the entries counted for p.
+openLength-remove-add : (p : ℕ) → (ol : OpenList) →
+    openLength ol ≡ openLength (removeOpen p ol) + openCount p ol
+unfolding openLength removeOpen openCount
+openLength-remove-add p noOpen = refl
+openLength-remove-add p (openMore (entry q n a) rest) =
+  helper (equal p q) refl (openLength-remove-add p rest)
+  where
+    helper : (b : Bool) → b ≡ equal p q →
+        openLength rest ≡ openLength (removeOpen p rest) + openCount p rest →
+        suc (openLength rest) ≡
+        openLength (cond b (removeOpen p rest)
+          (openMore (entry q n a) (removeOpen p rest))) +
+        cond b (suc (openCount p rest)) (openCount p rest)
+    helper true he ih = ap suc ih
+    helper false he ih =
+      ap suc ih ∙ sym (suc-add (openLength (removeOpen p rest))
+        (openCount p rest))
+
+openCount-remove-self : (p : ℕ) → (ol : OpenList) →
+    openCount p (removeOpen p ol) ≡ zero
+unfolding removeOpen openCount
+openCount-remove-self p noOpen = refl
+openCount-remove-self p (openMore (entry q n a) rest) =
+  helper (equal p q) refl (openCount-remove-self p rest)
+  where
+    helper : (b : Bool) → b ≡ equal p q →
+        openCount p (removeOpen p rest) ≡ zero →
+        openCount p (cond b (removeOpen p rest)
+          (openMore (entry q n a) (removeOpen p rest))) ≡ zero
+    helper true he ih = ih
+    helper false he ih =
+      subst (λ b2. cond b2 (suc (openCount p (removeOpen p rest)))
+          (openCount p (removeOpen p rest)) ≡ zero)
+        he ih
+
+openCount-remove-other : (p q : ℕ) → (ol : OpenList) → equal p q ≡ false →
+    openCount p (removeOpen q ol) ≡ openCount p ol
+unfolding removeOpen openCount
+openCount-remove-other p q noOpen h = refl
+openCount-remove-other p q (openMore (entry x n a) rest) hpq =
+  helper (equal q x) refl (openCount-remove-other p q rest hpq)
+  where
+    helper : (b : Bool) → b ≡ equal q x →
+        openCount p (removeOpen q rest) ≡ openCount p rest →
+        openCount p (cond b (removeOpen q rest)
+          (openMore (entry x n a) (removeOpen q rest))) ≡
+        cond (equal p x) (suc (openCount p rest)) (openCount p rest)
+    helper true he ih =
+      helperTrue (equal-false-step p q x hpq (sym he))
+      where
+        helperTrue : equal p x ≡ false →
+            openCount p (removeOpen q rest) ≡
+            cond (equal p x) (suc (openCount p rest)) (openCount p rest)
+        helperTrue hpx =
+          ih ∙ sym (cond-false-eq (equal p x) hpx
+            (suc (openCount p rest)) (openCount p rest))
+    helper false he ih =
+      cond-both-cong (equal p x) (suc (openCount p (removeOpen q rest)))
+        (suc (openCount p rest)) (openCount p (removeOpen q rest))
+        (openCount p rest) (ap suc ih) ih
+
+openCount-remove-le : (p q : ℕ) → (ol : OpenList) →
+    openCount p (removeOpen q ol) ≤ openCount p ol
+openCount-remove-le p q ol =
+  helper (equal p q) refl
+  where
+    helper : (b : Bool) → b ≡ equal p q →
+        openCount p (removeOpen q ol) ≤ openCount p ol
+    helper true he =
+      subst (λ k. openCount k (removeOpen q ol) ≤ openCount k ol)
+        (sym (equal-sound p q (sym he)))
+        (subst (λ z. z ≤ openCount q ol) (sym (openCount-remove-self q ol)) zero-le)
+    helper false he =
+      le_of_eq (openCount-remove-other p q ol (sym he))
+
+openNodup : OpenList → Type 0
+openNodup ol = (p : ℕ) → openCount p ol ≤ one
+
+openNodup-remove : (p : ℕ) → (ol : OpenList) → openNodup ol →
+    openNodup (removeOpen p ol)
+unfolding openNodup
+openNodup-remove p ol h q = le_trans (openCount-remove-le q p ol) (h q)
+
+openCount-pos-of-openHas : (p : ℕ) → (ol : OpenList) →
+    openHas p ol ≡ true → openCount p ol ≡ zero → ⊥
+unfolding openHas openCount
+openCount-pos-of-openHas p noOpen h hzero = false≢true h
+openCount-pos-of-openHas p (openMore (entry q n a) rest) h hzero =
+  helper (equal p q) refl h hzero
+    (λ hrest hz. openCount-pos-of-openHas p rest hrest hz)
+  where
+    helper : (b : Bool) → b ≡ equal p q →
+        (equal p q || openHas p rest) ≡ true →
+        cond b (suc (openCount p rest)) (openCount p rest) ≡ zero →
+        (openHas p rest ≡ true → openCount p rest ≡ zero → ⊥) → ⊥
+    helper true he h hz rec = absurd (suc-ne-zero (openCount p rest) hz)
+    helper false he h hz rec =
+      rec (or-false-left-true (equal p q) (openHas p rest) (sym he) h) hz
+
+openCount-one-of-openHas : (p : ℕ) → (ol : OpenList) → openNodup ol →
+    openHas p ol ≡ true → openCount p ol ≡ one
+unfolding openNodup
+openCount-one-of-openHas p ol hnod hhas =
+  count-eq-one (openCount p ol) (hnod p)
+    (λ hz. openCount-pos-of-openHas p ol hhas hz)
+
+openCount-zero-of-noHas : (p : ℕ) → (ol : OpenList) →
+    openHas p ol ≡ false → openCount p ol ≡ zero
+unfolding openHas openCount
+openCount-zero-of-noHas p noOpen h = refl
+openCount-zero-of-noHas p (openMore (entry q n a) rest) h =
+  helper (equal p q) refl h
+    (λ hrest. openCount-zero-of-noHas p rest hrest)
+  where
+    helper : (b : Bool) → b ≡ equal p q →
+        (equal p q || openHas p rest) ≡ false →
+        (openHas p rest ≡ false → openCount p rest ≡ zero) →
+        cond b (suc (openCount p rest)) (openCount p rest) ≡ zero
+    helper true he hh rec = absurd (true≢false hpairT)
+      where
+        hpairT : (true || openHas p rest) ≡ false
+        hpairT =
+          subst (λ b2. (b2 || openHas p rest) ≡ false) (sym he) hh
+    helper false he hh rec =
+      rec (subst (λ b2. (b2 || openHas p rest) ≡ false) (sym he) hh)
+
+-- Marking and bumping keep the number of entries for every path.
+markOpenCount : (q p : ℕ) → (ol : OpenList) →
+    openCount q (markAbandoned p ol) ≡ openCount q ol
+unfolding markAbandoned openCount
+markOpenCount q p noOpen = refl
+markOpenCount q p (openMore (entry x n a) rest) =
+  helper (equal p x) refl (markOpenCount q p rest)
+  where
+    helper : (b : Bool) → b ≡ equal p x →
+        openCount q (markAbandoned p rest) ≡ openCount q rest →
+        openCount q (cond b (openMore (entry x n true) rest)
+          (openMore (entry x n a) (markAbandoned p rest))) ≡
+        cond (equal q x) (suc (openCount q rest)) (openCount q rest)
+    helper true he ih = refl
+    helper false he ih =
+      cond-both-cong (equal q x) (suc (openCount q (markAbandoned p rest)))
+        (suc (openCount q rest)) (openCount q (markAbandoned p rest))
+        (openCount q rest) (ap suc ih) ih
+
+bumpOpenCount : (q p : ℕ) → (ol : OpenList) →
+    openCount q (bump p ol) ≡ openCount q ol
+unfolding bump openCount
+bumpOpenCount q p noOpen = refl
+bumpOpenCount q p (openMore (entry x n a) rest) =
+  helper (equal p x) refl (bumpOpenCount q p rest)
+  where
+    helper : (b : Bool) → b ≡ equal p x →
+        openCount q (bump p rest) ≡ openCount q rest →
+        openCount q (cond b (openMore (entry x (suc n) a) rest)
+          (openMore (entry x n a) (bump p rest))) ≡
+        cond (equal q x) (suc (openCount q rest)) (openCount q rest)
+    helper true he ih = refl
+    helper false he ih =
+      cond-both-cong (equal q x) (suc (openCount q (bump p rest)))
+        (suc (openCount q rest)) (openCount q (bump p rest))
+        (openCount q rest) (ap suc ih) ih
+
+openNodup-mark : (p : ℕ) → (ol : OpenList) → openNodup ol →
+    openNodup (markAbandoned p ol)
+unfolding openNodup
+openNodup-mark p ol h q =
+  subst (λ z. z ≤ one) (sym (markOpenCount q p ol)) (h q)
+
+openNodup-bump : (p : ℕ) → (ol : OpenList) → openNodup ol →
+    openNodup (bump p ol)
+unfolding openNodup
+openNodup-bump p ol h q =
+  subst (λ z. z ≤ one) (sym (bumpOpenCount q p ol)) (h q)
+
+openNodup-initial : openNodup (openMore (entry zero zero false) noOpen)
+unfolding openNodup openCount
+openNodup-initial p =
+  helper (equal p zero) refl
+  where
+    helper : (b : Bool) → b ≡ equal p zero →
+        cond b (suc zero) zero ≤ one
+    helper true he = le_refl one
+    helper false he = zero-le
+
+openNodup-add : (p : ℕ) → (ol : OpenList) → openNodup ol →
+    openHas p ol ≡ false → openNodup (openMore (entry p zero false) ol)
+unfolding openNodup openCount
+openNodup-add p ol hnod hno q =
+  helper (equal q p) refl
+  where
+    hzero : openCount p ol ≡ zero
+    hzero = openCount-zero-of-noHas p ol hno
+
+    helper : (b : Bool) → b ≡ equal q p →
+        cond b (suc (openCount q ol)) (openCount q ol) ≤ one
+    helper true he =
+      subst (λ z. z ≤ one)
+        (sym (cond-true-eq true refl (suc (openCount q ol))
+          (openCount q ol) ∙
+         ap suc (subst (λ k. openCount k ol ≡ zero)
+           (sym (equal-sound q p (sym he))) hzero)))
+        (le_refl one)
+    helper false he =
+      subst (λ z. z ≤ one)
+        (sym (cond-false-eq false refl (suc (openCount q ol))
+          (openCount q ol)))
+        (hnod q)
+
+-- Monotonicity of leB in the second argument and transitivity.
+leB-weaken : (a b : ℕ) → leB a b ≡ true → leB a (suc b) ≡ true
+leB-weaken a b h = leB-complete a (suc b) (le_step (leB-sound a b h))
+
+leB-trans : (a b c : ℕ) → leB a b ≡ true → leB b c ≡ true → leB a c ≡ true
+leB-trans a b c h1 h2 =
+  leB-complete a c (le_trans (leB-sound a b h1) (leB-sound b c h2))
+
+leB-one-of-ne-zero : (x : ℕ) → equal x zero ≡ false → leB (suc zero) x ≡ true
+unfolding leB equal
+leB-one-of-ne-zero zero h = absurd (true≢false h)
+leB-one-of-ne-zero (suc y) h = refl
+
+-- Append two lists.
+appendN : Nats → Nats → Nats
+appendN nil ys = ys
+appendN (cons x xs) ys = cons x (appendN xs ys)
+
+lengthN-append : (xs ys : Nats) →
+    lengthN (appendN xs ys) ≡ lengthN xs + lengthN ys
+unfolding lengthN appendN
+lengthN-append nil ys = sym (zero-add (lengthN ys))
+lengthN-append (cons x xs) ys =
+  ap suc (lengthN-append xs ys) ∙ sym (suc-add (lengthN xs) (lengthN ys))
+
+countN-append : (n : ℕ) → (xs ys : Nats) →
+    countN n (appendN xs ys) ≡ countN n xs + countN n ys
+unfolding countN appendN
+countN-append n nil ys = sym (zero-add (countN n ys))
+countN-append n (cons x xs) ys =
+  helper (equal n x) refl (countN-append n xs ys)
+  where
+    helper : (b : Bool) → b ≡ equal n x →
+        countN n (appendN xs ys) ≡ countN n xs + countN n ys →
+        cond b (suc (countN n (appendN xs ys))) (countN n (appendN xs ys)) ≡
+        cond b (suc (countN n xs)) (countN n xs) + countN n ys
+    helper true he ih =
+      ap suc ih ∙ sym (suc-add (countN n xs) (countN n ys))
+    helper false he ih = ih
+
+-- Appending two nodup disjoint lists keeps nodup.
+nodup-append : (xs ys : Nats) → Nodup xs → Nodup ys →
+    ((n : ℕ) → seen n xs ≡ true → seen n ys ≡ false) →
+    Nodup (appendN xs ys)
+unfolding Nodup
+nodup-append xs ys hx hy hdisj n =
+  helper (seen n xs) refl
+  where
+    helper : (b : Bool) → b ≡ seen n xs → countN n (appendN xs ys) ≤ one
+    helper true he =
+      subst (λ z. z ≤ one)
+        (sym (countN-append n xs ys ∙
+          ap (λ k. k + countN n ys) (countN-one-of-seen n xs hx (sym he)) ∙
+          subst (λ k. one + k ≡ one)
+            (sym (countN-zero-unseen n ys (hdisj n (sym he)))) refl))
+        (le_refl one)
+    helper false he =
+      subst (λ z. z ≤ one)
+        (sym (countN-append n xs ys ∙
+          ap (λ k. k + countN n ys) (countN-zero-unseen n xs (sym he)) ∙
+          zero-add (countN n ys)))
+        (hy n)
+
+allIn-append : (n : ℕ) → (xs ys : Nats) → allIn n xs ≡ true →
+    allIn n ys ≡ true → allIn n (appendN xs ys) ≡ true
+unfolding appendN
+allIn-append n nil ys hx hy = hy
+allIn-append n (cons x xs) ys hx hy =
+  allIn-cons n x (appendN xs ys) hd.0 hd.1
+    (allIn-append n xs ys hd.2 hy)
+  where
+    hd : leB (suc zero) x ≡ true × leB x n ≡ true × allIn n xs ≡ true
+    hd = allIn-head n x xs hx
+
+allIn-of-all : (n : ℕ) → (l : Nats) →
+    ((x : ℕ) → seen x l ≡ true → leB (suc zero) x ≡ true) →
+    ((x : ℕ) → seen x l ≡ true → leB x n ≡ true) →
+    allIn n l ≡ true
+unfolding allIn
+allIn-of-all n nil hp hn = refl
+allIn-of-all n (cons x xs) hp hn =
+  allIn-cons n x xs (hp x (seen-self x xs)) (hn x (seen-self x xs))
+    (allIn-of-all n xs
+      (λ q hq. hp q (seen-weaken q x xs hq))
+      (λ q hq. hn q (seen-weaken q x xs hq)))
+
+-- A path ID that was ever in use: path 0, or in the started ghost.
+everOpen : ℕ → State → Bool
+everOpen p s = equal p zero || seen p (startedOf s)
+
+-- The invariants of every reachable state.
+data Good (s : State) (L0 : ℕ) : Type 0 where
+  good : Nodup (startedOf s) →
+    seen zero (startedOf s) ≡ false →
+    ((p : ℕ) → seen p (startedOf s) ≡ true → leB p (preparedOf s) ≡ true) →
+    leB (preparedOf s) (localMaxOf s) ≡ true →
+    Nodup (pendingOf s) →
+    ((p : ℕ) → seen p (pendingOf s) ≡ true → everOpen p s ≡ false) →
+    ((p : ℕ) → seen p (pendingOf s) ≡ true → leB p (localMaxOf s) ≡ true) →
+    ((p : ℕ) → openHas p (openOf s) ≡ true → everOpen p s ≡ true) →
+    openNodup (openOf s) →
+    ((p n : ℕ) → countSeal p n (sealedOf s) ≤ one) →
+    ((p : ℕ) → openHas p (openOf s) ≡ true →
+      belowB p (nextOf p (openOf s)) (sealedOf s) ≡ true) →
+    ((p : ℕ) → sealHasPath p (sealedOf s) ≡ true → everOpen p s ≡ true) →
+    (localMaxOf s + openLength (openOf s) ≡ L0 + lengthN (startedOf s) + 1) →
+    Good s L0
+
+openEq-initial : (L0 P0 p : ℕ) →
+    openHas p (openOf (initial L0 P0)) ≡ everOpen p (initial L0 P0)
+unfolding openHas everOpen initial openOf startedOf seen
+openEq-initial L0 P0 p = refl
+
+good-initial : (L0 P0 : ℕ) → Good (initial L0 P0) L0
+unfolding initial startedOf seen leB preparedOf pendingOf openOf countSeal sealedOf
+  belowB sealHasPath openLength lengthN localMaxOf
+good-initial L0 P0 =
+  good
+    nodup-nil
+    refl
+    (λ p h. absurd (false≢true h))
+    refl
+    nodup-nil
+    (λ p h. absurd (false≢true h))
+    (λ p h. absurd (false≢true h))
+    (λ p h. subst (λ z. z ≡ true) (openEq-initial L0 P0 p) h)
+    openNodup-initial
+    (λ p n. zero-le)
+    (λ p h. refl)
+    (λ p h. absurd (false≢true h))
+    refl
+
+-- Projections of a conditional state.
+startedOf-cond : (b : Bool) → (x y : State) →
+    startedOf (cond b x y) ≡ cond b (startedOf x) (startedOf y)
+startedOf-cond true x y = refl
+startedOf-cond false x y = refl
+
+preparedOf-cond : (b : Bool) → (x y : State) →
+    preparedOf (cond b x y) ≡ cond b (preparedOf x) (preparedOf y)
+preparedOf-cond true x y = refl
+preparedOf-cond false x y = refl
+
+localMaxOf-cond : (b : Bool) → (x y : State) →
+    localMaxOf (cond b x y) ≡ cond b (localMaxOf x) (localMaxOf y)
+localMaxOf-cond true x y = refl
+localMaxOf-cond false x y = refl
+
+peerMaxOf-cond : (b : Bool) → (x y : State) →
+    peerMaxOf (cond b x y) ≡ cond b (peerMaxOf x) (peerMaxOf y)
+peerMaxOf-cond true x y = refl
+peerMaxOf-cond false x y = refl
+
+pendingOf-cond : (b : Bool) → (x y : State) →
+    pendingOf (cond b x y) ≡ cond b (pendingOf x) (pendingOf y)
+pendingOf-cond true x y = refl
+pendingOf-cond false x y = refl
+
+openOf-cond : (b : Bool) → (x y : State) →
+    openOf (cond b x y) ≡ cond b (openOf x) (openOf y)
+openOf-cond true x y = refl
+openOf-cond false x y = refl
+
+phaseOf-cond : (b : Bool) → (x y : State) →
+    phaseOf (cond b x y) ≡ cond b (phaseOf x) (phaseOf y)
+phaseOf-cond true x y = refl
+phaseOf-cond false x y = refl
+
+sealedOf-cond : (b : Bool) → (x y : State) →
+    sealedOf (cond b x y) ≡ cond b (sealedOf x) (sealedOf y)
+sealedOf-cond true x y = refl
+sealedOf-cond false x y = refl
+
+cond-same-Nat : (b : Bool) → (n : ℕ) → cond b n n ≡ n
+cond-same-Nat true n = refl
+cond-same-Nat false n = refl
+
+cond-same-Open : (b : Bool) → (o : OpenList) → cond b o o ≡ o
+cond-same-Open true o = refl
+cond-same-Open false o = refl
+
+cond-same-Nats : (b : Bool) → (l : Nats) → cond b l l ≡ l
+cond-same-Nats true l = refl
+cond-same-Nats false l = refl
+
+cond-same-Seal : (b : Bool) → (sl : SealList) → cond b sl sl ≡ sl
+cond-same-Seal true sl = refl
+cond-same-Seal false sl = refl
+
+-- Disjunction elimination into any type.
+or-true-elim : (a b : Bool) → (P : Type 0) → (a || b) ≡ true →
+    (a ≡ true → P) → (b ≡ true → P) → P
+or-true-elim true b P h fa fb = fa refl
+or-true-elim false b P h fa fb =
+  fb (or-false-left-true false b refl h)
+
+startedOf-cond-same : (b : Bool) → (x y : State) →
+    startedOf x ≡ startedOf y → startedOf (cond b x y) ≡ startedOf x
+startedOf-cond-same b x y e =
+  startedOf-cond b x y ∙
+  subst (λ z. cond b (startedOf x) z ≡ startedOf x)
+    e (cond-same-Nats b (startedOf x))
+
+everOpen-from-started : (p : ℕ) → (s s0 : State) →
+    startedOf s ≡ startedOf s0 → everOpen p s0 ≡ true → everOpen p s ≡ true
+unfolding everOpen
+everOpen-from-started p s s0 e h =
+  subst (λ z. (equal p zero || seen p z) ≡ true) (sym e) h
+
+everOpen-step : (e : Event) → (s : State) → (p : ℕ) →
+    everOpen p s ≡ true → everOpen p (step e s) ≡ true
+unfolding step everOpen startedOf
+everOpen-step prepare (state pr l pm pe o ph st sl) p h =
+  everOpen-from-started p
+    (cond (leB (suc pr) l && leB (suc pr) pm)
+      (state (suc pr) l pm (cond (seen (suc pr) pe) pe (cons (suc pr) pe)) o ph st sl)
+      (state pr l pm pe o ph st sl))
+    (state pr l pm pe o ph st sl)
+    (startedOf-cond-same (leB (suc pr) l && leB (suc pr) pm)
+      (state (suc pr) l pm (cond (seen (suc pr) pe) pe (cons (suc pr) pe)) o ph st sl)
+      (state pr l pm pe o ph st sl) refl)
+    h
+everOpen-step (peerFrame q) (state pr l pm pe o ph st sl) p h =
+  everOpen-from-started p
+    (cond (leB q l && leB (suc pr) q && not (seen q pe))
+      (state pr l pm (cons q pe) o ph st sl)
+      (state pr l pm pe o ph st sl))
+    (state pr l pm pe o ph st sl)
+    (startedOf-cond-same (leB q l && leB (suc pr) q && not (seen q pe))
+      (state pr l pm (cons q pe) o ph st sl)
+      (state pr l pm pe o ph st sl) refl)
+    h
+everOpen-step (raise n) (state pr l pm pe o ph st sl) p h = h
+everOpen-step (start q) (state pr l pm pe o ph st sl) p h =
+  subst (λ z. (equal p zero || seen p z) ≡ true)
+    (sym (startedOf-cond (seen q pe && leB q pr)
+      (state pr l pm (removeN q pe) (openMore (entry q zero false) o) ph (cons q st) sl)
+      (state pr l pm pe o ph st sl)))
+    (helper (seen q pe && leB q pr) refl)
+  where
+    helper : (b : Bool) → b ≡ (seen q pe && leB q pr) →
+        (equal p zero || seen p (cond b (cons q st) st)) ≡ true
+    helper true he =
+      or-true-elim (equal p zero) (seen p st)
+        ((equal p zero || seen p (cons q st)) ≡ true) h
+        (λ e. or-true-left (equal p zero) (seen p (cons q st)) e)
+        (λ e. or-true-right (equal p zero) (seen p (cons q st))
+          (seen-weaken p q st e))
+    helper false he = h
+everOpen-step (seal q) (state pr l pm pe o ph st sl) p h =
+  everOpen-from-started p
+    (cond (openActive q o)
+      (state pr l pm pe (bump q o) ph st
+        (sealMore (seal ph q (nextOf q o)) sl))
+      (state pr l pm pe o ph st sl))
+    (state pr l pm pe o ph st sl)
+    (startedOf-cond-same (openActive q o)
+      (state pr l pm pe (bump q o) ph st
+        (sealMore (seal ph q (nextOf q o)) sl))
+      (state pr l pm pe o ph st sl) refl)
+    h
+everOpen-step update (state pr l pm pe o ph st sl) p h = h
+everOpen-step (abandon q) (state pr l pm pe o ph st sl) p h = h
+everOpen-step (finish q) (state pr l pm pe o ph st sl) p h =
+  everOpen-from-started p
+    (cond (openHas q o && abandonedOf q o)
+      (state pr (suc l) pm pe (removeOpen q o) ph st sl)
+      (state pr l pm pe o ph st sl))
+    (state pr l pm pe o ph st sl)
+    (startedOf-cond-same (openHas q o && abandonedOf q o)
+      (state pr (suc l) pm pe (removeOpen q o) ph st sl)
+      (state pr l pm pe o ph st sl) refl)
+    h
+
+-- Abandoning and bumping keep the number of open paths.
+mark-openLength : (p : ℕ) → (ol : OpenList) →
+    openLength (markAbandoned p ol) ≡ openLength ol
+unfolding markAbandoned openLength
+mark-openLength p noOpen = refl
+mark-openLength p (openMore (entry q n a) rest) =
+  helper (equal p q) refl (mark-openLength p rest)
+  where
+    helper : (b : Bool) → b ≡ equal p q →
+        openLength (markAbandoned p rest) ≡ openLength rest →
+        openLength (cond b (openMore (entry q n true) rest)
+          (openMore (entry q n a) (markAbandoned p rest))) ≡ suc (openLength rest)
+    helper true he ih = refl
+    helper false he ih = ap suc ih
+
+bump-openLength : (p : ℕ) → (ol : OpenList) →
+    openLength (bump p ol) ≡ openLength ol
+unfolding bump openLength
+bump-openLength p noOpen = refl
+bump-openLength p (openMore (entry q n a) rest) =
+  helper (equal p q) refl (bump-openLength p rest)
+  where
+    helper : (b : Bool) → b ≡ equal p q →
+        openLength (bump p rest) ≡ openLength rest →
+        openLength (cond b (openMore (entry q (suc n) a) rest)
+          (openMore (entry q n a) (bump p rest))) ≡ suc (openLength rest)
+    helper true he ih = refl
+    helper false he ih = ap suc ih
+
+-- Preservation of the invariants, one event at a time.
+good-update : (s : State) → (L0 : ℕ) → Good s L0 → Good (step update s) L0
+unfolding step startedOf preparedOf localMaxOf pendingOf everOpen openOf sealedOf
+good-update (state pr l pm pe o ph st sl) L0
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) =
+  good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13
+
+good-raise : (n : ℕ) → (s : State) → (L0 : ℕ) →
+    Good s L0 → Good (step (raise n) s) L0
+unfolding step startedOf preparedOf localMaxOf pendingOf everOpen openOf sealedOf
+good-raise n (state pr l pm pe o ph st sl) L0
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) =
+  good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13
+
+good-abandon : (q : ℕ) → (s : State) → (L0 : ℕ) →
+    Good s L0 → Good (step (abandon q) s) L0
+unfolding step markAbandoned startedOf preparedOf localMaxOf pendingOf everOpen openOf sealedOf
+good-abandon q (state pr l pm pe o ph st sl) L0
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) =
+  good
+    f1
+    f2
+    f3
+    f4
+    f5
+    f6
+    f7
+    (λ p h. f8 p (subst (λ z. z ≡ true) (mark-openHas p q o) h))
+    (openNodup-mark q o f9)
+    f10
+    (λ p h. subst (λ z. belowB p z sl ≡ true) (sym (mark-next p q o))
+      (f11 p (subst (λ z. z ≡ true) (mark-openHas p q o) h)))
+    f12
+    (subst (λ z. l + z ≡ L0 + lengthN st + 1) (sym (mark-openLength q o)) f13)
+
+cond-state-true : (x y : State) → cond true x y ≡ x
+cond-state-true x y = refl
+
+cond-state-false : (x y : State) → cond false x y ≡ y
+cond-state-false x y = refl
+
+good-seal : (q : ℕ) → (s : State) → (L0 : ℕ) →
+    Good s L0 → Good (step (seal q) s) L0
+unfolding step openActive bump startedOf preparedOf localMaxOf pendingOf everOpen
+  openOf sealedOf sealHasPath
+good-seal q (state pr l pm pe o ph st sl) L0
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) =
+  helper (openActive q o) refl helperTrue
+  where
+    oldState : State
+    oldState = state pr l pm pe o ph st sl
+    newState : State
+    newState = state pr l pm pe (bump q o) ph st
+      (sealMore (seal ph q (nextOf q o)) sl)
+
+    gOld : Good oldState L0
+    gOld = good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13
+
+    helper : (b : Bool) → b ≡ openActive q o →
+        (openActive q o ≡ true → Good newState L0) →
+        Good (cond b newState oldState) L0
+    helper false he special =
+      subst (λ s. Good s L0) (sym (cond-state-false newState oldState)) gOld
+    helper true he special = special (sym he)
+
+    helperTrue : openActive q o ≡ true → Good newState L0
+    helperTrue hActive =
+      good
+        f1
+        f2
+        f3
+        f4
+        f5
+        f6
+        f7
+        (λ p h. f8 p (subst (λ z. z ≡ true) (bump-openHas p q o) h))
+        (openNodup-bump q o f9)
+        (λ p n. countSeal-add-le p n q (nextOf q o) ph sl (f10 p n)
+          (λ hp hn. countSeal-zero-unseen p n sl
+            (sealSeen-false-eqv p n hp hn)))
+        (λ p h. sealedBeforeNew p h)
+        (λ p h. or-true-elim (equal p q) (sealHasPath p sl)
+          (everOpen p newState ≡ true) h
+          (λ e. subst (λ z. everOpen z newState ≡ true)
+            (sym (equal-sound p q e)) (f8 q hHas))
+          (λ hOld. f12 p hOld))
+        (subst (λ z. l + z ≡ L0 + lengthN st + 1)
+          (sym (bump-openLength q o)) f13)
+      where
+        hHas : openHas q o ≡ true
+        hHas = and-true-left (openHas q o) (not (abandonedOf q o)) hActive
+
+        sealSeen-false-eqv : (p n : ℕ) → equal p q ≡ true →
+            equal n (nextOf q o) ≡ true → sealSeen p n sl ≡ false
+        sealSeen-false-eqv p n hp hn =
+          subst (λ z. sealSeen z n sl ≡ false)
+            (sym (equal-sound p q hp))
+            (subst (λ z. sealSeen q z sl ≡ false)
+              (sym (equal-sound n (nextOf q o) hn))
+              (belowB-unseen q (nextOf q o) sl (f11 q hHas)))
+
+        sealedBeforeNew : (p : ℕ) → openHas p (bump q o) ≡ true →
+            belowB p (nextOf p (bump q o))
+              (sealMore (seal ph q (nextOf q o)) sl) ≡ true
+        sealedBeforeNew p hNew =
+          helperEq (equal p q) refl
+          where
+            hOld : openHas p o ≡ true
+            hOld = subst (λ z. z ≡ true) (bump-openHas p q o) hNew
+
+            helperEq : (b : Bool) → b ≡ equal p q →
+                belowB p (nextOf p (bump q o))
+                  (sealMore (seal ph q (nextOf q o)) sl) ≡ true
+            helperEq true he =
+              subst (λ z. belowB z (nextOf z (bump q o))
+                  (sealMore (seal ph q (nextOf q o)) sl) ≡ true)
+                (sym e)
+                (subst (λ z. belowB q z
+                    (sealMore (seal ph q (nextOf q o)) sl) ≡ true)
+                  (sym (bump-next-self q o hHas))
+                  (belowB-add-self q (nextOf q o) ph sl (f11 q hHas)))
+              where
+                e : p ≡ q
+                e = equal-sound p q (sym he)
+            helperEq false he =
+              subst (λ z. belowB p z
+                  (sealMore (seal ph q (nextOf q o)) sl) ≡ true)
+                (sym (bump-next-other p q o (sym he)))
+                (belowB-add-other p q (nextOf p o) (nextOf q o) ph sl
+                  (sym he) (f11 p hOld))
+
+good-finish : (q : ℕ) → (s : State) → (L0 : ℕ) →
+    Good s L0 → Good (step (finish q) s) L0
+unfolding step startedOf preparedOf localMaxOf pendingOf everOpen openOf sealedOf
+  openLength lengthN
+good-finish q (state pr l pm pe o ph st sl) L0
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) =
+  helper (openHas q o && abandonedOf q o) refl helperTrue
+  where
+    oldState : State
+    oldState = state pr l pm pe o ph st sl
+    newState : State
+    newState = state pr (suc l) pm pe (removeOpen q o) ph st sl
+
+    gOld : Good oldState L0
+    gOld = good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13
+
+    helper : (b : Bool) → b ≡ (openHas q o && abandonedOf q o) →
+        ((openHas q o && abandonedOf q o) ≡ true → Good newState L0) →
+        Good (cond b newState oldState) L0
+    helper false he special =
+      subst (λ s. Good s L0) (sym (cond-state-false newState oldState)) gOld
+    helper true he special = special (sym he)
+
+    helperTrue : (openHas q o && abandonedOf q o) ≡ true → Good newState L0
+    helperTrue hCond =
+      good
+        f1
+        f2
+        f3
+        (leB-weaken pr l f4)
+        f5
+        f6
+        (λ p h. leB-weaken p l (f7 p h))
+        (λ p h. openKnownNew p h)
+        (openNodup-remove q o f9)
+        f10
+        (λ p h. sealedBeforeNew p h)
+        f12
+        localEq
+      where
+        hHas : openHas q o ≡ true
+        hHas = and-true-left (openHas q o) (abandonedOf q o) hCond
+
+        openKnownNew : (p : ℕ) → openHas p (removeOpen q o) ≡ true →
+            everOpen p newState ≡ true
+        openKnownNew p hNew =
+          helperEq (equal p q) refl hNew
+          where
+            helperEq : (b : Bool) → b ≡ equal p q →
+                openHas p (removeOpen q o) ≡ true →
+                everOpen p newState ≡ true
+            helperEq true he h =
+              absurd (true≢false
+                (sym (subst (λ z. openHas z (removeOpen q o) ≡ true) e h) ∙
+                 openHas-remove-self q o))
+              where
+                e : p ≡ q
+                e = equal-sound p q (sym he)
+            helperEq false he h =
+              f8 p (subst (λ z. z ≡ true)
+                (openHas-remove-other p q o (sym he)) h)
+
+        sealedBeforeNew : (p : ℕ) → openHas p (removeOpen q o) ≡ true →
+            belowB p (nextOf p (removeOpen q o)) sl ≡ true
+        sealedBeforeNew p hNew =
+          helperEq (equal p q) refl hNew
+          where
+            helperEq : (b : Bool) → b ≡ equal p q →
+                openHas p (removeOpen q o) ≡ true →
+                belowB p (nextOf p (removeOpen q o)) sl ≡ true
+            helperEq true he h =
+              absurd (true≢false
+                (sym (subst (λ z. openHas z (removeOpen q o) ≡ true) e h) ∙
+                 openHas-remove-self q o))
+              where
+                e : p ≡ q
+                e = equal-sound p q (sym he)
+            helperEq false he h =
+              subst (λ z. belowB p z sl ≡ true)
+                (sym (nextOf-remove-other p q o (sym he)))
+                (f11 p (subst (λ z. z ≡ true)
+                  (openHas-remove-other p q o (sym he)) h))
+
+        hCount : openCount q o ≡ one
+        hCount = openCount-one-of-openHas q o f9 hHas
+
+        eqLenOld : openLength o ≡ suc (openLength (removeOpen q o))
+        eqLenOld =
+          subst (λ z. openLength o ≡ openLength (removeOpen q o) + z)
+            hCount (openLength-remove-add q o)
+
+        localEq : suc l + openLength (removeOpen q o) ≡
+            L0 + lengthN st + 1
+        localEq =
+          suc-add l (openLength (removeOpen q o)) ∙
+          ap (λ z. l + z) (sym eqLenOld) ∙
+          f13
+
+good-peerFrame : (q : ℕ) → (s : State) → (L0 : ℕ) →
+    Good s L0 → Good (step (peerFrame q) s) L0
+unfolding step startedOf preparedOf localMaxOf pendingOf everOpen openOf sealedOf
+  lengthN equal seen
+good-peerFrame q (state pr l pm pe o ph st sl) L0
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) =
+  helper (leB q l && leB (suc pr) q && not (seen q pe)) refl helperTrue
+  where
+    oldState : State
+    oldState = state pr l pm pe o ph st sl
+    newState : State
+    newState = state pr l pm (cons q pe) o ph st sl
+
+    gOld : Good oldState L0
+    gOld = good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13
+
+    helper : (b : Bool) → b ≡ (leB q l && leB (suc pr) q && not (seen q pe)) →
+        ((leB q l && leB (suc pr) q && not (seen q pe)) ≡ true →
+          Good newState L0) →
+        Good (cond b newState oldState) L0
+    helper false he special =
+      subst (λ s. Good s L0) (sym (cond-state-false newState oldState)) gOld
+    helper true he special = special (sym he)
+
+    helperTrue : (leB q l && leB (suc pr) q && not (seen q pe)) ≡ true →
+        Good newState L0
+    helperTrue hCond =
+      good
+        f1 f2 f3 f4
+        (nodup-cons q pe f5 hNotSeen)
+        pendingClosedNew
+        pendingBoundNew
+        f8 f9 f10 f11 f12 f13
+      where
+        hCondLeft : (leB q l && leB (suc pr) q) ≡ true
+        hCondLeft = and-true-left (leB q l && leB (suc pr) q)
+          (not (seen q pe)) hCond
+        hNotNot : not (seen q pe) ≡ true
+        hNotNot = and-true-right (leB q l && leB (suc pr) q)
+          (not (seen q pe)) hCond
+        hqL : leB q l ≡ true
+        hqL = and-true-left (leB q l) (leB (suc pr) q) hCondLeft
+        hqAbove : leB (suc pr) q ≡ true
+        hqAbove = and-true-right (leB q l) (leB (suc pr) q) hCondLeft
+        hNotSeen : seen q pe ≡ false
+        hNotSeen = not-true-is-false (seen q pe) hNotNot
+
+        hqNotZero : equal q zero ≡ false
+        hqNotZero =
+          not-true-is-false-b (equal q zero) (λ e.
+            not-suc-le-zero (subst (λ z. suc pr ≤ z)
+              (equal-sound q zero e) (leB-sound (suc pr) q hqAbove)))
+        hqNotStarted : seen q st ≡ false
+        hqNotStarted =
+          not-true-is-false-b (seen q st) (λ e.
+            not-suc-le_self pr
+              (le_trans (leB-sound (suc pr) q hqAbove)
+                (leB-sound q pr (f3 q e))))
+        hEverQ : everOpen q oldState ≡ false
+        hEverQ = or-false-intro (equal q zero) (seen q st) hqNotZero hqNotStarted
+
+        pendingClosedNew : (p : ℕ) → seen p (cons q pe) ≡ true →
+            everOpen p newState ≡ false
+        pendingClosedNew p hSeen =
+          or-true-elim (equal p q) (seen p pe) (everOpen p newState ≡ false)
+            hSeen
+            (λ e. subst (λ z. everOpen z newState ≡ false)
+              (sym (equal-sound p q e)) hEverQ)
+            (λ hOld. f6 p hOld)
+
+        pendingBoundNew : (p : ℕ) → seen p (cons q pe) ≡ true →
+            leB p l ≡ true
+        pendingBoundNew p hSeen =
+          or-true-elim (equal p q) (seen p pe) (leB p l ≡ true) hSeen
+            (λ e. subst (λ z. leB z l ≡ true)
+              (sym (equal-sound p q e)) hqL)
+            (λ hOld. f7 p hOld)
+
+cond-true-Nats : (a b : Nats) → cond true a b ≡ a
+cond-true-Nats a b = refl
+
+cond-false-Nats : (a b : Nats) → cond false a b ≡ b
+cond-false-Nats a b = refl
+
+good-prepare : (s : State) → (L0 : ℕ) →
+    Good s L0 → Good (step prepare s) L0
+unfolding step startedOf preparedOf localMaxOf pendingOf everOpen openOf sealedOf
+  lengthN equal seen
+good-prepare (state pr l pm pe o ph st sl) L0
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) =
+  helper (leB (suc pr) l && leB (suc pr) pm) refl helperTrue
+  where
+    oldState : State
+    oldState = state pr l pm pe o ph st sl
+    newState : State
+    newState = state (suc pr) l pm
+      (cond (seen (suc pr) pe) pe (cons (suc pr) pe)) o ph st sl
+
+    gOld : Good oldState L0
+    gOld = good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13
+
+    helper : (b : Bool) → b ≡ (leB (suc pr) l && leB (suc pr) pm) →
+        ((leB (suc pr) l && leB (suc pr) pm) ≡ true → Good newState L0) →
+        Good (cond b newState oldState) L0
+    helper false he special =
+      subst (λ s. Good s L0) (sym (cond-state-false newState oldState)) gOld
+    helper true he special = special (sym he)
+
+    helperTrue : (leB (suc pr) l && leB (suc pr) pm) ≡ true →
+        Good newState L0
+    helperTrue hCond =
+      good
+        f1
+        f2
+        (λ p h. leB-weaken p pr (f3 p h))
+        hL
+        (pendingGood (seen (suc pr) pe) refl).0
+        (pendingGood (seen (suc pr) pe) refl).1
+        (pendingGood (seen (suc pr) pe) refl).2
+        f8
+        f9
+        f10
+        f11
+        f12
+        f13
+      where
+        hL : leB (suc pr) l ≡ true
+        hL = and-true-left (leB (suc pr) l) (leB (suc pr) pm) hCond
+        hPM : leB (suc pr) pm ≡ true
+        hPM = and-true-right (leB (suc pr) l) (leB (suc pr) pm) hCond
+
+        hPnewNotStarted : seen (suc pr) st ≡ false
+        hPnewNotStarted =
+          not-true-is-false-b (seen (suc pr) st) (λ e.
+            not-suc-le_self pr (leB-sound (suc pr) pr (f3 (suc pr) e)))
+
+        hEverPnew : everOpen (suc pr) newState ≡ false
+        hEverPnew =
+          or-false-intro (equal (suc pr) zero) (seen (suc pr) st)
+            refl hPnewNotStarted
+
+        pendingGood : (bp : Bool) → bp ≡ seen (suc pr) pe →
+            Nodup (cond bp pe (cons (suc pr) pe)) ×
+            ((p : ℕ) → seen p (cond bp pe (cons (suc pr) pe)) ≡ true →
+              everOpen p newState ≡ false) ×
+            ((p : ℕ) → seen p (cond bp pe (cons (suc pr) pe)) ≡ true →
+              leB p l ≡ true)
+        pendingGood true he =
+          ( subst (λ z. Nodup z)
+              (sym (cond-true-Nats pe (cons (suc pr) pe))) f5
+          , subst (λ z. (p : ℕ) → seen p z ≡ true →
+                everOpen p newState ≡ false)
+              (sym (cond-true-Nats pe (cons (suc pr) pe))) f6
+          , subst (λ z. (p : ℕ) → seen p z ≡ true → leB p l ≡ true)
+              (sym (cond-true-Nats pe (cons (suc pr) pe))) f7 )
+        pendingGood false he =
+          ( subst (λ z. Nodup z)
+              (sym (cond-false-Nats pe (cons (suc pr) pe)))
+              (nodup-cons (suc pr) pe f5 (sym he))
+          , subst (λ z. (p : ℕ) → seen p z ≡ true →
+                everOpen p newState ≡ false)
+              (sym (cond-false-Nats pe (cons (suc pr) pe)))
+              closedCons
+          , subst (λ z. (p : ℕ) → seen p z ≡ true → leB p l ≡ true)
+              (sym (cond-false-Nats pe (cons (suc pr) pe)))
+              boundCons )
+          where
+            closedCons : (p : ℕ) → seen p (cons (suc pr) pe) ≡ true →
+                everOpen p newState ≡ false
+            closedCons p hSeen =
+              or-true-elim (equal p (suc pr)) (seen p pe)
+                (everOpen p newState ≡ false) hSeen
+                (λ e. subst (λ z. everOpen z newState ≡ false)
+                  (sym (equal-sound p (suc pr) e)) hEverPnew)
+                (λ hOld. f6 p hOld)
+            boundCons : (p : ℕ) → seen p (cons (suc pr) pe) ≡ true →
+                leB p l ≡ true
+            boundCons p hSeen =
+              or-true-elim (equal p (suc pr)) (seen p pe)
+                (leB p l ≡ true) hSeen
+                (λ e. subst (λ z. leB z l ≡ true)
+                  (sym (equal-sound p (suc pr) e)) hL)
+                (λ hOld. f7 p hOld)
+
+seen-removeN-implies : (p q : ℕ) → (l : Nats) →
+    seen p (removeN q l) ≡ true → seen p l ≡ true
+unfolding removeN seen equal
+seen-removeN-implies p q nil h = absurd (false≢true h)
+seen-removeN-implies p q (cons x xs) h =
+  helper (equal q x) refl
+    (λ hrest. seen-removeN-implies p q xs hrest) h
+  where
+    helper : (b : Bool) → b ≡ equal q x →
+        (seen p (removeN q xs) ≡ true → seen p xs ≡ true) →
+        seen p (cond b (removeN q xs) (cons x (removeN q xs))) ≡ true →
+        (equal p x || seen p xs) ≡ true
+    helper true he ih hh =
+      or-true-right (equal p x) (seen p xs) (ih hh)
+    helper false he ih hh =
+      or-true-elim (equal p x) (seen p (removeN q xs))
+        ((equal p x || seen p xs) ≡ true) hh
+        (λ e. or-true-left (equal p x) (seen p xs) e)
+        (λ e. or-true-right (equal p x) (seen p xs) (ih e))
+
+good-start : (q : ℕ) → (s : State) → (L0 : ℕ) →
+    Good s L0 → Good (step (start q) s) L0
+unfolding step startedOf preparedOf localMaxOf pendingOf everOpen openOf sealedOf
+  lengthN equal seen openHas nextOf openLength
+good-start q (state pr l pm pe o ph st sl) L0
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) =
+  helper (seen q pe && leB q pr) refl helperTrue
+  where
+    oldState : State
+    oldState = state pr l pm pe o ph st sl
+    newState : State
+    newState = state pr l pm (removeN q pe)
+      (openMore (entry q zero false) o) ph (cons q st) sl
+
+    gOld : Good oldState L0
+    gOld = good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13
+
+    helper : (b : Bool) → b ≡ (seen q pe && leB q pr) →
+        ((seen q pe && leB q pr) ≡ true → Good newState L0) →
+        Good (cond b newState oldState) L0
+    helper false he special =
+      subst (λ s. Good s L0) (sym (cond-state-false newState oldState)) gOld
+    helper true he special = special (sym he)
+
+    helperTrue : (seen q pe && leB q pr) ≡ true → Good newState L0
+    helperTrue hCond =
+      good
+        (nodup-cons q st f1 hQNotStarted)
+        noZeroNew
+        startedBeforeNew
+        f4
+        (nodup-remove q pe f5)
+        pendingClosedNew
+        (λ p h. f7 p (seen-removeN-implies p q pe h))
+        openKnownNew
+        (openNodup-add q o f9 hNoOpenQ)
+        f10
+        sealedBeforeNew
+        (λ p h. grow p (f12 p h))
+        (ap suc f13)
+      where
+        hSeenPend : seen q pe ≡ true
+        hSeenPend = and-true-left (seen q pe) (leB q pr) hCond
+        hLeqPr : leB q pr ≡ true
+        hLeqPr = and-true-right (seen q pe) (leB q pr) hCond
+
+        hEverFalse : everOpen q oldState ≡ false
+        hEverFalse = f6 q hSeenPend
+        hQNotZero : equal q zero ≡ false
+        hQNotZero = or-false-left (equal q zero) (seen q st) hEverFalse
+        hQNotStarted : seen q st ≡ false
+        hQNotStarted = or-false-right (equal q zero) (seen q st) hEverFalse
+        hZeroQNotTrue : equal zero q ≡ false
+        hZeroQNotTrue = equal-false-sym q zero hQNotZero
+
+        noZeroNew : seen zero (cons q st) ≡ false
+        noZeroNew =
+          or-false-intro (equal zero q) (seen zero st)
+            hZeroQNotTrue f2
+
+        startedBeforeNew : (p : ℕ) → seen p (cons q st) ≡ true →
+            leB p pr ≡ true
+        startedBeforeNew p hSeen =
+          or-true-elim (equal p q) (seen p st) (leB p pr ≡ true) hSeen
+            (λ e. subst (λ z. leB z pr ≡ true)
+              (sym (equal-sound p q e)) hLeqPr)
+            (λ hOld. f3 p hOld)
+
+        hNoOpenQ : openHas q o ≡ false
+        hNoOpenQ =
+          not-true-is-false-b (openHas q o) (λ hOpen.
+            true≢false (sym (f8 q hOpen) ∙ hEverFalse))
+
+        grow : (p : ℕ) → everOpen p oldState ≡ true →
+            everOpen p newState ≡ true
+        grow p hEver =
+          or-true-elim (equal p zero) (seen p st)
+            (everOpen p newState ≡ true) hEver
+            (λ e. or-true-left (equal p zero) (seen p (cons q st)) e)
+            (λ e. or-true-right (equal p zero) (seen p (cons q st))
+              (seen-weaken p q st e))
+
+        pendingClosedNew : (p : ℕ) → seen p (removeN q pe) ≡ true →
+            everOpen p newState ≡ false
+        pendingClosedNew p hRem =
+          pcHelper p (seen-removeN-implies p q pe hRem) hRem
+          where
+            pcHelper : (r : ℕ) → seen r pe ≡ true →
+                seen r (removeN q pe) ≡ true →
+                everOpen r newState ≡ false
+            pcHelper r hOld hR =
+              or-false-intro (equal r zero) (seen r (cons q st))
+                hRNotZero hSeenConsFalse
+              where
+                hREver : everOpen r oldState ≡ false
+                hREver = f6 r hOld
+                hRNotZero : equal r zero ≡ false
+                hRNotZero = or-false-left (equal r zero) (seen r st) hREver
+                hRNotStarted : seen r st ≡ false
+                hRNotStarted = or-false-right (equal r zero) (seen r st) hREver
+
+                hRQFalse : equal r q ≡ false
+                hRQFalse =
+                  not-true-is-false-b (equal r q) (λ e.
+                    true≢false
+                      (sym (subst (λ z. seen z (removeN q pe) ≡ true)
+                        (equal-sound r q e) hR) ∙
+                       seen-removeN-false q pe))
+
+                hSeenConsFalse : seen r (cons q st) ≡ false
+                hSeenConsFalse =
+                  or-false-intro (equal r q) (seen r st)
+                    hRQFalse hRNotStarted
+
+        openKnownNew : (p : ℕ) →
+            openHas p (openMore (entry q zero false) o) ≡ true →
+            everOpen p newState ≡ true
+        openKnownNew p hOpen =
+          or-true-elim (equal p q) (openHas p o)
+            (everOpen p newState ≡ true) hOpen
+            (λ e. subst (λ z. everOpen z newState ≡ true)
+              (sym (equal-sound p q e))
+              (or-true-right (equal q zero) (seen q (cons q st))
+                (seen-self q st)))
+            (λ hOld. grow p (f8 p hOld))
+
+        sealedBeforeNew : (p : ℕ) →
+            openHas p (openMore (entry q zero false) o) ≡ true →
+            belowB p (nextOf p (openMore (entry q zero false) o)) sl ≡ true
+        sealedBeforeNew p hOpen =
+          helperEq (equal p q) refl
+          where
+            helperEq : (b : Bool) → b ≡ equal p q →
+                belowB p (nextOf p (openMore (entry q zero false) o))
+                  sl ≡ true
+            helperEq true he =
+              handlerTrue (sym he)
+              where
+                hNoSealQ : sealHasPath q sl ≡ false
+                hNoSealQ =
+                  not-true-is-false-b (sealHasPath q sl) (λ h.
+                    true≢false (sym (f12 q h) ∙ hEverFalse))
+                handlerTrue : equal p q ≡ true →
+                    belowB p (nextOf p (openMore (entry q zero false) o))
+                      sl ≡ true
+                handlerTrue hp =
+                  helperP
+                    (subst (λ z. belowB z zero sl ≡ true)
+                      (sym (equal-sound p q hp))
+                      (belowB-zero-of-no-path q sl hNoSealQ))
+                  where
+                    helperP : belowB p zero sl ≡ true →
+                        belowB p (nextOf p (openMore (entry q zero false) o))
+                          sl ≡ true
+                    helperP hZero =
+                      subst (λ z. belowB p z sl ≡ true)
+                        (sym (cond-true-eq (equal p q) hp zero (nextOf p o)))
+                        hZero
+            helperEq false he =
+              subst (λ z. belowB p z sl ≡ true)
+                (sym (cond-false-eq (equal p q) (sym he) zero (nextOf p o)))
+                (f11 p (or-false-left-true (equal p q) (openHas p o)
+                  (sym he) hOpen))
+
+good-step : (e : Event) → (s : State) → (L0 : ℕ) →
+    Good s L0 → Good (step e s) L0
+good-step prepare s L0 g = good-prepare s L0 g
+good-step (peerFrame q) s L0 g = good-peerFrame q s L0 g
+good-step (raise n) s L0 g = good-raise n s L0 g
+good-step (start q) s L0 g = good-start q s L0 g
+good-step (seal q) s L0 g = good-seal q s L0 g
+good-step update s L0 g = good-update s L0 g
+good-step (abandon q) s L0 g = good-abandon q s L0 g
+good-step (finish q) s L0 g = good-finish q s L0 g
+
+good-run : (es : EventList) → (s : State) → (L0 : ℕ) →
+    Good s L0 → Good (run es s) L0
+unfolding run
+good-run finishList s L0 g = g
+good-run (later e es) s L0 g =
+  good-run es (step e s) L0 (good-step e s L0 g)
+
+good-run-initial : (es : EventList) → (L0 P0 : ℕ) →
+    Good (run es (initial L0 P0)) L0
+good-run-initial es L0 P0 =
+  good-run es (initial L0 P0) L0 (good-initial L0 P0)
+
+-- Field accessors for the invariants.
+sealedUniqueOf : (s : State) → (L0 : ℕ) → Good s L0 → (p n : ℕ) →
+    countSeal p n (sealedOf s) ≤ one
+sealedUniqueOf s L0
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) p n = f10 p n
+
+startedNodupOf : (s : State) → (L0 : ℕ) → Good s L0 →
+    Nodup (startedOf s)
+startedNodupOf s L0
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) = f1
+
+startedNoZeroOf : (s : State) → (L0 : ℕ) → Good s L0 →
+    seen zero (startedOf s) ≡ false
+startedNoZeroOf s L0
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) = f2
+
+startedBeforeOf : (s : State) → (L0 : ℕ) → Good s L0 → (p : ℕ) →
+    seen p (startedOf s) ≡ true → leB p (preparedOf s) ≡ true
+startedBeforeOf s L0
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) = f3
+
+preparedLeLocalOf : (s : State) → (L0 : ℕ) → Good s L0 →
+    leB (preparedOf s) (localMaxOf s) ≡ true
+preparedLeLocalOf s L0
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) = f4
+
+pendingNodupOf : (s : State) → (L0 : ℕ) → Good s L0 →
+    Nodup (pendingOf s)
+pendingNodupOf s L0
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) = f5
+
+pendingClosedOf : (s : State) → (L0 : ℕ) → Good s L0 → (p : ℕ) →
+    seen p (pendingOf s) ≡ true → everOpen p s ≡ false
+pendingClosedOf s L0
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) = f6
+
+pendingBoundOf : (s : State) → (L0 : ℕ) → Good s L0 → (p : ℕ) →
+    seen p (pendingOf s) ≡ true → leB p (localMaxOf s) ≡ true
+pendingBoundOf s L0
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) = f7
+
+openKnownOf : (s : State) → (L0 : ℕ) → Good s L0 → (p : ℕ) →
+    openHas p (openOf s) ≡ true → everOpen p s ≡ true
+openKnownOf s L0
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) = f8
+
+openNodupOf : (s : State) → (L0 : ℕ) → Good s L0 →
+    openNodup (openOf s)
+openNodupOf s L0
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) = f9
+
+sealedBeforeOf : (s : State) → (L0 : ℕ) → Good s L0 → (p : ℕ) →
+    openHas p (openOf s) ≡ true →
+    belowB p (nextOf p (openOf s)) (sealedOf s) ≡ true
+sealedBeforeOf s L0
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) = f11
+
+sealedKnownOf : (s : State) → (L0 : ℕ) → Good s L0 → (p : ℕ) →
+    sealHasPath p (sealedOf s) ≡ true → everOpen p s ≡ true
+sealedKnownOf s L0
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) = f12
+
+localMaxEqOf : (s : State) → (L0 : ℕ) → Good s L0 →
+    localMaxOf s + openLength (openOf s) ≡ L0 + lengthN (startedOf s) + 1
+localMaxEqOf s L0
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) = f13
+
+-- Theorem 1 (nonce unique): no path and packet number is ever sealed twice.
+theorem-nonce-unique : (L0 P0 : ℕ) → (es : EventList) → (p n : ℕ) →
+    countSeal p n (sealedOf (run es (initial L0 P0))) ≤ one
+theorem-nonce-unique L0 P0 es p n =
+  sealedUniqueOf (run es (initial L0 P0)) L0
+    (good-run-initial es L0 P0) p n
+
+-- Theorem 2 (started once): no path ID is started twice and path 0 never is.
+theorem-started-once : (L0 P0 : ℕ) → (es : EventList) → (p : ℕ) →
+    countN p (startedOf (run es (initial L0 P0))) ≤ one ×
+    seen zero (startedOf (run es (initial L0 P0))) ≡ false
+unfolding Nodup
+theorem-started-once L0 P0 es p =
+  ( startedNodupOf (run es (initial L0 P0)) L0 (good-run-initial es L0 P0) p
+  , startedNoZeroOf (run es (initial L0 P0)) L0 (good-run-initial es L0 P0) )
+
+-- A failed open test stays failed when the list is the same.
+openHas-false-cong : (p : ℕ) → (ol1 ol2 : OpenList) → ol1 ≡ ol2 →
+    openHas p ol1 ≡ false → openHas p ol2 ≡ false
+openHas-false-cong p ol1 ol2 e h =
+  subst (λ z. openHas p z ≡ false) e h
+
+-- A closed path stays closed across one event.
+open-closed-step : (e : Event) → (s : State) → (L0 : ℕ) → (p : ℕ) →
+    Good s L0 → everOpen p s ≡ true →
+    openHas p (openOf s) ≡ false →
+    openHas p (openOf (step e s)) ≡ false
+unfolding step openOf openHas startedOf everOpen pendingOf
+open-closed-step prepare (state pr l pm pe o ph st sl) L0 p
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) hEver hClosed =
+  openHas-false-cong p o
+    (openOf (cond (leB (suc pr) l && leB (suc pr) pm)
+      (state (suc pr) l pm (cond (seen (suc pr) pe) pe (cons (suc pr) pe)) o ph st sl)
+      (state pr l pm pe o ph st sl)))
+    (sym (openOf-cond (leB (suc pr) l && leB (suc pr) pm) _ _
+      ∙ cond-same-Open (leB (suc pr) l && leB (suc pr) pm) o))
+    hClosed
+open-closed-step (peerFrame q) (state pr l pm pe o ph st sl) L0 p
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) hEver hClosed =
+  openHas-false-cong p o
+    (openOf (cond (leB q l && leB (suc pr) q && not (seen q pe))
+      (state pr l pm (cons q pe) o ph st sl)
+      (state pr l pm pe o ph st sl)))
+    (sym (openOf-cond (leB q l && leB (suc pr) q && not (seen q pe)) _ _
+      ∙ cond-same-Open (leB q l && leB (suc pr) q && not (seen q pe)) o))
+    hClosed
+open-closed-step (raise n) (state pr l pm pe o ph st sl) L0 p
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) hEver hClosed = hClosed
+open-closed-step (start q) (state pr l pm pe o ph st sl) L0 p
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) hEver hClosed =
+  helper (seen q pe && leB q pr) refl helperTrue
+  where
+    oldState : State
+    oldState = state pr l pm pe o ph st sl
+    newState : State
+    newState = state pr l pm (removeN q pe)
+      (openMore (entry q zero false) o) ph (cons q st) sl
+
+    helper : (b : Bool) → b ≡ (seen q pe && leB q pr) →
+        ((seen q pe && leB q pr) ≡ true →
+          openHas p (openOf newState) ≡ false) →
+        openHas p (openOf (cond b newState oldState)) ≡ false
+    helper false he special =
+      subst (λ s. openHas p (openOf s) ≡ false) (sym (cond-state-false newState oldState)) hClosed
+    helper true he special = special (sym he)
+
+    helperTrue : (seen q pe && leB q pr) ≡ true →
+        openHas p (openOf newState) ≡ false
+    helperTrue hCond =
+      or-false-intro (equal p q) (openHas p o) hPQFalse hClosed
+      where
+        hSeenPend : seen q pe ≡ true
+        hSeenPend = and-true-left (seen q pe) (leB q pr) hCond
+
+        hPQFalse : equal p q ≡ false
+        hPQFalse =
+          not-true-is-false-b (equal p q) (λ e.
+            true≢false
+              (sym (subst (λ z. everOpen z oldState ≡ true)
+                (equal-sound p q e) hEver) ∙
+               f6 q hSeenPend))
+open-closed-step (seal q) (state pr l pm pe o ph st sl) L0 p
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) hEver hClosed =
+  helper (openActive q o) refl helperTrue
+  where
+    oldState : State
+    oldState = state pr l pm pe o ph st sl
+    newState : State
+    newState = state pr l pm pe (bump q o) ph st
+      (sealMore (seal ph q (nextOf q o)) sl)
+
+    helper : (b : Bool) → b ≡ openActive q o →
+        (openActive q o ≡ true →
+          openHas p (openOf newState) ≡ false) →
+        openHas p (openOf (cond b newState oldState)) ≡ false
+    helper false he special =
+      subst (λ s. openHas p (openOf s) ≡ false) (sym (cond-state-false newState oldState)) hClosed
+    helper true he special = special (sym he)
+
+    helperTrue : openActive q o ≡ true →
+        openHas p (openOf newState) ≡ false
+    helperTrue hActive =
+      subst (λ z. z ≡ false) (sym (bump-openHas p q o)) hClosed
+open-closed-step update (state pr l pm pe o ph st sl) L0 p
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) hEver hClosed = hClosed
+open-closed-step (abandon q) (state pr l pm pe o ph st sl) L0 p
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) hEver hClosed =
+  subst (λ z. z ≡ false) (sym (mark-openHas p q o)) hClosed
+open-closed-step (finish q) (state pr l pm pe o ph st sl) L0 p
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) hEver hClosed =
+  helper (openHas q o && abandonedOf q o) refl helperTrue
+  where
+    oldState : State
+    oldState = state pr l pm pe o ph st sl
+    newState : State
+    newState = state pr (suc l) pm pe (removeOpen q o) ph st sl
+
+    helper : (b : Bool) → b ≡ (openHas q o && abandonedOf q o) →
+        ((openHas q o && abandonedOf q o) ≡ true →
+          openHas p (openOf newState) ≡ false) →
+        openHas p (openOf (cond b newState oldState)) ≡ false
+    helper false he special =
+      subst (λ s. openHas p (openOf s) ≡ false) (sym (cond-state-false newState oldState)) hClosed
+    helper true he special = special (sym he)
+
+    helperTrue : (openHas q o && abandonedOf q o) ≡ true →
+        openHas p (openOf newState) ≡ false
+    helperTrue hCond =
+      helperEq (equal p q) refl
+      where
+        helperEq : (b : Bool) → b ≡ equal p q →
+            openHas p (removeOpen q o) ≡ false
+        helperEq true he =
+          subst (λ z. openHas z (removeOpen q o) ≡ false)
+            (sym (equal-sound p q (sym he))) (openHas-remove-self q o)
+        helperEq false he =
+          subst (λ z. z ≡ false)
+            (sym (openHas-remove-other p q o (sym he))) hClosed
+
+closed-future : (es2 : EventList) → (s : State) → (L0 : ℕ) → (p : ℕ) →
+    Good s L0 → everOpen p s ≡ true →
+    openHas p (openOf s) ≡ false →
+    (seen p (pendingOf (run es2 s)) ≡ false) ×
+    (openHas p (openOf (run es2 s)) ≡ false) ×
+    (everOpen p (run es2 s) ≡ true)
+unfolding run
+closed-future finishList s L0 p
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) hEver hClosed =
+  ( pendingFalse, hClosed, hEver )
+  where
+    pendingFalse : seen p (pendingOf s) ≡ false
+    pendingFalse =
+      not-true-is-false-b (seen p (pendingOf s)) (λ hSeen.
+        true≢false (sym hEver ∙ f6 p hSeen))
+closed-future (later e es2) s L0 p
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) hEver hClosed =
+  closed-future es2 (step e s) L0 p
+    (good-step e s L0
+      (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13))
+    (everOpen-step e s p hEver)
+    (open-closed-step e s L0 p
+      (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) hEver hClosed)
+
+-- Theorem 3 (closed for good): a path ID once in use and no longer open is
+-- never pending or open again after any further events.
+theorem-closed-for-good : (L0 P0 : ℕ) → (es : EventList) → (p : ℕ) →
+    everOpen p (run es (initial L0 P0)) ≡ true →
+    openHas p (openOf (run es (initial L0 P0))) ≡ false →
+    (es2 : EventList) →
+    (seen p (pendingOf (run es2 (run es (initial L0 P0)))) ≡ false) ×
+    (openHas p (openOf (run es2 (run es (initial L0 P0)))) ≡ false)
+theorem-closed-for-good L0 P0 es p hEver hClosed es2 =
+  ( future.0, future.1 )
+  where
+    future : (seen p (pendingOf (run es2 (run es (initial L0 P0)))) ≡ false) ×
+        (openHas p (openOf (run es2 (run es (initial L0 P0)))) ≡ false) ×
+        (everOpen p (run es2 (run es (initial L0 P0))) ≡ true)
+    future =
+      closed-future es2 (run es (initial L0 P0)) L0 p
+        (good-run-initial es L0 P0) hEver hClosed
+
+-- Silent after abandon: open and marked, or closed after having been in use.
+silent : ℕ → State → Bool
+silent p s =
+  (openHas p (openOf s) && abandonedOf p (openOf s)) ||
+  (everOpen p s && not (openHas p (openOf s)))
+
+silent-cases : (p : ℕ) → (s : State) → silent p s ≡ true →
+    ((openHas p (openOf s) ≡ true) × (abandonedOf p (openOf s) ≡ true)) ⊎
+    ((everOpen p s ≡ true) × (openHas p (openOf s) ≡ false))
+unfolding silent
+silent-cases p s h =
+  or-true-elim
+    (openHas p (openOf s) && abandonedOf p (openOf s))
+    (everOpen p s && not (openHas p (openOf s)))
+    (((openHas p (openOf s) ≡ true) × (abandonedOf p (openOf s) ≡ true)) ⊎
+     ((everOpen p s ≡ true) × (openHas p (openOf s) ≡ false)))
+    h
+    (λ e. inl ( and-true-left (openHas p (openOf s))
+          (abandonedOf p (openOf s)) e
+        , and-true-right (openHas p (openOf s))
+          (abandonedOf p (openOf s)) e ))
+    (λ e. inr ( and-true-left (everOpen p s)
+          (not (openHas p (openOf s))) e
+        , not-true-is-false (openHas p (openOf s))
+          (and-true-right (everOpen p s)
+            (not (openHas p (openOf s))) e) ))
+
+or-cong : (a b c d : Bool) → a ≡ c → b ≡ d → (a || b) ≡ (c || d)
+or-cong a b c d ec ed =
+  subst (λ z. (a || b) ≡ (z || d)) ec
+    (subst (λ z. (a || b) ≡ (a || z)) ed refl)
+
+silent-expr-cong : (h1 h2 a1 a2 e1 e2 : Bool) →
+    h1 ≡ h2 → a1 ≡ a2 → e1 ≡ e2 →
+    ((h1 && a1) || (e1 && not h1)) ≡ ((h2 && a2) || (e2 && not h2))
+silent-expr-cong h1 h2 a1 a2 e1 e2 eh ea ee =
+  or-cong (h1 && a1) (e1 && not h1) (h2 && a2) (e2 && not h2)
+    (subst (λ z. (h1 && a1) ≡ (z && a2)) eh
+      (and-cong-right h1 a1 a2 ea))
+    (and-cong-right e1 (not h1) (not h2) (not-cong h1 h2 eh) ∙
+     and-cong-left e1 (not h2) e2 ee)
+
+silent-cong : (p : ℕ) → (s1 s2 : State) →
+    openOf s1 ≡ openOf s2 → startedOf s1 ≡ startedOf s2 →
+    silent p s1 ≡ silent p s2
+unfolding silent everOpen
+silent-cong p s1 s2 eO eS =
+  silent-expr-cong
+    (openHas p (openOf s1)) (openHas p (openOf s2))
+    (abandonedOf p (openOf s1)) (abandonedOf p (openOf s2))
+    (equal p zero || seen p (startedOf s1))
+    (equal p zero || seen p (startedOf s2))
+    (ap (openHas p) eO)
+    (ap (abandonedOf p) eO)
+    (ap (λ z. equal p zero || seen p z) eS)
+
+silent-step-same : (p : ℕ) → (sNew sOld : State) →
+    openOf sNew ≡ openOf sOld → startedOf sNew ≡ startedOf sOld →
+    sealedOf sNew ≡ sealedOf sOld → silent p sOld ≡ true →
+    (countPath p (sealedOf sNew) ≡ countPath p (sealedOf sOld)) ×
+    (silent p sNew ≡ true)
+silent-step-same p sNew sOld eO eS eSl hSil =
+  ( ap (countPath p) eSl
+  , subst (λ z. z ≡ true) (sym (silent-cong p sNew sOld eO eS)) hSil )
+
+openActive-false-of-silent : (p : ℕ) → (s : State) →
+    silent p s ≡ true → openActive p (openOf s) ≡ false
+unfolding openActive
+openActive-false-of-silent p s h =
+  helper (silent-cases p s h)
+  where
+    helper :
+        ((openHas p (openOf s) ≡ true) × (abandonedOf p (openOf s) ≡ true)) ⊎
+        ((everOpen p s ≡ true) × (openHas p (openOf s) ≡ false)) →
+        (openHas p (openOf s) && not (abandonedOf p (openOf s))) ≡ false
+    helper (inl hA) =
+      and-cong-right (openHas p (openOf s))
+        (not (abandonedOf p (openOf s))) false
+        (not-cong (abandonedOf p (openOf s)) true hA.1) ∙
+      and-false (openHas p (openOf s))
+    helper (inr hG) =
+      and-false-left-false (openHas p (openOf s))
+        (not (abandonedOf p (openOf s))) hG.1
+
+cond-state-of-true : (c : Bool) → c ≡ true → (x y : State) →
+    cond c x y ≡ x
+cond-state-of-true c h x y =
+  subst (λ b. cond b x y ≡ x) (sym h) refl
+
+cond-state-of-false : (c : Bool) → c ≡ false → (x y : State) →
+    cond c x y ≡ y
+cond-state-of-false c h x y =
+  subst (λ b. cond b x y ≡ y) (sym h) refl
+
+silent-bump : (p q : ℕ) → (pr l pm : ℕ) → (pe : Nats) → (o : OpenList) →
+    (ph : ℕ) → (st : Nats) → (sl : SealList) → (sl2 : SealList) →
+    silent p (state pr l pm pe o ph st sl) ≡ true →
+    silent p (state pr l pm pe (bump q o) ph st sl2) ≡ true
+unfolding silent everOpen openOf startedOf openHas abandonedOf
+silent-bump p q pr l pm pe o ph st sl sl2 h =
+  helper (silent-cases p (state pr l pm pe o ph st sl) h)
+  where
+    hHas : openHas p (bump q o) ≡ openHas p o
+    hHas = bump-openHas p q o
+    hAb : abandonedOf p (bump q o) ≡ abandonedOf p o
+    hAb = bump-abandoned p q o
+
+    helper :
+        ((openHas p o ≡ true) × (abandonedOf p o ≡ true)) ⊎
+        ((everOpen p (state pr l pm pe o ph st sl) ≡ true) ×
+          (openHas p o ≡ false)) →
+        silent p (state pr l pm pe (bump q o) ph st sl2) ≡ true
+    helper (inl hA) =
+      or-true-left
+        (openHas p (bump q o) && abandonedOf p (bump q o))
+        (everOpen p (state pr l pm pe (bump q o) ph st sl2) &&
+         not (openHas p (bump q o)))
+        (and-true-intro _ _
+          (subst (λ z. z ≡ true) (sym hHas) hA.0)
+          (subst (λ z. z ≡ true) (sym hAb) hA.1))
+    helper (inr hG) =
+      or-true-right
+        (openHas p (bump q o) && abandonedOf p (bump q o))
+        (everOpen p (state pr l pm pe (bump q o) ph st sl2) &&
+         not (openHas p (bump q o)))
+        (and-true-intro _ _ hG.0
+          (subst (λ z. not z ≡ true) (sym newClosed) refl))
+      where
+        newClosed : openHas p (bump q o) ≡ false
+        newClosed = subst (λ z. z ≡ false) (sym hHas) hG.1
+
+state-result : (p : ℕ) → (s1 s2 : State) → s1 ≡ s2 →
+    silent p s2 ≡ true →
+    (countPath p (sealedOf s1) ≡ countPath p (sealedOf s2)) ×
+    (silent p s1 ≡ true)
+state-result p s1 s2 e h =
+  silent-step-same p s1 s2
+    (ap openOf e) (ap startedOf e) (ap sealedOf e) h
+
+
+
+
+silent-step : (e : Event) → (s : State) → (L0 : ℕ) → (p : ℕ) →
+    Good s L0 → silent p s ≡ true →
+    (countPath p (sealedOf (step e s)) ≡ countPath p (sealedOf s)) ×
+    (silent p (step e s) ≡ true)
+unfolding step openOf startedOf sealedOf openHas abandonedOf everOpen pendingOf
+  preparedOf localMaxOf removeOpen markAbandoned bump nextOf silent
+silent-step prepare (state pr l pm pe o ph st sl) L0 p g h =
+  silent-step-same p
+    (cond (leB (suc pr) l && leB (suc pr) pm)
+      (state (suc pr) l pm (cond (seen (suc pr) pe) pe (cons (suc pr) pe)) o ph st sl)
+      (state pr l pm pe o ph st sl))
+    (state pr l pm pe o ph st sl)
+    (openOf-cond (leB (suc pr) l && leB (suc pr) pm) _ _ ∙
+      cond-same-Open (leB (suc pr) l && leB (suc pr) pm) o)
+    (startedOf-cond (leB (suc pr) l && leB (suc pr) pm) _ _ ∙
+      cond-same-Nats (leB (suc pr) l && leB (suc pr) pm) st)
+    (sealedOf-cond (leB (suc pr) l && leB (suc pr) pm) _ _ ∙
+      cond-same-Seal (leB (suc pr) l && leB (suc pr) pm) sl)
+    h
+silent-step (peerFrame q) (state pr l pm pe o ph st sl) L0 p g h =
+  silent-step-same p
+    (cond (leB q l && leB (suc pr) q && not (seen q pe))
+      (state pr l pm (cons q pe) o ph st sl)
+      (state pr l pm pe o ph st sl))
+    (state pr l pm pe o ph st sl)
+    (openOf-cond (leB q l && leB (suc pr) q && not (seen q pe)) _ _ ∙
+      cond-same-Open (leB q l && leB (suc pr) q && not (seen q pe)) o)
+    (startedOf-cond (leB q l && leB (suc pr) q && not (seen q pe)) _ _ ∙
+      cond-same-Nats (leB q l && leB (suc pr) q && not (seen q pe)) st)
+    (sealedOf-cond (leB q l && leB (suc pr) q && not (seen q pe)) _ _ ∙
+      cond-same-Seal (leB q l && leB (suc pr) q && not (seen q pe)) sl)
+    h
+silent-step (raise n) (state pr l pm pe o ph st sl) L0 p g h =
+  silent-step-same p (state pr l (max pm n) pe o ph st sl)
+    (state pr l pm pe o ph st sl) refl refl refl h
+silent-step update (state pr l pm pe o ph st sl) L0 p g h =
+  silent-step-same p (state pr l pm pe o (suc ph) st sl)
+    (state pr l pm pe o ph st sl) refl refl refl h
+silent-step (abandon q) (state pr l pm pe o ph st sl) L0 p g h =
+  ( refl
+  , silentAfter (silent-cases p (state pr l pm pe o ph st sl) h) )
+  where
+    silentAfter :
+        ((openHas p o ≡ true) × (abandonedOf p o ≡ true)) ⊎
+        ((everOpen p (state pr l pm pe o ph st sl) ≡ true) ×
+          (openHas p o ≡ false)) →
+        silent p (state pr l pm pe (markAbandoned q o) ph st sl) ≡ true
+    silentAfter (inl hA) = silentOpen hA
+      where
+        hOpen' : openHas p (markAbandoned q o) ≡ true
+        hOpen' = subst (λ z. z ≡ true) (sym (mark-openHas p q o)) hA.0
+
+        hAb' : abandonedOf p (markAbandoned q o) ≡ true
+        hAb' =
+          helper (equal p q) refl
+          where
+            helper : (b : Bool) → b ≡ equal p q →
+                abandonedOf p (markAbandoned q o) ≡ true
+            helper true he =
+              subst (λ z. abandonedOf z (markAbandoned q o) ≡ true)
+                (sym (equal-sound p q (sym he)))
+                (mark-abandoned-self q o
+                  (subst (λ z. openHas z o ≡ true)
+                    (equal-sound p q (sym he)) hA.0))
+            helper false he =
+              subst (λ z. z ≡ true) (sym (mark-abandoned-other p q o (sym he)))
+                hA.1
+
+        silentOpen : ((openHas p o ≡ true) × (abandonedOf p o ≡ true)) →
+            silent p (state pr l pm pe (markAbandoned q o) ph st sl) ≡ true
+        silentOpen _ =
+          or-true-left (openHas p (markAbandoned q o) && abandonedOf p (markAbandoned q o))
+            (everOpen p (state pr l pm pe (markAbandoned q o) ph st sl) &&
+             not (openHas p (markAbandoned q o)))
+            (and-true-intro _ _ hOpen' hAb')
+    silentAfter (inr hG) = silentGone hG
+      where
+        hClosed' : openHas p (markAbandoned q o) ≡ false
+        hClosed' = subst (λ z. z ≡ false) (sym (mark-openHas p q o)) hG.1
+        hNot' : not (openHas p (markAbandoned q o)) ≡ true
+        hNot' = subst (λ z. not z ≡ true) (sym hClosed') refl
+        hEver' : everOpen p (state pr l pm pe (markAbandoned q o) ph st sl) ≡ true
+        hEver' = hG.0
+
+        silentGone : ((everOpen p (state pr l pm pe o ph st sl) ≡ true) ×
+            (openHas p o ≡ false)) →
+            silent p (state pr l pm pe (markAbandoned q o) ph st sl) ≡ true
+        silentGone _ =
+          or-true-right (openHas p (markAbandoned q o) && abandonedOf p (markAbandoned q o))
+            (everOpen p (state pr l pm pe (markAbandoned q o) ph st sl) &&
+             not (openHas p (markAbandoned q o)))
+            (and-true-intro _ _ hEver' hNot')
+silent-step (seal q) (state pr l pm pe o ph st sl) L0 p g h =
+  helperEq (equal p q) refl
+  where
+    oldState : State
+    oldState = state pr l pm pe o ph st sl
+    newState : State
+    newState = state pr l pm pe (bump q o) ph st
+      (sealMore (seal ph q (nextOf q o)) sl)
+
+    tag : State → Type 0
+    tag s = (countPath p (sealedOf s) ≡ countPath p (sealedOf oldState)) ×
+            (silent p s ≡ true)
+
+    helperEq : (beq : Bool) → beq ≡ equal p q → tag (step (seal q) oldState)
+    helperEq true he =
+      state-result p (cond (openActive q o) newState oldState) oldState
+        (cond-state-of-false (openActive q o) haF newState oldState) h
+      where
+        hSilQ : silent q oldState ≡ true
+        hSilQ = subst (λ z. silent z oldState ≡ true)
+          (equal-sound p q (sym he)) h
+        haF : openActive q o ≡ false
+        haF = openActive-false-of-silent q oldState hSilQ
+    helperEq false he =
+      helperActive (openActive q o) refl
+      where
+        hpq : equal p q ≡ false
+        hpq = sym he
+
+        hBump : silent p newState ≡ true
+        hBump = silent-bump p q pr l pm pe o ph st sl
+          (sealMore (seal ph q (nextOf q o)) sl) h
+
+        countNew : countPath p (sealedOf newState) ≡
+            countPath p (sealedOf oldState)
+        countNew = countPath-other p q ph (nextOf q o) sl hpq
+
+        helperActive : (c : Bool) → c ≡ openActive q o →
+            tag (cond c newState oldState)
+        helperActive true heC =
+          ( (state-result p (cond true newState oldState) newState
+              (cond-state-of-true true refl newState oldState) hBump).0 ∙ countNew
+          , (state-result p (cond true newState oldState) newState
+              (cond-state-of-true true refl newState oldState) hBump).1 )
+        helperActive false heC =
+          state-result p (cond false newState oldState) oldState
+            (cond-state-of-false false refl newState oldState) h
+silent-step (start q) (state pr l pm pe o ph st sl) L0 p
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) h =
+  helperActive (seen q pe && leB q pr) refl
+  where
+    oldState : State
+    oldState = state pr l pm pe o ph st sl
+    newState : State
+    newState = state pr l pm (removeN q pe)
+      (openMore (entry q zero false) o) ph (cons q st) sl
+
+    tag : State → Type 0
+    tag s = (countPath p (sealedOf s) ≡ countPath p (sealedOf oldState)) ×
+            (silent p s ≡ true)
+
+    helperActive : (c : Bool) → c ≡ (seen q pe && leB q pr) →
+        tag (cond c newState oldState)
+    helperActive false heC =
+      state-result p (cond false newState oldState) oldState
+        (cond-state-of-false false refl newState oldState) h
+    helperActive true heC =
+      ( (state-result p (cond true newState oldState) newState
+          (cond-state-of-true true refl newState oldState) newResult.1).0 ∙
+        newResult.0
+      , (state-result p (cond true newState oldState) newState
+          (cond-state-of-true true refl newState oldState) newResult.1).1 )
+      where
+        hCondTrue : (seen q pe && leB q pr) ≡ true
+        hCondTrue = sym heC
+        hSeenQ : seen q pe ≡ true
+        hSeenQ = and-true-left (seen q pe) (leB q pr) hCondTrue
+
+        newResult : tag newState
+        newResult =
+          helperNew (silent-cases p oldState h)
+          where
+            helperNew :
+                ((openHas p o ≡ true) × (abandonedOf p o ≡ true)) ⊎
+                ((everOpen p oldState ≡ true) × (openHas p o ≡ false)) →
+                tag newState
+            helperNew (inl hA) =
+              (refl, silentOpenNew hA)
+              where
+                hEverP : everOpen p oldState ≡ true
+                hEverP = f8 p hA.0
+                hPQFalse : equal p q ≡ false
+                hPQFalse =
+                  not-true-is-false-b (equal p q) (λ e.
+                    true≢false
+                      (sym (subst (λ z. everOpen z oldState ≡ true)
+                        (equal-sound p q e) hEverP) ∙
+                       f6 q hSeenQ))
+                hOpenNew : openHas p (openMore (entry q zero false) o) ≡ true
+                hOpenNew = or-true-right (equal p q) (openHas p o) hA.0
+                hAbNew : abandonedOf p (openMore (entry q zero false) o) ≡ true
+                hAbNew = cond-false-eq-b (equal p q) hPQFalse false
+                    (abandonedOf p o) ∙ hA.1
+
+                silentOpenNew : ((openHas p o ≡ true) × (abandonedOf p o ≡ true)) →
+                    silent p newState ≡ true
+                silentOpenNew _ =
+                  or-true-left
+                    (openHas p (openMore (entry q zero false) o) &&
+                     abandonedOf p (openMore (entry q zero false) o))
+                    (everOpen p newState &&
+                     not (openHas p (openMore (entry q zero false) o)))
+                    (and-true-intro _ _ hOpenNew hAbNew)
+            helperNew (inr hG) =
+              (refl, silentGoneNew hG)
+              where
+                hEverP : everOpen p oldState ≡ true
+                hEverP = hG.0
+                hPQFalse : equal p q ≡ false
+                hPQFalse =
+                  not-true-is-false-b (equal p q) (λ e.
+                    true≢false
+                      (sym (subst (λ z. everOpen z oldState ≡ true)
+                        (equal-sound p q e) hEverP) ∙
+                       f6 q hSeenQ))
+                hEverNew : everOpen p newState ≡ true
+                hEverNew =
+                  or-true-elim (equal p zero) (seen p st)
+                    (everOpen p newState ≡ true) hG.0
+                    (λ e. or-true-left (equal p zero) (seen p (cons q st)) e)
+                    (λ e. or-true-right (equal p zero) (seen p (cons q st))
+                      (seen-weaken p q st e))
+                hClosedNew : openHas p (openMore (entry q zero false) o) ≡ false
+                hClosedNew =
+                  or-false-intro (equal p q) (openHas p o) hPQFalse hG.1
+
+                silentGoneNew : ((everOpen p oldState ≡ true) ×
+                    (openHas p o ≡ false)) →
+                    silent p newState ≡ true
+                silentGoneNew _ =
+                  or-true-right
+                    (openHas p (openMore (entry q zero false) o) &&
+                     abandonedOf p (openMore (entry q zero false) o))
+                    (everOpen p newState &&
+                     not (openHas p (openMore (entry q zero false) o)))
+                    (and-true-intro _ _ hEverNew
+                      (subst (λ z. not z ≡ true) (sym hClosedNew) refl))
+silent-step (finish q) (state pr l pm pe o ph st sl) L0 p
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) h =
+  helperActive (openHas q o && abandonedOf q o) refl
+  where
+    oldState : State
+    oldState = state pr l pm pe o ph st sl
+    newState : State
+    newState = state pr (suc l) pm pe (removeOpen q o) ph st sl
+
+    tag : State → Type 0
+    tag s = (countPath p (sealedOf s) ≡ countPath p (sealedOf oldState)) ×
+            (silent p s ≡ true)
+
+    helperActive : (c : Bool) → c ≡ (openHas q o && abandonedOf q o) →
+        tag (cond c newState oldState)
+    helperActive false heC =
+      state-result p (cond false newState oldState) oldState
+        (cond-state-of-false false refl newState oldState) h
+    helperActive true heC =
+      ( (state-result p (cond true newState oldState) newState
+          (cond-state-of-true true refl newState oldState) newResult.1).0 ∙
+        newResult.0
+      , (state-result p (cond true newState oldState) newState
+          (cond-state-of-true true refl newState oldState) newResult.1).1 )
+      where
+        newResult : tag newState
+        newResult =
+          helperNew (silent-cases p oldState h)
+          where
+            helperNew :
+                ((openHas p o ≡ true) × (abandonedOf p o ≡ true)) ⊎
+                ((everOpen p oldState ≡ true) × (openHas p o ≡ false)) →
+                tag newState
+            helperNew (inl hA) =
+              (refl, helperEq (equal p q) refl hA)
+              where
+                helperEq : (b : Bool) → b ≡ equal p q →
+                    ((openHas p o ≡ true) × (abandonedOf p o ≡ true)) →
+                    silent p newState ≡ true
+                helperEq true he hAA =
+                  or-true-right
+                    (openHas p (removeOpen q o) &&
+                     abandonedOf p (removeOpen q o))
+                    (everOpen p newState &&
+                     not (openHas p (removeOpen q o)))
+                    (and-true-intro _ _
+                      (f8 p hAA.0)
+                      (subst (λ z. not z ≡ true) (sym hClosed) refl))
+                  where
+                    e : p ≡ q
+                    e = equal-sound p q (sym he)
+                    hClosed : openHas p (removeOpen q o) ≡ false
+                    hClosed =
+                      subst (λ z. openHas z (removeOpen q o) ≡ false)
+                        (sym e) (openHas-remove-self q o)
+                helperEq false he hAA =
+                  or-true-left
+                    (openHas p (removeOpen q o) &&
+                     abandonedOf p (removeOpen q o))
+                    (everOpen p newState &&
+                     not (openHas p (removeOpen q o)))
+                    (and-true-intro _ _
+                      (subst (λ z. z ≡ true)
+                        (sym (openHas-remove-other p q o (sym he))) hAA.0)
+                      (subst (λ z. z ≡ true)
+                        (sym (abandonedOf-remove-other p q o (sym he))) hAA.1))
+            helperNew (inr hG) =
+              (refl, helperEq (equal p q) refl hG)
+              where
+                helperEq : (b : Bool) → b ≡ equal p q →
+                    ((everOpen p oldState ≡ true) ×
+                      (openHas p o ≡ false)) →
+                    silent p newState ≡ true
+                helperEq true he hGG =
+                  or-true-right
+                    (openHas p (removeOpen q o) &&
+                     abandonedOf p (removeOpen q o))
+                    (everOpen p newState &&
+                     not (openHas p (removeOpen q o)))
+                    (and-true-intro _ _ hGG.0
+                      (subst (λ z. not z ≡ true) (sym hClosed) refl))
+                  where
+                    e : p ≡ q
+                    e = equal-sound p q (sym he)
+                    hClosed : openHas p (removeOpen q o) ≡ false
+                    hClosed =
+                      subst (λ z. openHas z (removeOpen q o) ≡ false)
+                        (sym e) (openHas-remove-self q o)
+                helperEq false he hGG =
+                  or-true-right
+                    (openHas p (removeOpen q o) &&
+                     abandonedOf p (removeOpen q o))
+                    (everOpen p newState &&
+                     not (openHas p (removeOpen q o)))
+                    (and-true-intro _ _ hGG.0
+                      (subst (λ z. not z ≡ true) (sym hClosed) refl))
+                  where
+                    hClosed : openHas p (removeOpen q o) ≡ false
+                    hClosed =
+                      subst (λ z. z ≡ false)
+                        (sym (openHas-remove-other p q o (sym he))) hGG.1
+
+silent-future : (es2 : EventList) → (s : State) → (L0 : ℕ) → (p : ℕ) →
+    Good s L0 → silent p s ≡ true →
+    (countPath p (sealedOf (run es2 s)) ≡ countPath p (sealedOf s)) ×
+    (silent p (run es2 s) ≡ true)
+unfolding run
+silent-future finishList s L0 p g h = (refl, h)
+silent-future (later e es2) s L0 p
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) h =
+  combine
+    (silent-step e s L0 p
+      (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) h)
+    (silent-future es2 (step e s) L0 p
+      (good-step e s L0
+        (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13))
+      (silent-step e s L0 p
+        (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) h).1)
+  where
+    combine :
+        (countPath p (sealedOf (step e s)) ≡ countPath p (sealedOf s)) ×
+        (silent p (step e s) ≡ true) →
+        (countPath p (sealedOf (run es2 (step e s))) ≡
+          countPath p (sealedOf (step e s))) ×
+        (silent p (run es2 (step e s)) ≡ true) →
+        (countPath p (sealedOf (run es2 (step e s))) ≡
+          countPath p (sealedOf s)) ×
+        (silent p (run es2 (step e s)) ≡ true)
+    combine stepRes laterRes = (laterRes.0 ∙ stepRes.0, laterRes.1)
+
+-- Theorem 4 (silent after abandon): once a path is abandoned, or has gone
+-- after being in use, no further event adds a seal for it.
+theorem-silent-after-abandon : (L0 P0 : ℕ) → (es : EventList) → (p : ℕ) →
+    silent p (run es (initial L0 P0)) ≡ true →
+    (es2 : EventList) →
+    countPath p (sealedOf (run es2 (run es (initial L0 P0)))) ≡
+    countPath p (sealedOf (run es (initial L0 P0)))
+theorem-silent-after-abandon L0 P0 es p hSilent es2 =
+  (silent-future es2 (run es (initial L0 P0)) L0 p
+    (good-run-initial es L0 P0) hSilent).0
+
+-- Every pending path ID is in one to localMax.
+pendingAllIn : (s : State) → (L0 : ℕ) → Good s L0 →
+    allIn (localMaxOf s) (pendingOf s) ≡ true
+unfolding everOpen
+pendingAllIn s L0
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) =
+  allIn-of-all (localMaxOf s) (pendingOf s) pos bound
+  where
+    pos : (p : ℕ) → seen p (pendingOf s) ≡ true →
+        leB (suc zero) p ≡ true
+    pos p h =
+      leB-one-of-ne-zero p
+        (or-false-left (equal p zero) (seen p (startedOf s)) (f6 p h))
+    bound : (p : ℕ) → seen p (pendingOf s) ≡ true →
+        leB p (localMaxOf s) ≡ true
+    bound p h = f7 p h
+
+-- Every started path ID is in one to localMax.
+startedAllIn : (s : State) → (L0 : ℕ) → Good s L0 →
+    allIn (localMaxOf s) (startedOf s) ≡ true
+unfolding everOpen
+startedAllIn s L0
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) =
+  allIn-of-all (localMaxOf s) (startedOf s) pos bound
+  where
+    pos : (p : ℕ) → seen p (startedOf s) ≡ true →
+        leB (suc zero) p ≡ true
+    pos p h =
+      leB-one-of-ne-zero p
+        (not-true-is-false-b (equal p zero) (λ e.
+          true≢false
+            (sym (subst (λ z. seen z (startedOf s) ≡ true)
+              (equal-sound p zero e) h) ∙ f2)))
+    bound : (p : ℕ) → seen p (startedOf s) ≡ true →
+        leB p (localMaxOf s) ≡ true
+    bound p h =
+      leB-trans p (preparedOf s) (localMaxOf s) (f3 p h) f4
+
+-- No pending path ID is started, so the two lists are disjoint.
+pending-started-disjoint : (s : State) → (L0 : ℕ) → Good s L0 →
+    (p : ℕ) → seen p (pendingOf s) ≡ true →
+    seen p (startedOf s) ≡ false
+unfolding everOpen
+pending-started-disjoint s L0
+    (good f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13) p h =
+  or-false-right (equal p zero) (seen p (startedOf s)) (f6 p h)
+
+-- The pending and started lists together hold at most localMax entries.
+paths-fit : (s : State) → (L0 : ℕ) → Good s L0 →
+    lengthN (pendingOf s) + lengthN (startedOf s) ≤ localMaxOf s
+paths-fit s L0 g =
+  subst (λ z. z ≤ localMaxOf s) (lengthN-append (pendingOf s) (startedOf s))
+    (length-le-of-allIn (localMaxOf s)
+      (appendN (pendingOf s) (startedOf s)) nodupAll allInAll)
+  where
+    nodupAll : Nodup (appendN (pendingOf s) (startedOf s))
+    nodupAll = nodup-append (pendingOf s) (startedOf s)
+      (pendingNodupOf s L0 g) (startedNodupOf s L0 g)
+      (pending-started-disjoint s L0 g)
+    allInAll : allIn (localMaxOf s) (appendN (pendingOf s) (startedOf s)) ≡ true
+    allInAll = allIn-append (localMaxOf s) (pendingOf s) (startedOf s)
+      (pendingAllIn s L0 g) (startedAllIn s L0 g)
+
+-- Arithmetic: open + pending is at most the initial local limit plus one.
+paths-inequality : (O P S LM L0 : ℕ) →
+    P + S ≤ LM → LM + O ≡ L0 + S + 1 → O + P ≤ suc L0
+paths-inequality O P S LM L0 hFit hEq =
+  subst (λ z. z ≤ suc L0) (sym (add_comm O P)) h3
+  where
+    hAddO : (P + S) + O ≤ LM + O
+    hAddO = add-le-add hFit (le_refl O)
+
+    eqL : (P + O) + S ≡ (P + S) + O
+    eqL =
+      add_assoc P O S ∙
+      ap (λ z. P + z) (add_comm O S) ∙
+      sym (add_assoc P S O)
+
+    hLeft : (P + O) + S ≤ LM + O
+    hLeft = subst (λ z. z ≤ LM + O) (sym eqL) hAddO
+
+    h1 : (P + O) + S ≤ L0 + S + 1
+    h1 = subst (λ z. (P + O) + S ≤ z) hEq hLeft
+
+    eqR : (L0 + 1) + S ≡ L0 + S + 1
+    eqR =
+      add_assoc L0 1 S ∙
+      ap (λ z. L0 + z) (add_comm 1 S) ∙
+      sym (add_assoc L0 S 1)
+
+    h2 : (P + O) + S ≤ (L0 + 1) + S
+    h2 = subst (λ z. (P + O) + S ≤ z) (sym eqR) h1
+
+    h3 : P + O ≤ L0 + 1
+    h3 = (add-le-add_iff_right S).0 h2
+
+-- Theorem 5 (paths bounded): never more than initial localMax plus one open
+-- and pending paths, however the peer changes its limit or sends frames.
+theorem-paths-bounded : (L0 P0 : ℕ) → (es : EventList) →
+    openLength (openOf (run es (initial L0 P0))) +
+    lengthN (pendingOf (run es (initial L0 P0))) ≤ suc L0
+theorem-paths-bounded L0 P0 es =
+  paths-inequality
+    (openLength (openOf (run es (initial L0 P0))))
+    (lengthN (pendingOf (run es (initial L0 P0))))
+    (lengthN (startedOf (run es (initial L0 P0))))
+    (localMaxOf (run es (initial L0 P0))) L0
+    (paths-fit (run es (initial L0 P0)) L0 (good-run-initial es L0 P0))
+    (localMaxEqOf (run es (initial L0 P0)) L0 (good-run-initial es L0 P0))
+
+
+
+-- Closed examples: the interesting branches are really taken.
+
+ex-nonce-events : EventList
+ex-nonce-events =
+  later (seal zero) (later (seal zero) (later update (later (seal zero) finishList)))
+
+-- Theorem 1: path 0 seals three packets over a key update.
+example-nonce : sealedOf (run ex-nonce-events (initial one one)) ≡
+    sealMore (seal one zero (suc (suc zero)))
+      (sealMore (seal zero zero (suc zero))
+        (sealMore (seal zero zero zero) noSeal))
+unfolding run ex-nonce-events step initial sealedOf phaseOf nextOf openOf
+  openHas abandonedOf openActive equal seen bump
+example-nonce = refl
+
+ex-start-events : EventList
+ex-start-events =
+  later prepare (later (start one) (later prepare
+    (later (start (suc (suc zero))) finishList)))
+
+-- Theorem 2: two distinct path IDs are started in order.
+example-started : startedOf (run ex-start-events (initial (suc (suc zero)) (suc (suc zero)))) ≡
+    cons (suc (suc zero)) (cons (suc zero) nil)
+unfolding run ex-start-events step initial startedOf openOf openHas nextOf
+  equal seen leB pendingOf preparedOf removeN
+example-started = refl
+
+ex-close-events : EventList
+ex-close-events =
+  later prepare (later (start one) (later (abandon one)
+    (later (finish one) finishList)))
+
+ex-close-state : State
+ex-close-state = run ex-close-events (initial (suc (suc zero)) (suc (suc zero)))
+
+-- Theorem 3: path 1 is started, abandoned and finished, and is gone.
+example-closed :
+    (seen one (startedOf ex-close-state) ≡ true) ×
+    (openHas one (openOf ex-close-state) ≡ false) ×
+    (seen one (pendingOf ex-close-state) ≡ false)
+unfolding ex-close-state run ex-close-events step initial startedOf openOf
+  pendingOf openHas abandonedOf seen equal leB removeN removeOpen
+  markAbandoned nextOf preparedOf localMaxOf
+example-closed = (refl, refl, refl)
+
+ex-silent-state : EventList
+ex-silent-state =
+  later prepare (later (start one) (later (abandon one) finishList))
+
+ex-silent-events : EventList
+ex-silent-events =
+  later prepare (later (start one) (later (abandon one)
+    (later (seal one) (later (finish one) (later (seal one)
+      (later (seal zero) finishList))))))
+
+ex-silent-abandoned : State
+ex-silent-abandoned = run ex-silent-state (initial (suc (suc zero)) (suc (suc zero)))
+
+ex-silent-after : State
+ex-silent-after = run ex-silent-events (initial (suc (suc zero)) (suc (suc zero)))
+
+-- Theorem 4: path 1 is abandoned, then seal attempts leave no seal for it.
+example-silent :
+    (silent one ex-silent-abandoned ≡ true) ×
+    (countPath one (sealedOf ex-silent-after) ≡ zero)
+unfolding ex-silent-abandoned ex-silent-after run ex-silent-state ex-silent-events
+  step initial silent everOpen startedOf openOf pendingOf openHas abandonedOf seen
+  equal leB removeN markAbandoned removeOpen bump nextOf countPath
+  openActive phaseOf sealedOf
+example-silent = (refl, refl)
+
+ex-paths-events : EventList
+ex-paths-events = later (peerFrame one) finishList
+
+ex-paths-state : State
+ex-paths-state = run ex-paths-events (initial one zero)
+
+-- Theorem 5: one peer frame fills the bound for initial localMax one.
+example-paths : openLength (openOf ex-paths-state) +
+    lengthN (pendingOf ex-paths-state) ≡ suc one
+unfolding ex-paths-state run ex-paths-events step initial openOf
+  pendingOf openLength lengthN seen equal leB startedOf everOpen
+example-paths = refl
