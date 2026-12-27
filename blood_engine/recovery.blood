@@ -1,0 +1,387 @@
+namespace quic_engine.recovery
+
+// RFC 9002 loss recovery and congestion control. Times are microseconds.
+pub const GRANULARITY: u64 = 1_000
+
+const MAX_PN: u64 = 4_611_686_018_427_387_903
+const INITIAL_WINDOW_FLOOR: u64 = 14_720
+
+priv fn lo(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn hi(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+// RTT estimator, RFC 9002 section 5.  Each path owns one; one path may share it
+// across its Initial, Handshake and 1-RTT spaces.
+@derive(Copy, Eq, Show)
+pub struct Rtt {
+    pub latest: u64
+    pub smoothed: u64
+    pub variance: u64
+    pub min: u64
+    sampled: bool
+}
+
+pub fn Rtt.new(initial: u64) -> Rtt {
+    Rtt {
+        latest: 0,
+        smoothed: initial,
+        variance: initial / 2,
+        min: 0,
+        sampled: false,
+    }
+}
+
+pub fn Rtt.update(mut rtt: Rtt, latest: u64, ack_delay: u64) {
+    rtt.latest = latest
+    if !rtt.sampled {
+        rtt.sampled = true
+        rtt.min = latest
+        rtt.smoothed = latest
+        rtt.variance = latest / 2
+        return
+    }
+    rtt.min = lo(rtt.min, latest)
+    // Adjust only if the result stays at or above min_rtt. The two checks
+    // avoid overflowing min + ack_delay.
+    let adjusted = if latest >= ack_delay && latest - ack_delay >= rtt.min {
+        latest - ack_delay
+    } else {
+        latest
+    }
+    let diff = if rtt.smoothed >= adjusted {
+        rtt.smoothed - adjusted
+    } else {
+        adjusted - rtt.smoothed
+    }
+    // Integer (3 * variance + diff) / 4 and (7 * smoothed + adjusted) / 8,
+    // split into quotients and remainders so large values cannot overflow.
+    let v = rtt.variance
+    rtt.variance = (v / 4) * 3 + diff / 4 + ((v % 4) * 3 + (diff % 4)) / 4
+    let s = rtt.smoothed
+    rtt.smoothed = (s / 8) * 7 + adjusted / 8 + ((s % 8) * 7 + (adjusted % 8)) / 8
+}
+
+pub fn Rtt.sampled(rtt: Rtt) -> bool {
+    rtt.sampled
+}
+
+pub fn Rtt.pto(rtt: Rtt, max_ack_delay: u64) -> u64 {
+    let variation = hi(std.u64.saturating_mul(rtt.variance, 4), GRANULARITY)
+    std.u64.saturating_add(std.u64.saturating_add(rtt.smoothed, variation), max_ack_delay)
+}
+
+pub fn Rtt.loss_delay(rtt: Rtt) -> u64 {
+    let base = hi(rtt.smoothed, rtt.latest)
+    let scaled = std.u64.saturating_add(base, base / 8)
+    hi(scaled, GRANULARITY)
+}
+
+// NewReno congestion controller, RFC 9002 section 7.
+@derive(Copy, Eq, Show)
+pub struct NewReno {
+    pub window: u64
+    pub in_flight: u64
+    pub threshold: Option<u64>
+    pub events: u64
+    mtu: u64
+    recovery_start: Option<u64>
+    credit: u64
+}
+
+pub fn NewReno.new(mtu: u64) -> NewReno {
+    let cap = hi(INITIAL_WINDOW_FLOOR, std.u64.saturating_mul(mtu, 2))
+    NewReno {
+        window: lo(std.u64.saturating_mul(mtu, 10), cap),
+        in_flight: 0,
+        threshold: .None,
+        events: 0,
+        mtu,
+        recovery_start: .None,
+        credit: 0,
+    }
+}
+
+pub fn NewReno.on_sent(mut cc: NewReno, bytes: u64) {
+    cc.in_flight = std.u64.saturating_add(cc.in_flight, bytes)
+}
+
+pub fn NewReno.on_acked(mut cc: NewReno, bytes: u64, sent_at: u64, limited: bool) {
+    cc.in_flight = std.u64.saturating_sub(cc.in_flight, bytes)
+    if !limited {
+        return
+    }
+    if cc.recovery_start is .Some(start) {
+        if sent_at <= start {
+            return
+        }
+    }
+    let slow = match cc.threshold {
+        .Some(threshold) => cc.window < threshold,
+        .None => true,
+    }
+    if slow {
+        cc.window = std.u64.saturating_add(cc.window, bytes)
+        return
+    }
+    cc.credit = std.u64.saturating_add(cc.credit, bytes)
+    if cc.credit >= cc.window {
+        cc.credit -= cc.window
+        cc.window = std.u64.saturating_add(cc.window, cc.mtu)
+    }
+}
+
+pub fn NewReno.on_lost(mut cc: NewReno, bytes: u64) {
+    cc.in_flight = std.u64.saturating_sub(cc.in_flight, bytes)
+}
+
+pub fn NewReno.on_congestion(mut cc: NewReno, sent_at: u64, now: u64) {
+    if cc.recovery_start is .Some(start) {
+        if sent_at <= start {
+            return
+        }
+    }
+    let floor = std.u64.saturating_mul(cc.mtu, 2)
+    let reduced = cc.window / 2
+    cc.threshold = .Some(reduced)
+    cc.window = hi(reduced, floor)
+    cc.recovery_start = .Some(now)
+    cc.credit = 0
+    cc.events = std.u64.saturating_add(cc.events, 1)
+}
+
+// Keeps the threshold of the preceding congestion event, so slow start
+// ends at half of the window that failed.
+pub fn NewReno.on_persistent(mut cc: NewReno) {
+    cc.window = std.u64.saturating_mul(cc.mtu, 2)
+    cc.recovery_start = .None
+    cc.credit = 0
+}
+
+pub fn NewReno.forget(mut cc: NewReno, bytes: u64) {
+    cc.in_flight = std.u64.saturating_sub(cc.in_flight, bytes)
+}
+
+pub fn NewReno.available(cc: NewReno) -> u64 {
+    std.u64.saturating_sub(cc.window, cc.in_flight)
+}
+
+pub struct Sent<T> {
+    pub pn: u64
+    pub time: u64
+    pub bytes: u64
+    pub eliciting: bool
+    pub payload: T
+}
+
+// The peer acknowledged a packet number that was never sent.
+@derive(Copy, Eq, Show)
+pub enum Unsent {
+    Unsent
+}
+
+// Packets sent in one packet number space and not yet acknowledged or declared
+// lost. Kept in ascending packet number order.
+pub struct SentPackets<T> {
+    packets: std.VecDeque<Sent<T>>
+    next: u64
+    packet_threshold: u64
+    largest: Option<u64>
+    loss_time: Option<u64>
+}
+
+pub fn SentPackets.new<T>(packet_threshold: u64) -> SentPackets<T> {
+    SentPackets {
+        packets: std.VecDeque.new(),
+        next: 0,
+        packet_threshold,
+        largest: .None,
+        loss_time: .None,
+    }
+}
+
+pub fn SentPackets.next_pn<T>(sp: SentPackets<T>) -> Option<u64> {
+    if sp.next <= MAX_PN {
+        .Some(sp.next)
+    } else {
+        .None
+    }
+}
+
+pub fn SentPackets.record<T>(mut sp: SentPackets<T>, move packet: Sent<T>) {
+    let expected = sp.next <= MAX_PN && sp.next == packet.pn
+    assert expected
+    sp.next = packet.pn + 1
+    sp.packets.push_back(packet)
+}
+
+// Newly acknowledged packets in ascending order. Ranges that reach a
+// packet number never sent are rejected without changing anything. Lost and
+// discarded packets are already gone, so a late or duplicate ACK returns an
+// empty list and is not an error.
+pub fn SentPackets.ack<T>(mut sp: SentPackets<T>, ranges: quic_engine.ranges.RangeSet) -> Vec<Sent<T>> fails { Unsent } {
+    let acked: Vec<Sent<T>> = Vec.new()
+    let end = match ranges.last() {
+        .Some(seg) => seg.1,
+        .None => return acked,
+    }
+    if end > sp.next {
+        fail .Unsent
+    }
+    sp.largest = match sp.largest {
+        .Some(old) => .Some(hi(old, end - 1)),
+        .None => .Some(end - 1),
+    }
+    sp.loss_time = .None
+    let kept: Vec<Sent<T>> = Vec.new()
+    let range: u64 = 0
+    while sp.pop_below(end) is .Some(packet) {
+        // Packets and ranges both ascend, so the cursor never goes back.
+        let hit = false
+        while ranges.get(range) is .Some(seg) {
+            if packet.pn < seg.1 {
+                hit = seg.0 <= packet.pn
+                break
+            }
+            range += 1
+        }
+        if hit {
+            acked.push(packet)
+        } else {
+            kept.push(packet)
+        }
+    }
+    sp.put_back(mut kept)
+    acked
+}
+
+// Only packets below the largest acknowledged one are ever moved, so the
+// cost does not grow with the packets in flight above it.
+priv fn SentPackets.pop_below<T>(mut sp: SentPackets<T>, end: u64) -> Option<Sent<T>> {
+    let below = match sp.packets.front() {
+        .Some(packet) => packet.pn < end,
+        .None => false,
+    }
+    if below {
+        sp.packets.pop_front()
+    } else {
+        .None
+    }
+}
+
+priv fn SentPackets.put_back<T>(mut sp: SentPackets<T>, mut kept: Vec<Sent<T>>) {
+    while kept.len() > 0 {
+        let last = kept.len() - 1
+        let packet = match kept.try_remove(last) {
+            .Some(value) => value,
+            .None => break,
+        }
+        sp.packets.push_front(packet)
+    }
+}
+
+pub fn SentPackets.largest_acked<T>(sp: SentPackets<T>) -> Option<u64> {
+    sp.largest
+}
+
+pub fn SentPackets.detect_lost<T>(mut sp: SentPackets<T>, now: u64, rtt: Rtt) -> Vec<Sent<T>> {
+    let lost: Vec<Sent<T>> = Vec.new()
+    sp.loss_time = .None
+    let largest = match sp.largest {
+        .Some(value) => value,
+        .None => return lost,
+    }
+    let delay = rtt.loss_delay()
+    let cutoff = std.u64.saturating_sub(now, delay)
+    let kept: Vec<Sent<T>> = Vec.new()
+    while sp.pop_below(largest) is .Some(packet) {
+        if largest - packet.pn >= sp.packet_threshold || packet.time <= cutoff {
+            lost.push(packet)
+        } else {
+            let at = std.u64.saturating_add(packet.time, delay)
+            sp.loss_time = match sp.loss_time {
+                .Some(old) => .Some(lo(old, at)),
+                .None => .Some(at),
+            }
+            kept.push(packet)
+        }
+    }
+    sp.put_back(mut kept)
+    lost
+}
+
+pub fn SentPackets.loss_time<T>(sp: SentPackets<T>) -> Option<u64> {
+    sp.loss_time
+}
+
+pub fn SentPackets.last_eliciting<T>(sp: SentPackets<T>) -> Option<u64> {
+    let i = sp.packets.len()
+    while i > 0 {
+        i -= 1
+        if sp.packets.get(i) is .Some(packet) {
+            if packet.eliciting {
+                return .Some(packet.time)
+            }
+        }
+    }
+    .None
+}
+
+pub fn SentPackets.take_all<T>(mut sp: SentPackets<T>) -> Vec<Sent<T>> {
+    let out: Vec<Sent<T>> = Vec.new()
+    while sp.packets.pop_front() is .Some(packet) {
+        out.push(packet)
+    }
+    sp.loss_time = .None
+    out
+}
+
+// RFC 9002 section 7.6. `lost` is ascending by packet number; consecutive
+// packet numbers mean no acknowledged packet lay between them. `duration` is
+// the persistent congestion period from section 7.6.1.
+pub fn persistent_congestion(
+    lost: [(u64, u64, bool)],
+    first_sample_at: Option<u64>,
+    duration: u64,
+) -> bool {
+    let sample = match first_sample_at {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let have_prev = false
+    let prev: u64 = 0
+    let have = false
+    let low: u64 = 0
+    let high: u64 = 0
+    let i: u64 = 0
+    while i < lost.len() {
+        let item = lost[i]
+        let pn = item.0
+        let time = item.1
+        let eliciting = item.2
+        let contiguous = have_prev && prev != std.u64.MAX && pn == prev + 1
+        if !contiguous {
+            have = false
+        }
+        have_prev = true
+        prev = pn
+        if eliciting && time > sample {
+            if !have {
+                low = time
+                high = time
+                have = true
+            } else {
+                low = lo(low, time)
+                high = hi(high, time)
+            }
+            if std.u64.saturating_sub(high, low) > duration {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}

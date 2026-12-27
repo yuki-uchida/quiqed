@@ -15,7 +15,17 @@ ROOT = Path(__file__).resolve().parent
 WORK = ROOT / ".work"
 RATTLE = ROOT / ".tools/rattle-x86_64-windows/build.cmd"
 BLOOD = ROOT / ".tools/bin/blood.exe"
-GROUPS = ("ranges ", "encode ", "frames ", "params ")
+GROUPS = (
+    "ranges ",
+    "encode ",
+    "frames ",
+    "params ",
+    "buffers ",
+    "recovery ",
+    "acks ",
+    "cids ",
+)
+STATE_GROUPS = ("buffers ", "recovery ", "acks ", "cids ")
 
 
 def run(command, **kwargs):
@@ -59,8 +69,15 @@ def validate(lines):
                 counts[prefix] += 1
                 break
     for prefix, count in counts.items():
-        if count < 200:
-            raise AssertionError(f"group {prefix.strip()!r} has only {count} lines, need at least 200")
+        need = 300 if prefix in STATE_GROUPS else 200
+        if count < need:
+            raise AssertionError(f"group {prefix.strip()!r} has only {count} lines, need at least {need}")
+    for prefix in ("buffers ", "cids "):
+        subset = [line for line in lines if line.startswith(prefix)]
+        if not any(" -> err " in line for line in subset):
+            raise AssertionError(f"group {prefix.strip()!r} produced no error result")
+        if not any(" -> ok " in line for line in subset):
+            raise AssertionError(f"group {prefix.strip()!r} produced no success result")
     parsers = (
         ("frames parse_frame ", "frames::parse"),
         ("frames parse_path ", "path_frames::parse"),

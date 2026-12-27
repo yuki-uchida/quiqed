@@ -1,0 +1,119 @@
+namespace quic_engine.acks
+
+const MAX_RANGES: u64 = 64
+
+// What was received in one packet number space and when an ACK is due.
+pub struct Received {
+    seen: quic_engine.ranges.RangeSet
+    floor: u64
+    largest: Option<u64>
+    arrived: u64
+    eliciting: u64
+    at_once: bool
+    deadline: Option<u64>
+}
+
+pub fn Received.new(at_once: bool) -> Received {
+    Received {
+        seen: quic_engine.ranges.RangeSet.new(),
+        floor: 0,
+        largest: .None,
+        arrived: 0,
+        eliciting: 0,
+        at_once,
+        deadline: .None,
+    }
+}
+
+pub fn Received.is_new(rec: Received, pn: u64) -> bool {
+    pn >= rec.floor && !rec.seen.contains(pn)
+}
+
+pub fn Received.largest(rec: Received) -> Option<u64> {
+    rec.largest
+}
+
+pub fn Received.record(mut rec: Received, pn: u64, eliciting: bool, now: u64, max_ack_delay: u64) {
+    if pn == std.u64.MAX || !rec.is_new(pn) {
+        return
+    }
+    let previous = rec.largest
+    // A new number that is not the next after the highest leaves a gap
+    // below it; anything lower than the highest arrived out of order too.
+    let out_of_order = match previous {
+        .Some(highest) => pn != highest + 1,
+        .None => false,
+    }
+    rec.seen.insert(pn, pn + 1)
+    let higher = match previous {
+        .Some(highest) => pn > highest,
+        .None => true,
+    }
+    if higher {
+        rec.largest = .Some(pn)
+        rec.arrived = now
+    }
+    if eliciting {
+        rec.eliciting = std.u64.saturating_add(rec.eliciting, 1)
+        let due = if rec.at_once || rec.eliciting >= 2 || out_of_order {
+            now
+        } else {
+            std.u64.saturating_add(now, max_ack_delay)
+        }
+        rec.deadline = match rec.deadline {
+            .Some(held) => .Some(if held < due { held } else { due }),
+            .None => .Some(due),
+        }
+    }
+    if rec.seen.keep_highest(MAX_RANGES) is .Some(floor) {
+        if floor > rec.floor {
+            rec.floor = floor
+        }
+    }
+}
+
+pub fn Received.pending(rec: Received) -> bool {
+    rec.eliciting > 0
+}
+
+pub fn Received.deadline(rec: Received) -> Option<u64> {
+    rec.deadline
+}
+
+pub fn Received.write(
+    mut rec: Received,
+    mut out: Vec<u8>,
+    limit: u64,
+    path: Option<u32>,
+    now: u64,
+    exponent: u64,
+) -> Option<u64> {
+    let largest = match rec.seen.last() {
+        .Some(seg) => seg.1 - 1,
+        .None => return .None,
+    }
+    let elapsed = std.u64.saturating_sub(now, rec.arrived)
+    let delay = if exponent >= 64 {
+        0
+    } else {
+        let shifted = elapsed >> exponent
+        if shifted < quic_engine.core.MAX_VARINT {
+            shifted
+        } else {
+            quic_engine.core.MAX_VARINT
+        }
+    }
+    if !quic_engine.encode.ack(mut out, limit, path, rec.seen, delay, .None) {
+        return .None
+    }
+    rec.eliciting = 0
+    rec.deadline = .None
+    .Some(largest)
+}
+
+pub fn Received.confirmed(mut rec: Received, largest: u64) {
+    rec.seen.remove(0, largest)
+    if largest > rec.floor {
+        rec.floor = largest
+    }
+}

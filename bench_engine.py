@@ -1,6 +1,6 @@
 """Edit-to-executable times of the ported QUIC modules in Rattle and Blood.
 
-The program is the trace of compare_blood.py: about 3000 lines in eight modules.
+The program is the trace of compare_blood.py: about 5000 lines in thirteen modules.
 Every edit changes the behavior of nothing and the text of one function, so each
 build has to compile again and its trace still has to match.
 """

@@ -1,0 +1,897 @@
+namespace quic_engine
+priv fn stream_error_name(e: quic_engine.stream.StreamError) -> str {
+    match e {
+        .Offset => "Offset"
+        .FinalSize => "FinalSize"
+        _ => "Other"
+    }
+}
+priv fn Trace.put_send_state(mut t: Trace, s: quic_engine.buffers.SendBuffer) {
+    t.text(" end=")
+    t.num(s.end())
+    t.text(" sent=")
+    t.num(s.sent())
+    t.text(" buffered=")
+    t.num(s.buffered())
+    t.text(" pending0=")
+    t.boolean(s.pending(0))
+    t.text(" pending100=")
+    t.boolean(s.pending(100))
+    t.text(" done=")
+    t.boolean(s.done())
+    t.nl()
+}
+priv fn Trace.put_chunk(mut t: Trace, c: quic_engine.buffers.Chunk) {
+    t.num(c.offset)
+    t.ch('+')
+    t.num(c.len)
+    t.text(" fin=")
+    t.boolean(c.fin)
+}
+priv fn Trace.put_recv_state(mut t: Trace, r: quic_engine.buffers.RecvBuffer) {
+    t.text(" offset=")
+    t.num(r.offset())
+    t.text(" highest=")
+    t.num(r.highest())
+    t.text(" readable=")
+    t.num(r.readable())
+    t.text(" finished=")
+    t.boolean(r.finished())
+    t.nl()
+}
+priv fn Trace.trace_send_buffers(mut t: Trace) {
+    let round: u64 = 0
+    while round < 12 {
+        let send = quic_engine.buffers.SendBuffer.new()
+        let chunks: Vec<quic_engine.buffers.Chunk> = Vec.new()
+        let step: u64 = 0
+        while step < 26 {
+            let op = t.lcg.next(7)
+            t.text("buffers send r=")
+            t.num(round)
+            t.text(" step=")
+            t.num(step)
+            if op <= 1 {
+                let n = t.lcg.next(24)
+                let data = Vec.new()
+                let j: u64 = 0
+                while j < n {
+                    data.push(t.lcg.byte())
+                    j += 1
+                }
+                t.text(" op=write n=")
+                t.num(n)
+                t.text(" data=")
+                t.hex(data.view_of())
+                send.write(data.view_of())
+                t.text(" -> ok")
+            } else if op == 2 {
+                t.text(" op=finish -> ok")
+                send.finish()
+            } else if op <= 4 {
+                let max = t.lcg.next(12)
+                let limit = if t.lcg.next(4) == 0 { t.lcg.next(40) } else { t.lcg.next(16) }
+                let got = send.poll(max, limit)
+                t.text(" op=poll max=")
+                t.num(max)
+                t.text(" limit=")
+                t.num(limit)
+                if got is .Some(c) {
+                    chunks.push(c)
+                    t.text(" -> ok chunk=")
+                    t.put_chunk(c)
+                    if c.len > 0 {
+                        let buf = Vec.filled(c.len, 0u8)
+                        send.copy_to(c.offset, mut buf)
+                        t.text(" bytes=")
+                        t.hex(buf.view_of())
+                    } else {
+                        t.text(" bytes=-")
+                    }
+                } else {
+                    t.text(" -> none")
+                }
+            } else if op == 5 && chunks.len() > 0 {
+                let idx = t.lcg.next(chunks.len())
+                let c = chunks[idx]
+                if t.lcg.next(2) == 0 && c.len > 0 {
+                    let cut = t.lcg.next(c.len + 1)
+                    c.offset += cut
+                    c.len -= cut
+                }
+                t.text(" op=acked offset=")
+                t.num(c.offset)
+                t.text(" len=")
+                t.num(c.len)
+                t.text(" fin=")
+                t.boolean(c.fin)
+                send.acked(c)
+                t.text(" -> ok")
+            } else if op == 6 && chunks.len() > 0 {
+                let idx = t.lcg.next(chunks.len())
+                let c = chunks[idx]
+                if t.lcg.next(2) == 0 && c.len > 0 {
+                    let cut = t.lcg.next(c.len + 1)
+                    c.len -= cut
+                }
+                t.text(" op=lost offset=")
+                t.num(c.offset)
+                t.text(" len=")
+                t.num(c.len)
+                t.text(" fin=")
+                t.boolean(c.fin)
+                send.lost(c)
+                t.text(" -> ok")
+            } else {
+                let limit = t.lcg.next(24)
+                t.text(" op=pending limit=")
+                t.num(limit)
+                t.text(" -> ")
+                t.boolean(send.pending(limit))
+            }
+            t.put_send_state(send)
+            step += 1
+        }
+        round += 1
+    }
+}
+
+priv fn Trace.trace_recv_buffers(mut t: Trace) {
+    let round: u64 = 0
+    while round < 12 {
+        let recv = quic_engine.buffers.RecvBuffer.new()
+        let step: u64 = 0
+        while step < 24 {
+            let op = t.lcg.next(7)
+            t.text("buffers recv r=")
+            t.num(round)
+            t.text(" step=")
+            t.num(step)
+            if op <= 2 {
+                let offset = if t.lcg.next(8) == 0 {
+                    if t.lcg.next(2) == 0 {
+                        quic_engine.core.MAX_VARINT
+                    } else {
+                        quic_engine.core.MAX_VARINT + 1 + t.lcg.next(3)
+                    }
+                } else {
+                    t.lcg.next(30)
+                }
+                let n = t.lcg.next(8)
+                let data = Vec.new()
+                let j: u64 = 0
+                while j < n {
+                    data.push(t.lcg.byte())
+                    j += 1
+                }
+                let fin = t.lcg.next(3) == 0
+                t.text(" op=insert offset=")
+                t.num(offset)
+                t.text(" len=")
+                t.num(n)
+                t.text(" fin=")
+                t.boolean(fin)
+                t.text(" data=")
+                t.hex(data.view_of())
+                try {
+                    let added = recv.insert(offset, data.view_of(), fin)?
+                    t.text(" -> ok ")
+                    t.num(added)
+                } catch {
+                    e => {
+                        t.text(" -> err ")
+                        t.text(stream_error_name(e))
+                    }
+                }
+            } else if op == 3 {
+                let size = if t.lcg.next(6) == 0 {
+                    if t.lcg.next(2) == 0 {
+                        quic_engine.core.MAX_VARINT
+                    } else {
+                        quic_engine.core.MAX_VARINT + 1 + t.lcg.next(3)
+                    }
+                } else {
+                    t.lcg.next(40)
+                }
+                t.text(" op=reset final=")
+                t.num(size)
+                try {
+                    let added = recv.reset(size)?
+                    t.text(" -> ok ")
+                    t.num(added)
+                } catch {
+                    e => {
+                        t.text(" -> err ")
+                        t.text(stream_error_name(e))
+                    }
+                }
+            } else if op <= 5 {
+                let want = t.lcg.next(9)
+                let buf = Vec.filled(want, 0u8)
+                let n = recv.read(mut buf)
+                t.text(" op=read want=")
+                t.num(want)
+                t.text(" -> ok ")
+                t.num(n)
+                t.text(" bytes=")
+                t.hex(buf.view_of()[..n])
+            } else {
+                t.text(" op=readable -> ")
+                t.num(recv.readable())
+            }
+            t.put_recv_state(recv)
+            step += 1
+        }
+        round += 1
+    }
+}
+
+priv fn Trace.trace_buffers(mut t: Trace) {
+    t.trace_send_buffers()
+    t.trace_recv_buffers()
+}
+
+priv fn Trace.put_recovery_state(
+    mut t: Trace,
+    sent: quic_engine.recovery.SentPackets<u64>,
+    rtt: quic_engine.recovery.Rtt,
+    cc: quic_engine.recovery.NewReno,
+    max_ack: u64,
+) {
+    t.text(" next=")
+    t.opt_u64(sent.next_pn())
+    t.text(" largest=")
+    t.opt_u64(sent.largest_acked())
+    t.text(" loss_time=")
+    t.opt_u64(sent.loss_time())
+    t.text(" last_eliciting=")
+    t.opt_u64(sent.last_eliciting())
+    t.text(" rtt=")
+    t.num(rtt.latest)
+    t.ch(',')
+    t.num(rtt.smoothed)
+    t.ch(',')
+    t.num(rtt.variance)
+    t.ch(',')
+    t.num(rtt.min)
+    t.ch(',')
+    t.boolean(rtt.sampled())
+    t.text(" pto=")
+    t.num(rtt.pto(max_ack))
+    t.text(" delay=")
+    t.num(rtt.loss_delay())
+    t.text(" cc=")
+    t.num(cc.window)
+    t.ch(',')
+    t.num(cc.in_flight)
+    t.ch(',')
+    t.opt_u64(cc.threshold)
+    t.ch(',')
+    t.num(cc.events)
+    t.ch(',')
+    t.num(cc.available())
+    t.nl()
+}
+
+priv fn Trace.trace_recovery(mut t: Trace) {
+    let round: u64 = 0
+    while round < 3 {
+        let initial = t.lcg.next(100000)
+        let mtu = 400 + t.lcg.next(3000)
+        let threshold = 1 + t.lcg.next(5)
+        let max_ack = t.lcg.next(30000)
+        let rtt = quic_engine.recovery.Rtt.new(initial)
+        let cc = quic_engine.recovery.NewReno.new(mtu)
+        let sent: quic_engine.recovery.SentPackets<u64> = quic_engine.recovery.SentPackets.new(threshold)
+        let clock = t.lcg.next(50000)
+        let step: u64 = 0
+        while step < 130 {
+            let op = t.lcg.next(10)
+            t.text("recovery r=")
+            t.num(round)
+            t.text(" step=")
+            t.num(step)
+            if op <= 2 {
+                let next = sent.next_pn()
+                if next is .Some(pn) {
+                    let time = clock + t.lcg.next(50)
+                    let bytes = t.lcg.next(1400)
+                    let eliciting = t.lcg.next(3) != 0
+                    t.text(" op=send pn=")
+                    t.num(pn)
+                    t.text(" time=")
+                    t.num(time)
+                    t.text(" bytes=")
+                    t.num(bytes)
+                    t.text(" eliciting=")
+                    t.boolean(eliciting)
+                    let pkt: quic_engine.recovery.Sent<u64> = quic_engine.recovery.Sent { pn, time, bytes, eliciting, payload: pn }
+                    sent.record(move pkt)
+                    cc.on_sent(bytes)
+                    t.text(" -> ok")
+                } else {
+                    t.text(" op=send -> none")
+                }
+            } else if op <= 5 {
+                let next = match sent.next_pn() {
+                    .Some(n) => n,
+                    .None => 0,
+                }
+                let ranges = quic_engine.ranges.RangeSet.new()
+                let kind = t.lcg.next(4)
+                if kind == 0 {
+                    let end = t.lcg.next(next + 2)
+                    if end > 0 {
+                        ranges.insert(0, end)
+                    }
+                } else if kind == 1 {
+                    let at = t.lcg.next(next + 2)
+                    ranges.insert(at, at + 1)
+                } else if kind == 2 {
+                    let count = 1 + t.lcg.next(4)
+                    let k: u64 = 0
+                    while k < count {
+                        let a = t.lcg.next(next + 2)
+                        let b = t.lcg.next(next + 2)
+                        if a < b {
+                            ranges.insert(a, b)
+                        }
+                        k += 1
+                    }
+                } else {
+                    let high = t.lcg.next(next + 2)
+                    let low = t.lcg.next(high + 1)
+                    if low < high {
+                        ranges.insert(low, high)
+                    }
+                }
+                t.text(" op=ack ranges=")
+                t.put_set(ranges)
+                try {
+                    let list = sent.ack(ranges)?
+                    t.text(" -> ok count=")
+                    t.num(list.len())
+                    for p in list {
+                        t.ch(' ')
+                        t.num(p.pn)
+                    }
+                    for p in list {
+                        let limited = t.lcg.next(2) == 0
+                        cc.on_acked(p.bytes, p.time, limited)
+                    }
+                } catch {
+                    e => {
+                        t.text(" -> err Unsent")
+                    }
+                }
+            } else if op <= 7 {
+                let now = clock + t.lcg.next(4000)
+                t.text(" op=detect_lost now=")
+                t.num(now)
+                let lost = sent.detect_lost(now, rtt)
+                t.text(" -> ok count=")
+                t.num(lost.len())
+                for p in lost {
+                    t.ch(' ')
+                    t.num(p.pn)
+                    t.ch('@')
+                    t.num(p.time)
+                    cc.on_lost(p.bytes)
+                }
+            } else if op == 8 {
+                clock += 1 + t.lcg.next(900)
+                let latest = t.lcg.next(60000)
+                let delay = t.lcg.next(5000)
+                t.text(" op=update clock=")
+                t.num(clock)
+                t.text(" latest=")
+                t.num(latest)
+                t.text(" delay=")
+                t.num(delay)
+                rtt.update(latest, delay)
+                t.text(" -> ok")
+            } else {
+                let sent_at = std.u64.saturating_sub(clock, t.lcg.next(900))
+                t.text(" op=congestion sent_at=")
+                t.num(sent_at)
+                t.text(" now=")
+                t.num(clock)
+                cc.on_congestion(sent_at, clock)
+                t.text(" -> ok")
+            }
+            t.put_recovery_state(sent, rtt, cc, max_ack)
+            if op == 9 && t.lcg.next(4) == 0 {
+                let all = sent.take_all()
+                t.text("recovery r=")
+                t.num(round)
+                t.text(" step=")
+                t.num(step)
+                t.text(" op=take_all -> ok count=")
+                t.num(all.len())
+                for p in all {
+                    t.ch(' ')
+                    t.num(p.pn)
+                    cc.forget(p.bytes)
+                }
+                cc.on_persistent()
+                t.put_recovery_state(sent, rtt, cc, max_ack)
+            }
+            step += 1
+        }
+        round += 1
+    }
+}
+
+priv fn Trace.trace_persistent(mut t: Trace) {
+    let round: u64 = 0
+    while round < 30 {
+        let count = t.lcg.next(6)
+        let lost: Vec<(u64, u64, bool)> = Vec.new()
+        let pn = t.lcg.next(4)
+        let n: u64 = 0
+        while n < count {
+            pn += 1 + t.lcg.next(2)
+            let time = t.lcg.next(6000)
+            let eliciting = t.lcg.next(2) == 0
+            lost.push((pn, time, eliciting))
+            n += 1
+        }
+        let first: Option<u64> = if t.lcg.next(3) == 0 {
+            .None
+        } else {
+            .Some(t.lcg.next(8000))
+        }
+        let duration = t.lcg.next(4000)
+        t.text("recovery persistent r=")
+        t.num(round)
+        t.text(" lost=")
+        let j: u64 = 0
+        while j < lost.len() {
+            if j > 0 {
+                t.ch(',')
+            }
+            let item = lost[j]
+            t.num(item.0)
+            t.ch('@')
+            t.num(item.1)
+            if item.2 {
+                t.ch('e')
+            } else {
+                t.ch('n')
+            }
+            j += 1
+        }
+        t.text(" first=")
+        t.opt_u64(first)
+        t.text(" duration=")
+        t.num(duration)
+        t.text(" -> ")
+        t.boolean(quic_engine.recovery.persistent_congestion(lost.view_of(), first, duration))
+        t.nl()
+        round += 1
+    }
+}
+
+priv fn Trace.trace_recovery_group(mut t: Trace) {
+    t.trace_recovery()
+    t.trace_persistent()
+}
+
+priv fn Trace.put_acks_state(mut t: Trace, rec: quic_engine.acks.Received, query: u64) {
+    t.text(" largest=")
+    t.opt_u64(rec.largest())
+    t.text(" pending=")
+    t.boolean(rec.pending())
+    t.text(" deadline=")
+    t.opt_u64(rec.deadline())
+    t.text(" new=")
+    t.boolean(rec.is_new(query))
+}
+
+priv fn Trace.trace_acks_group(mut t: Trace) {
+    let round: u64 = 0
+    while round < 4 {
+        let at_once = t.lcg.next(2) == 0
+        let rec = quic_engine.acks.Received.new(at_once)
+        let now = t.lcg.next(10000)
+        let step: u64 = 0
+        while step < 90 {
+            let op = t.lcg.next(12)
+            let query = t.lcg.next(80)
+            t.text("acks r=")
+            t.num(round)
+            t.text(" step=")
+            t.num(step)
+            if op <= 5 {
+                let pn = if t.lcg.next(12) == 0 {
+                    std.u64.MAX
+                } else if t.lcg.next(2) == 0 {
+                    t.lcg.next(20)
+                } else {
+                    t.lcg.next(80)
+                }
+                let eliciting = t.lcg.next(3) != 0
+                let max_ack_delay = if t.lcg.next(2) == 0 {
+                    25
+                } else {
+                    t.lcg.next(200)
+                }
+                t.text(" op=record pn=")
+                t.num(pn)
+                t.text(" eliciting=")
+                t.boolean(eliciting)
+                t.text(" now=")
+                t.num(now)
+                t.text(" max_ack_delay=")
+                t.num(max_ack_delay)
+                rec.record(pn, eliciting, now, max_ack_delay)
+                t.text(" -> ok new=")
+                t.boolean(rec.is_new(pn))
+            } else if op <= 7 {
+                now += t.lcg.next(500)
+                t.text(" op=time now=")
+                t.num(now)
+                t.text(" -> ok")
+            } else if op <= 9 {
+                let exps: [u64; 6] = [0, 3, 10, 20, 63, 64]
+                let exponent = if t.lcg.next(2) == 0 {
+                    exps[t.lcg.next(6)]
+                } else {
+                    t.lcg.next(70)
+                }
+                let limit = t.lcg.limit()
+                let path = t.lcg.path()
+                let outv = Vec.new()
+                if t.lcg.next(4) == 0 {
+                    outv.push(t.lcg.byte())
+                }
+                t.text(" op=write limit=")
+                t.num(limit)
+                t.text(" path=")
+                t.opt_path(path)
+                t.text(" now=")
+                t.num(now)
+                t.text(" exponent=")
+                t.num(exponent)
+                let result = rec.write(mut outv, limit, path, now, exponent)
+                t.text(" -> ")
+                t.opt_u64(result)
+                t.text(" out=")
+                t.hex(outv.view_of())
+            } else {
+                let largest = t.lcg.next(96)
+                t.text(" op=confirmed largest=")
+                t.num(largest)
+                rec.confirmed(largest)
+                t.text(" -> ok")
+            }
+            t.put_acks_state(rec, query)
+            t.nl()
+            step += 1
+        }
+        round += 1
+    }
+}
+
+priv fn Trace.opt_bytes(mut t: Trace, maxlen: u64) -> Option<Vec<u8>> {
+    if t.lcg.next(2) == 0 {
+        return .None
+    }
+    let len = 1 + t.lcg.next(maxlen)
+    let v = Vec.new()
+    let i: u64 = 0
+    while i < len {
+        v.push(t.lcg.byte())
+        i += 1
+    }
+    .Some(v)
+}
+
+priv fn Trace.put_current(mut t: Trace, ids: quic_engine.cids.RemoteIds) {
+    let cur = ids.current()
+    if cur is .Some(id) {
+        t.hex(id.view_of())
+    } else {
+        t.text("-")
+    }
+}
+
+priv fn Trace.trace_cids_group(mut t: Trace) {
+    let limits: [u64; 7] = [0, 1, 2, 3, 4, 5, 8]
+    let round: u64 = 0
+    while round < 6 {
+        let first_local = t.opt_bytes(4)
+        let local = quic_engine.cids.LocalIds.new(move first_local)
+        let local_limit = if t.lcg.next(2) == 0 {
+            limits[t.lcg.next(7)]
+        } else {
+            t.lcg.next(10)
+        }
+        local.set_limit(local_limit)
+        let first_remote = t.opt_bytes(8)
+        let remote_limit = 1 + t.lcg.next(8)
+        let remote = quic_engine.cids.RemoteIds.new(move first_remote, remote_limit)
+        let issued: Vec<Vec<u8>> = Vec.new()
+        let have_last = false
+        let last_seq: u64 = 0
+        let last_rpt: u64 = 0
+        let last_id: Vec<u8> = Vec.new()
+        let last_token: Vec<u8> = Vec.new()
+        t.text("cids r=")
+        t.num(round)
+        t.text(" step=setup limit=")
+        t.num(local_limit)
+        t.text(" remote_limit=")
+        t.num(remote_limit)
+        t.text(" missing=")
+        t.num(local.missing())
+        t.text(" current=")
+        t.put_current(remote)
+        t.nl()
+        let step: u64 = 0
+        while step < 72 {
+            let side = t.lcg.next(10)
+            t.text("cids r=")
+            t.num(round)
+            t.text(" step=")
+            t.num(step)
+            if side <= 6 {
+                let op = t.lcg.next(8)
+                if op <= 1 {
+                    let n = t.lcg.next(22)
+                    let id = Vec.new()
+                    let j: u64 = 0
+                    while j < n {
+                        id.push(t.lcg.byte())
+                        j += 1
+                    }
+                    let token = [0u8; 16]
+                    let k: u64 = 0
+                    while k < 16 {
+                        token[k] = t.lcg.byte()
+                        k += 1
+                    }
+                    t.text(" side=local op=issue len=")
+                    t.num(n)
+                    t.text(" id=")
+                    t.hex(id.view_of())
+                    t.text(" token=")
+                    t.hex(token[..])
+                    let dup = id.clone()
+                    local.issue(move dup, token)
+                    issued.push(id)
+                    t.text(" -> ok")
+                } else if op <= 3 {
+                    let limit = t.lcg.limit()
+                    let path = t.lcg.path()
+                    let pre: Option<u8> = if t.lcg.next(4) == 0 {
+                        .Some(t.lcg.byte())
+                    } else {
+                        .None
+                    }
+                    let outv = Vec.new()
+                    if pre is .Some(b) {
+                        outv.push(b)
+                    }
+                    t.text(" side=local op=write limit=")
+                    t.num(limit)
+                    t.text(" path=")
+                    t.opt_path(path)
+                    let r = local.write(mut outv, limit, path)
+                    t.text(" -> ")
+                    t.opt_u64(r)
+                    t.text(" out=")
+                    t.hex(outv.view_of())
+                } else if op == 4 {
+                    let seq = t.lcg.next(12)
+                    t.text(" side=local op=lost seq=")
+                    t.num(seq)
+                    local.lost(seq)
+                    t.text(" -> ok")
+                } else if op <= 6 {
+                    let count = issued.len()
+                    let seq = if t.lcg.next(3) == 0 {
+                        count + 1 + t.lcg.next(4)
+                    } else if count == 0 {
+                        0
+                    } else {
+                        t.lcg.next(count)
+                    }
+                    let used = if count > 0 && t.lcg.next(2) == 0 {
+                        issued[t.lcg.next(count)].clone()
+                    } else {
+                        let n = t.lcg.next(21)
+                        let v = Vec.new()
+                        let j: u64 = 0
+                        while j < n {
+                            v.push(t.lcg.byte())
+                            j += 1
+                        }
+                        v
+                    }
+                    t.text(" side=local op=retire seq=")
+                    t.num(seq)
+                    t.text(" used=")
+                    t.hex(used.view_of())
+                    try {
+                        let r = local.retire(seq, used.view_of())?
+                        t.text(" -> ok ")
+                        if r is .Some(id) {
+                            t.hex(id.view_of())
+                        } else {
+                            t.text("-")
+                        }
+                    } catch {
+                        code => {
+                            t.text(" -> err ")
+                            t.num(code.code())
+                        }
+                    }
+                } else {
+                    if t.lcg.next(2) == 0 {
+                        let limit = if t.lcg.next(2) == 0 {
+                            limits[t.lcg.next(7)]
+                        } else {
+                            t.lcg.next(10)
+                        }
+                        t.text(" side=local op=set_limit limit=")
+                        t.num(limit)
+                        local.set_limit(limit)
+                        t.text(" -> ok")
+                    } else {
+                        t.text(" side=local op=missing -> ")
+                        t.num(local.missing())
+                    }
+                }
+            } else {
+                let op = t.lcg.next(6)
+                if op <= 2 {
+                    let kind = t.lcg.next(12)
+                    let replay = false
+                    let seq: u64 = 0
+                    let rpt: u64 = 0
+                    let id: Vec<u8> = Vec.new()
+                    let token: Vec<u8> = Vec.new()
+                    if kind == 0 && have_last {
+                        replay = true
+                        seq = last_seq
+                        rpt = last_rpt
+                        id = last_id.clone()
+                        token = last_token.clone()
+                    } else if kind == 1 && have_last {
+                        replay = true
+                        seq = last_seq
+                        rpt = last_rpt
+                        id = last_id.clone()
+                        token = last_token.clone()
+                        if token.len() > 0 {
+                            token[0] ^= 0x55
+                        } else {
+                            token.push(7)
+                        }
+                    } else {
+                        seq = t.lcg.next(10)
+                        rpt = if t.lcg.next(3) == 0 {
+                            t.lcg.next(seq + 2)
+                        } else if seq == 0 {
+                            0
+                        } else {
+                            t.lcg.next(seq + 1)
+                        }
+                        let n = if t.lcg.next(12) == 0 {
+                            if t.lcg.next(2) == 0 {
+                                0
+                            } else {
+                                21 + t.lcg.next(3)
+                            }
+                        } else {
+                            1 + t.lcg.next(20)
+                        }
+                        let j: u64 = 0
+                        while j < n {
+                            id.push(t.lcg.byte())
+                            j += 1
+                        }
+                        let tn = if t.lcg.next(8) == 0 {
+                            if t.lcg.next(2) == 0 {
+                                0
+                            } else {
+                                15
+                            }
+                        } else {
+                            16
+                        }
+                        let k: u64 = 0
+                        while k < tn {
+                            token.push(t.lcg.byte())
+                            k += 1
+                        }
+                    }
+                    t.text(" side=remote op=add seq=")
+                    t.num(seq)
+                    t.text(" rpt=")
+                    t.num(rpt)
+                    t.text(" id=")
+                    t.hex(id.view_of())
+                    t.text(" token=")
+                    t.hex(token.view_of())
+                    if replay {
+                        t.text(" replay=true")
+                    } else {
+                        t.text(" replay=false")
+                    }
+                    try {
+                        remote.add(seq, rpt, id.view_of(), token.view_of())?
+                        if !replay && id.len() >= 1 && id.len() <= 20 && token.len() == 16 && rpt <= seq {
+                            have_last = true
+                            last_seq = seq
+                            last_rpt = rpt
+                            last_id = id.clone()
+                            last_token = token.clone()
+                        }
+                        t.text(" -> ok")
+                    } catch {
+                        code => {
+                            t.text(" -> err ")
+                            t.num(code.code())
+                        }
+                    }
+                } else if op == 3 {
+                    t.text(" side=remote op=switch -> ")
+                    t.boolean(remote.switch())
+                } else if op == 4 {
+                    let limit = t.lcg.limit()
+                    let path = t.lcg.path()
+                    let outv = Vec.new()
+                    t.text(" side=remote op=write_retire limit=")
+                    t.num(limit)
+                    t.text(" path=")
+                    t.opt_path(path)
+                    let r = remote.write_retire(mut outv, limit, path)
+                    t.text(" -> ")
+                    t.opt_u64(r)
+                    t.text(" out=")
+                    t.hex(outv.view_of())
+                } else {
+                    if t.lcg.next(2) == 0 {
+                        let seq = t.lcg.next(12)
+                        t.text(" side=remote op=lost_retire seq=")
+                        t.num(seq)
+                        remote.lost_retire(seq)
+                        t.text(" -> ok")
+                    } else {
+                        let tn = if t.lcg.next(4) == 0 {
+                            t.lcg.next(20)
+                        } else {
+                            16
+                        }
+                        let token = Vec.new()
+                        let k: u64 = 0
+                        while k < tn {
+                            token.push(t.lcg.byte())
+                            k += 1
+                        }
+                        t.text(" side=remote op=is_reset token=")
+                        t.hex(token.view_of())
+                        t.text(" -> ")
+                        t.boolean(remote.is_reset(token.view_of()))
+                    }
+                }
+            }
+            t.text(" missing=")
+            t.num(local.missing())
+            t.text(" current=")
+            t.put_current(remote)
+            t.nl()
+            step += 1
+        }
+        round += 1
+    }
+}
+
+pub fn Trace.trace_state(mut t: Trace) {
+    t.trace_buffers()
+    t.trace_recovery_group()
+    t.trace_acks_group()
+    t.trace_cids_group()
+}

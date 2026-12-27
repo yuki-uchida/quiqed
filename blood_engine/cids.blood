@@ -1,0 +1,349 @@
+namespace quic_engine.cids
+
+// Transport error codes used by connection ID handling.
+const FRAME_ENCODING: u64 = 0x07
+const CONNECTION_ID_LIMIT: u64 = 0x09
+const PROTOCOL_VIOLATION: u64 = 0x0a
+
+// IDs we keep valid for the peer at a time, whatever larger limit it allows.
+const MAX_ISSUED: u64 = 4
+// Runs of sequence numbers remembered to recognise a repeated frame.
+const MAX_RANGES: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum CidError {
+    FrameEncoding
+    ConnectionIdLimit
+    ProtocolViolation
+}
+
+pub fn CidError.code(e: CidError) -> u64 {
+    match e {
+        .FrameEncoding => 7
+        .ConnectionIdLimit => 9
+        .ProtocolViolation => 10
+    }
+}
+
+priv fn hi(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn copy_bytes(data: [u8]) -> Vec<u8> {
+    let out = Vec.new()
+    for b in data {
+        out.push(b)
+    }
+    out
+}
+
+priv fn token_equal(a: [u8; 16], b: [u8; 16]) -> bool {
+    let i: u64 = 0
+    while i < 16 {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// Connection IDs given to the peer for one path. A sequence number below `next`
+// that is not in `active` was retired.
+pub struct LocalIds {
+    next: u64
+    limit: u64
+    active: Vec<LocalId>
+}
+
+struct LocalId {
+    sequence: u64
+    id: Vec<u8>
+    token: [u8; 16]
+    unsent: bool
+}
+
+pub fn LocalIds.new(move first: Option<Vec<u8>>) -> LocalIds {
+    let ids = LocalIds { next: 0, limit: 2, active: Vec.new() }
+    match move first {
+        .Some(id) => {
+            ids.issue(move id, [0u8; 16])
+            ids.active[0].unsent = false
+        }
+        .None => {}
+    }
+    ids
+}
+
+pub fn LocalIds.set_limit(mut ids: LocalIds, limit: u64) {
+    ids.limit = limit
+}
+
+pub fn LocalIds.missing(ids: LocalIds) -> u64 {
+    let cap = if ids.limit < MAX_ISSUED { ids.limit } else { MAX_ISSUED }
+    std.u64.saturating_sub(cap, ids.active.len())
+}
+
+pub fn LocalIds.issue(mut ids: LocalIds, move id: Vec<u8>, token: [u8; 16]) {
+    ids.active.push(LocalId { sequence: ids.next, id, token, unsent: true })
+    ids.next += 1
+}
+
+pub fn LocalIds.write(mut ids: LocalIds, mut out: Vec<u8>, limit: u64, path: Option<u32>) -> Option<u64> {
+    let at = ids.first_unsent()
+    let index = match at {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let sequence = ids.active[index].sequence
+    let token = ids.active[index].token
+    if !quic_engine.encode.new_connection_id(mut out, limit, path, sequence, 0, ids.active[index].id.view_of(), token) {
+        return .None
+    }
+    ids.active[index].unsent = false
+    .Some(sequence)
+}
+
+priv fn LocalIds.first_unsent(ids: LocalIds) -> Option<u64> {
+    let i: u64 = 0
+    while i < ids.active.len() {
+        if ids.active[i].unsent {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn LocalIds.lost(mut ids: LocalIds, sequence: u64) {
+    let i: u64 = 0
+    while i < ids.active.len() {
+        if ids.active[i].sequence == sequence {
+            ids.active[i].unsent = true
+            return
+        }
+        i += 1
+    }
+}
+
+// `used` is the ID the packet with the frame was sent to.
+pub fn LocalIds.retire(mut ids: LocalIds, sequence: u64, used: [u8]) -> Option<Vec<u8>> fails { CidError } {
+    if sequence >= ids.next {
+        fail .ProtocolViolation
+    }
+    let at = ids.position(sequence)
+    let index = match at {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if std.slice.eq(ids.active[index].id.view_of(), used) {
+        fail .ProtocolViolation
+    }
+    let removed = match ids.active.try_remove(index) {
+        .Some(entry) => entry,
+        .None => return .None,
+    }
+    .Some(removed.id)
+}
+
+priv fn LocalIds.position(ids: LocalIds, sequence: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < ids.active.len() {
+        if ids.active[i].sequence == sequence {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+// Connection IDs received from the peer for one path. The first active one is in
+// use; the others are spare.
+pub struct RemoteIds {
+    limit: u64
+    active: Vec<RemoteId>
+    seen: quic_engine.ranges.RangeSet
+    seen_from: u64
+    retire_prior_to: u64
+    unsent: std.VecDeque<u64>
+}
+
+struct RemoteId {
+    sequence: u64
+    id: Vec<u8>
+    token: Option<[u8; 16]>
+}
+
+pub fn RemoteIds.new(move first: Option<Vec<u8>>, limit: u64) -> RemoteIds {
+    let ids = RemoteIds {
+        limit,
+        active: Vec.new(),
+        seen: quic_engine.ranges.RangeSet.new(),
+        seen_from: 0,
+        retire_prior_to: 0,
+        unsent: std.VecDeque.new(),
+    }
+    match move first {
+        .Some(id) => ids.replace_first(move id, .None),
+        .None => {}
+    }
+    ids
+}
+
+pub fn RemoteIds.replace_first(mut ids: RemoteIds, move id: Vec<u8>, token: Option<[u8; 16]>) {
+    let at = ids.first_with_sequence(0)
+    match at {
+        .Some(index) => {
+            ids.active[index].id = id
+            ids.active[index].token = token
+        }
+        .None => {
+            if !ids.seen.contains(0) {
+                ids.seen.insert(0, 1)
+                ids.active.push(RemoteId { sequence: 0, id, token })
+            }
+        }
+    }
+}
+
+priv fn RemoteIds.first_with_sequence(ids: RemoteIds, sequence: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < ids.active.len() {
+        if ids.active[i].sequence == sequence {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+// After an error the connection has to be closed.
+pub fn RemoteIds.add(mut ids: RemoteIds, sequence: u64, retire_prior_to: u64, id: [u8], token: [u8]) -> () fails { CidError } {
+    if id.len() == 0 || id.len() > 20 || token.len() != 16 || retire_prior_to > sequence {
+        fail .FrameEncoding
+    }
+    let bytes = [0u8; 16]
+    let t: u64 = 0
+    while t < 16 {
+        bytes[t] = token[t]
+        t += 1
+    }
+    let tok: Option<[u8; 16]> = .Some(bytes)
+    let i: u64 = 0
+    while i < ids.active.len() {
+        let same = std.slice.eq(ids.active[i].id.view_of(), id)
+        let same_sequence = ids.active[i].sequence == sequence
+        if same != same_sequence {
+            fail .ProtocolViolation
+        }
+        if same {
+            let same_token = match ids.active[i].token {
+                .Some(known) => token_equal(known, bytes),
+                .None => false,
+            }
+            if !same_token {
+                fail .ProtocolViolation
+            }
+        }
+        i += 1
+    }
+    if sequence >= ids.seen_from && !ids.seen.contains(sequence) {
+        ids.seen.insert(sequence, sequence + 1)
+        if ids.seen.keep_highest(MAX_RANGES) is .Some(from) {
+            ids.seen_from = hi(ids.seen_from, from)
+        }
+        ids.active.push(RemoteId { sequence, id: copy_bytes(id), token: tok })
+    }
+    ids.retire_prior_to = hi(ids.retire_prior_to, retire_prior_to)
+    let index: u64 = 0
+    while index < ids.active.len() {
+        if ids.active[index].sequence < ids.retire_prior_to {
+            let gone = ids.active.try_remove(index)
+            if gone is .Some(entry) {
+                ids.unsent.push_back(entry.sequence)
+            }
+        } else {
+            index += 1
+        }
+    }
+    if ids.active.len() > ids.limit || ids.unsent.len() > std.u64.saturating_mul(4, ids.limit) {
+        fail .ConnectionIdLimit
+    }
+}
+
+pub fn RemoteIds.current(ids: RemoteIds) -> Option<Vec<u8>> {
+    if ids.active.len() == 0 {
+        return .None
+    }
+    .Some(ids.active[0].id.clone())
+}
+
+pub fn RemoteIds.switch(mut ids: RemoteIds) -> bool {
+    if ids.active.len() < 2 {
+        return false
+    }
+    let sequence = ids.active[0].sequence
+    ids.active.drop_front(1)
+    ids.unsent.push_back(sequence)
+    true
+}
+
+// Compared without an early exit, so that timing tells nothing about the token.
+pub fn RemoteIds.is_reset(ids: RemoteIds, token: [u8]) -> bool {
+    if ids.active.len() == 0 {
+        return false
+    }
+    let known = match ids.active[0].token {
+        .Some(value) => value,
+        .None => return false,
+    }
+    if token.len() != 16 {
+        return false
+    }
+    let difference: u64 = 0
+    let i: u64 = 0
+    while i < 16 {
+        difference |= known[i].to_u64() ^ token[i].to_u64()
+        i += 1
+    }
+    difference == 0
+}
+
+pub fn RemoteIds.write_retire(mut ids: RemoteIds, mut out: Vec<u8>, limit: u64, path: Option<u32>) -> Option<u64> {
+    let sequence = match ids.unsent.pop_front() {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let written = match path {
+        .Some(p) => {
+            let values: [u64; 3] = [0x3e79, p.to_u64(), sequence]
+            quic_engine.encode.numbers(mut out, limit, values)
+        }
+        .None => {
+            let values: [u64; 2] = [0x19, sequence]
+            quic_engine.encode.numbers(mut out, limit, values)
+        }
+    }
+    if !written {
+        ids.unsent.push_front(sequence)
+        return .None
+    }
+    .Some(sequence)
+}
+
+pub fn RemoteIds.lost_retire(mut ids: RemoteIds, sequence: u64) {
+    let found = false
+    let i: u64 = 0
+    while i < ids.unsent.len() {
+        if ids.unsent.get(i) is .Some(v) {
+            if v == sequence {
+                found = true
+                break
+            }
+        }
+        i += 1
+    }
+    if !found {
+        ids.unsent.push_back(sequence)
+    }
+}
