@@ -1,0 +1,1652 @@
+#![dialect(Rust)]
+mod core;
+mod encode;
+mod frames;
+mod params;
+mod path_frames;
+mod ranges;
+mod stream;
+
+use crate::core::MAX_VARINT;
+use crate::encode::{
+    ack, close, new_connection_id, numbers, path_challenge, path_response, varint, varint_len,
+};
+use crate::frames::{EcnCounts, Error, Frame};
+use crate::params::{ParamError, Params};
+use crate::path_frames::{is_path_frame, PathFrame};
+use crate::ranges::RangeSet;
+use crate::stream::StreamFrame;
+
+const BOUNDS: [u64; 8] = [
+    0,
+    63,
+    64,
+    16383,
+    16384,
+    1073741823,
+    1073741824,
+    4611686018427387903,
+];
+const LIMITS: [u64; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 20, 32, 64];
+const CAPS: [u64; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+const FRAME_TYPES: [u64; 24] = [
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+    0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+];
+
+struct Lcg {
+    seed: u64,
+}
+
+impl Lcg {
+    fn next(&mut self, limit: u64) -> u64 {
+        self.seed = self
+            .seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.seed >> 33) % limit
+    }
+
+    fn byte(&mut self) -> u8 {
+        self.next(256) as u8
+    }
+
+    fn full(&mut self) -> u64 {
+        let hi = self.next(1u64 << 32);
+        let lo = self.next(1u64 << 32);
+        (hi << 32) | lo
+    }
+
+    fn pick(&mut self) -> u64 {
+        let which = self.next(4);
+        if which == 0 {
+            BOUNDS[self.next(8) as usize]
+        } else if which == 1 {
+            self.next(1u64 << 62)
+        } else if which == 2 {
+            MAX_VARINT + self.next(2)
+        } else {
+            self.full()
+        }
+    }
+
+    fn limit(&mut self) -> u64 {
+        if self.next(2) == 0 {
+            LIMITS[self.next(16) as usize]
+        } else {
+            self.next(200)
+        }
+    }
+
+    fn path(&mut self) -> Option<u32> {
+        if self.next(2) == 0 {
+            None
+        } else {
+            let which = self.next(5);
+            if which == 0 {
+                Some(0)
+            } else if which == 1 {
+                Some(1)
+            } else if which == 2 {
+                Some(300)
+            } else if which == 3 {
+                Some(0xffff_ffff)
+            } else {
+                Some(self.next(1u64 << 32) as u32)
+            }
+        }
+    }
+}
+
+fn put_u64(out: &mut String, n: u64) {
+    out.push_str(&n.to_string());
+}
+
+fn put_bool(out: &mut String, b: bool) {
+    out.push_str(if b { "true" } else { "false" });
+}
+
+fn put_hex(out: &mut String, data: &[u8]) {
+    if data.is_empty() {
+        out.push('-');
+        return;
+    }
+    let mut i = 0;
+    while i < data.len() {
+        out.push_str(&format!("{:02x}", data[i]));
+        i += 1;
+    }
+}
+
+fn put_opt_u64(out: &mut String, v: Option<u64>) {
+    match v {
+        Some(n) => {
+            out.push_str("some ");
+            put_u64(out, n);
+        }
+        None => out.push('-'),
+    }
+}
+
+fn put_opt_range(out: &mut String, v: Option<(u64, u64)>) {
+    match v {
+        Some(r) => {
+            out.push_str("some ");
+            put_u64(out, r.0);
+            out.push('-');
+            put_u64(out, r.1);
+        }
+        None => out.push_str("none"),
+    }
+}
+
+fn put_set(out: &mut String, set: &RangeSet) {
+    if set.is_empty() {
+        out.push_str("empty");
+        return;
+    }
+    let mut i = 0;
+    while let Some(r) = set.get(i) {
+        if i > 0 {
+            out.push(',');
+        }
+        put_u64(out, r.0);
+        out.push('-');
+        put_u64(out, r.1);
+        i += 1;
+    }
+}
+
+fn put_opt_path(out: &mut String, path: Option<u32>) {
+    match path {
+        Some(id) => {
+            out.push_str("some:");
+            put_u64(out, id as u64);
+        }
+        None => out.push_str("none"),
+    }
+}
+
+fn put_opt_ecn(out: &mut String, ecn: Option<EcnCounts>) {
+    match ecn {
+        Some(c) => {
+            out.push_str("some:");
+            put_u64(out, c.ect0);
+            out.push(',');
+            put_u64(out, c.ect1);
+            out.push(',');
+            put_u64(out, c.ce);
+        }
+        None => out.push_str("none"),
+    }
+}
+
+fn copy_bytes(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        out.push(data[i]);
+        i += 1;
+    }
+    out
+}
+
+fn push_sample(samples: &mut Vec<Vec<u8>>, data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
+    samples.push(copy_bytes(data));
+}
+
+// ---------------------------------------------------------------------------
+// ranges
+// ---------------------------------------------------------------------------
+
+fn trace_ranges(out: &mut String, lcg: &mut Lcg) {
+    let mut round = 0u64;
+    while round < 60 {
+        let mut set = RangeSet::new();
+        let huge = round >= 30;
+        let base = if huge { (1u64 << 62) - 1 - 160 } else { 0 };
+        let span = if huge { 161u64 } else { 40u64 };
+        let mut step = 0u64;
+        while step < 40 {
+            let op = lcg.next(9);
+            let a = base + lcg.next(span);
+            let b = base + lcg.next(span);
+            let mut x = 0u64;
+            out.push_str("ranges r=");
+            put_u64(out, round);
+            out.push_str(" step=");
+            put_u64(out, step);
+            if op == 0 {
+                out.push_str(" op=insert a=");
+                put_u64(out, a);
+                out.push_str(" b=");
+                put_u64(out, b);
+                out.push_str(" x=0 ret=");
+                let ret = set.insert(a, b);
+                put_u64(out, ret);
+            } else if op == 1 {
+                out.push_str(" op=remove a=");
+                put_u64(out, a);
+                out.push_str(" b=");
+                put_u64(out, b);
+                out.push_str(" x=0 ret=");
+                let ret = set.remove(a, b);
+                put_u64(out, ret);
+            } else if op == 2 {
+                x = base + lcg.next(span);
+                out.push_str(" op=contains a=");
+                put_u64(out, a);
+                out.push_str(" b=0 x=");
+                put_u64(out, x);
+                out.push_str(" ret=");
+                put_bool(out, set.contains(x));
+            } else if op == 3 {
+                x = lcg.next(7);
+                out.push_str(" op=keep_highest a=0 b=0 x=");
+                put_u64(out, x);
+                out.push_str(" ret=");
+                put_opt_u64(out, set.keep_highest(x as usize));
+            } else if op == 4 {
+                x = lcg.next(8);
+                out.push_str(" op=get a=0 b=0 x=");
+                put_u64(out, x);
+                out.push_str(" ret=");
+                put_opt_range(out, set.get(x as usize));
+            } else if op == 5 {
+                out.push_str(" op=first a=0 b=0 x=0 ret=");
+                put_opt_range(out, set.first());
+            } else if op == 6 {
+                out.push_str(" op=last a=0 b=0 x=0 ret=");
+                put_opt_range(out, set.last());
+            } else if op == 7 {
+                out.push_str(" op=len a=0 b=0 x=0 ret=");
+                put_u64(out, set.len() as u64);
+            } else {
+                out.push_str(" op=is_empty a=0 b=0 x=0 ret=");
+                put_bool(out, set.is_empty());
+            }
+            out.push_str(" set=");
+            put_set(out, &set);
+            out.push('\n');
+            step += 1;
+        }
+        round += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// encode
+// ---------------------------------------------------------------------------
+
+fn emit_varint_len(out: &mut String, n: u64) {
+    out.push_str("encode varint_len n=");
+    put_u64(out, n);
+    out.push_str(" -> ");
+    put_u64(out, varint_len(n) as u64);
+    out.push('\n');
+}
+
+fn emit_varint(out: &mut String, n: u64) {
+    let mut v = Vec::new();
+    let ok = varint(&mut v, n);
+    out.push_str("encode varint n=");
+    put_u64(out, n);
+    out.push_str(" -> ok=");
+    put_bool(out, ok);
+    out.push_str(" out=");
+    put_hex(out, &v);
+    out.push('\n');
+}
+
+fn emit_numbers(out: &mut String, limit: u64, values: &[u64], samples: &mut Vec<Vec<u8>>) {
+    let mut v = Vec::new();
+    let ok = numbers(&mut v, limit as usize, values);
+    out.push_str("encode numbers limit=");
+    put_u64(out, limit);
+    out.push_str(" values=");
+    if values.is_empty() {
+        out.push_str("empty");
+    }
+    let mut i = 0;
+    while i < values.len() {
+        if i > 0 {
+            out.push(',');
+        }
+        put_u64(out, values[i]);
+        i += 1;
+    }
+    out.push_str(" -> ok=");
+    put_bool(out, ok);
+    out.push_str(" out=");
+    put_hex(out, &v);
+    out.push('\n');
+    if ok {
+        push_sample(samples, &v);
+    }
+}
+
+fn emit_ack(
+    out: &mut String,
+    outv: &Vec<u8>,
+    limit: u64,
+    path: Option<u32>,
+    set: &RangeSet,
+    delay: u64,
+    ecn: Option<EcnCounts>,
+    samples: &mut Vec<Vec<u8>>,
+    prefix: usize,
+    ok: bool,
+) {
+    out.push_str("encode ack kind=");
+    out.push_str(if path.is_some() { "path_ack" } else { "ack" });
+    out.push_str(" path=");
+    put_opt_path(out, path);
+    out.push_str(" delay=");
+    put_u64(out, delay);
+    out.push_str(" ecn=");
+    put_opt_ecn(out, ecn);
+    out.push_str(" limit=");
+    put_u64(out, limit);
+    out.push_str(" ranges=");
+    put_set(out, set);
+    out.push_str(" prefix=");
+    put_u64(out, prefix as u64);
+    out.push_str(" -> ok=");
+    put_bool(out, ok);
+    out.push_str(" out=");
+    put_hex(out, &outv[..]);
+    out.push('\n');
+    if ok {
+        push_sample(samples, &outv[prefix..]);
+    }
+}
+
+fn emit_new_cid(
+    out: &mut String,
+    outv: &Vec<u8>,
+    limit: u64,
+    path: Option<u32>,
+    sequence: u64,
+    retire: u64,
+    id: &[u8],
+    token: &[u8; 16],
+    samples: &mut Vec<Vec<u8>>,
+    prefix: usize,
+    ok: bool,
+) {
+    out.push_str("encode new_cid path=");
+    put_opt_path(out, path);
+    out.push_str(" seq=");
+    put_u64(out, sequence);
+    out.push_str(" retire=");
+    put_u64(out, retire);
+    out.push_str(" id=");
+    put_hex(out, id);
+    out.push_str(" token=");
+    put_hex(out, &token[..]);
+    out.push_str(" limit=");
+    put_u64(out, limit);
+    out.push_str(" prefix=");
+    put_u64(out, prefix as u64);
+    out.push_str(" -> ok=");
+    put_bool(out, ok);
+    out.push_str(" out=");
+    put_hex(out, &outv[..]);
+    out.push('\n');
+    if ok {
+        push_sample(samples, &outv[prefix..]);
+    }
+}
+
+fn emit_path_data(
+    out: &mut String,
+    outv: &Vec<u8>,
+    kind: bool,
+    limit: u64,
+    data: &[u8; 8],
+    samples: &mut Vec<Vec<u8>>,
+    prefix: usize,
+    ok: bool,
+) {
+    out.push_str("encode path_data kind=");
+    out.push_str(if kind { "challenge" } else { "response" });
+    out.push_str(" limit=");
+    put_u64(out, limit);
+    out.push_str(" data=");
+    put_hex(out, &data[..]);
+    out.push_str(" prefix=");
+    put_u64(out, prefix as u64);
+    out.push_str(" -> ok=");
+    put_bool(out, ok);
+    out.push_str(" out=");
+    put_hex(out, &outv[..]);
+    out.push('\n');
+    if ok {
+        push_sample(samples, &outv[prefix..]);
+    }
+}
+
+fn emit_close(
+    out: &mut String,
+    outv: &Vec<u8>,
+    limit: u64,
+    application: bool,
+    code: u64,
+    frame_type: u64,
+    reason: &[u8],
+    samples: &mut Vec<Vec<u8>>,
+    prefix: usize,
+    ok: bool,
+) {
+    out.push_str("encode close app=");
+    put_bool(out, application);
+    out.push_str(" code=");
+    put_u64(out, code);
+    out.push_str(" frame=");
+    put_u64(out, frame_type);
+    out.push_str(" reason=");
+    put_hex(out, reason);
+    out.push_str(" limit=");
+    put_u64(out, limit);
+    out.push_str(" prefix=");
+    put_u64(out, prefix as u64);
+    out.push_str(" -> ok=");
+    put_bool(out, ok);
+    out.push_str(" out=");
+    put_hex(out, &outv[..]);
+    out.push('\n');
+    if ok {
+        push_sample(samples, &outv[prefix..]);
+    }
+}
+
+fn trace_encode(out: &mut String, lcg: &mut Lcg, samples: &mut Vec<Vec<u8>>) {
+    // varint_len
+    let mut i = 0;
+    while i < BOUNDS.len() {
+        emit_varint_len(out, BOUNDS[i]);
+        i += 1;
+    }
+    let over = [MAX_VARINT + 1, MAX_VARINT + 2, u64::MAX];
+    i = 0;
+    while i < over.len() {
+        emit_varint_len(out, over[i]);
+        i += 1;
+    }
+    i = 0;
+    while i < 30 {
+        emit_varint_len(out, lcg.pick());
+        i += 1;
+    }
+
+    // varint
+    i = 0;
+    while i < BOUNDS.len() {
+        emit_varint(out, BOUNDS[i]);
+        i += 1;
+    }
+    i = 0;
+    while i < over.len() {
+        emit_varint(out, over[i]);
+        i += 1;
+    }
+    i = 0;
+    while i < 30 {
+        emit_varint(out, lcg.pick());
+        i += 1;
+    }
+
+    // numbers
+    i = 0;
+    while i < BOUNDS.len() {
+        let values = [0x10u64, BOUNDS[i]];
+        emit_numbers(out, 64, &values, samples);
+        let values2 = [0x12u64, BOUNDS[i]];
+        emit_numbers(out, 64, &values2, samples);
+        i += 1;
+    }
+    let small_limits = [0u64, 1, 3, 4, 5, 8, 16, 20];
+    i = 0;
+    while i < small_limits.len() {
+        let values = [0x10u64, 1000];
+        emit_numbers(out, small_limits[i], &values, samples);
+        i += 1;
+    }
+    let fixed: [&[u64]; 5] = [
+        &[],
+        &[0x10, MAX_VARINT],
+        &[0x10, MAX_VARINT + 1],
+        &[0x10, 1, 1u64 << 62],
+        &[0x04, 3, 9, 100],
+    ];
+    i = 0;
+    while i < fixed.len() {
+        emit_numbers(out, 100, fixed[i], samples);
+        i += 1;
+    }
+    i = 0;
+    while i < 40 {
+        let count = lcg.next(5);
+        let mut values: Vec<u64> = Vec::new();
+        if count > 0 {
+            values.push(FRAME_TYPES[lcg.next(FRAME_TYPES.len() as u64) as usize]);
+            let mut j = 1u64;
+            while j < count {
+                if lcg.next(2) == 0 {
+                    values.push(lcg.next(200));
+                } else {
+                    values.push(lcg.pick());
+                }
+                j += 1;
+            }
+        }
+        let limit = lcg.limit();
+        emit_numbers(out, limit, &values, samples);
+        i += 1;
+    }
+
+    // ack and path_ack
+    i = 0;
+    while i < 48 {
+        let mut set = RangeSet::new();
+        if i == 0 {
+            let mut k = 0u64;
+            while k < 100 {
+                set.insert(4 * k, 4 * k + 1);
+                k += 1;
+            }
+        } else if i == 1 {
+            let mut k = 0u64;
+            while k < 66 {
+                set.insert(4 * k, 4 * k + 1);
+                k += 1;
+            }
+        } else if i == 2 {
+            set.insert(MAX_VARINT, MAX_VARINT + 1);
+        } else if i == 3 {
+            set.insert(MAX_VARINT - 2, MAX_VARINT - 1);
+            set.insert(MAX_VARINT, MAX_VARINT + 1);
+        } else if i == 4 {
+            set = RangeSet::new();
+        } else {
+            let huge = lcg.next(2) == 0;
+            let base = if huge { (1u64 << 62) - 1 - 200 } else { 0 };
+            let count = lcg.next(10);
+            let mut k = 0u64;
+            while k < count {
+                let start = base + lcg.next(64);
+                let len = 1 + lcg.next(12);
+                set.insert(start, start + len);
+                k += 1;
+            }
+        }
+        let delay = if lcg.next(2) == 0 { lcg.pick() } else { lcg.next(1u64 << 14) };
+        let ecn = if lcg.next(2) == 0 {
+            None
+        } else {
+            Some(EcnCounts {
+                ect0: lcg.pick(),
+                ect1: lcg.pick(),
+                ce: lcg.pick(),
+            })
+        };
+        let path = lcg.path();
+        let limit = lcg.limit();
+        let mut v = Vec::new();
+        let prefix: usize = if lcg.next(3) == 0 {
+            v.push(lcg.byte());
+            1
+        } else {
+            0
+        };
+        let ok = ack(&mut v, limit as usize, path, &set, delay, ecn);
+        emit_ack(out, &v, limit, path, &set, delay, ecn, samples, prefix, ok);
+        i += 1;
+    }
+
+    // new_connection_id
+    let mut token = [0u8; 16];
+    let mut k = 0;
+    while k < 16 {
+        token[k] = (k as u8) + 1;
+        k += 1;
+    }
+    let cid2 = [0xaau8, 0xbb];
+    i = 0;
+    while i < BOUNDS.len() {
+        let b = BOUNDS[i];
+        let mut v = Vec::new();
+        let ok = new_connection_id(&mut v, 64, None, b, b, &cid2, &token);
+        emit_new_cid(out, &v, 64, None, b, b, &cid2, &token, samples, 0, ok);
+        let mut v2 = Vec::new();
+        let ok2 = new_connection_id(&mut v2, 64, Some(5), b, 0, &cid2, &token);
+        emit_new_cid(out, &v2, 64, Some(5), b, 0, &cid2, &token, samples, 0, ok2);
+        i += 1;
+    }
+    let long_id = [0xabu8; 20];
+    let cid_cases: [&[u8]; 6] = [
+        &[],
+        &long_id,
+        &[0x01],
+        &[0x01, 0x02],
+        &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15],
+        &[0x42],
+    ];
+    i = 0;
+    while i < cid_cases.len() {
+        let id = cid_cases[i];
+        let mut v = Vec::new();
+        let ok = new_connection_id(&mut v, 100, None, 3, 2, id, &token);
+        emit_new_cid(out, &v, 100, None, 3, 2, id, &token, samples, 0, ok);
+        let mut v2 = Vec::new();
+        let ok2 = new_connection_id(&mut v2, 100, Some(5), 3, 2, id, &token);
+        emit_new_cid(out, &v2, 100, Some(5), 3, 2, id, &token, samples, 0, ok2);
+        i += 1;
+    }
+    let invalid_cids: [(u64, u64, u64, Option<u32>); 5] = [
+        (3, 4, 100, None),
+        (3, 4, 100, Some(1)),
+        (MAX_VARINT + 1, 0, 100, None),
+        (MAX_VARINT, MAX_VARINT + 1, 100, None),
+        (1u64 << 62, 0, 100, Some(1)),
+    ];
+    i = 0;
+    while i < invalid_cids.len() {
+        let (seq, retire, lim, path) = invalid_cids[i];
+        let mut v = Vec::new();
+        let ok = new_connection_id(&mut v, lim as usize, path, seq, retire, &cid2, &token);
+        emit_new_cid(out, &v, lim, path, seq, retire, &cid2, &token, samples, 0, ok);
+        i += 1;
+    }
+    i = 0;
+    while i < 36 {
+        let path = lcg.path();
+        let sequence = if lcg.next(2) == 0 {
+            BOUNDS[lcg.next(8) as usize]
+        } else {
+            lcg.next(1u64 << 62)
+        };
+        let retire = if lcg.next(2) == 0 {
+            if sequence == 0 { 0 } else { lcg.next(sequence + 1) }
+        } else {
+            lcg.pick()
+        };
+        let id_len = lcg.next(23);
+        let mut id: Vec<u8> = Vec::new();
+        let mut j = 0u64;
+        while j < id_len {
+            id.push(lcg.byte());
+            j += 1;
+        }
+        let mut rand_token = [0u8; 16];
+        let mut rj = 0usize;
+        while rj < 16 {
+            rand_token[rj] = lcg.byte();
+            rj += 1;
+        }
+        let limit = lcg.limit();
+        let mut v = Vec::new();
+        let prefix: usize = if lcg.next(4) == 0 {
+            v.push(lcg.byte());
+            1
+        } else {
+            0
+        };
+        let ok = new_connection_id(&mut v, limit as usize, path, sequence, retire, &id, &rand_token);
+        emit_new_cid(out, &v, limit, path, sequence, retire, &id, &rand_token, samples, prefix, ok);
+        i += 1;
+    }
+
+    // path_challenge and path_response
+    let mut data8 = [0u8; 8];
+    k = 0;
+    while k < 8 {
+        data8[k] = (k as u8) + 1;
+        k += 1;
+    }
+    let data_limits = [0u64, 1, 8, 9, 10, 16, 17];
+    i = 0;
+    while i < data_limits.len() {
+        let limit = data_limits[i];
+        let mut v = Vec::new();
+        let ok = path_challenge(&mut v, limit as usize, &data8);
+        emit_path_data(out, &v, true, limit, &data8, samples, 0, ok);
+        let mut v2 = Vec::new();
+        let ok2 = path_response(&mut v2, limit as usize, &data8);
+        emit_path_data(out, &v2, false, limit, &data8, samples, 0, ok2);
+        i += 1;
+    }
+    i = 0;
+    while i < 24 {
+        let challenge = lcg.next(2) == 0;
+        let mut data = [0u8; 8];
+        let mut j = 0;
+        while j < 8 {
+            data[j] = lcg.byte();
+            j += 1;
+        }
+        let limit = lcg.limit();
+        let mut v = Vec::new();
+        let prefix: usize = if lcg.next(3) == 0 {
+            v.push(lcg.byte());
+            1
+        } else {
+            0
+        };
+        let ok = if challenge {
+            path_challenge(&mut v, limit as usize, &data)
+        } else {
+            path_response(&mut v, limit as usize, &data)
+        };
+        emit_path_data(out, &v, challenge, limit, &data, samples, prefix, ok);
+        i += 1;
+    }
+
+    // close
+    let reason8 = b"abcdefgh";
+    i = 0;
+    while i < BOUNDS.len() {
+        let b = BOUNDS[i];
+        let mut v = Vec::new();
+        let ok = close(&mut v, 64, false, b, b, reason8);
+        emit_close(out, &v, 64, false, b, b, reason8, samples, 0, ok);
+        let mut v2 = Vec::new();
+        let ok2 = close(&mut v2, 64, true, b, b + 1, reason8);
+        emit_close(out, &v2, 64, true, b, b + 1, reason8, samples, 0, ok2);
+        i += 1;
+    }
+    let reason100 = [0x61u8; 100];
+    let close_cases: [(bool, u64, u64, &[u8], u64); 12] = [
+        (true, 1, 0, b"", 3),
+        (true, 1, 0, b"", 2),
+        (true, 1, 0, b"abcdefgh", 10),
+        (true, 1, 0, b"abcdefgh", 6),
+        (true, 1, 0, b"abcdefgh", 3),
+        (true, 1, 0, b"abcdefgh", 11),
+        (true, 1, 0, &reason100, 70),
+        (true, 1, 0, &reason100, 67),
+        (false, 1, 2, b"abcdefgh", 9),
+        (false, 1, 2, b"abcdefgh", 8),
+        (false, MAX_VARINT, MAX_VARINT, b"", 100),
+        (false, MAX_VARINT + 1, 0, b"", 100),
+    ];
+    i = 0;
+    while i < close_cases.len() {
+        let (application, code, frame_type, reason, limit) = close_cases[i];
+        let mut v = Vec::new();
+        let ok = close(&mut v, limit as usize, application, code, frame_type, reason);
+        emit_close(out, &v, limit, application, code, frame_type, reason, samples, 0, ok);
+        i += 1;
+    }
+    i = 0;
+    while i < 36 {
+        let application = lcg.next(2) == 0;
+        let code = lcg.pick();
+        let frame_type = lcg.pick();
+        let reason_len = lcg.next(120);
+        let mut reason: Vec<u8> = Vec::new();
+        let mut j = 0u64;
+        while j < reason_len {
+            reason.push(lcg.byte());
+            j += 1;
+        }
+        let limit = lcg.limit();
+        let mut v = Vec::new();
+        let prefix: usize = if lcg.next(4) == 0 {
+            v.push(lcg.byte());
+            1
+        } else {
+            0
+        };
+        let ok = close(&mut v, limit as usize, application, code, frame_type, &reason);
+        emit_close(out, &v, limit, application, code, frame_type, &reason, samples, prefix, ok);
+        i += 1;
+    }
+
+    // frames::crypto
+    let offsets: [u64; 11] = [
+        0,
+        1,
+        63,
+        64,
+        16383,
+        16384,
+        MAX_VARINT - 1,
+        MAX_VARINT,
+        MAX_VARINT + 1,
+        1u64 << 62,
+        u64::MAX,
+    ];
+    let mut base_data = [0u8; 20];
+    k = 0;
+    while k < 20 {
+        base_data[k] = (k as u8) * 7 + 3;
+        k += 1;
+    }
+    i = 0;
+    while i < offsets.len() {
+        let mut j = 0usize;
+        while j < 4 {
+            let dlen = [0usize, 1, 5, 10][j];
+            let data = &base_data[..dlen];
+            let cap = 64usize;
+            let mut buf = vec![0u8; cap];
+            let result = crate::frames::crypto(offsets[i], data, &mut buf);
+            out.push_str("encode crypto offset=");
+            put_u64(out, offsets[i]);
+            out.push_str(" cap=");
+            put_u64(out, cap as u64);
+            out.push_str(" data=");
+            put_hex(out, data);
+            out.push_str(" -> ok=");
+            put_bool(out, result.is_some());
+            out.push_str(" len=");
+            put_u64(out, result.unwrap_or(0) as u64);
+            out.push_str(" out=");
+            put_hex(out, &buf);
+            out.push('\n');
+            if let Some(n) = result {
+                push_sample(samples, &buf[..n]);
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    let caps: [usize; 11] = [0, 1, 2, 3, 4, 8, 16, 24, 30, 40, 64];
+    i = 0;
+    while i < 28 {
+        let offset = if lcg.next(2) == 0 {
+            BOUNDS[lcg.next(8) as usize]
+        } else {
+            lcg.pick()
+        };
+        let dlen = lcg.next(13) as usize;
+        let mut data: Vec<u8> = Vec::new();
+        let mut j = 0;
+        while j < dlen {
+            data.push(lcg.byte());
+            j += 1;
+        }
+        let cap = caps[lcg.next(caps.len() as u64) as usize];
+        let mut buf = vec![0u8; cap];
+        let result = crate::frames::crypto(offset, &data, &mut buf);
+        out.push_str("encode crypto offset=");
+        put_u64(out, offset);
+        out.push_str(" cap=");
+        put_u64(out, cap as u64);
+        out.push_str(" data=");
+        put_hex(out, &data);
+        out.push_str(" -> ok=");
+        put_bool(out, result.is_some());
+        out.push_str(" len=");
+        put_u64(out, result.unwrap_or(0) as u64);
+        out.push_str(" out=");
+        put_hex(out, &buf);
+        out.push('\n');
+        if let Some(n) = result {
+            push_sample(samples, &buf[..n]);
+        }
+        i += 1;
+    }
+
+    // frames::datagram
+    let dg_lens: [usize; 8] = [0, 1, 2, 62, 63, 64, 65, 100];
+    i = 0;
+    while i < dg_lens.len() {
+        let dlen = dg_lens[i];
+        let mut data: Vec<u8> = Vec::new();
+        let mut j = 0;
+        while j < dlen {
+            data.push(base_data[j % 20]);
+            j += 1;
+        }
+        let cap1 = dlen + 2;
+        let mut buf1 = vec![0u8; cap1];
+        let r1 = crate::frames::datagram(&data, &mut buf1);
+        out.push_str("encode datagram cap=");
+        put_u64(out, cap1 as u64);
+        out.push_str(" data=");
+        put_hex(out, &data);
+        out.push_str(" -> ok=");
+        put_bool(out, r1.is_some());
+        out.push_str(" len=");
+        put_u64(out, r1.unwrap_or(0) as u64);
+        out.push_str(" out=");
+        put_hex(out, &buf1);
+        out.push('\n');
+        if let Some(n) = r1 {
+            push_sample(samples, &buf1[..n]);
+        }
+        let cap2 = dlen + 3;
+        let mut buf2 = vec![0u8; cap2];
+        let r2 = crate::frames::datagram(&data, &mut buf2);
+        out.push_str("encode datagram cap=");
+        put_u64(out, cap2 as u64);
+        out.push_str(" data=");
+        put_hex(out, &data);
+        out.push_str(" -> ok=");
+        put_bool(out, r2.is_some());
+        out.push_str(" len=");
+        put_u64(out, r2.unwrap_or(0) as u64);
+        out.push_str(" out=");
+        put_hex(out, &buf2);
+        out.push('\n');
+        if let Some(n) = r2 {
+            push_sample(samples, &buf2[..n]);
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < 24 {
+        let dlen = lcg.next(80) as usize;
+        let mut data: Vec<u8> = Vec::new();
+        let mut j = 0;
+        while j < dlen {
+            data.push(lcg.byte());
+            j += 1;
+        }
+        let cap = if lcg.next(3) == 0 {
+            lcg.next(10) as usize
+        } else if lcg.next(2) == 0 {
+            dlen + 2
+        } else {
+            dlen + 3
+        };
+        let mut buf = vec![0u8; cap];
+        let result = crate::frames::datagram(&data, &mut buf);
+        out.push_str("encode datagram cap=");
+        put_u64(out, cap as u64);
+        out.push_str(" data=");
+        put_hex(out, &data);
+        out.push_str(" -> ok=");
+        put_bool(out, result.is_some());
+        out.push_str(" len=");
+        put_u64(out, result.unwrap_or(0) as u64);
+        out.push_str(" out=");
+        put_hex(out, &buf);
+        out.push('\n');
+        if let Some(n) = result {
+            push_sample(samples, &buf[..n]);
+        }
+        i += 1;
+    }
+
+    // stream::write
+    i = 0;
+    while i < BOUNDS.len() {
+        let b = BOUNDS[i];
+        let frame = StreamFrame {
+            id: 2,
+            offset: b,
+            fin: false,
+            data: b"abc",
+        };
+        let mut buf = vec![0u8; 32];
+        let result = crate::stream::write(&frame, &mut buf);
+        out.push_str("encode stream_write id=");
+        put_u64(out, frame.id);
+        out.push_str(" offset=");
+        put_u64(out, frame.offset);
+        out.push_str(" fin=");
+        put_bool(out, frame.fin);
+        out.push_str(" cap=32 data=");
+        put_hex(out, frame.data);
+        out.push_str(" -> ok=");
+        put_bool(out, result.is_some());
+        out.push_str(" len=");
+        put_u64(out, result.unwrap_or(0) as u64);
+        out.push_str(" out=");
+        put_hex(out, &buf);
+        out.push('\n');
+        if let Some(n) = result {
+            push_sample(samples, &buf[..n]);
+        }
+        let frame2 = StreamFrame {
+            id: 4,
+            offset: 5,
+            fin: true,
+            data: b"tail",
+        };
+        let mut buf2 = vec![0u8; 16];
+        let result2 = crate::stream::write(&frame2, &mut buf2);
+        out.push_str("encode stream_write id=");
+        put_u64(out, frame2.id);
+        out.push_str(" offset=");
+        put_u64(out, frame2.offset);
+        out.push_str(" fin=");
+        put_bool(out, frame2.fin);
+        out.push_str(" cap=16 data=");
+        put_hex(out, frame2.data);
+        out.push_str(" -> ok=");
+        put_bool(out, result2.is_some());
+        out.push_str(" len=");
+        put_u64(out, result2.unwrap_or(0) as u64);
+        out.push_str(" out=");
+        put_hex(out, &buf2);
+        out.push('\n');
+        if let Some(n) = result2 {
+            push_sample(samples, &buf2[..n]);
+        }
+        i += 1;
+    }
+    let stream_caps: [usize; 10] = [0, 1, 2, 3, 4, 8, 16, 24, 32, 48];
+    i = 0;
+    while i < 28 {
+        let id = lcg.pick();
+        let offset = lcg.pick();
+        let fin = lcg.next(2) == 0;
+        let dlen = lcg.next(17) as usize;
+        let mut data: Vec<u8> = Vec::new();
+        let mut j = 0;
+        while j < dlen {
+            data.push(lcg.byte());
+            j += 1;
+        }
+        let cap = stream_caps[lcg.next(stream_caps.len() as u64) as usize];
+        let frame = StreamFrame {
+            id,
+            offset,
+            fin,
+            data: &data,
+        };
+        let mut buf = vec![0u8; cap];
+        let result = crate::stream::write(&frame, &mut buf);
+        out.push_str("encode stream_write id=");
+        put_u64(out, id);
+        out.push_str(" offset=");
+        put_u64(out, offset);
+        out.push_str(" fin=");
+        put_bool(out, fin);
+        out.push_str(" cap=");
+        put_u64(out, cap as u64);
+        out.push_str(" data=");
+        put_hex(out, &data);
+        out.push_str(" -> ok=");
+        put_bool(out, result.is_some());
+        out.push_str(" len=");
+        put_u64(out, result.unwrap_or(0) as u64);
+        out.push_str(" out=");
+        put_hex(out, &buf);
+        out.push('\n');
+        if let Some(n) = result {
+            push_sample(samples, &buf[..n]);
+        }
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// frames and path_frames
+// ---------------------------------------------------------------------------
+
+fn error_name(e: Error) -> &'static str {
+    match e {
+        Error::Truncated => "Truncated",
+        Error::InvalidFrame => "InvalidFrame",
+        Error::UnknownFrame => "UnknownFrame",
+    }
+}
+
+fn put_ack_desc(out: &mut String, ack: &crate::frames::Ack<'_>) {
+    out.push_str("Ack largest=");
+    put_u64(out, ack.largest);
+    out.push_str(" delay=");
+    put_u64(out, ack.delay);
+    out.push_str(" first=");
+    put_u64(out, ack.first_range);
+    out.push_str(" count=");
+    put_u64(out, ack.range_count);
+    out.push_str(" ecn=");
+    put_opt_ecn(out, ack.ecn);
+    out.push_str(" ranges=[");
+    let mut it = ack.ranges();
+    let mut first = true;
+    while let Some(r) = it.next() {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        put_u64(out, r.smallest);
+        out.push('-');
+        put_u64(out, r.largest);
+    }
+    out.push(']');
+}
+
+fn describe_frame(out: &mut String, frame: &Frame<'_>) {
+    match frame {
+        Frame::Padding => out.push_str("Padding"),
+        Frame::Ping => out.push_str("Ping"),
+        Frame::Ack(ack) => put_ack_desc(out, ack),
+        Frame::ResetStream { id, code, final_size } => {
+            out.push_str("ResetStream id=");
+            put_u64(out, *id);
+            out.push_str(" code=");
+            put_u64(out, *code);
+            out.push_str(" final=");
+            put_u64(out, *final_size);
+        }
+        Frame::StopSending { id, code } => {
+            out.push_str("StopSending id=");
+            put_u64(out, *id);
+            out.push_str(" code=");
+            put_u64(out, *code);
+        }
+        Frame::Crypto { offset, data } => {
+            out.push_str("Crypto offset=");
+            put_u64(out, *offset);
+            out.push_str(" data=");
+            put_hex(out, data);
+        }
+        Frame::NewToken { token } => {
+            out.push_str("NewToken token=");
+            put_hex(out, token);
+        }
+        Frame::Stream(f) => {
+            out.push_str("Stream id=");
+            put_u64(out, f.id);
+            out.push_str(" offset=");
+            put_u64(out, f.offset);
+            out.push_str(" fin=");
+            put_bool(out, f.fin);
+            out.push_str(" data=");
+            put_hex(out, f.data);
+        }
+        Frame::MaxData(limit) => {
+            out.push_str("MaxData limit=");
+            put_u64(out, *limit);
+        }
+        Frame::MaxStreamData { id, limit } => {
+            out.push_str("MaxStreamData id=");
+            put_u64(out, *id);
+            out.push_str(" limit=");
+            put_u64(out, *limit);
+        }
+        Frame::MaxStreams { bidi, limit } => {
+            out.push_str("MaxStreams bidi=");
+            put_bool(out, *bidi);
+            out.push_str(" limit=");
+            put_u64(out, *limit);
+        }
+        Frame::DataBlocked(limit) => {
+            out.push_str("DataBlocked limit=");
+            put_u64(out, *limit);
+        }
+        Frame::StreamDataBlocked { id, limit } => {
+            out.push_str("StreamDataBlocked id=");
+            put_u64(out, *id);
+            out.push_str(" limit=");
+            put_u64(out, *limit);
+        }
+        Frame::StreamsBlocked { bidi, limit } => {
+            out.push_str("StreamsBlocked bidi=");
+            put_bool(out, *bidi);
+            out.push_str(" limit=");
+            put_u64(out, *limit);
+        }
+        Frame::NewConnectionId { sequence, retire_prior, cid, reset_token } => {
+            out.push_str("NewConnectionId seq=");
+            put_u64(out, *sequence);
+            out.push_str(" retire=");
+            put_u64(out, *retire_prior);
+            out.push_str(" cid=");
+            put_hex(out, cid);
+            out.push_str(" token=");
+            put_hex(out, reset_token);
+        }
+        Frame::RetireConnectionId(seq) => {
+            out.push_str("RetireConnectionId seq=");
+            put_u64(out, *seq);
+        }
+        Frame::PathChallenge(data) => {
+            out.push_str("PathChallenge data=");
+            put_hex(out, data);
+        }
+        Frame::PathResponse(data) => {
+            out.push_str("PathResponse data=");
+            put_hex(out, data);
+        }
+        Frame::ConnectionClose { application, code, frame_type, reason } => {
+            out.push_str("ConnectionClose app=");
+            put_bool(out, *application);
+            out.push_str(" code=");
+            put_u64(out, *code);
+            out.push_str(" frame_type=");
+            match frame_type {
+                Some(t) => {
+                    out.push_str("some ");
+                    put_u64(out, *t);
+                }
+                None => out.push_str("none"),
+            }
+            out.push_str(" reason=");
+            put_hex(out, reason);
+        }
+        Frame::HandshakeDone => out.push_str("HandshakeDone"),
+        Frame::Datagram(data) => {
+            out.push_str("Datagram data=");
+            put_hex(out, data);
+        }
+    }
+}
+
+fn describe_path_frame(out: &mut String, frame: &PathFrame<'_>) {
+    match frame {
+        PathFrame::Ack { path, ack } => {
+            out.push_str("PathAck path=");
+            put_u64(out, *path as u64);
+            out.push(' ');
+            put_ack_desc(out, ack);
+        }
+        PathFrame::Abandon { path, code } => {
+            out.push_str("PathAbandon path=");
+            put_u64(out, *path as u64);
+            out.push_str(" code=");
+            put_u64(out, *code);
+        }
+        PathFrame::Backup { path, sequence } => {
+            out.push_str("PathBackup path=");
+            put_u64(out, *path as u64);
+            out.push_str(" seq=");
+            put_u64(out, *sequence);
+        }
+        PathFrame::Available { path, sequence } => {
+            out.push_str("PathAvailable path=");
+            put_u64(out, *path as u64);
+            out.push_str(" seq=");
+            put_u64(out, *sequence);
+        }
+        PathFrame::NewConnectionId { path, sequence, retire_prior_to, id, token } => {
+            out.push_str("PathNewConnectionId path=");
+            put_u64(out, *path as u64);
+            out.push_str(" seq=");
+            put_u64(out, *sequence);
+            out.push_str(" retire=");
+            put_u64(out, *retire_prior_to);
+            out.push_str(" id=");
+            put_hex(out, id);
+            out.push_str(" token=");
+            put_hex(out, token);
+        }
+        PathFrame::RetireConnectionId { path, sequence } => {
+            out.push_str("PathRetireConnectionId path=");
+            put_u64(out, *path as u64);
+            out.push_str(" seq=");
+            put_u64(out, *sequence);
+        }
+        PathFrame::MaxPathId(value) => {
+            out.push_str("MaxPathId v=");
+            put_u64(out, *value as u64);
+        }
+        PathFrame::PathsBlocked(value) => {
+            out.push_str("PathsBlocked v=");
+            put_u64(out, *value as u64);
+        }
+        PathFrame::PathCidsBlocked { path, sequence } => {
+            out.push_str("PathCidsBlocked path=");
+            put_u64(out, *path as u64);
+            out.push_str(" seq=");
+            put_u64(out, *sequence);
+        }
+    }
+}
+
+fn emit_is_path(out: &mut String, input: &[u8]) {
+    out.push_str("frames is_path in=");
+    put_hex(out, input);
+    out.push_str(" -> ");
+    put_bool(out, is_path_frame(input));
+    out.push('\n');
+}
+
+fn emit_parse_frame(out: &mut String, input: &[u8]) {
+    out.push_str("frames parse_frame in=");
+    put_hex(out, input);
+    out.push_str(" -> ");
+    match crate::frames::parse(input) {
+        Ok((frame, used)) => {
+            out.push_str("ok used=");
+            put_u64(out, used as u64);
+            out.push(' ');
+            describe_frame(out, &frame);
+        }
+        Err(e) => {
+            out.push_str("err ");
+            out.push_str(error_name(e));
+        }
+    }
+    out.push('\n');
+}
+
+fn emit_parse_path(out: &mut String, input: &[u8]) {
+    out.push_str("frames parse_path in=");
+    put_hex(out, input);
+    out.push_str(" -> ");
+    match crate::path_frames::parse(input) {
+        Ok((frame, used)) => {
+            out.push_str("ok used=");
+            put_u64(out, used as u64);
+            out.push(' ');
+            describe_path_frame(out, &frame);
+        }
+        Err(e) => {
+            out.push_str("err ");
+            out.push_str(error_name(e));
+        }
+    }
+    out.push('\n');
+}
+
+fn trace_frames(out: &mut String, lcg: &mut Lcg, samples: &[Vec<u8>]) {
+    let mut i = 0;
+    while i < samples.len() {
+        let input: &[u8] = &samples[i][..];
+        emit_is_path(out, input);
+        emit_parse_frame(out, input);
+        emit_parse_path(out, input);
+        i += 1;
+    }
+    i = 0;
+    while i < samples.len() {
+        if i < 24 || i % 11 == 0 {
+            let input: &[u8] = &samples[i][..];
+            let mut size = 0;
+            while size < input.len() {
+                emit_parse_frame(out, &input[..size]);
+                emit_parse_path(out, &input[..size]);
+                size += 1;
+            }
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < samples.len() {
+        if (i < 40 || i % 13 == 0) && !samples[i].is_empty() {
+            let input: &[u8] = &samples[i][..];
+            let pos = lcg.next(input.len() as u64) as usize;
+            let mask = (1 + lcg.next(255)) as u8;
+            let mut flipped = samples[i].clone();
+            flipped[pos] ^= mask;
+            emit_is_path(out, &flipped);
+            emit_parse_frame(out, &flipped);
+            emit_parse_path(out, &flipped);
+        }
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// params
+// ---------------------------------------------------------------------------
+
+const SPECIAL_UDP: [u64; 8] = [65527, 65527, 1200, 1199, 0, 1452, 65528, 1200];
+const SPECIAL_STREAMS: [u64; 8] = [0, 0, 1, 100, 1u64 << 60, (1u64 << 60) + 1, 200, 1];
+const SPECIAL_EXP: [u64; 8] = [0, 3, 3, 20, 21, 255, 3, 10];
+const SPECIAL_ACK_DELAY: [u64; 8] = [0, 25, 25, 16383, 16384, 25, 16385, 1234];
+const SPECIAL_CID_LIMIT: [u64; 8] = [0, 1, 2, 2, 3, 8, 2, 100];
+const SPECIAL_PATH: [u64; 6] = [0, 1, 3, 300, 4294967295, 4294967295];
+
+fn pick_special(lcg: &mut Lcg, values: &[u64]) -> u64 {
+    if lcg.next(2) == 0 {
+        values[lcg.next(values.len() as u64) as usize]
+    } else {
+        lcg.pick()
+    }
+}
+
+fn opt_cid(lcg: &mut Lcg) -> Option<Vec<u8>> {
+    if lcg.next(2) == 0 {
+        return None;
+    }
+    let len = lcg.next(21);
+    let mut v: Vec<u8> = Vec::new();
+    let mut i = 0u64;
+    while i < len {
+        v.push(lcg.byte());
+        i += 1;
+    }
+    Some(v)
+}
+
+fn rand_params(lcg: &mut Lcg) -> Params {
+    let token = if lcg.next(2) == 0 {
+        None
+    } else {
+        let mut t = [0u8; 16];
+        let mut i = 0;
+        while i < 16 {
+            t[i] = lcg.byte();
+            i += 1;
+        }
+        Some(t)
+    };
+    let max_path = if lcg.next(2) == 0 {
+        None
+    } else {
+        let v = if lcg.next(2) == 0 {
+            SPECIAL_PATH[lcg.next(SPECIAL_PATH.len() as u64) as usize]
+        } else {
+            lcg.next(1u64 << 32)
+        };
+        Some(v as u32)
+    };
+    Params {
+        original_dcid: opt_cid(lcg),
+        max_idle_timeout: if lcg.next(3) == 0 { 0 } else { lcg.pick() },
+        stateless_reset_token: token,
+        max_udp_payload_size: pick_special(lcg, &SPECIAL_UDP),
+        initial_max_data: if lcg.next(3) == 0 { 0 } else { lcg.pick() },
+        initial_max_stream_data_bidi_local: if lcg.next(3) == 0 { 0 } else { lcg.pick() },
+        initial_max_stream_data_bidi_remote: if lcg.next(2) == 0 { 0 } else { lcg.pick() },
+        initial_max_stream_data_uni: if lcg.next(2) == 0 { 0 } else { lcg.pick() },
+        initial_max_streams_bidi: pick_special(lcg, &SPECIAL_STREAMS),
+        initial_max_streams_uni: pick_special(lcg, &SPECIAL_STREAMS),
+        ack_delay_exponent: pick_special(lcg, &SPECIAL_EXP),
+        max_ack_delay: pick_special(lcg, &SPECIAL_ACK_DELAY),
+        disable_active_migration: lcg.next(2) == 0,
+        active_connection_id_limit: pick_special(lcg, &SPECIAL_CID_LIMIT),
+        initial_source_cid: opt_cid(lcg),
+        retry_source_cid: opt_cid(lcg),
+        max_datagram_frame_size: if lcg.next(3) == 0 { 0 } else { lcg.pick() },
+        initial_max_path_id: max_path,
+    }
+}
+
+fn put_cid_opt(out: &mut String, v: &Option<Vec<u8>>) {
+    match v {
+        Some(cid) => put_hex(out, &cid[..]),
+        None => out.push('-'),
+    }
+}
+
+fn put_params_fields(out: &mut String, p: &Params) {
+    out.push_str("original=");
+    put_cid_opt(out, &p.original_dcid);
+    out.push_str(" idle=");
+    put_u64(out, p.max_idle_timeout);
+    out.push_str(" token=");
+    match &p.stateless_reset_token {
+        Some(t) => put_hex(out, &t[..]),
+        None => out.push('-'),
+    }
+    out.push_str(" udp=");
+    put_u64(out, p.max_udp_payload_size);
+    out.push_str(" data=");
+    put_u64(out, p.initial_max_data);
+    out.push_str(" bidi_local=");
+    put_u64(out, p.initial_max_stream_data_bidi_local);
+    out.push_str(" bidi_remote=");
+    put_u64(out, p.initial_max_stream_data_bidi_remote);
+    out.push_str(" uni=");
+    put_u64(out, p.initial_max_stream_data_uni);
+    out.push_str(" streams_bidi=");
+    put_u64(out, p.initial_max_streams_bidi);
+    out.push_str(" streams_uni=");
+    put_u64(out, p.initial_max_streams_uni);
+    out.push_str(" exp=");
+    put_u64(out, p.ack_delay_exponent);
+    out.push_str(" max_ack=");
+    put_u64(out, p.max_ack_delay);
+    out.push_str(" migration=");
+    put_bool(out, p.disable_active_migration);
+    out.push_str(" cid_limit=");
+    put_u64(out, p.active_connection_id_limit);
+    out.push_str(" initial_cid=");
+    put_cid_opt(out, &p.initial_source_cid);
+    out.push_str(" retry_cid=");
+    put_cid_opt(out, &p.retry_source_cid);
+    out.push_str(" datagram=");
+    put_u64(out, p.max_datagram_frame_size);
+    out.push_str(" max_path=");
+    match p.initial_max_path_id {
+        Some(v) => {
+            out.push_str("some ");
+            put_u64(out, v as u64);
+        }
+        None => out.push_str("none"),
+    }
+}
+
+fn param_error_name(e: ParamError) -> &'static str {
+    match e {
+        ParamError::Truncated => "Truncated",
+        ParamError::Duplicate => "Duplicate",
+        ParamError::Invalid => "Invalid",
+        ParamError::ServerOnly => "ServerOnly",
+    }
+}
+
+fn emit_params_decode(out: &mut String, side: &str, input: &[u8]) {
+    out.push_str("params decode side=");
+    out.push_str(side);
+    out.push_str(" in=");
+    put_hex(out, input);
+    out.push_str(" -> ");
+    match crate::params::decode(input, side == "client") {
+        Ok(p) => {
+            out.push_str("ok ");
+            put_params_fields(out, &p);
+        }
+        Err(e) => {
+            out.push_str("err ");
+            out.push_str(param_error_name(e));
+        }
+    }
+    out.push('\n');
+}
+
+fn trace_params(out: &mut String, lcg: &mut Lcg) {
+    let mut wires: Vec<Vec<u8>> = Vec::new();
+    let mut i = 0;
+    while i < 28 {
+        let p = rand_params(lcg);
+        let wire = crate::params::encode(&p);
+        out.push_str("params encode ");
+        put_params_fields(out, &p);
+        out.push_str(" -> out=");
+        put_hex(out, &wire);
+        out.push('\n');
+        emit_params_decode(out, "server", &wire);
+        emit_params_decode(out, "client", &wire);
+        wires.push(wire);
+        i += 1;
+    }
+
+    // truncated inputs
+    i = 0;
+    while i < wires.len() {
+        let wire = &wires[i];
+        if !wire.is_empty() {
+            if i < 8 {
+                let mut size = 0;
+                while size < wire.len() {
+                    emit_params_decode(out, "server", &wire[..size]);
+                    emit_params_decode(out, "client", &wire[..size]);
+                    size += 1;
+                }
+            } else {
+                let sizes = [0usize, wire.len() / 2, wire.len() - 1];
+                let mut s = 0;
+                while s < sizes.len() {
+                    emit_params_decode(out, "server", &wire[..sizes[s]]);
+                    emit_params_decode(out, "client", &wire[..sizes[s]]);
+                    s += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // oversized input
+    let huge = vec![0u8; 65536];
+    emit_params_decode(out, "server", &huge);
+    emit_params_decode(out, "client", &huge);
+    let edge = vec![0u8; 65535];
+    emit_params_decode(out, "server", &edge);
+
+    // duplicated inputs
+    i = 0;
+    while i < wires.len() {
+        let wire = &wires[i];
+        if !wire.is_empty() {
+            let mut doubled = wire.clone();
+            doubled.extend_from_slice(wire);
+            emit_params_decode(out, "server", &doubled);
+            emit_params_decode(out, "client", &doubled);
+        }
+        i += 1;
+    }
+    let dup_fixed: [&[u8]; 5] = [
+        &[0x04, 0x01, 0x01, 0x04, 0x01, 0x01],
+        &[0x21, 0x01, 0x01, 0x21, 0x01, 0x01],
+        &[0x0d, 0x00, 0x0d, 0x00],
+        &[0x0c, 0x00, 0x0c, 0x00],
+        &[0x03, 0x02, 0x44, 0xb0, 0x03, 0x02, 0x44, 0xb1],
+    ];
+    i = 0;
+    while i < dup_fixed.len() {
+        emit_params_decode(out, "server", dup_fixed[i]);
+        emit_params_decode(out, "client", dup_fixed[i]);
+        i += 1;
+    }
+
+    // flipped inputs
+    i = 0;
+    while i < wires.len() {
+        let wire = &wires[i];
+        if !wire.is_empty() {
+            let pos = lcg.next(wire.len() as u64) as usize;
+            let mask = (1 + lcg.next(255)) as u8;
+            let mut flipped = wire.clone();
+            flipped[pos] ^= mask;
+            emit_params_decode(out, "server", &flipped);
+            emit_params_decode(out, "client", &flipped);
+            let mut first = wire.clone();
+            first[0] ^= 0x40;
+            emit_params_decode(out, "server", &first);
+            emit_params_decode(out, "client", &first);
+            let mut last = wire.clone();
+            let last_pos = last.len() - 1;
+            last[last_pos] ^= 0x01;
+            emit_params_decode(out, "server", &last);
+            emit_params_decode(out, "client", &last);
+        }
+        i += 1;
+    }
+}
+
+fn main() {
+    let mut lcg = Lcg {
+        seed: 0x2026_1228_0000_0001,
+    };
+    let mut out = String::new();
+    let mut samples: Vec<Vec<u8>> = Vec::new();
+    trace_ranges(&mut out, &mut lcg);
+    trace_encode(&mut out, &mut lcg, &mut samples);
+    trace_frames(&mut out, &mut lcg, &samples);
+    trace_params(&mut out, &mut lcg);
+    print!("{}", out);
+}

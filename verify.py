@@ -15,7 +15,7 @@ def run(*command, cwd=ROOT, **env):
     done = subprocess.run([str(c) for c in command], cwd=cwd, env=dict(os.environ, **env),
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if done.returncode:
-        raise RuntimeError(done.stdout.decode("utf-8", "replace")[-6000:])
+        raise RuntimeError(done.stdout.decode("utf-8", "replace")[-2000:])
 
 
 def drivers_and_model():
@@ -38,6 +38,8 @@ CHECKS = {
     "AnTT proofs": lambda: run(TOOLS / "antt-x86_64-windows/antt.exe", "check", "proof", "--no-cache"),
     "receive model matches Rattle": lambda: run(sys.executable, "proof/check_receive.py"),
     "receive check finds a broken set": lambda: run(sys.executable, "proof/check_receive.py", "--mutate"),
+    "Blood port matches Rattle": lambda: run(sys.executable, "compare_blood.py"),
+    "Blood comparison finds a broken set": lambda: run(sys.executable, "compare_blood.py", "--mutate"),
 }
 
 

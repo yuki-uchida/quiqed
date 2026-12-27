@@ -1,0 +1,322 @@
+namespace quic_engine.params
+
+// QUIC transport parameters (RFC 9000 section 18), plus the multipath
+// initial_max_path_id parameter from Multipath QUIC draft-21.
+
+const MAX_STREAMS: u64 = 1152921504606846976
+const MAX_ACK_DELAY: u64 = 16384
+const MAX_PATH_ID: u64 = 4294967295
+
+pub struct Params {
+    pub original_dcid: Option<Vec<u8>>
+    pub max_idle_timeout: u64
+    pub stateless_reset_token: Option<[u8; 16]>
+    pub max_udp_payload_size: u64
+    pub initial_max_data: u64
+    pub initial_max_stream_data_bidi_local: u64
+    pub initial_max_stream_data_bidi_remote: u64
+    pub initial_max_stream_data_uni: u64
+    pub initial_max_streams_bidi: u64
+    pub initial_max_streams_uni: u64
+    pub ack_delay_exponent: u64
+    pub max_ack_delay: u64
+    pub disable_active_migration: bool
+    pub active_connection_id_limit: u64
+    pub initial_source_cid: Option<Vec<u8>>
+    pub retry_source_cid: Option<Vec<u8>>
+    pub max_datagram_frame_size: u64
+    pub initial_max_path_id: Option<u32>
+}
+
+pub fn Params.new() -> Params {
+    Params {
+        original_dcid: .None,
+        max_idle_timeout: 0,
+        stateless_reset_token: .None,
+        max_udp_payload_size: 65527,
+        initial_max_data: 0,
+        initial_max_stream_data_bidi_local: 0,
+        initial_max_stream_data_bidi_remote: 0,
+        initial_max_stream_data_uni: 0,
+        initial_max_streams_bidi: 0,
+        initial_max_streams_uni: 0,
+        ack_delay_exponent: 3,
+        max_ack_delay: 25,
+        disable_active_migration: false,
+        active_connection_id_limit: 2,
+        initial_source_cid: .None,
+        retry_source_cid: .None,
+        max_datagram_frame_size: 0,
+        initial_max_path_id: .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ParamError {
+    Truncated
+    Duplicate
+    Invalid
+    ServerOnly
+}
+
+priv fn put_varint(mut out: Vec<u8>, value: u64) {
+    let bytes = [0u8; 8]
+    match quic_engine.core.encode(value, mut bytes) {
+        .Some(used) => {
+            let i: u64 = 0
+            while i < used {
+                out.push(bytes[i])
+                i += 1
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn put_int(mut out: Vec<u8>, id: u64, value: u64) {
+    let bytes = [0u8; 8]
+    match quic_engine.core.encode(value, mut bytes) {
+        .Some(used) => put_bytes(mut out, id, bytes[..used]),
+        .None => {}
+    }
+}
+
+priv fn put_bytes(mut out: Vec<u8>, id: u64, data: [u8]) {
+    put_varint(mut out, id)
+    put_varint(mut out, data.len())
+    out.push_bytes(data)
+}
+
+pub fn encode(params: Params) -> Vec<u8> {
+    let out = Vec.new()
+    match params.original_dcid {
+        .Some(cid) => put_bytes(mut out, 0x00, cid.view_of()),
+        .None => {}
+    }
+    if params.max_idle_timeout != 0 {
+        put_int(mut out, 0x01, params.max_idle_timeout)
+    }
+    match params.stateless_reset_token {
+        .Some(token) => put_bytes(mut out, 0x02, token),
+        .None => {}
+    }
+    if params.max_udp_payload_size != 65527 {
+        put_int(mut out, 0x03, params.max_udp_payload_size)
+    }
+    if params.initial_max_data != 0 {
+        put_int(mut out, 0x04, params.initial_max_data)
+    }
+    if params.initial_max_stream_data_bidi_local != 0 {
+        put_int(mut out, 0x05, params.initial_max_stream_data_bidi_local)
+    }
+    if params.initial_max_stream_data_bidi_remote != 0 {
+        put_int(mut out, 0x06, params.initial_max_stream_data_bidi_remote)
+    }
+    if params.initial_max_stream_data_uni != 0 {
+        put_int(mut out, 0x07, params.initial_max_stream_data_uni)
+    }
+    if params.initial_max_streams_bidi != 0 {
+        put_int(mut out, 0x08, params.initial_max_streams_bidi)
+    }
+    if params.initial_max_streams_uni != 0 {
+        put_int(mut out, 0x09, params.initial_max_streams_uni)
+    }
+    if params.ack_delay_exponent != 3 {
+        put_int(mut out, 0x0a, params.ack_delay_exponent)
+    }
+    if params.max_ack_delay != 25 {
+        put_int(mut out, 0x0b, params.max_ack_delay)
+    }
+    if params.disable_active_migration {
+        put_varint(mut out, 0x0c)
+        put_varint(mut out, 0)
+    }
+    if params.active_connection_id_limit != 2 {
+        put_int(mut out, 0x0e, params.active_connection_id_limit)
+    }
+    match params.initial_source_cid {
+        .Some(cid) => put_bytes(mut out, 0x0f, cid.view_of()),
+        .None => {}
+    }
+    match params.retry_source_cid {
+        .Some(cid) => put_bytes(mut out, 0x10, cid.view_of()),
+        .None => {}
+    }
+    if params.max_datagram_frame_size != 0 {
+        put_int(mut out, 0x20, params.max_datagram_frame_size)
+    }
+    match params.initial_max_path_id {
+        .Some(id) => put_int(mut out, 0x3e, id.to_u64()),
+        .None => {}
+    }
+    out
+}
+
+priv fn read_int(input: [u8], start: u64, end: u64) -> u64 fails { ParamError } {
+    let bytes = input[start..end]
+    let parsed = match quic_engine.core.decode(bytes) {
+        .Some(value) => value,
+        .None => fail ParamError.Invalid,
+    }
+    if parsed.1 != bytes.len() {
+        fail ParamError.Invalid
+    }
+    parsed.0
+}
+
+priv fn read_cid(input: [u8], start: u64, end: u64) -> Vec<u8> fails { ParamError } {
+    if end - start > 20 {
+        fail ParamError.Invalid
+    }
+    let out = Vec.with_capacity(end - start)
+    let i = start
+    while i < end {
+        out.push(input[i])
+        i += 1
+    }
+    out
+}
+
+priv fn read_token(input: [u8], start: u64, end: u64) -> [u8; 16] fails { ParamError } {
+    let token = [0u8; 16]
+    if end - start != 16 {
+        fail ParamError.Invalid
+    }
+    let i: u64 = 0
+    while i < 16 {
+        token[i] = input[start + i]
+        i += 1
+    }
+    token
+}
+
+pub fn decode(input: [u8], from_client: bool) -> Params fails { ParamError } {
+    if input.len() > 65535 {
+        fail ParamError.Invalid
+    }
+    let params = Params.new()
+    let ids: Vec<u64> = Vec.new()
+    let at: u64 = 0
+    while at < input.len() {
+        let head = match quic_engine.core.decode(input[at..]) {
+            .Some(value) => value,
+            .None => fail ParamError.Truncated,
+        }
+        let id = head.0
+        at += head.1
+        let length = match quic_engine.core.decode(input[at..]) {
+            .Some(value) => value,
+            .None => fail ParamError.Truncated,
+        }
+        let len = length.0
+        at += length.1
+        if len > input.len() - at {
+            fail ParamError.Truncated
+        }
+        if from_client && (id == 0x00 || id == 0x02 || id == 0x0d || id == 0x10) {
+            fail ParamError.ServerOnly
+        }
+        ids.push(id)
+        let end = at + len
+        match id {
+            0x00 => {
+                params.original_dcid = .Some(read_cid(input, at, end)?)
+            }
+            0x01 => {
+                params.max_idle_timeout = read_int(input, at, end)?
+            }
+            0x02 => {
+                params.stateless_reset_token = .Some(read_token(input, at, end)?)
+            }
+            0x03 => {
+                let value = read_int(input, at, end)?
+                if value < 1200 {
+                    fail ParamError.Invalid
+                }
+                params.max_udp_payload_size = value
+            }
+            0x04 => {
+                params.initial_max_data = read_int(input, at, end)?
+            }
+            0x05 => {
+                params.initial_max_stream_data_bidi_local = read_int(input, at, end)?
+            }
+            0x06 => {
+                params.initial_max_stream_data_bidi_remote = read_int(input, at, end)?
+            }
+            0x07 => {
+                params.initial_max_stream_data_uni = read_int(input, at, end)?
+            }
+            0x08 => {
+                let value = read_int(input, at, end)?
+                if value > MAX_STREAMS {
+                    fail ParamError.Invalid
+                }
+                params.initial_max_streams_bidi = value
+            }
+            0x09 => {
+                let value = read_int(input, at, end)?
+                if value > MAX_STREAMS {
+                    fail ParamError.Invalid
+                }
+                params.initial_max_streams_uni = value
+            }
+            0x0a => {
+                let value = read_int(input, at, end)?
+                if value > 20 {
+                    fail ParamError.Invalid
+                }
+                params.ack_delay_exponent = value
+            }
+            0x0b => {
+                let value = read_int(input, at, end)?
+                if value >= MAX_ACK_DELAY {
+                    fail ParamError.Invalid
+                }
+                params.max_ack_delay = value
+            }
+            0x0c => {
+                if end != at {
+                    fail ParamError.Invalid
+                }
+                params.disable_active_migration = true
+            }
+            0x0d => {}
+            0x0e => {
+                let value = read_int(input, at, end)?
+                if value < 2 {
+                    fail ParamError.Invalid
+                }
+                params.active_connection_id_limit = value
+            }
+            0x0f => {
+                params.initial_source_cid = .Some(read_cid(input, at, end)?)
+            }
+            0x10 => {
+                params.retry_source_cid = .Some(read_cid(input, at, end)?)
+            }
+            0x20 => {
+                params.max_datagram_frame_size = read_int(input, at, end)?
+            }
+            0x3e => {
+                let value = read_int(input, at, end)?
+                if value > MAX_PATH_ID {
+                    fail ParamError.Invalid
+                }
+                params.initial_max_path_id = .Some(value.to_u32())
+            }
+            _ => {}
+        }
+        at = end
+    }
+    // Sorting keeps the check cheap for thousands of unknown ids.
+    ids.sort()
+    let i: u64 = 1
+    while i < ids.len() {
+        if ids[i - 1] == ids[i] {
+            fail ParamError.Duplicate
+        }
+        i += 1
+    }
+    params
+}
