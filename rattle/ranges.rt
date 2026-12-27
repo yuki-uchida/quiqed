@@ -1,0 +1,139 @@
+// Sorted, disjoint half-open intervals of u64 that never touch. Packet number
+// spaces and stream byte offsets share this shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeSet {
+    ranges: Vec<(u64, u64)>,
+}
+
+impl RangeSet {
+    pub fn new() -> Self {
+        Self { ranges: Vec::new() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    // Number of intervals, not of members.
+    pub fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    // Intervals in ascending order.
+    pub fn get(&self, index: usize) -> Option<(u64, u64)> {
+        if index < self.ranges.len() {
+            Some(self.ranges[index])
+        } else {
+            None
+        }
+    }
+
+    pub fn first(&self) -> Option<(u64, u64)> {
+        self.get(0)
+    }
+
+    pub fn last(&self) -> Option<(u64, u64)> {
+        self.get(self.ranges.len().wrapping_sub(1))
+    }
+
+    pub fn contains(&self, n: u64) -> bool {
+        let at = self.at_or_after(n);
+        // An interval ending exactly at `n` does not hold it, the next one may.
+        match self.get(at) {
+            Some((start, end)) if n < end => start <= n,
+            Some(_) => match self.get(at + 1) {
+                Some((start, _)) => start <= n,
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    // Adds [start, end) and returns how many members were new.
+    pub fn insert(&mut self, start: u64, end: u64) -> u64 {
+        if start >= end {
+            return 0;
+        }
+        let from = self.at_or_after(start);
+        let mut to = from;
+        let mut low = start;
+        let mut high = end;
+        let mut known = 0;
+        while to < self.ranges.len() && self.ranges[to].0 <= end {
+            let (a, b) = self.ranges[to];
+            known += overlap(a, b, start, end);
+            low = low.min(a);
+            high = high.max(b);
+            to += 1;
+        }
+        if from == to {
+            self.ranges.insert(from, (low, high));
+        } else {
+            self.ranges[from] = (low, high);
+            self.ranges.drain(from + 1..to);
+        }
+        end - start - known
+    }
+
+    // Removes [start, end) and returns how many members were present.
+    pub fn remove(&mut self, start: u64, end: u64) -> u64 {
+        if start >= end {
+            return 0;
+        }
+        let mut at = self.at_or_after(start);
+        let mut removed = 0;
+        while at < self.ranges.len() && self.ranges[at].0 < end {
+            let (a, b) = self.ranges[at];
+            removed += overlap(a, b, start, end);
+            let left = a < start && start < b;
+            let right = end < b;
+            if left && right {
+                self.ranges[at] = (a, start);
+                self.ranges.insert(at + 1, (end, b));
+                return removed;
+            } else if left {
+                self.ranges[at] = (a, start);
+                at += 1;
+            } else if right {
+                self.ranges[at] = (end, b);
+                return removed;
+            } else if b <= start {
+                at += 1;
+            } else {
+                self.ranges.remove(at);
+            }
+        }
+        removed
+    }
+
+    // Drops the lowest intervals beyond `limit`. Returns the bound below which
+    // members may have been forgotten, so a receiver can refuse older numbers.
+    pub fn keep_highest(&mut self, limit: usize) -> Option<u64> {
+        if self.ranges.len() <= limit {
+            return None;
+        }
+        let drop = self.ranges.len() - limit;
+        let floor = self.ranges[drop - 1].1;
+        self.ranges.drain(0..drop);
+        Some(floor)
+    }
+
+    // Index of the first interval whose end is not below `n`.
+    fn at_or_after(&self, n: u64) -> usize {
+        let mut low = 0;
+        let mut high = self.ranges.len();
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.ranges[mid].1 < n {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        low
+    }
+}
+
+fn overlap(a: u64, b: u64, start: u64, end: u64) -> u64 {
+    b.min(end).saturating_sub(a.max(start))
+}

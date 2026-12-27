@@ -1,0 +1,97 @@
+# 接続エンジンの設計
+
+## 完了条件
+
+1. 未変更のQuinnクライアントとサーバーのどちらとも、単一経路で通信できる。
+2. 両端がこのライブラリのとき、転送中に片方の経路を切っても、欠落と重複なしで転送が続く。
+3. 重複ACK、再受信、損失後の配送をAnTTで証明し、Rattleの実行コードと同じ入力で照合する。
+
+## 構成
+
+```text
+─────────────────────────────── ここから下はI/Oも時計も持たない
+connection.rt    パケットの組み立てと受信、タイマー、経路、イベント
+streams.rt       ストリームの集合、ID、フロー制御
+buffers.rt       送信データの保持と再送、受信データの並べ替え
+recovery.rt      RTT、損失検出、輻輳制御
+params.rt        トランスポートパラメーター
+path_frames.rt   MPQUIC draft-21のフレーム
+encode.rt        QUIC v1のフレーム書き出し
+ranges.rt        パケット番号とバイト位置の区間集合
+packet / frames / stream / core    既存の読み書き
+```
+
+接続の状態は`connection.rt`だけが持つ。Rust側は受信データ、現在時刻、乱数を渡し、送るデータと次の時刻を受け取る。TLSをRattleの外に出すのは、既存のrustlsにMPQUIC用のnonceがあり、暗号を自作する理由がないため。
+
+比較した別案は、計算部分だけをRattleに置いて接続管理をRustで書く構成。状態の持ち主が2言語に分かれ、証明・Blood移植・ビルド比較の対象も別のコードになるため採らない。
+
+## 共通の約束
+
+- 時刻と期間は`u64`のマイクロ秒。起点は呼び出し側が決める。
+- 区間は`[start, end)`。パケット番号とバイト位置に同じ`RangeSet`を使う。
+- 相手から届いた値でパニックしない。長さに比例した確保は、上限を検査してから行う。
+- ソースはRattleの`#![dialect(Rust)]`とrustcの両方でコンパイルできる範囲で書く。外部クレート、`unsafe`、非同期処理は使わない。
+- 検査は`<module>_check.rt`に書き、最後に`<module> ok`と出力する。
+
+## モジュール間のシグネチャ
+
+```rust
+// ranges.rt（実装済み）
+impl RangeSet { new, is_empty, len, get, first, last, contains, insert, remove, keep_highest }
+
+// buffers.rt
+pub struct Chunk { pub offset: u64, pub len: usize, pub fin: bool }
+impl SendBuffer {
+    pub fn new() -> Self;
+    pub fn write(&mut self, data: &[u8]);
+    pub fn finish(&mut self);
+    pub fn poll(&mut self, max: usize, limit: u64) -> Option<Chunk>; // 再送を優先し、新規はlimit未満だけ
+    pub fn copy(&self, offset: u64, out: &mut [u8]);
+    pub fn acked(&mut self, chunk: &Chunk);
+    pub fn lost(&mut self, chunk: &Chunk);
+    pub fn pending(&self, limit: u64) -> bool;
+    pub fn end(&self) -> u64;       // 書き込み済みの末尾
+    pub fn sent(&self) -> u64;      // 一度でも送った末尾
+    pub fn buffered(&self) -> usize; // 未確認で保持しているバイト数
+    pub fn done(&self) -> bool;     // FINまで全部確認済み
+}
+impl RecvBuffer {
+    pub fn new() -> Self;
+    pub fn insert(&mut self, offset: u64, data: &[u8], fin: bool) -> Result<u64, StreamError>; // 最大位置の増分
+    pub fn reset(&mut self, final_size: u64) -> Result<u64, StreamError>;
+    pub fn read(&mut self, out: &mut [u8]) -> usize;
+    pub fn readable(&self) -> usize;
+    pub fn offset(&self) -> u64;    // 読み終えた位置
+    pub fn highest(&self) -> u64;
+    pub fn finished(&self) -> bool; // FINまで全部読んだ
+}
+
+// recovery.rt
+impl Rtt { new(initial), update(latest, ack_delay), pto(max_ack_delay) -> u64 }
+impl NewReno { new(mtu), on_sent, on_acked, on_lost, on_persistent, forget, available() -> u64 }
+pub struct Sent<T> { pub pn: u64, pub time: u64, pub bytes: u64, pub eliciting: bool, pub payload: T }
+impl SentPackets<T> {
+    pub fn new(packet_threshold: u64) -> Self;
+    pub fn next_pn(&self) -> Option<u64>;
+    pub fn record(&mut self, packet: Sent<T>);
+    pub fn ack(&mut self, ranges: &RangeSet) -> Result<Vec<Sent<T>>, Unsent>;
+    pub fn detect_lost(&mut self, now: u64, rtt: &Rtt) -> Vec<Sent<T>>;
+    pub fn loss_time(&self) -> Option<u64>;
+    pub fn take_all(&mut self) -> Vec<Sent<T>>;
+}
+
+// connection.rt
+pub trait Crypto {
+    fn read(&mut self, level: Level, data: &[u8]) -> Result<(), u64>;
+    fn write(&mut self) -> Option<(Level, Vec<u8>)>;
+    fn ready(&self, level: Level) -> bool;
+    fn seal(&mut self, level: Level, path: Option<u32>, pn: u64, pn_offset: usize, packet: &mut Vec<u8>) -> bool;
+    fn open(&mut self, level: Level, path: Option<u32>, largest: Option<u64>, pn_offset: usize, packet: &mut [u8]) -> Option<Opened>;
+}
+```
+
+## 経路
+
+経路は`PathId: u32`で識別し、4-tupleは呼び出し側が割り当てた番号`Route: u32`で受け渡す。経路ごとにパケット番号、受信済み番号、`SentPackets`、`Rtt`、`NewReno`、接続IDを持つ。ストリームとDATAGRAMは経路に属さない。失われたストリームデータは`SendBuffer`に戻り、空いている経路から再送される。経路を切ったときも同じ処理になる。
+
+`multipath.rt`の2経路の型は、最初の証明と両言語の照合に使っている。接続エンジンが同じ検査を満たした時点で置き換えて消す。
