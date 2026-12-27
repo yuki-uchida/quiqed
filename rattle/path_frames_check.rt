@@ -1,0 +1,701 @@
+#![dialect(Rust)]
+mod core;
+mod encode;
+mod frames;
+mod path_frames;
+mod ranges;
+mod stream;
+
+use crate::core::encode as put_varint;
+use crate::encode::{ack, new_connection_id};
+use crate::frames::{parse as parse_v1, EcnCounts};
+use crate::frames::Error;
+use crate::path_frames::{is_path_frame, parse, PathFrame};
+use crate::ranges::RangeSet;
+
+fn put(wire: &mut [u8], at: &mut usize, n: u64) {
+    let used = put_varint(n, &mut wire[*at..]).unwrap();
+    *at += used;
+}
+
+fn fails(input: &[u8], expected: Error) {
+    assert!(parse(input).err() == Some(expected));
+}
+
+fn prefixes_truncated(wire: &[u8]) {
+    let mut size = 0;
+    while size < wire.len() {
+        fails(&wire[..size], Error::Truncated);
+        size += 1;
+    }
+}
+
+// Writes `kind` as a non-minimal varint of `width` bytes (2, 4 or 8).
+fn wide(kind: u64, width: usize, out: &mut [u8]) {
+    let mut i = 0;
+    while i < width {
+        out[i] = (kind >> (8 * (width - 1 - i))) as u8;
+        i += 1;
+    }
+    let tag: u8 = if width == 2 {
+        1
+    } else if width == 4 {
+        2
+    } else {
+        3
+    };
+    out[0] |= tag << 6;
+}
+
+// One valid frame of `kind` with the given field bytes: checks the shortest
+// type encoding parses, every proper prefix is Truncated, trailing bytes are
+// left for the next frame, is_path_frame is true, and every longer encoding of
+// the type is rejected as InvalidFrame.
+fn check_type_forms(kind: u64, body: &[u8]) {
+    let mut minimal = [0u8; 160];
+    let mut at = 0;
+    put(&mut minimal, &mut at, kind);
+    let type_width = at;
+    let mut i = 0;
+    while i < body.len() {
+        minimal[at] = body[i];
+        at += 1;
+        i += 1;
+    }
+    let wire = &minimal[..at];
+    match parse(wire) {
+        Ok((_, used)) => assert!(used == at),
+        Err(_) => assert!(false),
+    }
+    assert!(is_path_frame(wire));
+    prefixes_truncated(wire);
+    // A PING after the frame is not consumed.
+    let mut with_ping = [0u8; 161];
+    i = 0;
+    while i < at {
+        with_ping[i] = minimal[i];
+        i += 1;
+    }
+    with_ping[at] = 0x01;
+    match parse(&with_ping[..at + 1]) {
+        Ok((_, used)) => assert!(used == at),
+        Err(_) => assert!(false),
+    }
+    fails(&with_ping[at..at + 1], Error::UnknownFrame);
+    // frames::parse must keep treating path frames as unknown.
+    assert!(parse_v1(wire).err() == Some(Error::UnknownFrame));
+    // Non-minimal type encodings: 2, 4 and 8 bytes.
+    let mut wide_wire = [0u8; 160];
+    let mut width = type_width + 1;
+    while width <= 8 {
+        if width == 2 || width == 4 || width == 8 {
+            let mut type_bytes = [0u8; 8];
+            wide(kind, width, &mut type_bytes);
+            let mut k = 0;
+            while k < width {
+                wide_wire[k] = type_bytes[k];
+                k += 1;
+            }
+            let mut b = 0;
+            while b < body.len() {
+                wide_wire[k] = body[b];
+                k += 1;
+                b += 1;
+            }
+            fails(&wide_wire[..k], Error::InvalidFrame);
+            assert!(!is_path_frame(&wide_wire[..k]));
+            assert!(parse_v1(&wide_wire[..k]).err() == Some(Error::UnknownFrame));
+        }
+        width += 1;
+    }
+}
+
+fn check_ranges(ack: &crate::frames::Ack<'_>, highest_first: &[(u64, u64)]) {
+    let mut it = ack.ranges();
+    assert!(it.remaining() == highest_first.len() as u64);
+    let mut i = 0;
+    while i < highest_first.len() {
+        let r = match it.next() {
+            Some(r) => r,
+            None => {
+                assert!(false);
+                return;
+            }
+        };
+        assert!(r.smallest == highest_first[i].0 && r.largest == highest_first[i].1);
+        i += 1;
+    }
+    assert!(it.next().is_none());
+}
+
+fn main() {
+    // ---- type varint classification ----
+    assert!(!is_path_frame(&[]));
+    assert!(!is_path_frame(&[0x40]));
+    assert!(!is_path_frame(&[0x80, 0x00]));
+    assert!(!is_path_frame(&[0x01]));
+    assert!(!is_path_frame(&[0x00]));
+    assert!(!is_path_frame(&[0x02]));
+    assert!(!is_path_frame(&[0x03]));
+    assert!(!is_path_frame(&[0x18]));
+    assert!(!is_path_frame(&[0x1a]));
+    assert!(!is_path_frame(&[0x1b]));
+    assert!(!is_path_frame(&[0x1c]));
+    assert!(!is_path_frame(&[0x1d]));
+    assert!(!is_path_frame(&[0x30]));
+    assert!(!is_path_frame(&[0x31]));
+    assert!(!is_path_frame(&[0x3d]));
+    assert!(!is_path_frame(&[0x7e]));
+    assert!(!is_path_frame(&[0x7e, 0x74]));
+    assert!(!is_path_frame(&[0x7e, 0x7d]));
+    assert!(!is_path_frame(&[0x7e, 0x7e]));
+    // Non-minimal type forms of real path types.
+    assert!(!is_path_frame(&[0x40, 0x3e]));
+    assert!(!is_path_frame(&[0x40, 0x3f]));
+    assert!(!is_path_frame(&[0x80, 0x00, 0x3e, 0x75]));
+    assert!(!is_path_frame(&[0xc0, 0, 0, 0, 0, 0, 0x3e, 0x75]));
+    // is_path_frame only looks at the type varint.
+    assert!(is_path_frame(&[0x3e]));
+    assert!(is_path_frame(&[0x3f]));
+    assert!(is_path_frame(&[0x7e, 0x75]));
+    assert!(is_path_frame(&[0x7e, 0x7c]));
+
+    fails(&[], Error::Truncated);
+    fails(&[0x40], Error::Truncated);
+    fails(&[0x80, 0x00, 0x00], Error::Truncated);
+    fails(&[0x7e], Error::Truncated);
+    fails(&[0x3e], Error::Truncated);
+    fails(&[0x3f], Error::Truncated);
+    fails(&[0x01], Error::UnknownFrame);
+    fails(&[0x02, 10, 7, 0, 3], Error::UnknownFrame);
+    fails(&[0x18, 3, 2, 2, 0xaa, 0xbb, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], Error::UnknownFrame);
+    fails(&[0x1a, 1, 2, 3, 4, 5, 6, 7, 8], Error::UnknownFrame);
+    fails(&[0x1c], Error::UnknownFrame);
+    fails(&[0x30], Error::UnknownFrame);
+    fails(&[0x31], Error::UnknownFrame);
+    fails(&[0x3d], Error::UnknownFrame);
+    fails(&[0x7e, 0x74, 1, 2], Error::UnknownFrame);
+    fails(&[0x7e, 0x7d, 1, 2], Error::UnknownFrame);
+    fails(&[0x40, 0x3e, 0, 0, 0, 0, 0], Error::InvalidFrame);
+    fails(&[0x40, 0x3f, 0, 0, 0, 0, 0, 0, 0, 0], Error::InvalidFrame);
+    fails(&[0x80, 0x00, 0x3e, 0x75, 1, 2], Error::InvalidFrame);
+    fails(&[0xc0, 0, 0, 0, 0, 0, 0x3e, 0x78, 1, 2, 1, 1, 0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], Error::InvalidFrame);
+
+    // Every path type: minimal type accepted, prefixes Truncated, wider type
+    // varints InvalidFrame, frames::parse still says UnknownFrame.
+    check_type_forms(0x3e, &[0, 0, 0, 0, 0]);
+    check_type_forms(0x3f, &[0, 0, 0, 0, 0, 0, 0, 0]);
+    check_type_forms(0x3e75, &[1, 2]);
+    check_type_forms(0x3e76, &[1, 2]);
+    check_type_forms(0x3e77, &[1, 2]);
+    check_type_forms(
+        0x3e78,
+        &[1, 2, 1, 2, 0xaa, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    );
+    check_type_forms(0x3e79, &[1, 2]);
+    check_type_forms(0x3e7a, &[5]);
+    check_type_forms(0x3e7b, &[5]);
+    check_type_forms(0x3e7c, &[1, 2]);
+
+    // ---- PATH_ACK, hand-written, no ECN: path 0, largest 10, delay 7,
+    // count 2, first range 2, gap 0 len 1, gap 1 len 0. ----
+    let ack_wire = [0x3e, 0, 10, 7, 2, 2, 0, 1, 1, 0];
+    match parse(&ack_wire[..]).unwrap() {
+        (PathFrame::Ack { path, ack: body }, used) => {
+            assert!(path == 0 && used == 10);
+            assert!(body.largest == 10 && body.delay == 7);
+            assert!(body.first_range == 2 && body.range_count == 2);
+            assert!(body.ecn == None);
+            check_ranges(&body, &[(8, 10), (5, 6), (2, 2)]);
+        }
+        _ => assert!(false),
+    }
+    prefixes_truncated(&ack_wire[..]);
+    // PATH_ACK with ECN (0x3f): path 2, largest 20, delay 4, count 1,
+    // first 3, gap 0 len 2, ECN 5 6 7.
+    let ack_ecn = [0x3f, 2, 20, 4, 1, 3, 0, 2, 5, 6, 7];
+    match parse(&ack_ecn[..]).unwrap() {
+        (PathFrame::Ack { path, ack: body }, used) => {
+            assert!(path == 2 && used == 11);
+            assert!(body.largest == 20 && body.delay == 4);
+            assert!(body.first_range == 3 && body.range_count == 1);
+            assert!(body.ecn == Some(EcnCounts { ect0: 5, ect1: 6, ce: 7 }));
+            check_ranges(&body, &[(17, 20), (13, 15)]);
+        }
+        _ => assert!(false),
+    }
+    prefixes_truncated(&ack_ecn[..]);
+    // A PING after PATH_ACK is not consumed.
+    let mut with_ping = [0u8; 12];
+    let mut i = 0;
+    while i < 11 {
+        with_ping[i] = ack_ecn[i];
+        i += 1;
+    }
+    with_ping[11] = 0x01;
+    match parse(&with_ping[..]).unwrap() {
+        (PathFrame::Ack { .. }, used) => assert!(used == 11),
+        _ => assert!(false),
+    }
+    // Non-minimal non-type varints are accepted: path 1 and delay 7 as 2-byte.
+    let loose = [0x3e, 0x40, 0x01, 10, 0x40, 0x07, 0, 0, 0];
+    match parse(&loose[..]).unwrap() {
+        (PathFrame::Ack { path, ack: body }, used) => {
+            assert!(path == 1 && used == 8);
+            assert!(body.largest == 10 && body.delay == 7);
+            assert!(body.first_range == 0 && body.range_count == 0);
+            check_ranges(&body, &[(10, 10)]);
+        }
+        _ => assert!(false),
+    }
+    // PATH_ACK invalid path id and invalid ACK bodies.
+    let mut wire = [0u8; 96];
+    let mut at = 0;
+    put(&mut wire, &mut at, 0x3e);
+    put(&mut wire, &mut at, 1u64 << 32);
+    put(&mut wire, &mut at, 0);
+    put(&mut wire, &mut at, 0);
+    put(&mut wire, &mut at, 0);
+    put(&mut wire, &mut at, 0);
+    fails(&wire[..at], Error::InvalidFrame);
+    fails(&[0x3e, 0, 5, 0, 0, 6], Error::InvalidFrame);
+    fails(&[0x3f, 0, 5, 0, 1, 0, 4, 0, 0, 0, 0], Error::InvalidFrame);
+    fails(&[0x3e, 0, 5, 0, 0], Error::Truncated);
+    fails(&[0x3e, 0, 5, 0, 1, 0, 1], Error::Truncated);
+    fails(&[0x3f, 0, 5, 0, 0, 0, 1, 2], Error::Truncated);
+    // Largest path id in PATH_ACK is fine.
+    at = 0;
+    put(&mut wire, &mut at, 0x3e);
+    put(&mut wire, &mut at, 0xffff_ffff);
+    put(&mut wire, &mut at, 5);
+    put(&mut wire, &mut at, 0);
+    put(&mut wire, &mut at, 0);
+    put(&mut wire, &mut at, 0);
+    match parse(&wire[..at]).unwrap() {
+        (PathFrame::Ack { path, ack: body }, used) => {
+            assert!(path == 0xffff_ffff && used == at && body.largest == 5);
+        }
+        _ => assert!(false),
+    }
+    prefixes_truncated(&wire[..at]);
+
+    // PATH_ACK round trip through encode::ack, with gaps, multi-byte path ids
+    // and ECN.
+    let mut set = RangeSet::new();
+    set.insert(2, 3);
+    set.insert(5, 7);
+    set.insert(8, 11);
+    let mut out: Vec<u8> = Vec::new();
+    assert!(ack(&mut out, 100, Some(1), &set, 7, None));
+    match parse(&out).unwrap() {
+        (PathFrame::Ack { path, ack: body }, used) => {
+            assert!(path == 1 && used == out.len());
+            assert!(body.largest == 10 && body.delay == 7);
+            assert!(body.first_range == 2 && body.range_count == 2);
+            assert!(body.ecn == None);
+            check_ranges(&body, &[(8, 10), (5, 6), (2, 2)]);
+        }
+        _ => assert!(false),
+    }
+    // The same body as plain ACK (0x02) is byte-identical after the type and
+    // the path id, and parses with frames::parse.
+    let mut plain: Vec<u8> = Vec::new();
+    assert!(ack(&mut plain, 100, None, &set, 7, None));
+    assert!(plain.len() + 1 == out.len() && plain[0] == 0x02 && out[0] == 0x3e);
+    let mut q = 1usize;
+    while q < plain.len() {
+        assert!(plain[q] == out[q + 1]);
+        q += 1;
+    }
+    assert!(parse_v1(&plain).is_ok());
+    out.clear();
+    assert!(ack(&mut out, 100, Some(300), &set, 4, Some(EcnCounts { ect0: 1, ect1: 2, ce: 3 })));
+    match parse(&out).unwrap() {
+        (PathFrame::Ack { path, ack: body }, used) => {
+            assert!(path == 300 && used == out.len());
+            assert!(body.largest == 10 && body.delay == 4);
+            assert!(body.ecn == Some(EcnCounts { ect0: 1, ect1: 2, ce: 3 }));
+            check_ranges(&body, &[(8, 10), (5, 6), (2, 2)]);
+        }
+        _ => assert!(false),
+    }
+    out.clear();
+    assert!(ack(&mut out, 100, Some(0xffff_ffff), &set, 0, None));
+    match parse(&out).unwrap() {
+        (PathFrame::Ack { path, .. }, used) => {
+            assert!(path == 0xffff_ffff && used == out.len());
+        }
+        _ => assert!(false),
+    }
+    prefixes_truncated(&out);
+    // A 100-range PATH_ACK with ECN round-trips, every prefix Truncated.
+    let mut many = RangeSet::new();
+    let mut n = 0u64;
+    while n < 100 {
+        many.insert(4 * n, 4 * n + 1 + (n % 3));
+        n += 1;
+    }
+    out.clear();
+    assert!(ack(&mut out, 1024, Some(7), &many, 9, Some(EcnCounts { ect0: 10, ect1: 20, ce: 30 })));
+    match parse(&out).unwrap() {
+        (PathFrame::Ack { path, ack: body }, used) => {
+            assert!(path == 7 && used == out.len());
+            assert!(body.range_count == 99);
+            assert!(body.ecn == Some(EcnCounts { ect0: 10, ect1: 20, ce: 30 }));
+            let mut it = body.ranges();
+            let mut count = 0usize;
+            let mut prev: Option<u64> = None;
+            loop {
+                match it.next() {
+                    Some(r) => {
+                        if count == 0 {
+                            assert!(r.largest == 4 * 99 + 0);
+                        }
+                        if let Some(p) = prev {
+                            assert!(r.largest + 2 <= p);
+                        }
+                        prev = Some(r.smallest);
+                        count += 1;
+                    }
+                    None => break,
+                }
+            }
+            assert!(count == 100);
+        }
+        _ => assert!(false),
+    }
+    prefixes_truncated(&out);
+
+    // ---- PATH_ABANDON 0x3e75: type, path id, error code ----
+    match parse(&[0x7e, 0x75, 1, 2]).unwrap() {
+        (PathFrame::Abandon { path, code }, used) => {
+            assert!(path == 1 && code == 2 && used == 4);
+        }
+        _ => assert!(false),
+    }
+    match parse(&[0x7e, 0x75, 0x40, 0x01, 0x40, 0x02]).unwrap() {
+        (PathFrame::Abandon { path, code }, used) => {
+            assert!(path == 1 && code == 2 && used == 6);
+        }
+        _ => assert!(false),
+    }
+    at = 0;
+    put(&mut wire, &mut at, 0x3e75);
+    put(&mut wire, &mut at, 0xffff_ffff);
+    put(&mut wire, &mut at, crate::core::MAX_VARINT);
+    match parse(&wire[..at]).unwrap() {
+        (PathFrame::Abandon { path, code }, used) => {
+            assert!(path == 0xffff_ffff && code == crate::core::MAX_VARINT && used == at);
+        }
+        _ => assert!(false),
+    }
+    prefixes_truncated(&wire[..at]);
+    at = 0;
+    put(&mut wire, &mut at, 0x3e75);
+    put(&mut wire, &mut at, 1u64 << 32);
+    put(&mut wire, &mut at, 0);
+    fails(&wire[..at], Error::InvalidFrame);
+
+    // ---- PATH_STATUS_BACKUP 0x3e76 ----
+    match parse(&[0x7e, 0x76, 1, 9]).unwrap() {
+        (PathFrame::Backup { path, sequence }, used) => {
+            assert!(path == 1 && sequence == 9 && used == 4);
+        }
+        _ => assert!(false),
+    }
+    at = 0;
+    put(&mut wire, &mut at, 0x3e76);
+    put(&mut wire, &mut at, 0xffff_ffff);
+    put(&mut wire, &mut at, crate::core::MAX_VARINT);
+    match parse(&wire[..at]).unwrap() {
+        (PathFrame::Backup { path, sequence }, used) => {
+            assert!(path == 0xffff_ffff && sequence == crate::core::MAX_VARINT && used == at);
+        }
+        _ => assert!(false),
+    }
+    prefixes_truncated(&wire[..at]);
+    at = 0;
+    put(&mut wire, &mut at, 0x3e76);
+    put(&mut wire, &mut at, 1u64 << 32);
+    put(&mut wire, &mut at, 0);
+    fails(&wire[..at], Error::InvalidFrame);
+    let loose = [0x7e, 0x76, 0x40, 0x01, 0x40, 0x09];
+    match parse(&loose[..]).unwrap() {
+        (PathFrame::Backup { path, sequence }, used) => {
+            assert!(path == 1 && sequence == 9 && used == 6);
+        }
+        _ => assert!(false),
+    }
+
+    // ---- PATH_STATUS_AVAILABLE 0x3e77 ----
+    match parse(&[0x7e, 0x77, 1, 9]).unwrap() {
+        (PathFrame::Available { path, sequence }, used) => {
+            assert!(path == 1 && sequence == 9 && used == 4);
+        }
+        _ => assert!(false),
+    }
+    at = 0;
+    put(&mut wire, &mut at, 0x3e77);
+    put(&mut wire, &mut at, 300);
+    put(&mut wire, &mut at, 100000);
+    match parse(&wire[..at]).unwrap() {
+        (PathFrame::Available { path, sequence }, used) => {
+            assert!(path == 300 && sequence == 100000 && used == at);
+        }
+        _ => assert!(false),
+    }
+    prefixes_truncated(&wire[..at]);
+    at = 0;
+    put(&mut wire, &mut at, 0x3e77);
+    put(&mut wire, &mut at, 1u64 << 32);
+    put(&mut wire, &mut at, 0);
+    fails(&wire[..at], Error::InvalidFrame);
+
+    // ---- PATH_NEW_CONNECTION_ID 0x3e78 ----
+    let token: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    let mut cid = [0u8; 20];
+    i = 0;
+    while i < 20 {
+        cid[i] = 0xa0 + i as u8;
+        i += 1;
+    }
+    // 2-byte CID, round trip through encode::new_connection_id.
+    out.clear();
+    assert!(new_connection_id(&mut out, 100, Some(5), 3, 2, &[0xaa, 0xbb], &token));
+    match parse(&out).unwrap() {
+        (PathFrame::NewConnectionId { path, sequence, retire_prior_to, id, token: tok }, used) => {
+            assert!(path == 5 && sequence == 3 && retire_prior_to == 2 && used == out.len());
+            assert!(id == [0xaa, 0xbb]);
+            assert!(tok.len() == 16 && tok[0] == 1 && tok[15] == 16);
+        }
+        _ => assert!(false),
+    }
+    prefixes_truncated(&out);
+    // Largest path id, 20-byte CID, retire == sequence.
+    out.clear();
+    assert!(new_connection_id(&mut out, 100, Some(0xffff_ffff), crate::core::MAX_VARINT, crate::core::MAX_VARINT, &cid, &token));
+    match parse(&out).unwrap() {
+        (PathFrame::NewConnectionId { path, sequence, retire_prior_to, id, token: tok }, used) => {
+            assert!(path == 0xffff_ffff && sequence == crate::core::MAX_VARINT);
+            assert!(retire_prior_to == crate::core::MAX_VARINT && used == out.len());
+            assert!(id.len() == 20 && id[0] == 0xa0 && id[19] == 0xb3);
+            assert!(tok.len() == 16);
+        }
+        _ => assert!(false),
+    }
+    prefixes_truncated(&out);
+    // Invalid: retire_prior_to > sequence, CID length 0 or 21, path too big.
+    at = 0;
+    put(&mut wire, &mut at, 0x3e78);
+    put(&mut wire, &mut at, 1);
+    put(&mut wire, &mut at, 2);
+    put(&mut wire, &mut at, 3);
+    wire[at] = 1;
+    at += 1;
+    wire[at] = 0xaa;
+    at += 1;
+    let mut j = 0;
+    while j < 16 {
+        wire[at] = token[j];
+        at += 1;
+        j += 1;
+    }
+    fails(&wire[..at], Error::InvalidFrame);
+    at = 0;
+    put(&mut wire, &mut at, 0x3e78);
+    put(&mut wire, &mut at, 1);
+    put(&mut wire, &mut at, 2);
+    put(&mut wire, &mut at, 2);
+    wire[at] = 0;
+    at += 1;
+    j = 0;
+    while j < 16 {
+        wire[at] = token[j];
+        at += 1;
+        j += 1;
+    }
+    fails(&wire[..at], Error::InvalidFrame);
+    at = 0;
+    put(&mut wire, &mut at, 0x3e78);
+    put(&mut wire, &mut at, 1);
+    put(&mut wire, &mut at, 2);
+    put(&mut wire, &mut at, 2);
+    wire[at] = 21;
+    at += 1;
+    j = 0;
+    while j < 21 {
+        wire[at] = 0xaa;
+        at += 1;
+        j += 1;
+    }
+    j = 0;
+    while j < 16 {
+        wire[at] = token[j];
+        at += 1;
+        j += 1;
+    }
+    fails(&wire[..at], Error::InvalidFrame);
+    at = 0;
+    put(&mut wire, &mut at, 0x3e78);
+    put(&mut wire, &mut at, 1u64 << 32);
+    put(&mut wire, &mut at, 2);
+    put(&mut wire, &mut at, 2);
+    wire[at] = 1;
+    at += 1;
+    wire[at] = 0xaa;
+    at += 1;
+    j = 0;
+    while j < 16 {
+        wire[at] = token[j];
+        at += 1;
+        j += 1;
+    }
+    fails(&wire[..at], Error::InvalidFrame);
+    // Cuts inside the CID and inside the reset token are Truncated.
+    at = 0;
+    put(&mut wire, &mut at, 0x3e78);
+    put(&mut wire, &mut at, 1);
+    put(&mut wire, &mut at, 2);
+    put(&mut wire, &mut at, 2);
+    wire[at] = 20;
+    at += 1;
+    j = 0;
+    while j < 20 {
+        wire[at] = cid[j];
+        at += 1;
+        j += 1;
+    }
+    j = 0;
+    while j < 16 {
+        wire[at] = token[j];
+        at += 1;
+        j += 1;
+    }
+    fails(&wire[..at - 1], Error::Truncated);
+    fails(&wire[..at - 16], Error::Truncated);
+    prefixes_truncated(&wire[..at]);
+
+    // ---- PATH_RETIRE_CONNECTION_ID 0x3e79: type, path id, sequence ----
+    match parse(&[0x7e, 0x79, 1, 9]).unwrap() {
+        (PathFrame::RetireConnectionId { path, sequence }, used) => {
+            assert!(path == 1 && sequence == 9 && used == 4);
+        }
+        _ => assert!(false),
+    }
+    at = 0;
+    put(&mut wire, &mut at, 0x3e79);
+    put(&mut wire, &mut at, 0xffff_ffff);
+    put(&mut wire, &mut at, crate::core::MAX_VARINT);
+    match parse(&wire[..at]).unwrap() {
+        (PathFrame::RetireConnectionId { path, sequence }, used) => {
+            assert!(path == 0xffff_ffff && sequence == crate::core::MAX_VARINT && used == at);
+        }
+        _ => assert!(false),
+    }
+    prefixes_truncated(&wire[..at]);
+    at = 0;
+    put(&mut wire, &mut at, 0x3e79);
+    put(&mut wire, &mut at, 1u64 << 32);
+    put(&mut wire, &mut at, 0);
+    fails(&wire[..at], Error::InvalidFrame);
+
+    // ---- MAX_PATH_ID 0x3e7a: type, maximum path identifier ----
+    match parse(&[0x7e, 0x7a, 5]).unwrap() {
+        (PathFrame::MaxPathId(value), used) => assert!(value == 5 && used == 3),
+        _ => assert!(false),
+    }
+    match parse(&[0x7e, 0x7a, 0x40, 0x05]).unwrap() {
+        (PathFrame::MaxPathId(value), used) => assert!(value == 5 && used == 4),
+        _ => assert!(false),
+    }
+    at = 0;
+    put(&mut wire, &mut at, 0x3e7a);
+    put(&mut wire, &mut at, 0xffff_ffff);
+    match parse(&wire[..at]).unwrap() {
+        (PathFrame::MaxPathId(value), used) => {
+            assert!(value == 0xffff_ffff && used == at);
+        }
+        _ => assert!(false),
+    }
+    prefixes_truncated(&wire[..at]);
+    at = 0;
+    put(&mut wire, &mut at, 0x3e7a);
+    put(&mut wire, &mut at, 1u64 << 32);
+    fails(&wire[..at], Error::InvalidFrame);
+    at = 0;
+    put(&mut wire, &mut at, 0x3e7a);
+    put(&mut wire, &mut at, crate::core::MAX_VARINT);
+    fails(&wire[..at], Error::InvalidFrame);
+
+    // ---- PATHS_BLOCKED 0x3e7b: type, Maximum Path Identifier ----
+    match parse(&[0x7e, 0x7b, 5]).unwrap() {
+        (PathFrame::PathsBlocked(value), used) => assert!(value == 5 && used == 3),
+        _ => assert!(false),
+    }
+    match parse(&[0x7e, 0x7b, 0x40, 0x05]).unwrap() {
+        (PathFrame::PathsBlocked(value), used) => assert!(value == 5 && used == 4),
+        _ => assert!(false),
+    }
+    at = 0;
+    put(&mut wire, &mut at, 0x3e7b);
+    put(&mut wire, &mut at, 0xffff_ffff);
+    match parse(&wire[..at]).unwrap() {
+        (PathFrame::PathsBlocked(value), used) => {
+            assert!(value == 0xffff_ffff && used == at);
+        }
+        _ => assert!(false),
+    }
+    prefixes_truncated(&wire[..at]);
+    at = 0;
+    put(&mut wire, &mut at, 0x3e7b);
+    put(&mut wire, &mut at, 1u64 << 32);
+    fails(&wire[..at], Error::InvalidFrame);
+    at = 0;
+    put(&mut wire, &mut at, 0x3e7b);
+    put(&mut wire, &mut at, crate::core::MAX_VARINT);
+    fails(&wire[..at], Error::InvalidFrame);
+
+    // ---- PATH_CIDS_BLOCKED 0x3e7c: type, path id, Next Sequence Number ----
+    match parse(&[0x7e, 0x7c, 1, 9]).unwrap() {
+        (PathFrame::PathCidsBlocked { path, sequence }, used) => {
+            assert!(path == 1 && sequence == 9 && used == 4);
+        }
+        _ => assert!(false),
+    }
+    at = 0;
+    put(&mut wire, &mut at, 0x3e7c);
+    put(&mut wire, &mut at, 300);
+    put(&mut wire, &mut at, 1u64 << 30);
+    match parse(&wire[..at]).unwrap() {
+        (PathFrame::PathCidsBlocked { path, sequence }, used) => {
+            assert!(path == 300 && sequence == 1u64 << 30 && used == at);
+        }
+        _ => assert!(false),
+    }
+    prefixes_truncated(&wire[..at]);
+    at = 0;
+    put(&mut wire, &mut at, 0x3e7c);
+    put(&mut wire, &mut at, 0xffff_ffff);
+    put(&mut wire, &mut at, crate::core::MAX_VARINT);
+    match parse(&wire[..at]).unwrap() {
+        (PathFrame::PathCidsBlocked { path, sequence }, used) => {
+            assert!(path == 0xffff_ffff && sequence == crate::core::MAX_VARINT && used == at);
+        }
+        _ => assert!(false),
+    }
+    prefixes_truncated(&wire[..at]);
+    at = 0;
+    put(&mut wire, &mut at, 0x3e7c);
+    put(&mut wire, &mut at, 1u64 << 32);
+    put(&mut wire, &mut at, 0);
+    fails(&wire[..at], Error::InvalidFrame);
+    let loose = [0x7e, 0x7c, 0x40, 0x01, 0x40, 0x09];
+    match parse(&loose[..]).unwrap() {
+        (PathFrame::PathCidsBlocked { path, sequence }, used) => {
+            assert!(path == 1 && sequence == 9 && used == 6);
+        }
+        _ => assert!(false),
+    }
+
+    println!("path_frames ok");
+}

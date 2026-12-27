@@ -1,0 +1,767 @@
+#![dialect(Rust)]
+mod core;
+mod encode;
+mod frames;
+mod ranges;
+mod stream;
+
+use crate::core::{decode, MAX_VARINT};
+use crate::encode::{
+    ack, close, new_connection_id, numbers, path_challenge, path_response, varint, varint_len,
+};
+use crate::frames::{parse, Ack, EcnCounts, Frame};
+use crate::ranges::RangeSet;
+
+fn expect(out: &[u8], wire: &[u8]) {
+    assert!(out.len() == wire.len());
+    let mut i = 0;
+    while i < wire.len() {
+        assert!(out[i] == wire[i]);
+        i += 1;
+    }
+}
+
+fn starts(out: &[u8], prefix: &[u8]) {
+    assert!(out.len() >= prefix.len());
+    let mut i = 0;
+    while i < prefix.len() {
+        assert!(out[i] == prefix[i]);
+        i += 1;
+    }
+}
+
+// `kept` lists ascending half-open intervals: the highest ones of the set.
+fn check_ack(ack: &Ack<'_>, kept: &[(u64, u64)]) {
+    let mut it = ack.ranges();
+    assert!(it.remaining() == kept.len() as u64);
+    let mut i = kept.len();
+    while i > 0 {
+        i -= 1;
+        let r = match it.next() {
+            Some(r) => r,
+            None => {
+                assert!(false);
+                return;
+            }
+        };
+        assert!(r.smallest == kept[i].0);
+        assert!(r.largest == kept[i].1 - 1);
+    }
+    assert!(it.next().is_none());
+}
+
+fn set_of(intervals: &[(u64, u64)]) -> RangeSet {
+    let mut set = RangeSet::new();
+    let mut i = 0;
+    while i < intervals.len() {
+        set.insert(intervals[i].0, intervals[i].1);
+        i += 1;
+    }
+    set
+}
+
+fn main() {
+    // ---- varint ----
+    assert!(varint_len(0) == 1);
+    assert!(varint_len(63) == 1);
+    assert!(varint_len(64) == 2);
+    assert!(varint_len(16383) == 2);
+    assert!(varint_len(16384) == 4);
+    assert!(varint_len((1u64 << 30) - 1) == 4);
+    assert!(varint_len(1u64 << 30) == 8);
+    assert!(varint_len(MAX_VARINT) == 8);
+    assert!(varint_len(MAX_VARINT + 1) == 0);
+    assert!(varint_len(1u64 << 62) == 0);
+
+    let mut out = Vec::new();
+    assert!(varint(&mut out, 0));
+    expect(&out, &[0x00]);
+    assert!(varint(&mut out, 63));
+    expect(&out, &[0x00, 0x3f]);
+    out.clear();
+    assert!(varint(&mut out, 64));
+    expect(&out, &[0x40, 0x40]);
+    out.clear();
+    assert!(varint(&mut out, 16383));
+    expect(&out, &[0x7f, 0xff]);
+    assert!(decode(&out).unwrap().0 == 16383);
+    out.clear();
+    assert!(varint(&mut out, 16384));
+    expect(&out, &[0x80, 0x00, 0x40, 0x00]);
+    out.clear();
+    assert!(varint(&mut out, 1u64 << 30));
+    expect(&out, &[0xc0, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00]);
+    out.clear();
+    assert!(varint(&mut out, MAX_VARINT));
+    expect(&out, &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+    let (value, used) = decode(&out).unwrap();
+    assert!(value == MAX_VARINT && used == 8);
+    // Round-trip every length bucket.
+    let samples = [0u64, 1, 63, 64, 1000, 16383, 16384, 100000, (1 << 30) - 1, 1 << 30, MAX_VARINT];
+    let mut s = 0;
+    while s < samples.len() {
+        out.clear();
+        assert!(varint(&mut out, samples[s]));
+        assert!(out.len() == varint_len(samples[s]));
+        let (value, used) = decode(&out).unwrap();
+        assert!(value == samples[s] && used == out.len());
+        s += 1;
+    }
+    // Out of range: false and unchanged.
+    out.clear();
+    assert!(varint(&mut out, 7));
+    assert!(!varint(&mut out, MAX_VARINT + 1));
+    assert!(!varint(&mut out, 1u64 << 62));
+    assert!(!varint(&mut out, u64::MAX));
+    expect(&out, &[7]);
+
+    // ---- numbers: RESET_STREAM, STOP_SENDING, flow control, stream counts ----
+    out.clear();
+    assert!(numbers(&mut out, 100, &[0x04, 3, 9, 100]));
+    expect(&out, &[0x04, 3, 9, 0x40, 0x64]);
+    match parse(&out).unwrap() {
+        (Frame::ResetStream { id, code, final_size }, used) => {
+            assert!(id == 3 && code == 9 && final_size == 100 && used == 5);
+        }
+        _ => assert!(false),
+    }
+    out.clear();
+    assert!(numbers(&mut out, 100, &[0x05, 3, 9]));
+    expect(&out, &[0x05, 3, 9]);
+    match parse(&out).unwrap() {
+        (Frame::StopSending { id, code }, used) => assert!(id == 3 && code == 9 && used == 3),
+        _ => assert!(false),
+    }
+    out.clear();
+    assert!(numbers(&mut out, 100, &[0x10, 1000]));
+    expect(&out, &[0x10, 0x43, 0xe8]);
+    match parse(&out).unwrap() {
+        (Frame::MaxData(limit), used) => assert!(limit == 1000 && used == 3),
+        _ => assert!(false),
+    }
+    out.clear();
+    assert!(numbers(&mut out, 100, &[0x11, 4, 100000]));
+    expect(&out, &[0x11, 4, 0x80, 0x01, 0x86, 0xa0]);
+    match parse(&out).unwrap() {
+        (Frame::MaxStreamData { id, limit }, used) => {
+            assert!(id == 4 && limit == 100000 && used == 6);
+        }
+        _ => assert!(false),
+    }
+    out.clear();
+    assert!(numbers(&mut out, 100, &[0x12, 1u64 << 60]));
+    expect(&out, &[0x12, 0xd0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    match parse(&out).unwrap() {
+        (Frame::MaxStreams { bidi, limit }, used) => {
+            assert!(bidi && limit == 1u64 << 60 && used == 9);
+        }
+        _ => assert!(false),
+    }
+    out.clear();
+    assert!(numbers(&mut out, 100, &[0x13, 3]));
+    match parse(&out).unwrap() {
+        (Frame::MaxStreams { bidi, limit }, used) => assert!(!bidi && limit == 3 && used == 2),
+        _ => assert!(false),
+    }
+    out.clear();
+    assert!(numbers(&mut out, 100, &[0x14, 9]));
+    match parse(&out).unwrap() {
+        (Frame::DataBlocked(limit), used) => assert!(limit == 9 && used == 2),
+        _ => assert!(false),
+    }
+    out.clear();
+    assert!(numbers(&mut out, 100, &[0x15, 2, 3]));
+    match parse(&out).unwrap() {
+        (Frame::StreamDataBlocked { id, limit }, used) => {
+            assert!(id == 2 && limit == 3 && used == 3);
+        }
+        _ => assert!(false),
+    }
+    out.clear();
+    assert!(numbers(&mut out, 100, &[0x16, 7]));
+    match parse(&out).unwrap() {
+        (Frame::StreamsBlocked { bidi, limit }, used) => {
+            assert!(bidi && limit == 7 && used == 2);
+        }
+        _ => assert!(false),
+    }
+    out.clear();
+    assert!(numbers(&mut out, 100, &[0x17, 8]));
+    match parse(&out).unwrap() {
+        (Frame::StreamsBlocked { bidi, limit }, used) => {
+            assert!(!bidi && limit == 8 && used == 2);
+        }
+        _ => assert!(false),
+    }
+    out.clear();
+    assert!(numbers(&mut out, 100, &[0x19, 9]));
+    expect(&out, &[0x19, 9]);
+    match parse(&out).unwrap() {
+        (Frame::RetireConnectionId(sequence), used) => assert!(sequence == 9 && used == 2),
+        _ => assert!(false),
+    }
+    // numbers errors and limits.
+    out.clear();
+    assert!(numbers(&mut out, 100, &[0x10, MAX_VARINT]));
+    expect(&out, &[0x10, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+    out.clear();
+    assert!(varint(&mut out, 7));
+    assert!(!numbers(&mut out, 100, &[]));
+    assert!(!numbers(&mut out, 100, &[0x10, MAX_VARINT + 1]));
+    assert!(!numbers(&mut out, 100, &[0x10, 1, 1u64 << 62]));
+    expect(&out, &[7]);
+    // The limit counts the whole vector: one prefixed byte plus a 3-byte frame
+    // needs limit 4, not 3.
+    assert!(!numbers(&mut out, 3, &[0x10, 1000]));
+    expect(&out, &[7]);
+    assert!(numbers(&mut out, 4, &[0x10, 1000]));
+    expect(&out, &[7, 0x10, 0x43, 0xe8]);
+
+    // ---- ACK against hand-written bytes ----
+    // Ranges [2,3), [5,7), [8,11) -> largest 10, delay 7, count 2, first 2,
+    // then gap 0 len 1 (range [5,7)), gap 1 len 0 (range [2,3)).
+    let three = set_of(&[(2, 3), (5, 7), (8, 11)]);
+    out.clear();
+    assert!(ack(&mut out, 64, None, &three, 7, None));
+    expect(&out, &[0x02, 10, 7, 2, 2, 0, 1, 1, 0]);
+    match parse(&out).unwrap() {
+        (Frame::Ack(a), used) => {
+            assert!(used == 9 && a.largest == 10 && a.delay == 7);
+            assert!(a.first_range == 2 && a.range_count == 2);
+            assert!(a.ecn == None);
+            check_ack(&a, &[(2, 3), (5, 7), (8, 11)]);
+        }
+        _ => assert!(false),
+    }
+    // Single range [7,11) -> largest 10, delay 7, count 0, first 3.
+    let single = set_of(&[(7, 11)]);
+    out.clear();
+    assert!(ack(&mut out, 64, None, &single, 7, None));
+    expect(&out, &[0x02, 10, 7, 0, 3]);
+    match parse(&out).unwrap() {
+        (Frame::Ack(a), used) => {
+            assert!(used == 5 && a.largest == 10 && a.first_range == 3 && a.range_count == 0);
+            check_ack(&a, &[(7, 11)]);
+        }
+        _ => assert!(false),
+    }
+    // Single packet [5,6) -> largest 5, first range 0.
+    out.clear();
+    assert!(ack(&mut out, 64, None, &set_of(&[(5, 6)]), 0, None));
+    expect(&out, &[0x02, 5, 0, 0, 0]);
+    // ACK with ECN: ranges [13,16), [17,21) -> largest 20, delay 4, count 1,
+    // first 3, gap 0 len 2, then ECN 5 6 7.
+    let ecn_set = set_of(&[(13, 16), (17, 21)]);
+    let ecn = EcnCounts { ect0: 5, ect1: 6, ce: 7 };
+    out.clear();
+    assert!(ack(&mut out, 64, None, &ecn_set, 4, Some(ecn)));
+    expect(&out, &[0x03, 20, 4, 1, 3, 0, 2, 5, 6, 7]);
+    match parse(&out).unwrap() {
+        (Frame::Ack(a), used) => {
+            assert!(used == 10 && a.largest == 20 && a.delay == 4);
+            assert!(a.first_range == 3 && a.range_count == 1);
+            assert!(a.ecn == Some(EcnCounts { ect0: 5, ect1: 6, ce: 7 }));
+            check_ack(&a, &[(13, 16), (17, 21)]);
+        }
+        _ => assert!(false),
+    }
+    // PATH_ACK: path id follows the type; ACK body then matches ACK bytes.
+    out.clear();
+    assert!(ack(&mut out, 64, Some(1), &three, 7, None));
+    expect(&out, &[0x3e, 1, 10, 7, 2, 2, 0, 1, 1, 0]);
+    out.clear();
+    assert!(ack(&mut out, 64, Some(7), &ecn_set, 4, Some(ecn)));
+    expect(&out, &[0x3f, 7, 20, 4, 1, 3, 0, 2, 5, 6, 7]);
+    // Path id 300 takes two bytes, 0xffffffff takes eight.
+    out.clear();
+    assert!(ack(&mut out, 64, Some(300), &set_of(&[(7, 11)]), 7, None));
+    expect(&out, &[0x3e, 0x41, 0x2c, 10, 7, 0, 3]);
+    out.clear();
+    assert!(ack(&mut out, 64, Some(0xffff_ffff), &set_of(&[(7, 11)]), 7, None));
+    expect(&out, &[0x3e, 0xc0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 10, 7, 0, 3]);
+
+    // Large values at the varint ceiling.
+    let top = set_of(&[(MAX_VARINT, MAX_VARINT + 1)]);
+    out.clear();
+    assert!(ack(&mut out, 64, None, &top, MAX_VARINT, None));
+    expect(
+        &out,
+        &[0x02, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+          0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+          0, 0],
+    );
+    match parse(&out).unwrap() {
+        (Frame::Ack(a), used) => {
+            assert!(used == 19 && a.largest == MAX_VARINT && a.delay == MAX_VARINT);
+            assert!(a.first_range == 0 && a.range_count == 0);
+            check_ack(&a, &[(MAX_VARINT, MAX_VARINT + 1)]);
+        }
+        _ => assert!(false),
+    }
+    // A range touching the ceiling writes a 2-byte gap/len pair correctly.
+    let near = set_of(&[(MAX_VARINT - 2, MAX_VARINT - 1), (MAX_VARINT, MAX_VARINT + 1)]);
+    out.clear();
+    assert!(ack(&mut out, 64, None, &near, 0, None));
+    // largest MAX_VARINT, delay 0, count 1, first 0; lower range [MAX-2, MAX-1)
+    // has next largest MAX-2, gap = MAX - (MAX-2) - 2 = 0, len 0.
+    expect(
+        &out,
+        &[0x02, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 1, 0, 0, 0],
+    );
+    match parse(&out).unwrap() {
+        (Frame::Ack(a), used) => {
+            assert!(used == 14 && a.range_count == 1);
+            check_ack(&a, &[(MAX_VARINT - 2, MAX_VARINT - 1), (MAX_VARINT, MAX_VARINT + 1)]);
+        }
+        _ => assert!(false),
+    }
+
+    // ACK invalid inputs: empty set, delay too large, ECN too large, range
+    // beyond the varint ceiling.
+    out.clear();
+    assert!(varint(&mut out, 9));
+    assert!(!ack(&mut out, 64, None, &RangeSet::new(), 0, None));
+    assert!(!ack(&mut out, 64, Some(0), &RangeSet::new(), 0, None));
+    assert!(!ack(&mut out, 64, None, &single, MAX_VARINT + 1, None));
+    assert!(!ack(&mut out, 64, None, &single, 0, Some(EcnCounts { ect0: MAX_VARINT + 1, ect1: 0, ce: 0 })));
+    assert!(!ack(&mut out, 64, None, &single, 0, Some(EcnCounts { ect0: 0, ect1: 1u64 << 62, ce: 0 })));
+    assert!(!ack(&mut out, 64, None, &single, 0, Some(EcnCounts { ect0: 0, ect1: 0, ce: MAX_VARINT + 1 })));
+    let beyond = set_of(&[(MAX_VARINT + 1, MAX_VARINT + 2)]);
+    assert!(!ack(&mut out, 64, None, &beyond, 0, None));
+    let straddle = set_of(&[(MAX_VARINT, MAX_VARINT + 2)]);
+    assert!(!ack(&mut out, 64, None, &straddle, 0, None));
+    expect(&out, &[9]);
+    // Zero limit with empty out.
+    out.clear();
+    assert!(!ack(&mut out, 0, None, &single, 0, None));
+    assert!(out.is_empty());
+
+    // Truncation by limit keeps the highest ranges. Set: [0,1) [2,3) [4,5) [6,7).
+    // One-byte values throughout: full bytes are
+    // 02 6 0 3 0 | 0 0 | 0 0 | 0 0, so k kept ranges take 3 + 2k bytes
+    // (5, 7, 9, 11).
+    let four = set_of(&[(0, 1), (2, 3), (4, 5), (6, 7)]);
+    out.clear();
+    assert!(ack(&mut out, 64, None, &four, 0, None));
+    expect(&out, &[0x02, 6, 0, 3, 0, 0, 0, 0, 0, 0, 0]);
+    let mut limit = 0usize;
+    while limit <= 13 {
+        out.clear();
+        let ok = ack(&mut out, limit, None, &four, 0, None);
+        if limit < 5 {
+            assert!(!ok);
+            assert!(out.is_empty());
+        } else {
+            assert!(ok);
+            assert!(out.len() <= limit);
+            let full = limit.min(11);
+            // k = number of kept ranges, from the byte length.
+            let k = (full - 3) / 2;
+            assert!(out.len() == 3 + 2 * k);
+            assert!(out[0] == 0x02 && out[1] == 6 && out[2] == 0);
+            assert!(out[3] == (k - 1) as u8 && out[4] == 0);
+            match parse(&out).unwrap() {
+                (Frame::Ack(a), used) => {
+                    assert!(used == out.len());
+                    assert!(a.largest == 6 && a.range_count == (k - 1) as u64);
+                    let mut it = a.ranges();
+                    let mut j = 0usize;
+                    while j < k {
+                        let r = it.next().unwrap();
+                        let high = 6 - 2 * j;
+                        assert!(r.smallest == high as u64 && r.largest == high as u64);
+                        j += 1;
+                    }
+                    assert!(it.next().is_none());
+                }
+                _ => assert!(false),
+            }
+        }
+        limit += 1;
+    }
+    // Same set with a prefilled byte: the limit counts that byte too, so the
+    // one-range frame (5 bytes) first fits at limit 6, and the full 11-byte
+    // frame at limit 12.
+    out.clear();
+    assert!(varint(&mut out, 9));
+    assert!(!ack(&mut out, 5, None, &four, 0, None));
+    expect(&out, &[9]);
+    assert!(ack(&mut out, 6, None, &four, 0, None));
+    expect(&out, &[9, 0x02, 6, 0, 0, 0]);
+    out.clear();
+    assert!(varint(&mut out, 9));
+    assert!(ack(&mut out, 11, None, &four, 0, None));
+    expect(&out, &[9, 0x02, 6, 0, 2, 0, 0, 0, 0, 0]);
+    out.clear();
+    assert!(varint(&mut out, 9));
+    assert!(ack(&mut out, 12, None, &four, 0, None));
+    expect(&out, &[9, 0x02, 6, 0, 3, 0, 0, 0, 0, 0, 0, 0]);
+    // Exact expected bytes for the one-range and two-range cuts.
+    out.clear();
+    assert!(ack(&mut out, 7, None, &four, 0, None));
+    expect(&out, &[0x02, 6, 0, 1, 0, 0, 0]);
+    out.clear();
+    assert!(ack(&mut out, 6, None, &four, 0, None));
+    expect(&out, &[0x02, 6, 0, 0, 0]);
+
+    // Gaps are recomputed from the highest kept range only.
+    // [0,1) [10,20) [100,200): largest 199, first range 99 (99 packets), so
+    // full = 02 40 c7 00 02 40 63 40 4f 09 08 00 (12 bytes).
+    // One kept range is 7 bytes, two kept ranges 10 bytes.
+    let spread = set_of(&[(0, 1), (10, 20), (100, 200)]);
+    out.clear();
+    assert!(ack(&mut out, 64, None, &spread, 0, None));
+    expect(&out, &[0x02, 0x40, 0xc7, 0, 2, 0x40, 0x63, 0x40, 0x4f, 9, 8, 0]);
+    out.clear();
+    assert!(ack(&mut out, 10, None, &spread, 0, None));
+    expect(&out, &[0x02, 0x40, 0xc7, 0, 1, 0x40, 0x63, 0x40, 0x4f, 9]);
+    match parse(&out).unwrap() {
+        (Frame::Ack(a), used) => {
+            assert!(used == 10 && a.range_count == 1);
+            check_ack(&a, &[(10, 20), (100, 200)]);
+        }
+        _ => assert!(false),
+    }
+    out.clear();
+    assert!(ack(&mut out, 9, None, &spread, 0, None));
+    expect(&out, &[0x02, 0x40, 0xc7, 0, 0, 0x40, 0x63]);
+    match parse(&out).unwrap() {
+        (Frame::Ack(a), used) => {
+            assert!(used == 7 && a.range_count == 0);
+            check_ack(&a, &[(100, 200)]);
+        }
+        _ => assert!(false),
+    }
+    out.clear();
+    assert!(varint(&mut out, 9));
+    assert!(!ack(&mut out, 5, None, &spread, 0, None));
+    expect(&out, &[9]);
+    // PATH_ACK truncation keeps the path id and the highest ranges. With path
+    // 300 the frames are 9 bytes (k=1: 1 type + 2 path + 2 largest + 1 delay
+    // + 1 count + 2 first), 12 bytes (k=2) and 14 bytes (k=3).
+    out.clear();
+    assert!(ack(&mut out, 12, Some(300), &spread, 0, None));
+    expect(&out, &[0x3e, 0x41, 0x2c, 0x40, 0xc7, 0, 1, 0x40, 0x63, 0x40, 0x4f, 9]);
+    out.clear();
+    assert!(ack(&mut out, 11, Some(300), &spread, 0, None));
+    expect(&out, &[0x3e, 0x41, 0x2c, 0x40, 0xc7, 0, 0, 0x40, 0x63]);
+    out.clear();
+    assert!(varint(&mut out, 9));
+    assert!(!ack(&mut out, 9, Some(300), &spread, 0, None));
+    expect(&out, &[9]);
+    assert!(ack(&mut out, 12, Some(300), &spread, 0, None));
+    expect(&out, &[9, 0x3e, 0x41, 0x2c, 0x40, 0xc7, 0, 0, 0x40, 0x63]);
+    assert!(!ack(&mut out, 13, Some(300), &spread, 0, None));
+    expect(&out, &[9, 0x3e, 0x41, 0x2c, 0x40, 0xc7, 0, 0, 0x40, 0x63]);
+
+    // 100 ranges: [4i, 4i+1). Count 99 is a two-byte varint; each gap is 2.
+    let mut many = RangeSet::new();
+    let mut i = 0u64;
+    while i < 100 {
+        many.insert(4 * i, 4 * i + 1);
+        i += 1;
+    }
+    out.clear();
+    assert!(ack(&mut out, 512, None, &many, 0, None));
+    // 1 (type) + 2 (largest 396) + 1 (delay) + 2 (count 99) + 1 (first 0) + 198.
+    assert!(out.len() == 205);
+    starts(&out, &[0x02, 0x41, 0x8c, 0, 0x40, 0x63]);
+    match parse(&out).unwrap() {
+        (Frame::Ack(a), used) => {
+            assert!(used == 205 && a.largest == 396 && a.range_count == 99);
+            let mut it = a.ranges();
+            let mut j = 0u64;
+            while j < 100 {
+                let r = it.next().unwrap();
+                let high = 4 * (99 - j);
+                assert!(r.smallest == high && r.largest == high);
+                j += 1;
+            }
+            assert!(it.next().is_none());
+        }
+        _ => assert!(false),
+    }
+    // Near the count varint boundary. 66 ranges: header 1 + 2 (largest 260)
+    // + 1 (delay) + 2 (count 65) + 1 (first range) + 65*2 = 137.
+    // 65 ranges: count 64 is still 2 bytes -> 135. 64 ranges: count 63 is
+    // 1 byte -> 6 + 63*2 = 132.
+    let mut sixty_six = RangeSet::new();
+    i = 0;
+    while i < 66 {
+        sixty_six.insert(4 * i, 4 * i + 1);
+        i += 1;
+    }
+    out.clear();
+    assert!(ack(&mut out, 512, None, &sixty_six, 0, None));
+    assert!(out.len() == 137);
+    starts(&out, &[0x02, 0x41, 0x04, 0, 0x40, 65]);
+    out.clear();
+    assert!(ack(&mut out, 136, None, &sixty_six, 0, None));
+    assert!(out.len() == 135);
+    starts(&out, &[0x02, 0x41, 0x04, 0, 0x40, 64]);
+    match parse(&out).unwrap() {
+        (Frame::Ack(a), used) => {
+            assert!(used == 135 && a.range_count == 64);
+            let mut it = a.ranges();
+            let first = it.next().unwrap();
+            assert!(first.smallest == 260 && first.largest == 260);
+            let mut count = 1usize;
+            let mut last = first;
+            loop {
+                match it.next() {
+                    Some(r) => {
+                        last = r;
+                        count += 1;
+                    }
+                    None => break,
+                }
+            }
+            assert!(count == 65 && last.smallest == 4 && last.largest == 4);
+        }
+        _ => assert!(false),
+    }
+    out.clear();
+    assert!(ack(&mut out, 135, None, &sixty_six, 0, None));
+    assert!(out.len() == 135);
+    out.clear();
+    assert!(ack(&mut out, 134, None, &sixty_six, 0, None));
+    assert!(out.len() == 132);
+    starts(&out, &[0x02, 0x41, 0x04, 0, 63]);
+    match parse(&out).unwrap() {
+        (Frame::Ack(a), used) => {
+            assert!(used == 132 && a.range_count == 63);
+            let mut it = a.ranges();
+            let first = it.next().unwrap();
+            assert!(first.smallest == 260 && first.largest == 260);
+            let mut count = 1usize;
+            let mut last = first;
+            loop {
+                match it.next() {
+                    Some(r) => {
+                        last = r;
+                        count += 1;
+                    }
+                    None => break,
+                }
+            }
+            assert!(count == 64 && last.smallest == 8 && last.largest == 8);
+        }
+        _ => assert!(false),
+    }
+
+    // ---- NEW_CONNECTION_ID and PATH_NEW_CONNECTION_ID ----
+    let token: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    out.clear();
+    assert!(new_connection_id(&mut out, 100, None, 3, 2, &[0xaa, 0xbb], &token));
+    expect(
+        &out,
+        &[0x18, 3, 2, 2, 0xaa, 0xbb, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+    );
+    match parse(&out).unwrap() {
+        (Frame::NewConnectionId { sequence, retire_prior, cid, reset_token }, used) => {
+            assert!(sequence == 3 && retire_prior == 2 && used == 22);
+            assert!(cid == [0xaa, 0xbb]);
+            assert!(reset_token.len() == 16 && reset_token[0] == 1 && reset_token[15] == 16);
+        }
+        _ => assert!(false),
+    }
+    // PATH_NEW_CONNECTION_ID: 0x3e78 is the two-byte varint 7e 78, then path.
+    out.clear();
+    assert!(new_connection_id(&mut out, 100, Some(5), 3, 2, &[0xaa, 0xbb], &token));
+    expect(
+        &out,
+        &[0x7e, 0x78, 5, 3, 2, 2, 0xaa, 0xbb, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+    );
+    assert!(out.len() == 24);
+    // Exact limit, and too tight a limit with a prefilled byte leaves out untouched.
+    out.clear();
+    assert!(new_connection_id(&mut out, 24, Some(5), 3, 2, &[0xaa, 0xbb], &token));
+    assert!(out.len() == 24);
+    out.clear();
+    assert!(varint(&mut out, 9));
+    assert!(!new_connection_id(&mut out, 24, Some(5), 3, 2, &[0xaa, 0xbb], &token));
+    expect(&out, &[9]);
+    // Largest path id, 1-byte and 20-byte CIDs, retire == sequence.
+    out.clear();
+    assert!(new_connection_id(&mut out, 44, Some(0xffff_ffff), MAX_VARINT, MAX_VARINT, &[0x42], &token));
+    expect(
+        &out,
+        &[0x7e, 0x78, 0xc0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff,
+          0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+          0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+          1, 0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+    );
+    assert!(out.len() == 44);
+    let long_id = [0xabu8; 20];
+    out.clear();
+    assert!(new_connection_id(&mut out, 100, None, 0, 0, &long_id, &token));
+    starts(&out, &[0x18, 0, 0, 20]);
+    assert!(out.len() == 1 + 3 + 20 + 16);
+    // Invalid bounds.
+    out.clear();
+    assert!(varint(&mut out, 9));
+    assert!(!new_connection_id(&mut out, 100, None, 3, 2, &[], &token));
+    let too_long = [0xabu8; 21];
+    assert!(!new_connection_id(&mut out, 100, Some(1), 3, 2, &too_long, &token));
+    assert!(!new_connection_id(&mut out, 100, None, 3, 4, &[1], &token));
+    assert!(!new_connection_id(&mut out, 100, Some(1), 3, 4, &[1], &token));
+    assert!(!new_connection_id(&mut out, 100, None, MAX_VARINT + 1, 0, &[1], &token));
+    assert!(!new_connection_id(&mut out, 100, None, MAX_VARINT, MAX_VARINT + 1, &[1], &token));
+    assert!(!new_connection_id(&mut out, 100, Some(1), 1u64 << 62, 0, &[1], &token));
+    expect(&out, &[9]);
+
+    // ---- PATH_CHALLENGE / PATH_RESPONSE ----
+    let data: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    out.clear();
+    assert!(path_challenge(&mut out, 9, &data));
+    expect(&out, &[0x1a, 1, 2, 3, 4, 5, 6, 7, 8]);
+    match parse(&out).unwrap() {
+        (Frame::PathChallenge(d), used) => assert!(used == 9 && d == [1, 2, 3, 4, 5, 6, 7, 8]),
+        _ => assert!(false),
+    }
+    out.clear();
+    assert!(path_response(&mut out, 9, &data));
+    expect(&out, &[0x1b, 1, 2, 3, 4, 5, 6, 7, 8]);
+    match parse(&out).unwrap() {
+        (Frame::PathResponse(d), used) => assert!(used == 9 && d == [1, 2, 3, 4, 5, 6, 7, 8]),
+        _ => assert!(false),
+    }
+    out.clear();
+    assert!(varint(&mut out, 9));
+    assert!(!path_challenge(&mut out, 8, &data));
+    assert!(!path_response(&mut out, 8, &data));
+    assert!(!path_challenge(&mut out, 9, &data));
+    assert!(!path_response(&mut out, 9, &data));
+    expect(&out, &[9]);
+    assert!(path_challenge(&mut out, 10, &data));
+    expect(&out, &[9, 0x1a, 1, 2, 3, 4, 5, 6, 7, 8]);
+
+    // ---- CONNECTION_CLOSE ----
+    out.clear();
+    assert!(close(&mut out, 100, false, 2, 6, b"bad"));
+    expect(&out, &[0x1c, 2, 6, 3, 98, 97, 100]);
+    match parse(&out).unwrap() {
+        (Frame::ConnectionClose { application, code, frame_type, reason }, used) => {
+            assert!(!application && code == 2 && frame_type == Some(6));
+            assert!(reason == b"bad" && used == 7);
+        }
+        _ => assert!(false),
+    }
+    out.clear();
+    assert!(close(&mut out, 100, true, 12, 999, b"bad"));
+    expect(&out, &[0x1d, 12, 3, 98, 97, 100]);
+    match parse(&out).unwrap() {
+        (Frame::ConnectionClose { application, code, frame_type, reason }, used) => {
+            assert!(application && code == 12 && frame_type == None);
+            assert!(reason == b"bad" && used == 6);
+        }
+        _ => assert!(false),
+    }
+    out.clear();
+    assert!(close(&mut out, 100, false, 2, 6, b""));
+    expect(&out, &[0x1c, 2, 6, 0]);
+    // Application close ignores frame_type, even out of varint range.
+    out.clear();
+    assert!(close(&mut out, 100, true, 1, MAX_VARINT + 1, b""));
+    expect(&out, &[0x1d, 1, 0]);
+    // Largest code and frame_type.
+    out.clear();
+    assert!(close(&mut out, 100, false, MAX_VARINT, MAX_VARINT, b""));
+    expect(
+        &out,
+        &[0x1c, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+          0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0],
+    );
+    match parse(&out).unwrap() {
+        (Frame::ConnectionClose { application, code, frame_type, reason }, used) => {
+            assert!(!application && code == MAX_VARINT && frame_type == Some(MAX_VARINT));
+            assert!(reason.is_empty() && used == 18);
+        }
+        _ => assert!(false),
+    }
+    // Invalid codes.
+    out.clear();
+    assert!(varint(&mut out, 9));
+    assert!(!close(&mut out, 100, false, MAX_VARINT + 1, 0, b""));
+    assert!(!close(&mut out, 100, true, 1u64 << 62, 0, b""));
+    assert!(!close(&mut out, 100, false, 0, MAX_VARINT + 1, b""));
+    expect(&out, &[9]);
+
+    // Reason shortened to fit: 1d 01 len reason..., header 2 bytes.
+    out.clear();
+    assert!(close(&mut out, 100, true, 1, 0, b"abcdefgh"));
+    expect(&out, &[0x1d, 1, 8, 97, 98, 99, 100, 101, 102, 103, 104]);
+    // limit 10: room 8 -> 7 bytes (len 1 byte).
+    out.clear();
+    assert!(close(&mut out, 10, true, 1, 0, b"abcdefgh"));
+    expect(&out, &[0x1d, 1, 7, 97, 98, 99, 100, 101, 102, 103]);
+    match parse(&out).unwrap() {
+        (Frame::ConnectionClose { reason, .. }, used) => {
+            assert!(reason == b"abcdefg" && used == 10);
+        }
+        _ => assert!(false),
+    }
+    // limit 6: room 4 -> 3 bytes.
+    out.clear();
+    assert!(close(&mut out, 6, true, 1, 0, b"abcdefgh"));
+    expect(&out, &[0x1d, 1, 3, 97, 98, 99]);
+    // limit 3: room 1 -> empty reason.
+    out.clear();
+    assert!(close(&mut out, 3, true, 1, 0, b"abcdefgh"));
+    expect(&out, &[0x1d, 1, 0]);
+    // limit 2: not even the empty close fits, unchanged.
+    out.clear();
+    assert!(!close(&mut out, 2, true, 1, 0, b"abcdefgh"));
+    assert!(out.is_empty());
+    // Width drop: 100-byte reason, header 2, limit 70 -> room 68.
+    // 67 bytes would need a 2-byte length (69 bytes); 66 + 2 = 68 fits.
+    let reason100 = [0x61u8; 100];
+    out.clear();
+    assert!(close(&mut out, 70, true, 1, 0, &reason100));
+    assert!(out.len() == 70);
+    starts(&out, &[0x1d, 1, 0x40, 66]);
+    match parse(&out).unwrap() {
+        (Frame::ConnectionClose { reason, .. }, used) => {
+            assert!(used == 70 && reason.len() == 66);
+        }
+        _ => assert!(false),
+    }
+    // Width drop at 64: room 65 -> 63 bytes (64 needs a 2-byte length, so
+    // 64 + 2 = 66 > 65; 63 + 1 = 64 fits). Frame = 2 + 1 + 63 = 66 bytes.
+    out.clear();
+    assert!(close(&mut out, 67, true, 1, 0, &reason100));
+    assert!(out.len() == 66);
+    starts(&out, &[0x1d, 1, 63, 0x61]);
+    // Transport close: header is type, code, frame_type (3 bytes).
+    // limit 9: room 6 -> 5 bytes; limit 8: room 5 -> 4 bytes.
+    out.clear();
+    assert!(close(&mut out, 9, false, 1, 2, b"abcdefgh"));
+    expect(&out, &[0x1c, 1, 2, 5, 97, 98, 99, 100, 101]);
+    out.clear();
+    assert!(close(&mut out, 8, false, 1, 2, b"abcdefgh"));
+    expect(&out, &[0x1c, 1, 2, 4, 97, 98, 99, 100]);
+    // The 8-byte frame is already in out; limit 9 leaves room for 1 byte only,
+    // which is less than header (3) + length (1), so it fails unchanged.
+    assert!(!close(&mut out, 9, false, 1, 2, b"abcdefgh"));
+    expect(&out, &[0x1c, 1, 2, 4, 97, 98, 99, 100]);
+    // Exact fit of the full reason (11 bytes), and a larger limit still writes
+    // only the 8 reason bytes.
+    out.clear();
+    assert!(close(&mut out, 11, true, 1, 0, b"abcdefgh"));
+    expect(&out, &[0x1d, 1, 8, 97, 98, 99, 100, 101, 102, 103, 104]);
+    out.clear();
+    assert!(close(&mut out, 12, true, 1, 0, b"abcdefgh"));
+    expect(&out, &[0x1d, 1, 8, 97, 98, 99, 100, 101, 102, 103, 104]);
+    // Partial failures leave the prefix untouched.
+    out.clear();
+    assert!(varint(&mut out, 9));
+    assert!(!close(&mut out, 3, true, 1, 0, b"abcdefgh"));
+    expect(&out, &[9]);
+    assert!(close(&mut out, 4, true, 1, 0, b"abcdefgh"));
+    expect(&out, &[9, 0x1d, 1, 0]);
+    assert!(close(&mut out, 13, true, 1, 0, b"abcdefgh"));
+    // Room 13 - 4 - 2 = 7 -> 6 reason bytes.
+    expect(&out, &[9, 0x1d, 1, 0, 0x1d, 1, 6, 97, 98, 99, 100, 101, 102]);
+
+    println!("encode ok");
+}
