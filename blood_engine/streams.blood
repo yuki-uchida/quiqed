@@ -92,6 +92,8 @@ priv struct SendSide {
     stopped: Option<u64>
     blocked: bool
     place: Place
+    // Whether `parked` names this stream. It may be ready again before that list is emptied.
+    parked: bool
     blocked_at: Option<u64>
 }
 
@@ -131,6 +133,7 @@ priv fn SendSide.new(limit: u64) -> SendSide {
         stopped: .None,
         blocked: false,
         place: .Idle,
+        parked: false,
         blocked_at: .None,
     }
 }
@@ -980,6 +983,7 @@ pub fn Streams.on_frame(mut s: Streams, frame: quic_engine.frames.Frame) -> bool
                 for parked_id in parked {
                     let found = s.stream_index(parked_id)
                     if found is .Some(idx) {
+                        s.streams[idx].send.parked = false
                         if s.streams[idx].has_send && s.streams[idx].send.place == Place.Parked {
                             s.make_ready(parked_id)
                         }
@@ -999,7 +1003,16 @@ pub fn Streams.on_frame(mut s: Streams, frame: quic_engine.frames.Frame) -> bool
                 }
             }
         }
-        .StreamDataBlocked { .. } | .DataBlocked(_) | .StreamsBlocked { .. } => {}
+        .StreamDataBlocked { id, .. } => {
+            if s.resolve(id)? {
+                if s.stream_index(id) is .Some(idx) {
+                    if !s.streams[idx].has_recv {
+                        fail FrameError { code: 0x05 }
+                    }
+                }
+            }
+        }
+        .DataBlocked(_) | .StreamsBlocked { .. } => {}
         _ => return false,
     }
     true
@@ -1159,7 +1172,10 @@ pub fn Streams.fill(mut s: Streams, mut out: Vec<u8>, limit: u64, mut sent: Vec<
         let allowed = mn(s.streams[idx].send.limit, std.u64.saturating_add(before, credit))
         if !s.streams[idx].send.buffer.pending(allowed) {
             s.streams[idx].send.place = Place.Parked
-            s.parked.push(id)
+            if !s.streams[idx].send.parked {
+                s.streams[idx].send.parked = true
+                s.parked.push(id)
+            }
             if s.data_blocked_at != .Some(s.peer_max_data) {
                 s.data_blocked_at = .Some(s.peer_max_data)
                 s.blocked_connection += 1

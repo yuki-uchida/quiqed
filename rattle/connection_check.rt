@@ -1846,32 +1846,43 @@ fn close_right_after_connecting() {
     }
 }
 
-// A long-header packet with the given payload, sealed with the sender's own keys.
-fn crafted(from: &mut Connection<FakeCrypto>, level: crypto::Level, payload: &[u8]) -> Vec<u8> {
-    let (kind, pn) = match level {
-        crypto::Level::Initial => (
-            packet::PacketType::Initial,
-            from.initial.as_ref().unwrap().sent.next_pn(),
-        ),
-        _ => (
+// A packet with the given payload, sealed with the sender's own keys. It uses up a number.
+fn crafted(
+    from: &mut Connection<FakeCrypto>,
+    level: crypto::Level,
+    token: &[u8],
+    payload: &[u8],
+) -> Vec<u8> {
+    let (kind, id) = match level {
+        crypto::Level::Initial => (packet::PacketType::Initial, connection::SpaceId::Initial),
+        crypto::Level::Handshake => (
             packet::PacketType::Handshake,
-            from.handshake.as_ref().unwrap().sent.next_pn(),
+            connection::SpaceId::Handshake,
         ),
+        crypto::Level::OneRtt => (packet::PacketType::Short, connection::SpaceId::Path(0)),
     };
-    let pn = pn.unwrap();
+    let space = from.space_mut(id).unwrap();
+    let pn = space.sent.next_pn().unwrap();
+    space.sent.skip();
     let dcid = match from.paths.get(&0).unwrap().remote_ids.current() {
         Some(id) => id.to_vec(),
         None => from.ids.original.clone(),
     };
+    let short = kind == packet::PacketType::Short;
+    let scid = if short {
+        Vec::new()
+    } else {
+        from.ids.local.clone()
+    };
     let params = packet::HeaderParams {
         kind,
         dcid: &dcid,
-        scid: &from.ids.local,
-        token: &[],
+        scid: &scid,
+        token,
         spin: false,
-        key_phase: false,
+        key_phase: short && from.tls.key_phase(),
     };
-    let mut buf = vec![0u8; 1200];
+    let mut buf = vec![0u8; 1300];
     let mut writer = packet::begin(&mut buf, &params, pn, 4, payload.len(), 16).unwrap();
     writer.write(payload).unwrap();
     let pn_offset = writer.pn_offset();
@@ -1879,6 +1890,15 @@ fn crafted(from: &mut Connection<FakeCrypto>, level: crypto::Level, payload: &[u
     buf.truncate(end - 16);
     assert!(from.tls.seal(level, None, pn, pn_offset, &mut buf));
     buf
+}
+
+fn local_close(conn: &mut Connection<FakeCrypto>) -> Option<u64> {
+    let mut log = EvLog::new();
+    collect(conn, &mut log);
+    match log.reason {
+        Some(connection::Reason::Local(c)) => Some(c.code),
+        _ => None,
+    }
 }
 
 // The packet behind the close breaks a rule, which must not matter any more.
@@ -1895,6 +1915,7 @@ fn nothing_follows_a_close() {
     buf.extend_from_slice(&crafted(
         &mut p.server,
         crypto::Level::Handshake,
+        &[],
         &handshake_done,
     ));
     p.client.receive(0, 0, &mut buf);
@@ -1909,7 +1930,7 @@ fn nothing_follows_a_close() {
 
 fn short_initial_is_ignored() {
     let mut p = pair(514);
-    let mut small = crafted(&mut p.client, crypto::Level::Initial, &[1, 0, 0, 0, 0]);
+    let mut small = crafted(&mut p.client, crypto::Level::Initial, &[], &[1, 0, 0, 0, 0]);
     p.server.receive(0, 0, &mut small.clone());
     assert!(p.server.stats().received_packets == 0);
     // The same packet in a full datagram counts.
@@ -1934,11 +1955,18 @@ fn outage_keeps_the_threshold() {
     net.block_all = false;
     let mut waited = 0;
     while p.client.stats().congestion_events == 0 {
-        let until = now + 100_000;
+        let until = now + 1_000;
         run_net(&mut p, &mut net, &mut now, until, &mut app);
         waited += 1;
-        assert!(waited < 200);
+        assert!(waited < 20_000);
     }
+    let after = p.client.stats().cwnd;
+    assert!(
+        after < before / 8,
+        "window {} after an outage at {}",
+        after,
+        before
+    );
     let threshold = p
         .client
         .paths
@@ -2142,38 +2170,128 @@ fn full_datagram_queue_can_drop_the_oldest() {
 
 fn packets_without_frames_are_an_error() {
     let (mut p, now) = finished_pair(513);
-    let dcid = p
-        .client
-        .paths
-        .get(&0)
-        .unwrap()
-        .remote_ids
-        .current()
-        .unwrap()
-        .to_vec();
-    let mut empty = vec![0x40u8 | 3];
-    empty.extend_from_slice(&dcid);
-    let pn = p
-        .client
-        .paths
-        .get(&0)
-        .unwrap()
-        .space
-        .sent
-        .next_pn()
-        .unwrap();
-    empty.extend_from_slice(&(pn as u32).to_be_bytes());
-    let pn_offset = 1 + dcid.len();
-    assert!(p
-        .client
-        .tls
-        .seal(crypto::Level::OneRtt, None, pn, pn_offset, &mut empty));
+    let mut empty = crafted(&mut p.client, crypto::Level::OneRtt, &[], &[]);
     p.server.receive(now, 0, &mut empty);
-    let mut log = EvLog::new();
-    collect(&mut p.server, &mut log);
-    match &log.reason {
-        Some(connection::Reason::Local(c)) => assert!(c.code == connection::PROTOCOL_VIOLATION),
-        _ => assert!(false, "a packet without frames closes the connection"),
+    assert!(local_close(&mut p.server) == Some(connection::PROTOCOL_VIOLATION));
+}
+
+// A peer that never acknowledges our data but keeps asking for ACKs.
+fn ack_only_packets_are_not_kept() {
+    let (mut p, mut now) = finished_pair(522);
+    let id = p.server.streams().open(streams::Dir::Uni).unwrap();
+    assert!(p.server.streams().write(id, &[7; 20_000]).is_ok());
+    let mut buf: Vec<u8> = Vec::new();
+    while p.server.transmit(now, &mut buf).is_some() {}
+    let before = p.server.sent_queued();
+    let mut acks = 0;
+    for _ in 0..400 {
+        now += 1;
+        let mut ping = crafted(&mut p.client, crypto::Level::OneRtt, &[], &[1, 0, 0, 0]);
+        p.server.receive(now, 0, &mut ping);
+        while p.server.transmit(now, &mut buf).is_some() {
+            acks += 1;
+        }
+    }
+    assert!(acks >= 100 && p.server.sent_queued() == before);
+}
+
+// Anyone can seal an Initial packet, so its offsets must not reserve much memory.
+fn far_crypto_data_is_refused() {
+    for (offset, refused) in [
+        (connection::CRYPTO_LIMIT - 1, false),
+        (connection::CRYPTO_LIMIT, true),
+    ] {
+        let mut p = pair(523);
+        let mut payload: Vec<u8> = Vec::new();
+        assert!(encode::numbers(&mut payload, 1100, &[0x06, offset, 1]));
+        payload.resize(1150, 0);
+        let mut datagram = crafted(&mut p.client, crypto::Level::Initial, &[], &payload);
+        datagram.resize(1200, 0);
+        p.server.receive(0, 0, &mut datagram);
+        let expected = if refused {
+            Some(connection::CRYPTO_BUFFER_EXCEEDED)
+        } else {
+            None
+        };
+        assert!(local_close(&mut p.server) == expected, "offset {}", offset);
+    }
+}
+
+fn tokens_from_a_server_are_ignored() {
+    let mut p = pair(524);
+    let mut buf: Vec<u8> = Vec::new();
+    assert!(p.client.transmit(0, &mut buf).is_some());
+    p.server.receive(0, 0, &mut buf);
+    let mut bad = crafted(
+        &mut p.server,
+        crypto::Level::Initial,
+        &[1, 2],
+        &[1, 0, 0, 0],
+    );
+    p.client.receive(0, 0, &mut bad);
+    assert!(p.client.stats().received_packets == 0);
+}
+
+// Type 0x30 has no length field, so the largest frame holds more data.
+fn largest_datagram_frame() {
+    for (len, refused) in [(99, false), (100, true)] {
+        let mut small = datagram_config(1000);
+        small.params.max_datagram_frame_size = 100;
+        let mut p = pair_with(small.clone(), small, 525);
+        let mut now = 0;
+        run_lossless(&mut p, &mut now, 40);
+        let mut frame = vec![0x30u8];
+        frame.resize(1 + len, 5);
+        let mut datagram = crafted(&mut p.client, crypto::Level::OneRtt, &[], &frame);
+        p.server.receive(now, 0, &mut datagram);
+        assert!(p.server.receive_datagram().is_some() != refused);
+        let expected = if refused {
+            Some(connection::PROTOCOL_VIOLATION)
+        } else {
+            None
+        };
+        assert!(local_close(&mut p.server) == expected);
+    }
+}
+
+// The peer replaces its connection IDs by a longer one while a datagram of maximal size waits.
+fn datagram_that_no_longer_fits() {
+    let mut p = pair_with(datagram_config(5000), datagram_config(5000), 526);
+    let mut now = 0;
+    run_lossless(&mut p, &mut now, 40);
+    let cap = p.client.max_datagram().unwrap();
+    assert!(p.client.send_datagram(vec![1; cap], false).is_ok());
+    assert!(p.client.send_datagram(vec![2; 1], false).is_ok());
+    let mut frame: Vec<u8> = Vec::new();
+    assert!(encode::new_connection_id(
+        &mut frame, 200, None, 4, 4, &[9; 20], &[8; 16]
+    ));
+    let mut datagram = crafted(&mut p.server, crypto::Level::OneRtt, &[], &frame);
+    p.client.receive(now, 0, &mut datagram);
+    let mut buf: Vec<u8> = Vec::new();
+    while p.client.transmit(now, &mut buf).is_some() {}
+    assert!(p.client.datagrams_out.is_empty() && p.client.datagram_bytes_out == 0);
+}
+
+// A client may probe another route before it moves there.
+fn path_response_follows_the_challenge() {
+    let (mut p, now) = finished_pair(527);
+    let mut frame: Vec<u8> = Vec::new();
+    assert!(encode::path_challenge(&mut frame, 100, &[3; 8]));
+    for len in [1150usize, 100] {
+        let in_flight = p.server.stats().in_flight;
+        let mut padded = frame.clone();
+        padded.resize(len, 0);
+        let mut probe = crafted(&mut p.client, crypto::Level::OneRtt, &[], &padded);
+        let received = probe.len();
+        p.server.receive(now, 6, &mut probe);
+        let mut buf: Vec<u8> = Vec::new();
+        assert!(p.server.transmit(now, &mut buf) == Some(6));
+        assert!(buf.len() == (3 * received).min(1200), "{} bytes", buf.len());
+        assert!(p.server.route(0) == Some(0) && p.server.stats().in_flight == in_flight);
+        while let Some(route) = p.server.transmit(now, &mut buf) {
+            assert!(route == 0);
+        }
     }
 }
 
@@ -2187,6 +2305,12 @@ fn main() {
     client_initials_are_padded();
     route_change_with_data_in_flight();
     packets_without_frames_are_an_error();
+    ack_only_packets_are_not_kept();
+    far_crypto_data_is_refused();
+    tokens_from_a_server_are_ignored();
+    largest_datagram_frame();
+    datagram_that_no_longer_fits();
+    path_response_follows_the_challenge();
     short_initial_is_ignored();
     route_change_ignores_old_rtt();
     lost_challenge_is_repeated();

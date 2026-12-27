@@ -71,6 +71,10 @@ impl<C: Crypto> Connection<C> {
             if level == Level::Initial && self.side == Side::Server && n < 1200 {
                 continue;
             }
+            // RFC 9000 section 17.2.2: a server does not send tokens.
+            if level == Level::Initial && self.side == Side::Client && !header.token.is_empty() {
+                continue;
+            }
             let dcid_len = header.dcid.len();
             let scid_len = header.scid.len();
             if dcid_len > MAX_CID_LEN || scid_len > MAX_CID_LEN {
@@ -147,6 +151,7 @@ impl<C: Crypto> Connection<C> {
         dcid: &[u8],
         scid: &[u8],
     ) -> Result<Option<PacketInfo>, u64> {
+        let size = packet.len();
         // The stateless reset token sits in the last 16 bytes, which open() overwrites or reads as tag.
         let mut reset_tail = [0u8; 16];
         let has_tail = packet.len() >= 16;
@@ -244,7 +249,24 @@ impl<C: Crypto> Connection<C> {
             if ack_eliciting {
                 eliciting = true;
             }
+            // The limit covers the whole frame, whose length field is optional.
+            if let Frame::Datagram(_) = &frame {
+                if used as u64 > self.local_params.max_datagram_frame_size {
+                    return Err(PROTOCOL_VIOLATION);
+                }
+            }
             self.on_frame(now, space_id, dcid, &frame)?;
+            if let Frame::PathChallenge(data) = &frame {
+                let mut token = [0u8; 8];
+                token.copy_from_slice(data);
+                if let Some(p) = self.paths.get_mut(&path_id) {
+                    p.response = Some(Response {
+                        route,
+                        token,
+                        budget: size.saturating_mul(3),
+                    });
+                }
+            }
             let mut draining = false;
             match &self.state {
                 State::Draining { .. } => draining = true,
@@ -314,7 +336,8 @@ impl<C: Crypto> Connection<C> {
             }
         }
         match frame {
-            Frame::Padding | Frame::Ping => Ok(()),
+            // The caller, which knows the route, records the challenge.
+            Frame::Padding | Frame::Ping | Frame::PathChallenge(_) => Ok(()),
             Frame::Ack(ack) => {
                 let mut ranges = RangeSet::new();
                 let mut iter = ack.ranges();
@@ -331,11 +354,12 @@ impl<C: Crypto> Connection<C> {
             }
             Frame::Crypto { offset, data } => {
                 let len = data.len() as u64;
-                if *offset > CRYPTO_LIMIT || len > CRYPTO_LIMIT - *offset {
-                    return Err(CRYPTO_BUFFER_EXCEEDED);
-                }
                 let level = space.level();
                 let idx = level_index(level);
+                let read = self.crypto_streams[idx].recv.offset();
+                if offset.saturating_add(len) > read.saturating_add(CRYPTO_LIMIT) {
+                    return Err(CRYPTO_BUFFER_EXCEEDED);
+                }
                 self.crypto_streams[idx]
                     .recv
                     .insert(*offset, data, false)
@@ -382,15 +406,6 @@ impl<C: Crypto> Connection<C> {
                 }
                 Ok(())
             }
-            Frame::PathChallenge(data) => {
-                let mut token = [0u8; 8];
-                token.copy_from_slice(data);
-                let path = Self::path_id(space);
-                if let Some(p) = self.paths.get_mut(&path) {
-                    p.response = Some(token);
-                }
-                Ok(())
-            }
             Frame::PathResponse(data) => {
                 let mut token = [0u8; 8];
                 token.copy_from_slice(data);
@@ -431,13 +446,6 @@ impl<C: Crypto> Connection<C> {
                 Ok(())
             }
             Frame::Datagram(data) => {
-                let max = self.local_params.max_datagram_frame_size;
-                let frame_len = 1u64
-                    .saturating_add(encode::varint_len(data.len() as u64) as u64)
-                    .saturating_add(data.len() as u64);
-                if max == 0 || frame_len > max {
-                    return Err(PROTOCOL_VIOLATION);
-                }
                 let bound = self.config.datagram_buffer;
                 let was_empty = self.datagrams_in.is_empty();
                 if self.datagram_bytes_in.saturating_add(data.len()) > bound {
@@ -572,12 +580,13 @@ impl<C: Crypto> Connection<C> {
                 }
             }
             if let SpaceId::Path(path) = space {
-                if Some(pkt.pn) == largest_new {
-                    if let Some(start) = self.phase.start.get(&path) {
-                        if pkt.pn >= *start {
-                            phase_hit = true;
-                        }
-                    }
+                if self
+                    .phase
+                    .start
+                    .get(&path)
+                    .map_or(false, |start| pkt.pn >= *start)
+                {
+                    phase_hit = true;
                 }
             }
             for rec in pkt.payload.records {
@@ -656,7 +665,7 @@ impl<C: Crypto> Connection<C> {
         }
         let sent: Vec<(u64, u64, bool)> = lost
             .iter()
-            .map(|pkt| (pkt.pn, pkt.time, pkt.bytes > 0))
+            .map(|pkt| (pkt.payload.order, pkt.time, pkt.bytes > 0))
             .collect();
         for pkt in lost {
             self.stats.lost_packets = self.stats.lost_packets.saturating_add(1);

@@ -91,6 +91,8 @@ struct SendSide {
     stopped: Option<u64>,
     blocked: bool,
     place: Place,
+    // Whether `parked` names this stream. It may be ready again before that list is emptied.
+    parked: bool,
     blocked_at: Option<u64>,
 }
 
@@ -119,6 +121,7 @@ impl SendSide {
             stopped: None,
             blocked: false,
             place: Place::Idle,
+            parked: false,
             blocked_at: None,
         }
     }
@@ -838,10 +841,12 @@ impl Streams {
                     self.peer_max_data = *limit;
                     self.control.remove(&Control::DataBlocked);
                     for id in std::mem::take(&mut self.parked) {
-                        if self
-                            .send_mut(id)
-                            .map_or(false, |s| s.place == Place::Parked)
-                        {
+                        let mut waits = false;
+                        if let Some(send) = self.send_mut(id) {
+                            send.parked = false;
+                            waits = send.place == Place::Parked;
+                        }
+                        if waits {
                             self.make_ready(id);
                         }
                     }
@@ -859,9 +864,12 @@ impl Streams {
                     }
                 }
             }
-            Frame::StreamDataBlocked { .. }
-            | Frame::DataBlocked(_)
-            | Frame::StreamsBlocked { .. } => {}
+            Frame::StreamDataBlocked { id, .. } => {
+                if self.resolve(*id)? && self.recv_mut(*id).is_none() {
+                    return Err(0x05);
+                }
+            }
+            Frame::DataBlocked(_) | Frame::StreamsBlocked { .. } => {}
             _ => return Ok(false),
         }
         Ok(true)
@@ -1031,7 +1039,9 @@ impl Streams {
             let allowed = send.limit.min(before.saturating_add(credit));
             if !send.buffer.pending(allowed) {
                 send.place = Place::Parked;
-                self.parked.push(id);
+                if !std::mem::replace(&mut send.parked, true) {
+                    self.parked.push(id);
+                }
                 if self.data_blocked_at != Some(self.peer_max_data) {
                     self.data_blocked_at = Some(self.peer_max_data);
                     self.blocked_connection += 1;

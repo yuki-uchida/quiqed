@@ -16,8 +16,8 @@ pub const FRAME_ENCODING_ERROR: u64 = 0x7;
 pub const TRANSPORT_PARAMETER_ERROR: u64 = 0x8;
 pub const PROTOCOL_VIOLATION: u64 = 0xa;
 
-// Bound on all handshake bytes of one level.
-pub const CRYPTO_LIMIT: u64 = 1 << 20;
+// Handshake bytes buffered ahead of the read offset. RFC 9000 section 7.5 asks for at least 4096.
+pub const CRYPTO_LIMIT: u64 = 1 << 16;
 pub const PACKET_THRESHOLD: u64 = 3;
 pub const MAX_CID_LEN: usize = 20;
 
@@ -210,6 +210,17 @@ pub struct Payload {
     pub records: Vec<Record>,
     // Records already handed back by a PTO probe, so loss must not repeat it.
     pub requeued: bool,
+    // Counts the tracked packets of the space; numbers have gaps where only an ACK was sent.
+    pub order: u64,
+}
+
+// A PATH_CHALLENGE to answer on the route it came from.
+#[derive(Clone, Copy)]
+pub struct Response {
+    pub route: u32,
+    pub token: [u8; 8],
+    // Bytes that may go to a route that is not the path's own.
+    pub budget: usize,
 }
 
 pub struct PacketSpace {
@@ -217,6 +228,7 @@ pub struct PacketSpace {
     pub received: Received,
     // Probes owed after PTO expiry.
     pub probes: u8,
+    pub tracked: u64,
     // Consecutive packets sent without an ack-eliciting frame.
     pub non_eliciting: u32,
     // Time the PTO counts from when nothing is in flight.
@@ -230,6 +242,7 @@ impl PacketSpace {
             sent: SentPackets::new(PACKET_THRESHOLD),
             received: Received::new(at_once),
             probes: 0,
+            tracked: 0,
             non_eliciting: 0,
             base: now,
             pto_count: 0,
@@ -259,7 +272,7 @@ pub struct Path {
     pub challenge: Option<[u8; 8]>,
     pub challenge_due: bool,
     pub challenge_deadline: Option<u64>,
-    pub response: Option<[u8; 8]>,
+    pub response: Option<Response>,
 }
 
 // Key phase state is shared by all paths (RFC 9001 section 6).
@@ -333,6 +346,8 @@ pub struct Built {
     pub pn: u64,
     pub len: usize,
     pub eliciting: bool,
+    // Sent to another route than the path's own, whose limits it does not touch.
+    pub off_route: bool,
     pub records: Vec<Record>,
 }
 

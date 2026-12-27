@@ -27,7 +27,7 @@ impl<C: Crypto> Connection<C> {
         out.clear();
         match &self.state {
             State::Closed | State::Draining { .. } => return None,
-            State::Closing { .. } => return self.transmit_close(now, out),
+            State::Closing { .. } => return self.transmit_close(out),
             _ => {}
         }
         if self.keep_alive_due(now) {
@@ -35,6 +35,9 @@ impl<C: Crypto> Connection<C> {
             if let Some(i) = self.config.keep_alive {
                 self.keep_alive_at = Some(now.saturating_add(i));
             }
+        }
+        if let Some(route) = self.transmit_response(now, out) {
+            return Some(route);
         }
         let handshake_alive = self.handshake.is_some() && self.tls.ready(Level::Handshake);
         // A client discards Initial keys when it first sends a Handshake packet.
@@ -61,6 +64,44 @@ impl<C: Crypto> Connection<C> {
             self.keep_alive_at = Some(now.saturating_add(interval));
         }
         route
+    }
+
+    // RFC 9000 section 8.2.2: the answer goes where the PATH_CHALLENGE came from, even
+    // when the path uses another route.
+    fn transmit_response(&mut self, now: u64, out: &mut Vec<u8>) -> Option<u32> {
+        let (path, response) = self.paths.values().find_map(|p| match p.response {
+            Some(r) if r.route != p.route => Some((p.id, r)),
+            _ => None,
+        })?;
+        if let Some(p) = self.paths.get_mut(&path) {
+            p.response = None;
+        }
+        let id = SpaceId::Path(path);
+        let room = self.config.mtu.min(1200).min(response.budget);
+        if room < MIN_ROOM || !self.handshake_complete {
+            return None;
+        }
+        let pkt = self.start_packet(id, out, true)?;
+        let limit = room - 16;
+        if !encode::path_response(out, limit, &response.token) {
+            out.clear();
+            return None;
+        }
+        out.resize(limit, 0);
+        if !self.seal_packet(Level::OneRtt, &pkt, limit, out) {
+            out.clear();
+            return None;
+        }
+        self.stats.sent_bytes = self.stats.sent_bytes.saturating_add(out.len() as u64);
+        let built = Built {
+            pn: pkt.pn,
+            len: out.len(),
+            eliciting: true,
+            off_route: true,
+            records: Vec::new(),
+        };
+        self.record_sent(id, now, built);
+        Some(response.route)
     }
 
     fn try_send_space(
@@ -188,32 +229,35 @@ impl<C: Crypto> Connection<C> {
             self.last_activity = now;
             self.sent_since_recv = true;
         }
-        let bytes = if b.eliciting { b.len as u64 } else { 0 };
+        let len = if b.off_route { 0 } else { b.len as u64 };
+        let bytes = if b.eliciting { len } else { 0 };
         let pn = b.pn;
         self.stats.sent_packets = self.stats.sent_packets.saturating_add(1);
-        let sent = Sent {
-            pn,
-            time: now,
-            bytes,
-            eliciting: b.eliciting,
-            payload: Payload {
-                records: b.records,
-                requeued: false,
-            },
-        };
         if let Some(s) = self.space_mut(id) {
-            s.sent.record(sent);
             if b.eliciting {
+                s.sent.record(Sent {
+                    pn,
+                    time: now,
+                    bytes,
+                    eliciting: true,
+                    payload: Payload {
+                        records: b.records,
+                        requeued: false,
+                        order: s.tracked,
+                    },
+                });
+                s.tracked += 1;
                 s.non_eliciting = 0;
                 if s.probes > 0 {
                     s.probes -= 1;
                 }
             } else {
+                s.sent.skip();
                 s.non_eliciting = s.non_eliciting.saturating_add(1);
             }
         }
         if let Some(p) = self.path_of_mut(id) {
-            p.bytes_sent = p.bytes_sent.saturating_add(b.len as u64);
+            p.bytes_sent = p.bytes_sent.saturating_add(len);
             p.congestion.on_sent(bytes);
         }
         if let SpaceId::Path(path) = id {
@@ -406,8 +450,8 @@ impl<C: Crypto> Connection<C> {
                 wrote = true;
             }
             if let Some(p) = self.paths.get_mut(&path_id) {
-                if let Some(token) = p.response {
-                    if encode::path_response(out, data_limit, &token) {
+                if let Some(response) = p.response {
+                    if encode::path_response(out, data_limit, &response.token) {
                         p.response = None;
                         validation_frame = true;
                         eliciting = true;
@@ -458,7 +502,18 @@ impl<C: Crypto> Connection<C> {
                     }
                 }
                 if !did {
-                    break;
+                    // Longer than a packet can hold since the peer chose a longer connection ID.
+                    let never = !wrote && window_open && room == self.config.mtu;
+                    match self.datagrams_out.front() {
+                        Some(d) if never => {
+                            self.datagram_bytes_out =
+                                self.datagram_bytes_out.saturating_sub(d.len());
+                            self.datagrams_out.pop_front();
+                            popped_any = true;
+                            continue;
+                        }
+                        _ => break,
+                    }
                 }
                 self.datagrams_out.pop_front();
                 self.datagram_bytes_out = self.datagram_bytes_out.saturating_sub(popped);
@@ -521,6 +576,7 @@ impl<C: Crypto> Connection<C> {
             pn: pkt.pn,
             len: out.len() - start,
             eliciting,
+            off_route: false,
             records,
         })
     }
@@ -801,7 +857,7 @@ impl<C: Crypto> Connection<C> {
         self.close_replies = 0;
     }
 
-    fn transmit_close(&mut self, now: u64, out: &mut Vec<u8>) -> Option<u32> {
+    fn transmit_close(&mut self, out: &mut Vec<u8>) -> Option<u32> {
         if !self.close_due {
             return None;
         }
@@ -820,7 +876,7 @@ impl<C: Crypto> Connection<C> {
             (SpaceId::Path(0), self.handshake_complete),
         ] {
             if wanted && self.tls.ready(id.level()) {
-                self.build_close_packet(now, id, &close, out);
+                self.build_close_packet(id, &close, out);
             }
         }
         if out.is_empty() {
@@ -832,7 +888,7 @@ impl<C: Crypto> Connection<C> {
         Some(route)
     }
 
-    fn build_close_packet(&mut self, now: u64, id: SpaceId, close: &Close, out: &mut Vec<u8>) {
+    fn build_close_packet(&mut self, id: SpaceId, close: &Close, out: &mut Vec<u8>) {
         let start = out.len();
         let budget = self.anti_amplification_room(id).min(usize::MAX as u64) as usize;
         let room = self.config.mtu.saturating_sub(start).min(budget);
@@ -872,18 +928,8 @@ impl<C: Crypto> Connection<C> {
             return;
         }
         let len = out.len() - start;
-        let sent = Sent {
-            pn: pkt.pn,
-            time: now,
-            bytes: 0,
-            eliciting: false,
-            payload: Payload {
-                records: Vec::new(),
-                requeued: false,
-            },
-        };
         if let Some(s) = self.space_mut(id) {
-            s.sent.record(sent);
+            s.sent.skip();
         }
         if let Some(p) = self.path_of_mut(id) {
             p.bytes_sent = p.bytes_sent.saturating_add(len as u64);
