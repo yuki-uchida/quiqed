@@ -1,0 +1,747 @@
+#![dialect(Rust)]
+mod buffers;
+mod core;
+mod ranges;
+mod stream;
+
+use crate::buffers::{Chunk, RecvBuffer, SendBuffer};
+use crate::core::MAX_VARINT;
+use crate::ranges::RangeSet;
+use crate::stream::StreamError;
+
+fn same(a: &[u8], b: &[u8]) {
+    assert!(a.len() == b.len());
+    let mut i = 0;
+    while i < a.len() {
+        assert!(a[i] == b[i]);
+        i += 1;
+    }
+}
+
+fn expect(s: &mut SendBuffer, max: usize, limit: u64, offset: u64, len: usize, fin: bool) -> Chunk {
+    let chunk = s.poll(max, limit).unwrap();
+    assert!(chunk == Chunk { offset, len, fin });
+    chunk
+}
+
+fn send_bytes(s: &SendBuffer, chunk: &Chunk) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < chunk.len {
+        out.push(0);
+        i += 1;
+    }
+    s.copy(chunk.offset, &mut out);
+    out
+}
+
+fn send_directed() {
+    let mut s = SendBuffer::new();
+    assert!(s.end() == 0 && s.sent() == 0 && s.buffered() == 0);
+    assert!(!s.pending(100) && !s.done());
+    s.write(b"abcdefghij");
+    assert!(s.end() == 10 && s.sent() == 0 && s.buffered() == 10);
+    let c = expect(&mut s, 6, 4, 0, 4, false);
+    same(&send_bytes(&s, &c), b"abcd");
+    assert!(s.sent() == 4);
+    assert!(s.poll(6, 4).is_none());
+    assert!(s.poll(0, 100).is_none());
+    assert!(!s.pending(4) && s.pending(5));
+    let c = expect(&mut s, 6, 10, 4, 6, false);
+    same(&send_bytes(&s, &c), b"efghij");
+    assert!(s.sent() == 10 && s.poll(6, 100).is_none() && !s.pending(100));
+
+    let mut s = SendBuffer::new();
+    s.write(b"hello");
+    s.finish();
+    let c = expect(&mut s, 2, 100, 0, 2, false);
+    same(&send_bytes(&s, &c), b"he");
+    let c = expect(&mut s, 2, 100, 2, 2, false);
+    same(&send_bytes(&s, &c), b"ll");
+    let c = expect(&mut s, 2, 100, 4, 1, true);
+    same(&send_bytes(&s, &c), b"o");
+    assert!(s.poll(2, 100).is_none() && !s.pending(100) && !s.done());
+    assert!(s.buffered() == 5);
+
+    // Ack out of order from the back, then from the front.
+    let mut s = SendBuffer::new();
+    s.write(b"0123456789");
+    s.finish();
+    let whole = expect(&mut s, 10, 10, 0, 10, true);
+    assert!(s.poll(10, 100).is_none());
+    s.acked(&Chunk { offset: 5, len: 5, fin: true });
+    assert!(s.buffered() == 10 && !s.done());
+    s.acked(&Chunk { offset: 0, len: 5, fin: false });
+    assert!(s.buffered() == 0 && s.done() && s.poll(10, 100).is_none());
+    s.acked(&whole);
+    assert!(s.done());
+
+    // Bare FIN, including with max == 0.
+    let mut s = SendBuffer::new();
+    s.write(b"abc");
+    expect(&mut s, 3, 100, 0, 3, false);
+    s.finish();
+    let f = expect(&mut s, 0, 0, 3, 0, true);
+    assert!(s.poll(5, 100).is_none());
+    s.acked(&Chunk { offset: 0, len: 3, fin: false });
+    assert!(s.buffered() == 0 && !s.done());
+    s.acked(&f);
+    assert!(s.done() && !s.pending(0));
+
+    let mut s = SendBuffer::new();
+    s.finish();
+    let f = expect(&mut s, 0, 0, 0, 0, true);
+    assert!(s.poll(1, 1).is_none());
+    s.acked(&f);
+    assert!(s.done());
+
+    // Lost ranges first, lowest offset first, ignoring limit; then new data.
+    let mut s = SendBuffer::new();
+    s.write(b"abcdefghijklmnopqrst");
+    let a = expect(&mut s, 5, 10, 0, 5, false);
+    let b = expect(&mut s, 5, 10, 5, 5, false);
+    s.lost(&b);
+    s.lost(&a);
+    let r = expect(&mut s, 4, 0, 0, 4, false);
+    same(&send_bytes(&s, &r), b"abcd");
+    let r = expect(&mut s, 10, 0, 4, 6, false);
+    same(&send_bytes(&s, &r), b"efghij");
+    assert!(s.poll(10, 0).is_none());
+    assert!(!s.pending(10) && s.pending(20));
+    s.lost(&Chunk { offset: 0, len: 5, fin: false });
+    let r = expect(&mut s, 3, 20, 0, 3, false);
+    same(&send_bytes(&s, &r), b"abc");
+    let r = expect(&mut s, 3, 20, 3, 2, false);
+    same(&send_bytes(&s, &r), b"de");
+    let r = expect(&mut s, 5, 20, 10, 5, false);
+    same(&send_bytes(&s, &r), b"klmno");
+
+    // Non-adjacent lost ranges come out lowest first, ahead of new data.
+    let mut s = SendBuffer::new();
+    s.write(b"abcdefghijklmnopqrst");
+    expect(&mut s, 5, 5, 0, 5, false);
+    expect(&mut s, 5, 10, 5, 5, false);
+    let c = expect(&mut s, 5, 15, 10, 5, false);
+    s.lost(&Chunk { offset: 0, len: 5, fin: false });
+    s.lost(&c);
+    let r = expect(&mut s, 3, 0, 0, 3, false);
+    same(&send_bytes(&s, &r), b"abc");
+    let r = expect(&mut s, 10, 0, 3, 2, false);
+    same(&send_bytes(&s, &r), b"de");
+    let r = expect(&mut s, 10, 0, 10, 5, false);
+    same(&send_bytes(&s, &r), b"klmno");
+    assert!(s.poll(10, 0).is_none());
+    let r = expect(&mut s, 5, 20, 15, 5, false);
+    same(&send_bytes(&s, &r), b"pqrst");
+
+    // max == 0 cannot resend lost data, but a bare FIN still can.
+    let mut s = SendBuffer::new();
+    s.write(b"abcd");
+    let c = expect(&mut s, 4, 4, 0, 4, false);
+    s.lost(&c);
+    assert!(s.poll(0, 100).is_none());
+    assert!(s.pending(0));
+    let r = expect(&mut s, 2, 0, 0, 2, false);
+    same(&send_bytes(&s, &r), b"ab");
+
+    // Ack after lost cancels the retransmission; lost after ack does nothing.
+    let mut s = SendBuffer::new();
+    s.write(b"0123456789");
+    let c = expect(&mut s, 10, 10, 0, 10, false);
+    s.lost(&c);
+    s.acked(&c);
+    s.lost(&c);
+    s.acked(&c);
+    assert!(s.poll(10, 0).is_none());
+    assert!(s.buffered() == 0 && !s.pending(100));
+    s.write(b"ab");
+    let d = expect(&mut s, 10, 100, 10, 2, false);
+    same(&send_bytes(&s, &d), b"ab");
+    assert!(s.poll(10, 100).is_none());
+    s.lost(&c);
+    s.lost(&c);
+    assert!(s.poll(10, 0).is_none());
+
+    // A lost chunk whose bytes were partly acked resends only the missing parts.
+    let mut s = SendBuffer::new();
+    s.write(b"abcdefghij");
+    let c = expect(&mut s, 10, 10, 0, 10, false);
+    s.lost(&c);
+    s.acked(&Chunk { offset: 3, len: 4, fin: false });
+    let r = expect(&mut s, 10, 0, 0, 3, false);
+    same(&send_bytes(&s, &r), b"abc");
+    let r = expect(&mut s, 10, 0, 7, 3, false);
+    same(&send_bytes(&s, &r), b"hij");
+    assert!(s.poll(10, 0).is_none());
+
+    let mut s = SendBuffer::new();
+    s.write(b"abcdefghij");
+    let c = expect(&mut s, 10, 10, 0, 10, false);
+    s.lost(&c);
+    s.acked(&Chunk { offset: 0, len: 4, fin: false });
+    assert!(s.buffered() == 6);
+    let r = expect(&mut s, 10, 0, 4, 6, false);
+    same(&send_bytes(&s, &r), b"efghij");
+
+    // FIN loss and ack rules.
+    let mut s = SendBuffer::new();
+    s.write(b"abcde");
+    s.finish();
+    let c = expect(&mut s, 10, 10, 0, 5, true);
+    s.lost(&c);
+    s.acked(&Chunk { offset: 0, len: 5, fin: false });
+    assert!(!s.done() && s.buffered() == 0);
+    let f = expect(&mut s, 10, 0, 5, 0, true);
+    s.lost(&f);
+    let f2 = expect(&mut s, 10, 0, 5, 0, true);
+    s.acked(&f2);
+    assert!(s.done() && s.poll(10, 0).is_none());
+    s.lost(&f2);
+    s.lost(&f2);
+    assert!(s.done() && s.poll(10, 0).is_none());
+
+    let mut s = SendBuffer::new();
+    s.write(b"abc");
+    s.finish();
+    let c = expect(&mut s, 10, 10, 0, 3, true);
+    s.lost(&c);
+    s.acked(&c);
+    assert!(s.done() && !s.pending(0) && s.poll(10, 0).is_none());
+
+    let mut s = SendBuffer::new();
+    s.write(b"abcdefghij");
+    s.finish();
+    let a = expect(&mut s, 4, 10, 0, 4, false);
+    let b = expect(&mut s, 4, 10, 4, 4, false);
+    let c = expect(&mut s, 4, 10, 8, 2, true);
+    s.lost(&c);
+    s.acked(&Chunk { offset: 8, len: 1, fin: false });
+    let r = expect(&mut s, 10, 0, 9, 1, true);
+    same(&send_bytes(&s, &r), b"j");
+    s.acked(&r);
+    assert!(!s.done());
+    s.acked(&a);
+    s.acked(&b);
+    assert!(s.done() && s.buffered() == 0);
+
+    // write after finish leaves the stream unchanged.
+    let mut s = SendBuffer::new();
+    s.write(b"abc");
+    s.finish();
+    s.write(b"XYZ");
+    s.finish();
+    assert!(s.end() == 3 && s.buffered() == 3 && s.sent() == 0);
+    let c = expect(&mut s, 10, 10, 0, 3, true);
+    same(&send_bytes(&s, &c), b"abc");
+    assert!(s.poll(10, 100).is_none());
+
+    // pending across new data, FIN, and loss.
+    let mut s = SendBuffer::new();
+    assert!(!s.pending(100));
+    s.write(b"abcd");
+    assert!(!s.pending(0) && s.pending(1) && s.pending(4));
+    let c = expect(&mut s, 4, 4, 0, 4, false);
+    assert!(!s.pending(100));
+    s.finish();
+    assert!(s.pending(0));
+    let f = expect(&mut s, 0, 0, 4, 0, true);
+    assert!(!s.pending(100));
+    s.lost(&c);
+    assert!(s.pending(0));
+    let r = expect(&mut s, 4, 0, 0, 4, false);
+    same(&send_bytes(&s, &r), b"abcd");
+    s.acked(&r);
+    s.acked(&f);
+    assert!(s.done() && !s.pending(0));
+}
+
+fn recv_directed() {
+    let mut r = RecvBuffer::new();
+    assert!(r.offset() == 0 && r.highest() == 0 && r.readable() == 0);
+    assert!(!r.finished());
+    assert!(r.insert(0, b"abcdef", false).unwrap() == 6);
+    assert!(r.offset() == 0 && r.highest() == 6 && r.readable() == 6);
+    let mut out = [0u8; 4];
+    assert!(r.read(&mut out) == 4);
+    same(&out[..4], b"abcd");
+    assert!(r.offset() == 4 && r.readable() == 2 && !r.finished());
+    assert!(r.read(&mut out) == 2);
+    same(&out[..2], b"ef");
+    assert!(r.offset() == 6 && r.highest() == 6 && r.readable() == 0);
+
+    // Out of order arrival, growth is from the old highest offset.
+    let mut r = RecvBuffer::new();
+    assert!(r.insert(5, b"fgh", false).unwrap() == 8);
+    assert!(r.highest() == 8 && r.readable() == 0);
+    assert!(r.insert(0, b"abcde", false).unwrap() == 0);
+    assert!(r.readable() == 8);
+    let mut out = [0u8; 8];
+    assert!(r.read(&mut out) == 8);
+    same(&out[..8], b"abcdefgh");
+
+    // Overlaps deliver every byte once.
+    let mut r = RecvBuffer::new();
+    assert!(r.insert(0, b"abcd", false).unwrap() == 4);
+    assert!(r.insert(0, b"abcd", false).unwrap() == 0);
+    assert!(r.insert(2, b"cdef", false).unwrap() == 2);
+    assert!(r.highest() == 6 && r.readable() == 6);
+    let mut out = [0u8; 8];
+    assert!(r.read(&mut out) == 6);
+    same(&out[..6], b"abcdef");
+
+    // Redelivery below the read offset is ignored.
+    let mut r = RecvBuffer::new();
+    assert!(r.insert(0, b"abcdef", false).unwrap() == 6);
+    let mut out = [0u8; 2];
+    assert!(r.read(&mut out) == 2);
+    same(&out[..2], b"ab");
+    assert!(r.insert(0, b"abcdef", false).unwrap() == 0);
+    assert!(r.offset() == 2 && r.highest() == 6 && r.readable() == 4);
+    let mut out = [0u8; 4];
+    assert!(r.read(&mut out) == 4);
+    same(&out[..4], b"cdef");
+
+    // FIN placement, duplicates, and finished.
+    let mut r = RecvBuffer::new();
+    assert!(r.insert(0, b"ab", false).unwrap() == 2);
+    assert!(r.insert(2, &[], true).unwrap() == 0);
+    assert!(r.highest() == 2 && !r.finished());
+    assert!(r.insert(2, &[], true).unwrap() == 0);
+    assert!(r.insert(0, b"ab", false).unwrap() == 0);
+    let mut out = [0u8; 4];
+    assert!(r.read(&mut out) == 2);
+    same(&out[..2], b"ab");
+    assert!(r.finished() && r.offset() == 2);
+    assert!(r.insert(2, &[], true).is_ok());
+    assert!(r.read(&mut out) == 0);
+
+    let mut r = RecvBuffer::new();
+    assert!(r.insert(4, &[], true).unwrap() == 4);
+    assert!(r.highest() == 4 && r.readable() == 0 && !r.finished());
+    assert!(r.insert(0, b"abcd", false).unwrap() == 0);
+    assert!(r.read(&mut out) == 4);
+    same(&out[..4], b"abcd");
+    assert!(r.finished());
+
+    // Final size errors leave the buffer unchanged.
+    let mut r = RecvBuffer::new();
+    assert!(r.insert(0, b"abcd", false).unwrap() == 4);
+    assert!(r.insert(0, b"ab", true).err() == Some(StreamError::FinalSize));
+    assert!(r.highest() == 4 && r.readable() == 4 && r.offset() == 0);
+    assert!(r.insert(2, b"c", true).err() == Some(StreamError::FinalSize));
+    assert!(r.highest() == 4 && r.readable() == 4 && r.offset() == 0);
+
+    let mut r = RecvBuffer::new();
+    assert!(r.insert(0, b"abc", true).unwrap() == 3);
+    assert!(r.insert(3, b"d", false).err() == Some(StreamError::FinalSize));
+    assert!(r.insert(4, &[], false).err() == Some(StreamError::FinalSize));
+    assert!(r.insert(0, b"a", true).err() == Some(StreamError::FinalSize));
+    assert!(r.insert(2, b"cd", true).err() == Some(StreamError::FinalSize));
+    assert!(r.highest() == 3 && r.readable() == 3 && r.offset() == 0);
+    assert!(r.insert(3, &[], true).unwrap() == 0);
+    let mut out = [0u8; 3];
+    assert!(r.read(&mut out) == 3);
+    same(&out[..3], b"abc");
+    assert!(r.finished());
+
+    // Offset limit errors.
+    let mut r = RecvBuffer::new();
+    let one = [1u8; 1];
+    assert!(r.insert(MAX_VARINT, &one, false).err() == Some(StreamError::Offset));
+    assert!(r.insert(MAX_VARINT + 1, &[], false).err() == Some(StreamError::Offset));
+    assert!(r.highest() == 0 && r.readable() == 0 && r.offset() == 0);
+
+    // reset final size grows the highest offset and checks contradictions.
+    let mut r = RecvBuffer::new();
+    assert!(r.reset(5).unwrap() == 5);
+    assert!(r.highest() == 5 && !r.finished());
+    assert!(r.insert(0, b"abcde", false).unwrap() == 0);
+    let mut out = [0u8; 5];
+    assert!(r.read(&mut out) == 5);
+    same(&out[..5], b"abcde");
+    assert!(r.finished());
+    assert!(r.reset(5).unwrap() == 0);
+    assert!(r.reset(4).err() == Some(StreamError::FinalSize));
+    assert!(r.reset(6).err() == Some(StreamError::FinalSize));
+    assert!(r.highest() == 5 && r.offset() == 5);
+
+    let mut r = RecvBuffer::new();
+    assert!(r.insert(2, b"xy", false).unwrap() == 4);
+    assert!(r.reset(3).err() == Some(StreamError::FinalSize));
+    assert!(r.highest() == 4 && r.readable() == 0);
+    assert!(r.reset(4).unwrap() == 0);
+    assert!(!r.finished());
+    assert!(r.insert(0, b"abxy", false).unwrap() == 0);
+    let mut out = [0u8; 4];
+    assert!(r.read(&mut out) == 4);
+    same(&out[..4], b"abxy");
+    assert!(r.finished());
+
+    let mut r = RecvBuffer::new();
+    assert!(r.reset(10).unwrap() == 10);
+    assert!(r.highest() == 10 && !r.finished());
+    assert!(r.insert(4, b"efgh", false).unwrap() == 0);
+    assert!(r.readable() == 0);
+    assert!(r.insert(0, b"abcd", false).unwrap() == 0);
+    assert!(r.readable() == 8);
+    let mut out = [0u8; 8];
+    assert!(r.read(&mut out) == 8);
+    same(&out[..8], b"abcdefgh");
+    assert!(r.offset() == 8 && !r.finished());
+    assert!(r.insert(8, b"ij", false).unwrap() == 0);
+    assert!(r.read(&mut out[..2]) == 2);
+    same(&out[..2], b"ij");
+    assert!(r.finished());
+}
+
+fn rnd(seed: &mut u64, limit: u64) -> u64 {
+    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    (*seed >> 33) % limit
+}
+
+fn overlap_amount(set: &RangeSet, start: u64, end: u64) -> u64 {
+    let mut total = 0;
+    let mut i = 0;
+    while let Some((a, b)) = set.get(i) {
+        if b > start && a < end {
+            let lo = a.max(start);
+            let hi = b.min(end);
+            if hi > lo {
+                total += hi - lo;
+            }
+        }
+        i += 1;
+    }
+    total
+}
+
+fn trims_lost(set: &RangeSet, start: u64, end: u64) -> bool {
+    let mut i = 0;
+    while let Some((a, b)) = set.get(i) {
+        if b > start && a < end && (a < start || b > end) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn add_unacked(set: &mut RangeSet, acked: &RangeSet, start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
+    let mut cursor = start;
+    let mut i = 0;
+    while i < acked.len() {
+        if let Some((a, b)) = acked.get(i) {
+            if b <= cursor {
+                i += 1;
+                continue;
+            }
+            if a >= end {
+                break;
+            }
+            if a > cursor {
+                set.insert(cursor, a.min(end));
+            }
+            let stop = b.min(end);
+            if stop > cursor {
+                cursor = stop;
+            }
+            if cursor >= end {
+                return;
+            }
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if cursor < end {
+        set.insert(cursor, end);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Deliver,
+    Ack,
+    Lost,
+}
+
+struct Event {
+    at: u64,
+    kind: Kind,
+    chunk: Chunk,
+    bytes: Vec<u8>,
+}
+
+fn random_network() {
+    let mut seed = 0x2026_1228u64;
+    let mut late_ack = 0u64;
+    let mut partial_resend = 0u64;
+    let mut duplicate = 0u64;
+    let mut bare_fin = 0u64;
+
+    let mut round = 0;
+    while round < 140 {
+        let total_len = 8 + rnd(&mut seed, 80) as usize;
+        let mut written: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < total_len {
+            written.push(rnd(&mut seed, 256) as u8);
+            i += 1;
+        }
+        let mode = rnd(&mut seed, 3);
+        let mut sender = SendBuffer::new();
+        let mut recv = RecvBuffer::new();
+        let mut received: Vec<u8> = Vec::new();
+        let mut wrote = 0usize;
+        let mut finished = false;
+        if mode != 2 {
+            sender.write(&written);
+            wrote = total_len;
+            if mode == 0 {
+                sender.finish();
+                finished = true;
+            }
+        }
+        let mut flow_limit = 0u64;
+        let mut events: Vec<Event> = Vec::new();
+        let mut pending_lost = RangeSet::new();
+        let mut lost_unacked = RangeSet::new();
+        let mut acked_all = RangeSet::new();
+        let mut pending_lost_fin = false;
+        let mut lost_unacked_fin = false;
+        let mut acked_fin = false;
+        let mut partial_owed = false;
+        let mut seen = RangeSet::new();
+        let mut seen_fin = false;
+        let mut now = 0u64;
+        let mut completed = false;
+        while now < 4000 {
+            if mode == 2 && wrote < total_len {
+                let grow = 1 + rnd(&mut seed, 8) as usize;
+                let stop = (wrote + grow).min(total_len);
+                sender.write(&written[wrote..stop]);
+                wrote = stop;
+                if wrote == total_len {
+                    sender.finish();
+                    finished = true;
+                }
+            }
+            if mode == 1 && !finished && sender.sent() == total_len as u64 {
+                sender.finish();
+                finished = true;
+            }
+            if flow_limit < total_len as u64 {
+                let grow = 1 + rnd(&mut seed, 6);
+                flow_limit = (flow_limit + grow).min(total_len as u64);
+            }
+
+            let mut idx = 0;
+            while idx < events.len() {
+                if events[idx].at <= now {
+                    let ev = events.remove(idx);
+                    match ev.kind {
+                        Kind::Deliver => {
+                            let start = ev.chunk.offset;
+                            let end = start + ev.chunk.len as u64;
+                            let mut dup = ev.chunk.len > 0 && overlap_amount(&seen, start, end) > 0;
+                            if ev.chunk.fin && seen_fin {
+                                dup = true;
+                            }
+                            if dup {
+                                duplicate += 1;
+                            }
+                            if ev.chunk.len > 0 {
+                                seen.insert(start, end);
+                            }
+                            if ev.chunk.fin {
+                                seen_fin = true;
+                            }
+                            let ok = recv.insert(ev.chunk.offset, &ev.bytes, ev.chunk.fin);
+                            assert!(ok.is_ok());
+                            let delay = rnd(&mut seed, 12);
+                            events.push(Event {
+                                at: now + delay,
+                                kind: Kind::Ack,
+                                chunk: ev.chunk,
+                                bytes: Vec::new(),
+                            });
+                        }
+                        Kind::Ack => {
+                            let start = ev.chunk.offset;
+                            let end = start + ev.chunk.len as u64;
+                            if ev.chunk.len > 0 && overlap_amount(&lost_unacked, start, end) > 0 {
+                                late_ack += 1;
+                            }
+                            if ev.chunk.fin && lost_unacked_fin {
+                                late_ack += 1;
+                            }
+                            let trimmed = trims_lost(&pending_lost, start, end);
+                            sender.acked(&ev.chunk);
+                            if ev.chunk.len > 0 {
+                                pending_lost.remove(start, end);
+                                lost_unacked.remove(start, end);
+                                acked_all.insert(start, end);
+                            }
+                            if ev.chunk.fin {
+                                pending_lost_fin = false;
+                                lost_unacked_fin = false;
+                                acked_fin = true;
+                            }
+                            if trimmed && !pending_lost.is_empty() {
+                                partial_owed = true;
+                            }
+                        }
+                        Kind::Lost => {
+                            let start = ev.chunk.offset;
+                            let end = start + ev.chunk.len as u64;
+                            sender.lost(&ev.chunk);
+                            if ev.chunk.len > 0 {
+                                add_unacked(&mut pending_lost, &acked_all, start, end);
+                                add_unacked(&mut lost_unacked, &acked_all, start, end);
+                            }
+                            if ev.chunk.fin && !acked_fin {
+                                pending_lost_fin = true;
+                                lost_unacked_fin = true;
+                            }
+                        }
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+
+            if recv.readable() > 0 {
+                let want = 1 + rnd(&mut seed, 16) as usize;
+                let mut out: Vec<u8> = Vec::new();
+                let mut oi = 0;
+                while oi < want {
+                    out.push(0);
+                    oi += 1;
+                }
+                let n = recv.read(&mut out);
+                let mut ri = 0;
+                while ri < n {
+                    received.push(out[ri]);
+                    ri += 1;
+                }
+            }
+
+            let max = rnd(&mut seed, 9) as usize;
+            let count = 1 + rnd(&mut seed, 3);
+            let mut p = 0;
+            while p < count {
+                let limit = flow_limit;
+                match sender.poll(max, limit) {
+                    Some(chunk) => {
+                        let start = chunk.offset;
+                        let end = start + chunk.len as u64;
+                        let mut bytes: Vec<u8> = Vec::new();
+                        let mut bi = 0;
+                        while bi < chunk.len {
+                            bytes.push(0);
+                            bi += 1;
+                        }
+                        if chunk.len > 0 {
+                            sender.copy(chunk.offset, &mut bytes);
+                        }
+                        if chunk.len > 0 && overlap_amount(&pending_lost, start, end) > 0 {
+                            if partial_owed {
+                                partial_resend += 1;
+                                partial_owed = false;
+                            }
+                        }
+                        if chunk.len == 0 && chunk.fin {
+                            bare_fin += 1;
+                        }
+                        if chunk.len > 0 {
+                            pending_lost.remove(start, end);
+                        }
+                        if chunk.fin {
+                            pending_lost_fin = false;
+                        }
+
+                        if rnd(&mut seed, 100) < 35 {
+                            let delay = 1 + rnd(&mut seed, 10);
+                            events.push(Event {
+                                at: now + delay,
+                                kind: Kind::Lost,
+                                chunk,
+                                bytes: Vec::new(),
+                            });
+                        }
+                        let drop = rnd(&mut seed, 100) < 28;
+                        if !drop {
+                            let delay = rnd(&mut seed, 12);
+                            events.push(Event {
+                                at: now + delay,
+                                kind: Kind::Deliver,
+                                chunk,
+                                bytes: bytes.clone(),
+                            });
+                        } else {
+                            let delay = 1 + rnd(&mut seed, 10);
+                            events.push(Event {
+                                at: now + delay,
+                                kind: Kind::Lost,
+                                chunk,
+                                bytes: Vec::new(),
+                            });
+                        }
+                        if rnd(&mut seed, 100) < 40 {
+                            let delay = rnd(&mut seed, 18);
+                            events.push(Event {
+                                at: now + delay,
+                                kind: Kind::Deliver,
+                                chunk,
+                                bytes: bytes.clone(),
+                            });
+                        }
+                    }
+                    None => {
+                        if max > 0 {
+                            assert!(!sender.pending(limit));
+                        }
+                        break;
+                    }
+                }
+                p += 1;
+            }
+
+            if finished
+                && sender.done()
+                && recv.finished()
+                && received.len() == total_len
+                && sender.buffered() == 0
+            {
+                completed = true;
+                break;
+            }
+            now += 1;
+        }
+        assert!(completed);
+        assert!(sender.done() && recv.finished() && sender.buffered() == 0);
+        assert!(sender.end() == total_len as u64 && sender.sent() == total_len as u64);
+        assert!(recv.offset() == total_len as u64 && recv.highest() == total_len as u64);
+        assert!(received.len() == total_len);
+        same(&received, &written);
+        round += 1;
+    }
+    println!(
+        "late_ack={} partial_resend={} duplicate={} bare_fin={}",
+        late_ack, partial_resend, duplicate, bare_fin
+    );
+    assert!(late_ack > 0);
+    assert!(partial_resend > 0);
+    assert!(duplicate > 0);
+    assert!(bare_fin > 0);
+}
+
+fn main() {
+    send_directed();
+    recv_directed();
+    random_network();
+    println!("buffers ok");
+}

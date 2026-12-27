@@ -2,6 +2,8 @@
 
 python check.py            every module
 python check.py buffers    only rattle/buffers_check.rt
+python check.py --mutate buffers buffers.rt OLD NEW
+                           succeeds when the check notices OLD replaced by NEW
 """
 import concurrent.futures
 import shutil
@@ -21,7 +23,7 @@ def run(command, **kwargs):
                           encoding="utf-8", errors="replace", timeout=120, **kwargs)
 
 
-def check(module, compiler):
+def check(module, compiler, mutation=None):
     """Return an error description, or None when the check passed."""
     with tempfile.TemporaryDirectory(dir=WORK) as td:
         exe = Path(td) / "check.exe"
@@ -30,12 +32,19 @@ def check(module, compiler):
         else:
             for source in (ROOT / "rattle").glob("*.rt"):
                 text = source.read_text(encoding="utf-8").replace(DIALECT, "", 1)
+                if mutation and source.name == mutation[0]:
+                    if text.count(mutation[1]) != 1:
+                        sys.exit(f"found {text.count(mutation[1])} times: {mutation[1]}")
+                    text = text.replace(mutation[1], mutation[2])
                 (Path(td) / f"{source.stem}.rs").write_text(text, encoding="utf-8")
             built = run(["rustc", "--edition=2021", "-Adead_code", "-Cdebuginfo=0", "-Coverflow-checks=on",
                          f"{module}_check.rs", "-o", exe], cwd=td)
         if built.returncode:
             return f"build failed\n{built.stdout[-4000:]}{built.stderr[-4000:]}"
-        result = run([exe])
+        try:
+            result = run([exe])
+        except subprocess.TimeoutExpired:
+            return "timeout"
         if result.returncode or f"{module} ok" not in result.stdout:
             return f"exit {result.returncode}\n{result.stdout[-2000:]}{result.stderr[-2000:]}"
     return None
@@ -43,6 +52,13 @@ def check(module, compiler):
 
 def main():
     WORK.mkdir(exist_ok=True)
+    if sys.argv[1:2] == ["--mutate"]:
+        module, *mutation = sys.argv[2:]
+        error = check(module, "rustc", mutation)
+        if not error or error.startswith("build failed"):
+            sys.exit(f"not noticed: {mutation}\n{error or ''}")
+        print(f"{module} notices {mutation[1]!r} -> {mutation[2]!r}")
+        return
     known = sorted(p.stem.removesuffix("_check") for p in (ROOT / "rattle").glob("*_check.rt"))
     modules = sys.argv[1:] or known
     if not modules or set(modules) - set(known):
