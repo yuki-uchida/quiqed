@@ -156,8 +156,34 @@ priv fn initial_status(code: u64) -> Status {
     }
 }
 
+priv fn self_check() fails { Error } {
+    let paths = Paths.negotiated(.Some(1), .Some(1))?
+    let pair = paths.replicate()?
+    let buf = Vec.filled(20, 0u8)
+    let len = path_ack(.One, 0, 17, mut buf) ?? 0
+    assert len == 6 && buf[0] == 62 && buf[1] == 1 && buf[3] == 17
+    let first = paths.feedback(buf[..len], mut pair)?
+    assert first.newly_delivered && first.consumed == len && first.acknowledged_path == .One
+    let duplicate = paths.feedback(buf[..len], mut pair)?
+    assert !duplicate.newly_delivered
+    assert pair.copies.path0 == .Flying && pair.copies.path1 == .Acked
+    let delayed_len = path_ack(.Zero, 0, 400, mut buf) ?? 0
+    assert delayed_len == 7
+    let delayed = paths.feedback(buf[..delayed_len], mut pair)?
+    assert !delayed.newly_delivered && delayed.acknowledged_path == .Zero
+    assert pair.copies.path0 == .Acked && pair.copies.path1 == .Acked
+    let lost = paths.replicate()?
+    assert !lost.copies.observe(.Zero, false)
+    assert !lost.copies.observe(.One, false)
+    assert lost.copies.needs_retry() && !lost.copies.delivered()
+    let retry = paths.replicate()?
+    assert !retry.copies.needs_retry() && !retry.copies.delivered()
+    assert retry.secondary_pn == 2
+}
+
 /// Prints probe, varint vectors, and the replicated-ledger event matrix.
-pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, VarintError } {
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, VarintError, Error } {
+    self_check()?
     let out = std.bytes.Bytes.new()
     out.push_u64(probe())
     out.push_byte('\n')
