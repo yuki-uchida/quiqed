@@ -65,7 +65,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / ".work"
 sys.path.insert(0, str(ROOT))
-from bench import LIBS, RATTLE, TOOLS  # noqa: E402
+from toolchain import LIBS, RATTLE, TOOLS  # noqa: E402
 
 RECOVERY = ROOT / "rattle" / "recovery.rt"
 RANGES = ROOT / "rattle" / "ranges.rt"

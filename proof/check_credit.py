@@ -72,7 +72,7 @@ MODULES = (
 )
 
 sys.path.insert(0, str(ROOT))
-from bench import RATTLE  # noqa: E402
+from toolchain import RATTLE  # noqa: E402
 
 BUILD_CMD = RATTLE / "build.cmd"
 

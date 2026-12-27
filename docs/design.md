@@ -205,5 +205,3 @@ draft-21と違う点は2つある。`PATHS_BLOCKED`と`PATH_CIDS_BLOCKED`は受�
 
 「疑わしい経路」の送り直しと「遅れて届いたACK」の組み合わせは、`proof/src/Send.antt`の`lose`、`abandon`、`acknowledge`が任意の順で起きる場合として証明の対象に入っている。
 
-`multipath.rt`の2経路の型は、最初の証明と両言語の照合に使っている。接続エンジンが同じ検査を満たした時点で置き換えて消す。
-

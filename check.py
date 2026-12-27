@@ -12,11 +12,11 @@ import sys
 import tempfile
 from pathlib import Path
 
-import bench
+import toolchain
 
 ROOT = Path(__file__).resolve().parent
 WORK = ROOT / ".work"
-RATTLE = bench.RATTLE / "build.cmd"
+RATTLE = toolchain.RATTLE / "build.cmd"
 DIALECT = "#![dialect(Rust)]"
 
 

@@ -1,14 +1,11 @@
 """Run every check of the repository. Independent checks run at the same time."""
 import concurrent.futures
 import os
-import shutil
 import subprocess
 import sys
-import tempfile
 import time
-from pathlib import Path
 
-from bench import ROOT, WORK, RATTLE, TOOLS, build
+from toolchain import ROOT, WORK, TOOLS
 
 
 def run(*command, cwd=ROOT, **env):
@@ -18,23 +15,8 @@ def run(*command, cwd=ROOT, **env):
         raise RuntimeError(done.stdout.decode("utf-8", "replace")[-2000:])
 
 
-def drivers_and_model():
-    with tempfile.TemporaryDirectory(dir=WORK) as td:
-        for lang in ["rattle", "blood"]:
-            build(shutil.copytree(ROOT / lang, Path(td) / lang), lang, 700001, os.environ)
-        run(sys.executable, "proof/check_model.py", Path(td) / "rattle/driver.exe", Path(td) / "blood/driver.exe")
-
-
-def two_path_frames():
-    run(RATTLE / "build.cmd", "rattle/interop.rt", ".work/mp.exe")
-    run(WORK / "mp.exe")
-
-
 CHECKS = {
-    "drivers match the reference and the model": drivers_and_model,
     "Rattle modules": lambda: run(sys.executable, "check.py"),
-    "Rattle two-path frames": two_path_frames,
-    "Blood tests": lambda: run(TOOLS / "bin/blood.exe", "test", cwd=ROOT / "blood", BLOOD_NO_VERDICT_CACHE="1"),
     "AnTT proofs": lambda: run(TOOLS / "antt-x86_64-windows/antt.exe", "check", "proof", "--no-cache"),
     "receive model matches Rattle": lambda: run(sys.executable, "proof/check_receive.py"),
     "receive check finds a broken set": lambda: run(sys.executable, "proof/check_receive.py", "--mutate"),

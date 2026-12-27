@@ -11,7 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-import bench
+import toolchain as bench
 
 ROOT = Path(__file__).resolve().parent
 WORK = ROOT / ".work"
