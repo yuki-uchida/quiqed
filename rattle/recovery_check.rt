@@ -168,6 +168,20 @@ fn test_newreno() {
     assert!(cc.window == 6_000);
 }
 
+// Bytes acknowledged beyond one window count towards the next increase.
+fn test_avoidance_keeps_the_rest() {
+    let mut cc = NewReno::new(1_000);
+    cc.on_congestion(0, 0);
+    assert!(cc.window == 5_000);
+    cc.on_acked(3_000, 1, true);
+    cc.on_acked(3_000, 1, true);
+    assert!(cc.window == 6_000);
+    cc.on_acked(4_999, 1, true);
+    assert!(cc.window == 6_000);
+    cc.on_acked(1, 1, true);
+    assert!(cc.window == 7_000);
+}
+
 fn test_loss_thresholds() {
     // Packet threshold: 3. Times stay well above the cutoff.
     let mut rtt = Rtt::new(1_000_000);
@@ -231,6 +245,17 @@ fn test_loss_thresholds() {
     assert!(lost.len() == 1 && lost[0].pn == 1);
     assert!(sent.loss_time().is_none());
     assert!(sent.take_all().is_empty());
+
+    // A packet sent at time zero is not older than the delay when the clock is not either.
+    let mut sent: SentPackets<u64> = SentPackets::new(3);
+    sent.record(packet(0, 0, 100, true, 0));
+    sent.record(packet(1, 10, 100, true, 1));
+    let mut ranges = RangeSet::new();
+    ranges.insert(1, 2);
+    assert!(sent.ack(&ranges).unwrap().len() == 1);
+    assert!(sent.detect_lost(11_249, &rtt).is_empty());
+    assert!(sent.loss_time() == Some(11_250));
+    assert!(sent.detect_lost(11_250, &rtt).len() == 1);
 
     // Clock going backwards saturates instead of wrapping.
     let mut sent: SentPackets<u64> = SentPackets::new(3);
@@ -430,14 +455,13 @@ fn check_lost(
     now: u64,
     delay: u64,
 ) {
-    let cutoff = now.saturating_sub(delay);
     let mut expected: Vec<u64> = Vec::new();
     let mut p = 0;
     while p < states.len() {
         if states[p] == 0 {
             if let Some(top) = largest {
                 let pn = p as u64;
-                if pn < top && (top >= pn.saturating_add(threshold) || times[p] <= cutoff) {
+                if pn < top && (top >= pn.saturating_add(threshold) || times[p] + delay <= now) {
                     expected.push(pn);
                 }
             }
@@ -680,6 +704,7 @@ fn test_random() {
 fn main() {
     test_rtt();
     test_newreno();
+    test_avoidance_keeps_the_rest();
     test_loss_thresholds();
     test_late_ack_and_unsent();
     test_in_flight();
