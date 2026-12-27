@@ -1,0 +1,1247 @@
+-- Flight: congestion control and bytes-in-flight model for one path
+-- (one packet number space), modelling NewReno and SentPackets in
+-- rattle/recovery.rt and how connection_send.rt / connection_receive.rt drive them.
+--
+-- State holds: the next packet number, the list of tracked packets (number and
+-- byte size), the counter `inFlight`, the congestion window, the fixed datagram
+-- size `mtu`, and a ghost list of settled packet numbers (one entry per
+-- settling). The ghost list is read only by the theorems: no event branch
+-- depends on it.
+from std.Bool use Bool, false, true, false≢true, true≢false, cond, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Nat use ℕ, suc, zero, one, two, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌≤◌, ◌<◌,
+  zero-le, suc-le-suc, le_refl, le-suc, le_trans,
+  le_of_suc-le-suc, not-suc-le-zero, lt_of_lt_of_le,
+  not-le_of_lt, lt-suc_self, zero-lt-suc,
+  zero-add, suc-add, add_comm, add_left_comm,
+  add-sub_cancel_left,
+  add-le-add, le-add_right, add-lt-add_of_lt_of_le,
+  two-mul, max, le-max_right
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ── Core definitions ────────────────────────────────────────────────────────
+
+-- A finite list of tracked packets (packet number, byte size), newest first.
+data Tracked : Type 0 where
+  empty : Tracked
+  track : ℕ → ℕ → Tracked → Tracked
+
+-- A finite list of packet numbers (the ghost list of settled numbers), newest first.
+data Numbers : Type 0 where
+  none : Numbers
+  more : ℕ → Numbers → Numbers
+
+-- Structural equality test on natural numbers.
+equal : ℕ → ℕ → Bool
+equal zero zero = true
+equal zero (suc b) = false
+equal (suc a) zero = false
+equal (suc a) (suc b) = equal a b
+
+-- Boolean test for a < b.
+ltB : ℕ → ℕ → Bool
+ltB a zero = false
+ltB zero (suc b) = true
+ltB (suc a) (suc b) = ltB a b
+
+-- Whether n occurs in a list of packet numbers.
+seen : ℕ → Numbers → Bool
+seen n none = false
+seen n (more x xs) = equal n x || seen n xs
+
+-- How many times n occurs in a list of packet numbers.
+countNum : ℕ → Numbers → ℕ
+countNum n none = zero
+countNum n (more x xs) = cond (equal n x) (suc (countNum n xs)) (countNum n xs)
+
+-- Whether packet number n is currently tracked.
+has : ℕ → Tracked → Bool
+has n empty = false
+has n (track p b rest) = equal n p || has n rest
+
+-- How many times packet number n occurs in the tracked list.
+countTracked : ℕ → Tracked → ℕ
+countTracked n empty = zero
+countTracked n (track p b rest) =
+  cond (equal n p) (suc (countTracked n rest)) (countTracked n rest)
+
+-- Size of the first tracked packet with number n (zero when absent).
+sizeOf : ℕ → Tracked → ℕ
+sizeOf n empty = zero
+sizeOf n (track p b rest) = cond (equal n p) b (sizeOf n rest)
+
+-- Remove the first tracked packet with number n.
+remove : ℕ → Tracked → Tracked
+remove n empty = empty
+remove n (track p b rest) =
+  cond (equal n p) rest (track p b (remove n rest))
+
+-- Sum of sizes of all tracked packets.
+sumBytes : Tracked → ℕ
+sumBytes empty = zero
+sumBytes (track p b rest) = b + sumBytes rest
+
+-- Zero out the byte size of every tracked packet (on a route change).
+zeroSizes : Tracked → Tracked
+zeroSizes empty = empty
+zeroSizes (track p b rest) = track p zero (zeroSizes rest)
+
+-- Subtract each tracked packet's size from n, one after the other, with
+-- truncated subtraction.
+dropBytes : ℕ → Tracked → ℕ
+dropBytes n empty = n
+dropBytes n (track p b rest) = dropBytes (n - b) rest
+
+-- Move every tracked packet number onto the ghost list.
+settleAll : Tracked → Numbers → Numbers
+settleAll empty g = g
+settleAll (track p b rest) g = settleAll rest (more p g)
+
+-- State of one path (one packet number space):
+-- next packet number, tracked packets, inFlight, window, mtu, ghost list.
+data State : Type 0 where
+  state : ℕ → Tracked → ℕ → ℕ → ℕ → Numbers → State
+
+nextOf : State → ℕ
+nextOf (state nxt ts inf win mtu g) = nxt
+
+trackedOf : State → Tracked
+trackedOf (state nxt ts inf win mtu g) = ts
+
+inFlightOf : State → ℕ
+inFlightOf (state nxt ts inf win mtu g) = inf
+
+windowOf : State → ℕ
+windowOf (state nxt ts inf win mtu g) = win
+
+mtuOf : State → ℕ
+mtuOf (state nxt ts inf win mtu g) = mtu
+
+ghostOf : State → Numbers
+ghostOf (state nxt ts inf win mtu g) = g
+
+-- Events on one path.
+data Event : Type 0 where
+  send : ℕ → Event
+  probe : ℕ → Event
+  skip : Event
+  ack : ℕ → ℕ → Event
+  lose : ℕ → Event
+  congestion : Event
+  collapse : Event
+  reroute : ℕ → Event
+  discard : Event
+
+-- Apply one event.
+step : Event → State → State
+step (send b) (state nxt ts inf win mtu g) =
+  cond (ltB inf win)
+    (state (suc nxt) (track nxt b ts) (inf + b) win mtu g)
+    (state nxt ts inf win mtu g)
+step (probe b) (state nxt ts inf win mtu g) =
+  state (suc nxt) (track nxt b ts) (inf + b) win mtu g
+step skip (state nxt ts inf win mtu g) =
+  state (suc nxt) ts inf win mtu g
+step (ack n gr) (state nxt ts inf win mtu g) =
+  cond (has n ts)
+    (state nxt (remove n ts) (inf - sizeOf n ts) (win + gr) mtu (more n g))
+    (state nxt ts inf win mtu g)
+step (lose n) (state nxt ts inf win mtu g) =
+  cond (has n ts)
+    (state nxt (remove n ts) (inf - sizeOf n ts) win mtu (more n g))
+    (state nxt ts inf win mtu g)
+step congestion (state nxt ts inf win mtu g) =
+  state nxt ts inf (max (win / two) (two * mtu)) mtu g
+step collapse (state nxt ts inf win mtu g) =
+  state nxt ts inf (two * mtu) mtu g
+step (reroute w) (state nxt ts inf win mtu g) =
+  state nxt (zeroSizes ts) zero (max w (two * mtu)) mtu g
+step discard (state nxt ts inf win mtu g) =
+  state nxt empty (dropBytes inf ts) win mtu (settleAll ts g)
+
+-- A finite sequence of events.
+data EventList : Type 0 where
+  finish : EventList
+  later : Event → EventList → EventList
+
+-- Run a finite sequence of events from a state.
+run : EventList → State → State
+run finish s = s
+run (later e es) s = run es (step e s)
+
+-- Start state: packet number zero, nothing tracked, inFlight zero,
+-- window = max w (2 * mtu), given mtu, empty ghost list.
+initial : ℕ → ℕ → State
+initial w mtu = state zero empty zero (max w (two * mtu)) mtu none
+
+-- ── Helper predicates for invariants ────────────────────────────────────────
+
+-- Whether every tracked packet number is strictly below bound.
+allBelow : ℕ → Tracked → Bool
+allBelow bound empty = true
+allBelow bound (track p b rest) = ltB p bound && allBelow bound rest
+
+-- Whether every number in a list is strictly below bound.
+allNumsBelow : ℕ → Numbers → Bool
+allNumsBelow bound none = true
+allNumsBelow bound (more p rest) = ltB p bound && allNumsBelow bound rest
+
+-- ── Basic Boolean, equality, and order lemmas ───────────────────────────────
+
+or-true-left : (a b : Bool) → a ≡ true → (a || b) ≡ true
+or-true-left true b h = refl
+or-true-left false b h = absurd (false≢true h)
+
+or-true-right : (a b : Bool) → b ≡ true → (a || b) ≡ true
+or-true-right true b h = refl
+or-true-right false b h = h
+
+or-false-left : (a b : Bool) → (a || b) ≡ false → a ≡ false
+or-false-left true b h = absurd (true≢false h)
+or-false-left false b h = refl
+
+or-false-right : (a b : Bool) → (a || b) ≡ false → b ≡ false
+or-false-right true b h = absurd (true≢false h)
+or-false-right false b h = h
+
+or-false-left-true : (a b : Bool) → a ≡ false → (a || b) ≡ true → b ≡ true
+or-false-left-true true b h hh = absurd (true≢false h)
+or-false-left-true false b h hh = hh
+
+and-true-left : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and-true-left true b h = refl
+and-true-left false b h = absurd (false≢true h)
+
+and-true-right : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and-true-right true b h = h
+and-true-right false b h = absurd (false≢true h)
+
+and-true-intro : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+and-true-intro a b ha hb =
+  subst (λ x. (x && b) ≡ true) (sym ha)
+    (subst (λ y. (true && y) ≡ true) (sym hb) refl)
+
+not-true-is-false-b : (b : Bool) → (b ≡ true → ⊥) → b ≡ false
+not-true-is-false-b true h = absurd (h refl)
+not-true-is-false-b false h = refl
+
+equal-refl : (n : ℕ) → equal n n ≡ true
+unfolding equal
+equal-refl zero = refl
+equal-refl (suc n) = equal-refl n
+
+equal-sound : (m n : ℕ) → equal m n ≡ true → m ≡ n
+unfolding equal
+equal-sound zero zero h = refl
+equal-sound zero (suc n) h = absurd (false≢true h)
+equal-sound (suc m) zero h = absurd (false≢true h)
+equal-sound (suc m) (suc n) h = ap suc (equal-sound m n h)
+
+ltB-sound : (a b : ℕ) → ltB a b ≡ true → a < b
+unfolding ltB
+ltB-sound a zero h = absurd (false≢true h)
+ltB-sound zero (suc b) h = zero-lt-suc b
+ltB-sound (suc a) (suc b) h = suc-le-suc (ltB-sound a b h)
+
+ltB-complete : (a b : ℕ) → a < b → ltB a b ≡ true
+unfolding ltB
+ltB-complete a zero h = absurd (not-suc-le-zero h)
+ltB-complete zero (suc b) h = refl
+ltB-complete (suc a) (suc b) h = ltB-complete a b (le_of_suc-le-suc h)
+
+ltB-false-of-le : (a b : ℕ) → b ≤ a → ltB a b ≡ false
+ltB-false-of-le a b h =
+  not-true-is-false-b (ltB a b) (λ e. not-le_of_lt (ltB-sound a b e) h)
+
+ltB-not-equal : (a b : ℕ) → ltB a b ≡ true → equal a b ≡ false
+ltB-not-equal a b hlt =
+  not-true-is-false-b (equal a b) (λ heq.
+    not-le_of_lt (ltB-sound a b hlt) (subst (λ x. b ≤ x) (sym (equal-sound a b heq)) (le_refl b)))
+
+-- ── Structural lemmas on Tracked and Numbers ────────────────────────────────
+
+has-zeroSizes : (n : ℕ) → (ts : Tracked) → has n (zeroSizes ts) ≡ has n ts
+unfolding has zeroSizes
+has-zeroSizes n empty = refl
+has-zeroSizes n (track p b rest) = ap (λ x. equal n p || x) (has-zeroSizes n rest)
+
+countTracked-zeroSizes : (n : ℕ) → (ts : Tracked) →
+    countTracked n (zeroSizes ts) ≡ countTracked n ts
+unfolding countTracked zeroSizes
+countTracked-zeroSizes n empty = refl
+countTracked-zeroSizes n (track p b rest) =
+  ap (λ x. cond (equal n p) (suc x) x) (countTracked-zeroSizes n rest)
+
+sumBytes-zeroSizes : (ts : Tracked) → sumBytes (zeroSizes ts) ≡ zero
+unfolding sumBytes zeroSizes
+sumBytes-zeroSizes empty = refl
+sumBytes-zeroSizes (track p b rest) =
+  zero-add (sumBytes (zeroSizes rest)) ∙ sumBytes-zeroSizes rest
+
+dropBytes-sum : (ts : Tracked) → dropBytes (sumBytes ts) ts ≡ zero
+unfolding dropBytes sumBytes
+dropBytes-sum empty = refl
+dropBytes-sum (track p b rest) =
+  ap (λ x. dropBytes x rest) (add-sub_cancel_left b (sumBytes rest)) ∙ dropBytes-sum rest
+
+countTracked-more-true : (n p b : ℕ) → (rest : Tracked) → equal n p ≡ true →
+    countTracked n (track p b rest) ≡ suc (countTracked n rest)
+unfolding countTracked
+countTracked-more-true n p b rest h =
+  subst (λ c. cond c (suc (countTracked n rest)) (countTracked n rest) ≡ suc (countTracked n rest))
+    (sym h) refl
+
+countTracked-more-false : (n p b : ℕ) → (rest : Tracked) → equal n p ≡ false →
+    countTracked n (track p b rest) ≡ countTracked n rest
+unfolding countTracked
+countTracked-more-false n p b rest h =
+  subst (λ c. cond c (suc (countTracked n rest)) (countTracked n rest) ≡ countTracked n rest)
+    (sym h) refl
+
+countNum-more-true : (n p : ℕ) → (rest : Numbers) → equal n p ≡ true →
+    countNum n (more p rest) ≡ suc (countNum n rest)
+unfolding countNum
+countNum-more-true n p rest h =
+  subst (λ c. cond c (suc (countNum n rest)) (countNum n rest) ≡ suc (countNum n rest))
+    (sym h) refl
+
+countNum-more-false : (n p : ℕ) → (rest : Numbers) → equal n p ≡ false →
+    countNum n (more p rest) ≡ countNum n rest
+unfolding countNum
+countNum-more-false n p rest h =
+  subst (λ c. cond c (suc (countNum n rest)) (countNum n rest) ≡ countNum n rest)
+    (sym h) refl
+
+countTracked-zero-of-not-has : (n : ℕ) → (ts : Tracked) →
+    has n ts ≡ false → countTracked n ts ≡ zero
+unfolding has countTracked
+countTracked-zero-of-not-has n empty h = refl
+countTracked-zero-of-not-has n (track p b rest) h =
+  countTracked-more-false n p b rest (or-false-left (equal n p) (has n rest) h)
+  ∙ countTracked-zero-of-not-has n rest (or-false-right (equal n p) (has n rest) h)
+
+countNum-zero-of-not-seen : (n : ℕ) → (g : Numbers) →
+    seen n g ≡ false → countNum n g ≡ zero
+unfolding seen countNum
+countNum-zero-of-not-seen n none h = refl
+countNum-zero-of-not-seen n (more p rest) h =
+  countNum-more-false n p rest (or-false-left (equal n p) (seen n rest) h)
+  ∙ countNum-zero-of-not-seen n rest (or-false-right (equal n p) (seen n rest) h)
+
+countNum-pos-of-seen-helper : (beq : Bool) → (n p : ℕ) → (rest : Numbers) →
+    beq ≡ equal n p →
+    (seen n rest ≡ true → one ≤ countNum n rest) →
+    seen n (more p rest) ≡ true →
+    one ≤ countNum n (more p rest)
+unfolding seen countNum
+countNum-pos-of-seen-helper true n p rest hbeq ih hs =
+  subst (λ x. one ≤ x) (sym (countNum-more-true n p rest (sym hbeq))) (suc-le-suc zero-le)
+countNum-pos-of-seen-helper false n p rest hbeq ih hs =
+  subst (λ x. one ≤ x) (sym (countNum-more-false n p rest (sym hbeq)))
+    (ih (or-false-left-true (equal n p) (seen n rest) (sym hbeq) hs))
+
+countNum-pos-of-seen : (n : ℕ) → (g : Numbers) →
+    seen n g ≡ true → one ≤ countNum n g
+unfolding seen countNum
+countNum-pos-of-seen n none h = absurd (false≢true h)
+countNum-pos-of-seen n (more p rest) h =
+  countNum-pos-of-seen-helper (equal n p) n p rest refl (countNum-pos-of-seen n rest) h
+
+countTracked-pos-of-has-helper : (beq : Bool) → (n p b : ℕ) → (rest : Tracked) →
+    beq ≡ equal n p →
+    (has n rest ≡ true → one ≤ countTracked n rest) →
+    has n (track p b rest) ≡ true →
+    one ≤ countTracked n (track p b rest)
+unfolding has countTracked
+countTracked-pos-of-has-helper true n p b rest hbeq ih hs =
+  subst (λ x. one ≤ x) (sym (countTracked-more-true n p b rest (sym hbeq))) (suc-le-suc zero-le)
+countTracked-pos-of-has-helper false n p b rest hbeq ih hs =
+  subst (λ x. one ≤ x) (sym (countTracked-more-false n p b rest (sym hbeq)))
+    (ih (or-false-left-true (equal n p) (has n rest) (sym hbeq) hs))
+
+countTracked-pos-of-has : (n : ℕ) → (ts : Tracked) →
+    has n ts ≡ true → one ≤ countTracked n ts
+unfolding has countTracked
+countTracked-pos-of-has n empty h = absurd (false≢true h)
+countTracked-pos-of-has n (track p b rest) h =
+  countTracked-pos-of-has-helper (equal n p) n p b rest refl (countTracked-pos-of-has n rest) h
+
+countNum-settleAll-helper : (beq : Bool) → (n p b : ℕ) → (rest : Tracked) → (g : Numbers) →
+    beq ≡ equal n p →
+    countTracked n rest + countNum n (more p g) ≡
+    countTracked n (track p b rest) + countNum n g
+unfolding countTracked countNum
+countNum-settleAll-helper true n p b rest g hbeq =
+  ap (λ x. countTracked n rest + x) (countNum-more-true n p g (sym hbeq))
+  ∙ sym (suc-add (countTracked n rest) (countNum n g))
+  ∙ ap (λ x. x + countNum n g) (sym (countTracked-more-true n p b rest (sym hbeq)))
+countNum-settleAll-helper false n p b rest g hbeq =
+  ap (λ x. countTracked n rest + x) (countNum-more-false n p g (sym hbeq))
+  ∙ ap (λ x. x + countNum n g) (sym (countTracked-more-false n p b rest (sym hbeq)))
+
+countNum-settleAll : (n : ℕ) → (ts : Tracked) → (g : Numbers) →
+    countNum n (settleAll ts g) ≡ countTracked n ts + countNum n g
+unfolding settleAll countTracked
+countNum-settleAll n empty g = sym (zero-add (countNum n g))
+countNum-settleAll n (track p b rest) g =
+  countNum-settleAll n rest (more p g)
+  ∙ countNum-settleAll-helper (equal n p) n p b rest g refl
+
+seen-settleAll-mono : (n : ℕ) → (ts : Tracked) → (g : Numbers) →
+    seen n g ≡ true → seen n (settleAll ts g) ≡ true
+unfolding settleAll seen
+seen-settleAll-mono n empty g h = h
+seen-settleAll-mono n (track p b rest) g h =
+  seen-settleAll-mono n rest (more p g) (or-true-right (equal n p) (seen n g) h)
+
+seen-settleAll-of-has-helper : (beq : Bool) → (n p b : ℕ) → (rest : Tracked) → (g : Numbers) →
+    beq ≡ equal n p →
+    (has n rest ≡ true → seen n (more p g) ≡ true → seen n (settleAll rest (more p g)) ≡ true) →
+    (has n rest ≡ true → seen n (settleAll rest (more p g)) ≡ true) →
+    has n (track p b rest) ≡ true →
+    seen n (settleAll rest (more p g)) ≡ true
+unfolding has seen
+seen-settleAll-of-has-helper true n p b rest g hbeq hmono hih hh =
+  seen-settleAll-mono n rest (more p g) (or-true-left (equal n p) (seen n g) (sym hbeq))
+seen-settleAll-of-has-helper false n p b rest g hbeq hmono hih hh =
+  hih (or-false-left-true (equal n p) (has n rest) (sym hbeq) hh)
+
+seen-settleAll-of-has : (n : ℕ) → (ts : Tracked) → (g : Numbers) →
+    has n ts ≡ true → seen n (settleAll ts g) ≡ true
+unfolding settleAll has
+seen-settleAll-of-has n empty g h = absurd (false≢true h)
+seen-settleAll-of-has n (track p b rest) g h =
+  seen-settleAll-of-has-helper (equal n p) n p b rest g refl
+    (λ _ hs. seen-settleAll-mono n rest (more p g) hs)
+    (seen-settleAll-of-has n rest (more p g))
+    h
+
+sizeOf-remove-sum-helper : (beq : Bool) → (n p b : ℕ) → (rest : Tracked) →
+    beq ≡ equal n p →
+    (has n rest ≡ true → sizeOf n rest + sumBytes (remove n rest) ≡ sumBytes rest) →
+    has n (track p b rest) ≡ true →
+    sizeOf n (track p b rest) + sumBytes (remove n (track p b rest)) ≡
+    sumBytes (track p b rest)
+unfolding has sizeOf remove sumBytes
+sizeOf-remove-sum-helper true n p b rest hbeq ih hh =
+  ap (λ c. cond c b (sizeOf n rest) + sumBytes (cond c rest (track p b (remove n rest))))
+    (sym hbeq)
+sizeOf-remove-sum-helper false n p b rest hbeq ih hh =
+  ap (λ c. cond c b (sizeOf n rest) + sumBytes (cond c rest (track p b (remove n rest))))
+    (sym hbeq)
+  ∙ add_left_comm (sizeOf n rest) b (sumBytes (remove n rest))
+  ∙ ap (λ x. b + x) (ih (or-false-left-true (equal n p) (has n rest) (sym hbeq) hh))
+
+sizeOf-remove-sum : (n : ℕ) → (ts : Tracked) →
+    has n ts ≡ true →
+    sizeOf n ts + sumBytes (remove n ts) ≡ sumBytes ts
+unfolding has sizeOf remove sumBytes
+sizeOf-remove-sum n empty h = absurd (false≢true h)
+sizeOf-remove-sum n (track p b rest) h =
+  sizeOf-remove-sum-helper (equal n p) n p b rest refl (sizeOf-remove-sum n rest) h
+
+remove-sum-sub : (n : ℕ) → (ts : Tracked) →
+    has n ts ≡ true →
+    sumBytes ts - sizeOf n ts ≡ sumBytes (remove n ts)
+remove-sum-sub n ts h =
+  ap (λ x. x - sizeOf n ts) (sym (sizeOf-remove-sum n ts h))
+  ∙ add-sub_cancel_left (sizeOf n ts) (sumBytes (remove n ts))
+
+countTracked-remove-eq-helper : (beq : Bool) → (m n p b : ℕ) → (rest : Tracked) →
+    beq ≡ equal n p → m ≡ n →
+    (has n rest ≡ true → suc (countTracked m (remove n rest)) ≡ countTracked m rest) →
+    has n (track p b rest) ≡ true →
+    suc (countTracked m (remove n (track p b rest))) ≡ countTracked m (track p b rest)
+unfolding has remove countTracked
+countTracked-remove-eq-helper true m n p b rest hbeq hmn ih hh =
+  ap (λ c. suc (countTracked m (cond c rest (track p b (remove n rest))))) (sym hbeq)
+  ∙ sym (countTracked-more-true m p b rest (ap (λ x. equal x p) hmn ∙ sym hbeq))
+countTracked-remove-eq-helper false m n p b rest hbeq hmn ih hh =
+  ap (λ c. suc (countTracked m (cond c rest (track p b (remove n rest))))) (sym hbeq)
+  ∙ ap suc (countTracked-more-false m p b (remove n rest) hmp)
+  ∙ ih (or-false-left-true (equal n p) (has n rest) (sym hbeq) hh)
+  ∙ sym (countTracked-more-false m p b rest hmp)
+  where
+    hmp : equal m p ≡ false
+    hmp = ap (λ x. equal x p) hmn ∙ sym hbeq
+
+countTracked-remove-eq : (m n : ℕ) → (ts : Tracked) →
+    m ≡ n → has n ts ≡ true →
+    suc (countTracked m (remove n ts)) ≡ countTracked m ts
+unfolding has remove countTracked
+countTracked-remove-eq m n empty hmn h = absurd (false≢true h)
+countTracked-remove-eq m n (track p b rest) hmn h =
+  countTracked-remove-eq-helper (equal n p) m n p b rest refl
+    hmn (countTracked-remove-eq m n rest hmn) h
+
+countTracked-remove-ne-helper : (beq : Bool) → (m n p b : ℕ) → (rest : Tracked) →
+    beq ≡ equal n p → equal m n ≡ false →
+    countTracked m (remove n rest) ≡ countTracked m rest →
+    countTracked m (remove n (track p b rest)) ≡ countTracked m (track p b rest)
+unfolding remove countTracked
+countTracked-remove-ne-helper true m n p b rest hbeq hmne ih =
+  ap (λ c. countTracked m (cond c rest (track p b (remove n rest)))) (sym hbeq)
+  ∙ sym (countTracked-more-false m p b rest hmp)
+  where
+    hmp : equal m p ≡ false
+    hmp = ap (λ x. equal m x) (sym (equal-sound n p (sym hbeq))) ∙ hmne
+countTracked-remove-ne-helper false m n p b rest hbeq hmne ih =
+  ap (λ c. countTracked m (cond c rest (track p b (remove n rest)))) (sym hbeq)
+  ∙ ap (λ x. cond (equal m p) (suc x) x) ih
+
+countTracked-remove-ne : (m n : ℕ) → (ts : Tracked) →
+    equal m n ≡ false →
+    countTracked m (remove n ts) ≡ countTracked m ts
+unfolding remove countTracked
+countTracked-remove-ne m n empty hmne = refl
+countTracked-remove-ne m n (track p b rest) hmne =
+  countTracked-remove-ne-helper (equal n p) m n p b rest refl hmne
+    (countTracked-remove-ne m n rest hmne)
+
+has-remove-ne-more : (bm : Bool) → (m n p : ℕ) → (rest : Tracked) →
+    bm ≡ equal m p →
+    (has m rest ≡ true → has m (remove n rest) ≡ true) →
+    has m (track p zero rest) ≡ true →
+    (equal m p || has m (remove n rest)) ≡ true
+unfolding has
+has-remove-ne-more true m n p rest hbm ih hm =
+  or-true-left (equal m p) (has m (remove n rest)) (sym hbm)
+has-remove-ne-more false m n p rest hbm ih hm =
+  or-true-right (equal m p) (has m (remove n rest))
+    (ih (or-false-left-true (equal m p) (has m rest) (sym hbm) hm))
+
+has-remove-ne-helper : (beq : Bool) → (m n p b : ℕ) → (rest : Tracked) →
+    beq ≡ equal n p → equal m n ≡ false →
+    (has m rest ≡ true → has m (remove n rest) ≡ true) →
+    has m (track p b rest) ≡ true →
+    has m (remove n (track p b rest)) ≡ true
+unfolding has remove
+has-remove-ne-helper true m n p b rest hbeq hmne ih hm =
+  ap (λ c. has m (cond c rest (track p b (remove n rest)))) (sym hbeq)
+  ∙ or-false-left-true (equal m p) (has m rest) hmp hm
+  where
+    hmp : equal m p ≡ false
+    hmp = ap (λ x. equal m x) (sym (equal-sound n p (sym hbeq))) ∙ hmne
+has-remove-ne-helper false m n p b rest hbeq hmne ih hm =
+  ap (λ c. has m (cond c rest (track p b (remove n rest)))) (sym hbeq)
+  ∙ has-remove-ne-more (equal m p) m n p rest refl ih hm
+
+-- ── allBelow and allNumsBelow lemmas ────────────────────────────────────────
+
+allBelow-mono : (a b : ℕ) → (ts : Tracked) → a ≤ b →
+    allBelow a ts ≡ true → allBelow b ts ≡ true
+unfolding allBelow
+allBelow-mono a b empty hab h = refl
+allBelow-mono a b (track p sz rest) hab h =
+  and-true-intro (ltB p b) (allBelow b rest)
+    (ltB-complete p b (lt_of_lt_of_le (ltB-sound p a (and-true-left _ _ h)) hab))
+    (allBelow-mono a b rest hab (and-true-right _ _ h))
+
+allNumsBelow-mono : (a b : ℕ) → (g : Numbers) → a ≤ b →
+    allNumsBelow a g ≡ true → allNumsBelow b g ≡ true
+unfolding allNumsBelow
+allNumsBelow-mono a b none hab h = refl
+allNumsBelow-mono a b (more p rest) hab h =
+  and-true-intro (ltB p b) (allNumsBelow b rest)
+    (ltB-complete p b (lt_of_lt_of_le (ltB-sound p a (and-true-left _ _ h)) hab))
+    (allNumsBelow-mono a b rest hab (and-true-right _ _ h))
+
+allBelow-zeroSizes : (a : ℕ) → (ts : Tracked) →
+    allBelow a (zeroSizes ts) ≡ allBelow a ts
+unfolding allBelow zeroSizes
+allBelow-zeroSizes a empty = refl
+allBelow-zeroSizes a (track p sz rest) =
+  ap (λ x. ltB p a && x) (allBelow-zeroSizes a rest)
+
+allBelow-remove-helper : (beq : Bool) → (a n p sz : ℕ) → (rest : Tracked) →
+    beq ≡ equal n p →
+    (allBelow a rest ≡ true → allBelow a (remove n rest) ≡ true) →
+    allBelow a (track p sz rest) ≡ true →
+    allBelow a (remove n (track p sz rest)) ≡ true
+unfolding allBelow remove
+allBelow-remove-helper true a n p sz rest hbeq ih h =
+  subst (λ c. allBelow a (cond c rest (track p sz (remove n rest))) ≡ true)
+    hbeq
+    (and-true-right _ _ h)
+allBelow-remove-helper false a n p sz rest hbeq ih h =
+  subst (λ c. allBelow a (cond c rest (track p sz (remove n rest))) ≡ true)
+    hbeq
+    (and-true-intro (ltB p a) (allBelow a (remove n rest))
+      (and-true-left _ _ h)
+      (ih (and-true-right _ _ h)))
+
+allBelow-remove : (a n : ℕ) → (ts : Tracked) →
+    allBelow a ts ≡ true → allBelow a (remove n ts) ≡ true
+unfolding allBelow remove
+allBelow-remove a n empty h = refl
+allBelow-remove a n (track p sz rest) h =
+  allBelow-remove-helper (equal n p) a n p sz rest refl
+    (allBelow-remove a n rest) h
+
+allBelow-has-lt-helper : (beq : Bool) → (a n p sz : ℕ) → (rest : Tracked) →
+    beq ≡ equal n p →
+    (allBelow a rest ≡ true → has n rest ≡ true → ltB n a ≡ true) →
+    allBelow a (track p sz rest) ≡ true →
+    has n (track p sz rest) ≡ true →
+    ltB n a ≡ true
+unfolding allBelow has
+allBelow-has-lt-helper true a n p sz rest hbeq ih ha hh =
+  subst (λ x. ltB x a ≡ true) (sym (equal-sound n p (sym hbeq))) (and-true-left _ _ ha)
+allBelow-has-lt-helper false a n p sz rest hbeq ih ha hh =
+  ih (and-true-right _ _ ha) (or-false-left-true (equal n p) (has n rest) (sym hbeq) hh)
+
+allBelow-has-lt : (a n : ℕ) → (ts : Tracked) →
+    allBelow a ts ≡ true → has n ts ≡ true → ltB n a ≡ true
+unfolding allBelow has
+allBelow-has-lt a n empty ha hh = absurd (false≢true hh)
+allBelow-has-lt a n (track p sz rest) ha hh =
+  allBelow-has-lt-helper (equal n p) a n p sz rest refl
+    (allBelow-has-lt a n rest) ha hh
+
+allNumsBelow-seen-lt-helper : (beq : Bool) → (a n p : ℕ) → (rest : Numbers) →
+    beq ≡ equal n p →
+    (allNumsBelow a rest ≡ true → seen n rest ≡ true → ltB n a ≡ true) →
+    allNumsBelow a (more p rest) ≡ true →
+    seen n (more p rest) ≡ true →
+    ltB n a ≡ true
+unfolding allNumsBelow seen
+allNumsBelow-seen-lt-helper true a n p rest hbeq ih ha hs =
+  subst (λ x. ltB x a ≡ true) (sym (equal-sound n p (sym hbeq))) (and-true-left _ _ ha)
+allNumsBelow-seen-lt-helper false a n p rest hbeq ih ha hs =
+  ih (and-true-right _ _ ha) (or-false-left-true (equal n p) (seen n rest) (sym hbeq) hs)
+
+allNumsBelow-seen-lt : (a n : ℕ) → (g : Numbers) →
+    allNumsBelow a g ≡ true → seen n g ≡ true → ltB n a ≡ true
+unfolding allNumsBelow seen
+allNumsBelow-seen-lt a n none ha hs = absurd (false≢true hs)
+allNumsBelow-seen-lt a n (more p rest) ha hs =
+  allNumsBelow-seen-lt-helper (equal n p) a n p rest refl
+    (allNumsBelow-seen-lt a n rest) ha hs
+
+allNumsBelow-settleAll : (a : ℕ) → (ts : Tracked) → (g : Numbers) →
+    allBelow a ts ≡ true → allNumsBelow a g ≡ true →
+    allNumsBelow a (settleAll ts g) ≡ true
+unfolding settleAll allBelow allNumsBelow
+allNumsBelow-settleAll a empty g hts hg = hg
+allNumsBelow-settleAll a (track p sz rest) g hts hg =
+  allNumsBelow-settleAll a rest (more p g)
+    (and-true-right _ _ hts)
+    (and-true-intro (ltB p a) (allNumsBelow a g) (and-true-left _ _ hts) hg)
+
+allBelow-not-has : (a n : ℕ) → (ts : Tracked) →
+    allBelow a ts ≡ true → a ≤ n → has n ts ≡ false
+allBelow-not-has a n ts ha hle =
+  not-true-is-false-b (has n ts) (λ hh.
+    true≢false (sym (allBelow-has-lt a n ts ha hh) ∙ ltB-false-of-le n a hle))
+
+allNumsBelow-not-seen : (a n : ℕ) → (g : Numbers) →
+    allNumsBelow a g ≡ true → a ≤ n → seen n g ≡ false
+allNumsBelow-not-seen a n g ha hle =
+  not-true-is-false-b (seen n g) (λ hs.
+    true≢false (sym (allNumsBelow-seen-lt a n g ha hs) ∙ ltB-false-of-le n a hle))
+
+
+
+
+has-remove-ne : (m n : ℕ) → (ts : Tracked) →
+    equal m n ≡ false → has m ts ≡ true → has m (remove n ts) ≡ true
+unfolding has remove
+has-remove-ne m n empty hmne hm = absurd (false≢true hm)
+has-remove-ne m n (track p b rest) hmne hm =
+  has-remove-ne-helper (equal n p) m n p b rest refl hmne
+    (has-remove-ne m n rest hmne) hm
+
+has-cond-track : (c : Bool) → (m nxt sz : ℕ) → (ts : Tracked) →
+    has m ts ≡ true → has m (cond c (track nxt sz ts) ts) ≡ true
+unfolding has
+has-cond-track true m nxt sz ts hm = or-true-right (equal m nxt) (has m ts) hm
+has-cond-track false m nxt sz ts hm = hm
+
+seen-cond-more : (c : Bool) → (m n : ℕ) → (g : Numbers) →
+    seen m g ≡ true → seen m (cond c (more n g) g) ≡ true
+unfolding seen
+seen-cond-more true m n g hs = or-true-right (equal m n) (seen m g) hs
+seen-cond-more false m n g hs = hs
+
+-- ── Inductive invariant ─────────────────────────────────────────────────────
+
+invNoLeak : State → Type 0
+invNoLeak s = inFlightOf s ≡ sumBytes (trackedOf s)
+
+invOnce : State → Type 0
+invOnce s = (n : ℕ) → countTracked n (trackedOf s) + countNum n (ghostOf s) ≤ one
+
+invBelow : State → Type 0
+invBelow s = allBelow (nextOf s) (trackedOf s) ≡ true
+
+invGhostBelow : State → Type 0
+invGhostBelow s = allNumsBelow (nextOf s) (ghostOf s) ≡ true
+
+invFloor : State → Type 0
+invFloor s = two * mtuOf s ≤ windowOf s
+
+invMtu : ℕ → State → Type 0
+invMtu mtu s = mtuOf s ≡ mtu
+
+good : ℕ → State → Type 0
+good mtu s =
+  invNoLeak s × invOnce s × invBelow s × invGhostBelow s × invFloor s × invMtu mtu s
+
+good-initial : (w mtu : ℕ) → good mtu (initial w mtu)
+unfolding good invNoLeak invOnce invBelow invGhostBelow invFloor invMtu
+  initial nextOf trackedOf inFlightOf windowOf mtuOf ghostOf sumBytes countTracked countNum
+  allBelow allNumsBelow
+good-initial w mtu =
+  (refl, λ n. zero-le, refl, refl, le-max_right w (two * mtu), refl)
+
+-- Helper: adding a fresh packet number nxt (with no tracked or ghost entry ≥ nxt)
+-- preserves invOnce.
+once-add-fresh-helper : (beq : Bool) → (m nxt sz : ℕ) → (ts : Tracked) → (g : Numbers) →
+    beq ≡ equal m nxt →
+    countTracked nxt ts ≡ zero →
+    countNum nxt g ≡ zero →
+    countTracked m ts + countNum m g ≤ one →
+    countTracked m (track nxt sz ts) + countNum m g ≤ one
+once-add-fresh-helper true m nxt sz ts g hbeq hts0 hg0 hle =
+  subst (λ x. x ≤ one) (sym eqOne) (le_refl one)
+  where
+    emn : m ≡ nxt
+    emn = equal-sound m nxt (sym hbeq)
+    hts0' : countTracked m ts ≡ zero
+    hts0' = subst (λ k. countTracked k ts ≡ zero) (sym emn) hts0
+    hg0' : countNum m g ≡ zero
+    hg0' = subst (λ k. countNum k g ≡ zero) (sym emn) hg0
+    eqOne : countTracked m (track nxt sz ts) + countNum m g ≡ one
+    eqOne =
+      ap (λ x. x + countNum m g) (countTracked-more-true m nxt sz ts (sym hbeq) ∙ ap suc hts0')
+      ∙ ap (λ y. one + y) hg0'
+once-add-fresh-helper false m nxt sz ts g hbeq hts0 hg0 hle =
+  subst (λ x. x + countNum m g ≤ one) (sym (countTracked-more-false m nxt sz ts (sym hbeq))) hle
+
+once-add-fresh : (nxt sz : ℕ) → (ts : Tracked) → (g : Numbers) →
+    allBelow nxt ts ≡ true →
+    allNumsBelow nxt g ≡ true →
+    ((m : ℕ) → countTracked m ts + countNum m g ≤ one) →
+    (m : ℕ) → countTracked m (track nxt sz ts) + countNum m g ≤ one
+once-add-fresh nxt sz ts g htb hgb honce m =
+  once-add-fresh-helper (equal m nxt) m nxt sz ts g refl
+    (countTracked-zero-of-not-has nxt ts (allBelow-not-has nxt nxt ts htb (le_refl nxt)))
+    (countNum-zero-of-not-seen nxt g (allNumsBelow-not-seen nxt nxt g hgb (le_refl nxt)))
+    (honce m)
+
+-- Helper: settling a tracked packet n (moving one occurrence from tracked to ghost)
+-- preserves invOnce.
+once-settle-helper : (beq : Bool) → (m n : ℕ) → (ts : Tracked) → (g : Numbers) →
+    beq ≡ equal m n →
+    has n ts ≡ true →
+    countTracked m ts + countNum m g ≤ one →
+    countTracked m (remove n ts) + countNum m (more n g) ≤ one
+once-settle-helper true m n ts g hbeq hh hle =
+  subst (λ x. x ≤ one) (sym eqSum) hle
+  where
+    emn : m ≡ n
+    emn = equal-sound m n (sym hbeq)
+    eqSum : countTracked m (remove n ts) + countNum m (more n g) ≡
+            countTracked m ts + countNum m g
+    eqSum =
+      ap (λ x. countTracked m (remove n ts) + x) (countNum-more-true m n g (sym hbeq))
+      ∙ sym (suc-add (countTracked m (remove n ts)) (countNum m g))
+      ∙ ap (λ x. x + countNum m g) (countTracked-remove-eq m n ts emn hh)
+once-settle-helper false m n ts g hbeq hh hle =
+  subst (λ x. x ≤ one) (sym eqSum) hle
+  where
+    eqSum : countTracked m (remove n ts) + countNum m (more n g) ≡
+            countTracked m ts + countNum m g
+    eqSum =
+      ap (λ x. countTracked m (remove n ts) + x) (countNum-more-false m n g (sym hbeq))
+      ∙ ap (λ x. x + countNum m g) (countTracked-remove-ne m n ts (sym hbeq))
+
+once-settle : (n : ℕ) → (ts : Tracked) → (g : Numbers) →
+    has n ts ≡ true →
+    ((m : ℕ) → countTracked m ts + countNum m g ≤ one) →
+    (m : ℕ) → countTracked m (remove n ts) + countNum m (more n g) ≤ one
+once-settle n ts g hh honce m =
+  once-settle-helper (equal m n) m n ts g refl hh (honce m)
+
+-- Step helpers for the two conditional events (send, ack/lose).
+good-send-branch : (c : Bool) → (b mtu nxt inf win : ℕ) → (ts : Tracked) → (g : Numbers) →
+    good mtu (state nxt ts inf win mtu g) →
+    good mtu (cond c
+      (state (suc nxt) (track nxt b ts) (inf + b) win mtu g)
+      (state nxt ts inf win mtu g))
+unfolding good invNoLeak invOnce invBelow invGhostBelow invFloor invMtu
+  nextOf trackedOf inFlightOf windowOf mtuOf ghostOf sumBytes allBelow
+good-send-branch false b mtu nxt inf win ts g gd = gd
+good-send-branch true b mtu nxt inf win ts g gd =
+  (ap (λ x. x + b) gd.0 ∙ add_comm (sumBytes ts) b,
+   once-add-fresh nxt b ts g gd.2 gd.3 gd.1,
+   and-true-intro (ltB nxt (suc nxt)) (allBelow (suc nxt) ts)
+     (ltB-complete nxt (suc nxt) (lt-suc_self nxt))
+     (allBelow-mono nxt (suc nxt) ts (le-suc nxt) gd.2),
+   allNumsBelow-mono nxt (suc nxt) g (le-suc nxt) gd.3,
+   gd.4,
+   gd.5)
+
+good-ack-branch : (c : Bool) → (n gr mtu nxt inf win : ℕ) → (ts : Tracked) → (g : Numbers) →
+    c ≡ has n ts →
+    good mtu (state nxt ts inf win mtu g) →
+    good mtu (cond c
+      (state nxt (remove n ts) (inf - sizeOf n ts) (win + gr) mtu (more n g))
+      (state nxt ts inf win mtu g))
+unfolding good invNoLeak invOnce invBelow invGhostBelow invFloor invMtu
+  nextOf trackedOf inFlightOf windowOf mtuOf ghostOf allNumsBelow
+good-ack-branch false n gr mtu nxt inf win ts g hc gd = gd
+good-ack-branch true n gr mtu nxt inf win ts g hc gd =
+  (ap (λ x. x - sizeOf n ts) gd.0 ∙ remove-sum-sub n ts (sym hc),
+   once-settle n ts g (sym hc) gd.1,
+   allBelow-remove nxt n ts gd.2,
+   and-true-intro (ltB n nxt) (allNumsBelow nxt g)
+     (allBelow-has-lt nxt n ts gd.2 (sym hc))
+     gd.3,
+   le_trans gd.4 (le-add_right win gr),
+   gd.5)
+
+good-lose-branch : (c : Bool) → (n mtu nxt inf win : ℕ) → (ts : Tracked) → (g : Numbers) →
+    c ≡ has n ts →
+    good mtu (state nxt ts inf win mtu g) →
+    good mtu (cond c
+      (state nxt (remove n ts) (inf - sizeOf n ts) win mtu (more n g))
+      (state nxt ts inf win mtu g))
+unfolding good invNoLeak invOnce invBelow invGhostBelow invFloor invMtu
+  nextOf trackedOf inFlightOf windowOf mtuOf ghostOf allNumsBelow
+good-lose-branch false n mtu nxt inf win ts g hc gd = gd
+good-lose-branch true n mtu nxt inf win ts g hc gd =
+  (ap (λ x. x - sizeOf n ts) gd.0 ∙ remove-sum-sub n ts (sym hc),
+   once-settle n ts g (sym hc) gd.1,
+   allBelow-remove nxt n ts gd.2,
+   and-true-intro (ltB n nxt) (allNumsBelow nxt g)
+     (allBelow-has-lt nxt n ts gd.2 (sym hc))
+     gd.3,
+   gd.4,
+   gd.5)
+
+good-step : (mtu : ℕ) → (e : Event) → (s : State) → good mtu s → good mtu (step e s)
+unfolding step good invNoLeak invOnce invBelow invGhostBelow invFloor invMtu
+  nextOf trackedOf inFlightOf windowOf mtuOf ghostOf sumBytes allBelow ltB countTracked
+good-step mtu (send b) (state nxt ts inf win m g) gd =
+  subst (λ mm. good mtu (cond (ltB inf win)
+      (state (suc nxt) (track nxt b ts) (inf + b) win mm g)
+      (state nxt ts inf win mm g)))
+    (sym gd.5)
+    (good-send-branch (ltB inf win) b mtu nxt inf win ts g
+      (subst (λ mm. good mtu (state nxt ts inf win mm g)) gd.5 gd))
+good-step mtu (probe b) (state nxt ts inf win m g) gd =
+  (ap (λ x. x + b) gd.0 ∙ add_comm (sumBytes ts) b,
+   once-add-fresh nxt b ts g gd.2 gd.3 gd.1,
+   and-true-intro (ltB nxt (suc nxt)) (allBelow (suc nxt) ts)
+     (ltB-complete nxt (suc nxt) (lt-suc_self nxt))
+     (allBelow-mono nxt (suc nxt) ts (le-suc nxt) gd.2),
+   allNumsBelow-mono nxt (suc nxt) g (le-suc nxt) gd.3,
+   gd.4,
+   gd.5)
+good-step mtu skip (state nxt ts inf win m g) gd =
+  (gd.0,
+   gd.1,
+   allBelow-mono nxt (suc nxt) ts (le-suc nxt) gd.2,
+   allNumsBelow-mono nxt (suc nxt) g (le-suc nxt) gd.3,
+   gd.4,
+   gd.5)
+good-step mtu (ack n gr) (state nxt ts inf win m g) gd =
+  subst (λ mm. good mtu (cond (has n ts)
+      (state nxt (remove n ts) (inf - sizeOf n ts) (win + gr) mm (more n g))
+      (state nxt ts inf win mm g)))
+    (sym gd.5)
+    (good-ack-branch (has n ts) n gr mtu nxt inf win ts g refl
+      (subst (λ mm. good mtu (state nxt ts inf win mm g)) gd.5 gd))
+good-step mtu (lose n) (state nxt ts inf win m g) gd =
+  subst (λ mm. good mtu (cond (has n ts)
+      (state nxt (remove n ts) (inf - sizeOf n ts) win mm (more n g))
+      (state nxt ts inf win mm g)))
+    (sym gd.5)
+    (good-lose-branch (has n ts) n mtu nxt inf win ts g refl
+      (subst (λ mm. good mtu (state nxt ts inf win mm g)) gd.5 gd))
+good-step mtu congestion (state nxt ts inf win m g) gd =
+  (gd.0, gd.1, gd.2, gd.3, le-max_right (win / two) (two * m), gd.5)
+good-step mtu collapse (state nxt ts inf win m g) gd =
+  (gd.0, gd.1, gd.2, gd.3, le_refl (two * m), gd.5)
+good-step mtu (reroute w) (state nxt ts inf win m g) gd =
+  (sym (sumBytes-zeroSizes ts),
+   λ n. subst (λ x. x + countNum n g ≤ one) (sym (countTracked-zeroSizes n ts)) (gd.1 n),
+   subst (λ x. x ≡ true) (sym (allBelow-zeroSizes nxt ts)) gd.2,
+   gd.3,
+   le-max_right w (two * m),
+   gd.5)
+good-step mtu discard (state nxt ts inf win m g) gd =
+  (ap (λ x. dropBytes x ts) gd.0 ∙ dropBytes-sum ts,
+   λ n. subst (λ x. x ≤ one) (sym (ap (λ y. zero + y) (countNum-settleAll n ts g) ∙ zero-add _)) (gd.1 n),
+   refl,
+   allNumsBelow-settleAll nxt ts g gd.2 gd.3,
+   gd.4,
+   gd.5)
+
+good-run-from : (mtu : ℕ) → (es : EventList) → (s : State) →
+    good mtu s → good mtu (run es s)
+unfolding run
+good-run-from mtu finish s gd = gd
+good-run-from mtu (later e es) s gd =
+  good-run-from mtu es (step e s) (good-step mtu e s gd)
+
+good-run : (w mtu : ℕ) → (es : EventList) → good mtu (run es (initial w mtu))
+good-run w mtu es = good-run-from mtu es (initial w mtu) (good-initial w mtu)
+
+-- ── Theorems ────────────────────────────────────────────────────────────────
+
+-- Bytes in flight always equal the sum of the sizes of the tracked packets, so truncated subtraction never truncates.
+theorem-no-leak : (w mtu : ℕ) → (es : EventList) →
+    inFlightOf (run es (initial w mtu)) ≡ sumBytes (trackedOf (run es (initial w mtu)))
+unfolding good invNoLeak
+theorem-no-leak w mtu es = (good-run w mtu es).0
+
+-- Every packet number occurs at most once across the tracked list and the ghost list together.
+theorem-settled-once : (w mtu : ℕ) → (es : EventList) → (n : ℕ) →
+    countTracked n (trackedOf (run es (initial w mtu))) +
+      countNum n (ghostOf (run es (initial w mtu))) ≤ one
+unfolding good invOnce
+theorem-settled-once w mtu es = (good-run w mtu es).1
+
+-- Helpers for theorem-tracked-until-settled: the ghost list only grows, and a
+-- tracked packet leaves tracked only when entered into the ghost list.
+ghost-mono-step : (e : Event) → (s : State) → (n : ℕ) →
+    seen n (ghostOf s) ≡ true → seen n (ghostOf (step e s)) ≡ true
+unfolding step ghostOf seen
+ghost-mono-step (send b) (state nxt ts inf win mtu g) n hs =
+  go (ltB inf win)
+  where
+    go : (c : Bool) → seen n (ghostOf (cond c
+      (state (suc nxt) (track nxt b ts) (inf + b) win mtu g)
+      (state nxt ts inf win mtu g))) ≡ true
+    go true = hs
+    go false = hs
+ghost-mono-step (probe b) (state nxt ts inf win mtu g) n hs = hs
+ghost-mono-step skip (state nxt ts inf win mtu g) n hs = hs
+ghost-mono-step (ack m gr) (state nxt ts inf win mtu g) n hs =
+  go (has m ts)
+  where
+    go : (c : Bool) → seen n (ghostOf (cond c
+      (state nxt (remove m ts) (inf - sizeOf m ts) (win + gr) mtu (more m g))
+      (state nxt ts inf win mtu g))) ≡ true
+    go true = or-true-right (equal n m) (seen n g) hs
+    go false = hs
+ghost-mono-step (lose m) (state nxt ts inf win mtu g) n hs =
+  go (has m ts)
+  where
+    go : (c : Bool) → seen n (ghostOf (cond c
+      (state nxt (remove m ts) (inf - sizeOf m ts) win mtu (more m g))
+      (state nxt ts inf win mtu g))) ≡ true
+    go true = or-true-right (equal n m) (seen n g) hs
+    go false = hs
+ghost-mono-step congestion (state nxt ts inf win mtu g) n hs = hs
+ghost-mono-step collapse (state nxt ts inf win mtu g) n hs = hs
+ghost-mono-step (reroute w) (state nxt ts inf win mtu g) n hs = hs
+ghost-mono-step discard (state nxt ts inf win mtu g) n hs =
+  seen-settleAll-mono n ts g hs
+
+ghost-mono-run : (es : EventList) → (s : State) → (n : ℕ) →
+    seen n (ghostOf s) ≡ true → seen n (ghostOf (run es s)) ≡ true
+unfolding run
+ghost-mono-run finish s n hs = hs
+ghost-mono-run (later e es) s n hs =
+  ghost-mono-run es (step e s) n (ghost-mono-step e s n hs)
+
+tracked-step-unless-ghost-ack : (c : Bool) → (m gr n nxt inf win mtu : ℕ) →
+    (ts : Tracked) → (g : Numbers) →
+    has n ts ≡ true →
+    seen n (ghostOf (cond c
+      (state nxt (remove m ts) (inf - sizeOf m ts) (win + gr) mtu (more m g))
+      (state nxt ts inf win mtu g))) ≡ false →
+    has n (trackedOf (cond c
+      (state nxt (remove m ts) (inf - sizeOf m ts) (win + gr) mtu (more m g))
+      (state nxt ts inf win mtu g))) ≡ true
+unfolding ghostOf trackedOf seen
+tracked-step-unless-ghost-ack false m gr n nxt inf win mtu ts g ht hg = ht
+tracked-step-unless-ghost-ack true m gr n nxt inf win mtu ts g ht hg =
+  has-remove-ne n m ts (or-false-left (equal n m) (seen n g) hg) ht
+
+tracked-step-unless-ghost-lose : (c : Bool) → (m n nxt inf win mtu : ℕ) →
+    (ts : Tracked) → (g : Numbers) →
+    has n ts ≡ true →
+    seen n (ghostOf (cond c
+      (state nxt (remove m ts) (inf - sizeOf m ts) win mtu (more m g))
+      (state nxt ts inf win mtu g))) ≡ false →
+    has n (trackedOf (cond c
+      (state nxt (remove m ts) (inf - sizeOf m ts) win mtu (more m g))
+      (state nxt ts inf win mtu g))) ≡ true
+unfolding ghostOf trackedOf seen
+tracked-step-unless-ghost-lose false m n nxt inf win mtu ts g ht hg = ht
+tracked-step-unless-ghost-lose true m n nxt inf win mtu ts g ht hg =
+  has-remove-ne n m ts (or-false-left (equal n m) (seen n g) hg) ht
+
+tracked-step-unless-ghost-send : (c : Bool) → (b n nxt inf win mtu : ℕ) →
+    (ts : Tracked) → (g : Numbers) →
+    has n ts ≡ true →
+    has n (trackedOf (cond c
+      (state (suc nxt) (track nxt b ts) (inf + b) win mtu g)
+      (state nxt ts inf win mtu g))) ≡ true
+unfolding trackedOf has
+tracked-step-unless-ghost-send false b n nxt inf win mtu ts g ht = ht
+tracked-step-unless-ghost-send true b n nxt inf win mtu ts g ht =
+  or-true-right (equal n nxt) (has n ts) ht
+
+tracked-step-unless-ghost : (e : Event) → (s : State) → (n : ℕ) →
+    has n (trackedOf s) ≡ true →
+    seen n (ghostOf (step e s)) ≡ false →
+    has n (trackedOf (step e s)) ≡ true
+unfolding step trackedOf ghostOf has
+tracked-step-unless-ghost (send b) (state nxt ts inf win mtu g) n ht hg =
+  tracked-step-unless-ghost-send (ltB inf win) b n nxt inf win mtu ts g ht
+tracked-step-unless-ghost (probe b) (state nxt ts inf win mtu g) n ht hg =
+  or-true-right (equal n nxt) (has n ts) ht
+tracked-step-unless-ghost skip (state nxt ts inf win mtu g) n ht hg = ht
+tracked-step-unless-ghost (ack m gr) (state nxt ts inf win mtu g) n ht hg =
+  tracked-step-unless-ghost-ack (has m ts) m gr n nxt inf win mtu ts g ht hg
+tracked-step-unless-ghost (lose m) (state nxt ts inf win mtu g) n ht hg =
+  tracked-step-unless-ghost-lose (has m ts) m n nxt inf win mtu ts g ht hg
+tracked-step-unless-ghost congestion (state nxt ts inf win mtu g) n ht hg = ht
+tracked-step-unless-ghost collapse (state nxt ts inf win mtu g) n ht hg = ht
+tracked-step-unless-ghost (reroute w) (state nxt ts inf win mtu g) n ht hg =
+  subst (λ x. x ≡ true) (sym (has-zeroSizes n ts)) ht
+tracked-step-unless-ghost discard (state nxt ts inf win mtu g) n ht hg =
+  absurd (true≢false (sym (seen-settleAll-of-has n ts g ht) ∙ hg))
+
+tracked-run-unless-ghost : (es : EventList) → (s : State) → (n : ℕ) →
+    has n (trackedOf s) ≡ true →
+    seen n (ghostOf (run es s)) ≡ false →
+    has n (trackedOf (run es s)) ≡ true
+unfolding run
+tracked-run-unless-ghost finish s n ht hg = ht
+tracked-run-unless-ghost (later e es) s n ht hg =
+  tracked-run-unless-ghost es (step e s) n
+    (tracked-step-unless-ghost e s n ht hstep-g)
+    hg
+  where
+    hstep-g : seen n (ghostOf (step e s)) ≡ false
+    hstep-g = not-true-is-false-b (seen n (ghostOf (step e s))) (λ hs.
+      true≢false (sym (ghost-mono-run es (step e s) n hs) ∙ hg))
+
+-- A tracked packet that has not been acknowledged, lost, or discarded stays tracked.
+theorem-tracked-until-settled : (w mtu : ℕ) → (es1 es2 : EventList) → (n : ℕ) →
+    has n (trackedOf (run es1 (initial w mtu))) ≡ true →
+    seen n (ghostOf (run es2 (run es1 (initial w mtu)))) ≡ false →
+    has n (trackedOf (run es2 (run es1 (initial w mtu)))) ≡ true
+theorem-tracked-until-settled w mtu es1 es2 n ht hg =
+  tracked-run-unless-ghost es2 (run es1 (initial w mtu)) n ht hg
+
+-- Helper for theorem-late-ack: an absent packet makes ack a no-op.
+ack-absent : (n gr : ℕ) → (s : State) → has n (trackedOf s) ≡ false →
+    step (ack n gr) s ≡ s
+unfolding step trackedOf
+ack-absent n gr (state nxt ts inf win mtu g) hh =
+  subst (λ c.
+      cond c
+        (state nxt (remove n ts) (inf - sizeOf n ts) (win + gr) mtu (more n g))
+        (state nxt ts inf win mtu g) ≡
+      state nxt ts inf win mtu g)
+    (sym hh) refl
+
+not-has-of-seen-ghost : (n : ℕ) → (s : State) → invOnce s →
+    seen n (ghostOf s) ≡ true → has n (trackedOf s) ≡ false
+unfolding invOnce
+not-has-of-seen-ghost n s honce hs =
+  not-true-is-false-b (has n (trackedOf s)) (λ hh.
+    not-suc-le-zero (le_of_suc-le-suc
+      (le_trans
+        (add-le-add (countTracked-pos-of-has n (trackedOf s) hh)
+          (countNum-pos-of-seen n (ghostOf s) hs))
+        (honce n))))
+
+-- Acknowledging a packet already in the ghost list, or one not below the next packet number, leaves the whole state unchanged.
+theorem-late-ack : (w mtu : ℕ) → (es : EventList) → (n gr : ℕ) →
+    (seen n (ghostOf (run es (initial w mtu))) ≡ true) ⊎
+    (nextOf (run es (initial w mtu)) ≤ n) →
+    step (ack n gr) (run es (initial w mtu)) ≡ run es (initial w mtu)
+unfolding good invBelow
+theorem-late-ack w mtu es n gr (inl hghost) =
+  ack-absent n gr (run es (initial w mtu))
+    (not-has-of-seen-ghost n (run es (initial w mtu)) (good-run w mtu es).1 hghost)
+theorem-late-ack w mtu es n gr (inr hge) =
+  ack-absent n gr (run es (initial w mtu))
+    (allBelow-not-has (nextOf (run es (initial w mtu))) n
+      (trackedOf (run es (initial w mtu))) (good-run w mtu es).2 hge)
+
+-- The congestion window never falls below two datagrams.
+theorem-window-floor : (w mtu : ℕ) → (es : EventList) →
+    two * mtuOf (run es (initial w mtu)) ≤ windowOf (run es (initial w mtu))
+unfolding good invFloor
+theorem-window-floor w mtu es = (good-run w mtu es).4
+
+-- Helper for theorem-never-wedged: two * mtu ≥ 1 when mtu ≥ 1.
+one-le-two-mul : (mtu : ℕ) → one ≤ mtu → one ≤ two * mtu
+one-le-two-mul mtu h =
+  subst (λ x. one ≤ x) (sym (two-mul mtu)) (le_trans h (le-add_right mtu mtu))
+
+send-when-lt : (b nxt inf win mtu : ℕ) → (ts : Tracked) → (g : Numbers) →
+    ltB inf win ≡ true →
+    step (send b) (state nxt ts inf win mtu g) ≡
+      state (suc nxt) (track nxt b ts) (inf + b) win mtu g
+unfolding step
+send-when-lt b nxt inf win mtu ts g hlt =
+  subst (λ c.
+      cond c
+        (state (suc nxt) (track nxt b ts) (inf + b) win mtu g)
+        (state nxt ts inf win mtu g) ≡
+      state (suc nxt) (track nxt b ts) (inf + b) win mtu g)
+    (sym hlt) refl
+
+never-wedged-from : (mtu : ℕ) → (s : State) → good mtu s → (b : ℕ) →
+    trackedOf s ≡ empty →
+    (inFlightOf s ≡ zero) ×
+    (one ≤ mtu → trackedOf (step (send b) s) ≡ track (nextOf s) b empty)
+unfolding good invNoLeak invFloor invMtu nextOf trackedOf inFlightOf windowOf mtuOf sumBytes
+never-wedged-from mtu (state nxt ts inf win m g) gd b hempty = (hinf0, hsend)
+  where
+    hinf0 : inf ≡ zero
+    hinf0 = gd.0 ∙ ap sumBytes hempty
+
+    hsend : one ≤ mtu →
+      trackedOf (step (send b) (state nxt ts inf win m g)) ≡ track nxt b empty
+    hsend hmtu =
+      ap trackedOf (send-when-lt b nxt inf win m ts g hlt)
+      ∙ ap (track nxt b) hempty
+      where
+        hm : one ≤ m
+        hm = subst (λ x. one ≤ x) (sym gd.5) hmtu
+        hwin : zero < win
+        hwin = le_trans (one-le-two-mul m hm) gd.4
+        hlt : ltB inf win ≡ true
+        hlt = subst (λ x. ltB x win ≡ true) (sym hinf0) (ltB-complete zero win hwin)
+
+-- When no packet is tracked, bytes in flight are zero, and with mtu at least one, sending any packet tracks it.
+theorem-never-wedged : (w mtu : ℕ) → (es : EventList) → (b : ℕ) →
+    trackedOf (run es (initial w mtu)) ≡ empty →
+    (inFlightOf (run es (initial w mtu)) ≡ zero) ×
+    (one ≤ mtu →
+      trackedOf (step (send b) (run es (initial w mtu))) ≡
+        track (nextOf (run es (initial w mtu))) b empty)
+theorem-never-wedged w mtu es b hempty =
+  never-wedged-from mtu (run es (initial w mtu)) (good-run w mtu es) b hempty
+
+-- Helper for theorem-window-respected.
+window-respected-branch : (c : Bool) → (b nxt inf win mtu : ℕ) → (ts : Tracked) → (g : Numbers) →
+    c ≡ ltB inf win →
+    has nxt ts ≡ false →
+    has nxt (trackedOf (cond c
+      (state (suc nxt) (track nxt b ts) (inf + b) win mtu g)
+      (state nxt ts inf win mtu g))) ≡ true →
+    (inf < win) ×
+    (inFlightOf (cond c
+      (state (suc nxt) (track nxt b ts) (inf + b) win mtu g)
+      (state nxt ts inf win mtu g)) <
+     windowOf (cond c
+      (state (suc nxt) (track nxt b ts) (inf + b) win mtu g)
+      (state nxt ts inf win mtu g)) + b)
+unfolding trackedOf inFlightOf windowOf
+window-respected-branch false b nxt inf win mtu ts g hc hnot hh =
+  absurd (true≢false (sym hh ∙ hnot))
+window-respected-branch true b nxt inf win mtu ts g hc hnot hh =
+  (hlt, add-lt-add_of_lt_of_le hlt (le_refl b))
+  where
+    hlt : inf < win
+    hlt = ltB-sound inf win (sym hc)
+
+-- Sending tracks a packet only when bytes in flight were below the window, leaving bytes in flight below the window plus that packet's size.
+theorem-window-respected : (w mtu : ℕ) → (es : EventList) → (b : ℕ) →
+    has (nextOf (run es (initial w mtu)))
+      (trackedOf (step (send b) (run es (initial w mtu)))) ≡ true →
+    (inFlightOf (run es (initial w mtu)) < windowOf (run es (initial w mtu))) ×
+    (inFlightOf (step (send b) (run es (initial w mtu))) <
+      windowOf (step (send b) (run es (initial w mtu))) + b)
+unfolding step good invBelow nextOf trackedOf inFlightOf windowOf
+theorem-window-respected w mtu es b hh = go (run es (initial w mtu)) (good-run w mtu es) hh
+  where
+    go : (s : State) → good mtu s →
+      has (nextOf s) (trackedOf (step (send b) s)) ≡ true →
+      (inFlightOf s < windowOf s) ×
+      (inFlightOf (step (send b) s) < windowOf (step (send b) s) + b)
+    go (state nxt ts inf win m g) gd h =
+      window-respected-branch (ltB inf win) b nxt inf win m ts g refl
+        (allBelow-not-has nxt nxt ts gd.2 (le_refl nxt)) h
+
+-- ── Closed examples by refl (showing the theorems are non-trivial) ──────────
+
+-- Example 1 (no leak): send 3, send 2, ack 0 (+1), lose 1, send 1, reroute 0, send 4, discard.
+example-no-leak :
+    let s = run
+      (later (send (suc (suc (suc zero))))
+      (later (send two)
+      (later (ack zero one)
+      (later (lose one)
+      (later (send one)
+      (later (reroute zero)
+      (later (send (suc (suc (suc (suc zero)))))
+      (later discard finish))))))))
+      (initial (suc (suc (suc (suc zero)))) two)
+    in (inFlightOf s ≡ zero) × (sumBytes (trackedOf s) ≡ zero)
+unfolding run step initial inFlightOf trackedOf sumBytes dropBytes zeroSizes
+  ltB has remove sizeOf equal
+example-no-leak = (refl, refl)
+
+-- Example 2 (settled once): send 1, ack 0, lose 0, ack 0 — number 0 appears exactly once in ghost.
+example-settled-once :
+    let s = run
+      (later (send one)
+      (later (ack zero zero)
+      (later (lose zero)
+      (later (ack zero one) finish))))
+      (initial two one)
+    in (countTracked zero (trackedOf s) ≡ zero) × (countNum zero (ghostOf s) ≡ one)
+unfolding run step initial trackedOf ghostOf countTracked countNum
+  ltB has remove sizeOf equal
+example-settled-once = (refl, refl)
+
+-- Example 3 (tracked until settled): send 1 (pn 0), send 1 (pn 1), skip (pn 2), ack 1, reroute 0 — pn 0 stays tracked.
+example-tracked-until-settled :
+    let s = run
+      (later (send one)
+      (later (send one)
+      (later skip
+      (later (ack one zero)
+      (later (reroute zero) finish)))))
+      (initial two one)
+    in (has zero (trackedOf s) ≡ true) × (seen zero (ghostOf s) ≡ false)
+unfolding run step initial trackedOf ghostOf has seen zeroSizes
+  ltB remove sizeOf equal
+example-tracked-until-settled = (refl, refl)
+
+-- Example 4 (late ack): send 1 (pn 0), lose 0, then ack 0 (+5) and ack 1 (+5) are both exact no-ops.
+example-late-ack :
+    let s1 = run (later (send one) (later (lose zero) finish)) (initial two one)
+    in (step (ack zero (suc (suc (suc (suc (suc zero)))))) s1 ≡ s1) ×
+       (step (ack one (suc (suc (suc (suc (suc zero)))))) s1 ≡ s1)
+unfolding run step initial ltB has remove sizeOf equal
+example-late-ack = (refl, refl)
+
+-- Example 5 (window floor): start at w=1, mtu=1 (window=2); congestion and collapse both hold at the floor 2.
+example-window-floor :
+    let s = run (later congestion (later collapse finish)) (initial one one)
+    in windowOf s ≡ two
+unfolding run step initial windowOf
+example-window-floor = refl
+
+-- Example 6 (never wedged): window=2, send 2 fills it, next send 1 is refused, ack 0 empties tracked, then send 1 tracks pn 1.
+example-never-wedged :
+    let s1 = run (later (send two) finish) (initial two one) in
+    let s2 = step (send one) s1 in
+    let s3 = step (ack zero zero) s2 in
+    let s4 = step (send one) s3 in
+    (s2 ≡ s1) × (trackedOf s3 ≡ empty) × (inFlightOf s3 ≡ zero) × (trackedOf s4 ≡ track one one empty)
+unfolding run step initial trackedOf inFlightOf ltB has remove sizeOf equal
+example-never-wedged = (refl, refl, refl, refl)
+
+-- Example 7 (window respected): window=2, send 3 succeeds (0 < 2, leaving inFlight=3 < 5), then send 1 is refused (3 not < 2).
+example-window-respected :
+    let three = suc two in
+    let s1 = step (send three) (initial two one) in
+    let s2 = step (send one) s1 in
+    (inFlightOf s1 ≡ three) × (windowOf s1 ≡ two) × (s2 ≡ s1)
+unfolding step initial inFlightOf windowOf ltB
+example-window-respected = (refl, refl, refl)

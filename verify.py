@@ -44,6 +44,8 @@ CHECKS = {
     "window check finds a broken window": lambda: run(sys.executable, "proof/check_window.py", "--mutate"),
     "flow control matches Rattle": lambda: run(sys.executable, "proof/check_credit.py"),
     "flow control check finds a broken limit": lambda: run(sys.executable, "proof/check_credit.py", "--mutate"),
+    "congestion accounting matches Rattle": lambda: run(sys.executable, "proof/check_flight.py"),
+    "congestion check finds a broken count": lambda: run(sys.executable, "proof/check_flight.py", "--mutate"),
     "Blood port matches Rattle": lambda: run(sys.executable, "compare_blood.py"),
     "Blood comparison finds a broken set": lambda: run(sys.executable, "compare_blood.py", "--mutate"),
 }
