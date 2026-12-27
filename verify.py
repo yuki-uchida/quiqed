@@ -42,6 +42,8 @@ CHECKS = {
     "send check finds a broken buffer": lambda: run(sys.executable, "proof/check_send.py", "--mutate"),
     "packet number window matches Rattle": lambda: run(sys.executable, "proof/check_window.py"),
     "window check finds a broken window": lambda: run(sys.executable, "proof/check_window.py", "--mutate"),
+    "flow control matches Rattle": lambda: run(sys.executable, "proof/check_credit.py"),
+    "flow control check finds a broken limit": lambda: run(sys.executable, "proof/check_credit.py", "--mutate"),
     "Blood port matches Rattle": lambda: run(sys.executable, "compare_blood.py"),
     "Blood comparison finds a broken set": lambda: run(sys.executable, "compare_blood.py", "--mutate"),
 }

@@ -1,0 +1,948 @@
+-- Credit: one-direction QUIC flow control across any finite number of streams.
+-- Models fill (sender spending credit), handle_stream (receiver checking it),
+-- consume/read (receiver announcing higher limits), and handle_max_stream_data
+-- / MAX_DATA (sender adopting higher limits) under arbitrary loss, repetition
+-- and reordering.
+from std.Bool use Bool, false, true, cond, ◌&&◌
+from std.Nat use ℕ, suc, zero, one, ◌+◌, ◌-◌, ◌≤◌, ◌<◌, min, max, zero-le, suc-le-suc,
+  le_refl, le_trans, le_of_eq, le_of_suc-le-suc, not-suc-le-zero,
+  le-max_left, max-le, max-eq_left, max-eq_right,
+  min-le_left, min-le_right, add-le-add, zero-add, suc-add, add_assoc, add_comm,
+  add-sub_of_le, add-sub_cancel_left, pred-le-pred, suc-sub-suc, le-add_right, zero-sub
+from std.Option use Option, none, some, some-injective, none-ne-some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A finite list of initial per-stream windows.
+data NatList : Type 0 where
+  noNat : NatList
+  consNat : ℕ → NatList → NatList
+
+-- Per-stream state: sender's known limit, sender's highest offset sent,
+-- receiver's announced limit, receiver's highest offset received.
+data Stream : Type 0 where
+  stream : ℕ → ℕ → ℕ → ℕ → Stream
+
+sLimit : Stream → ℕ
+sLimit (stream sl ss rl rr) = sl
+
+sSent : Stream → ℕ
+sSent (stream sl ss rl rr) = ss
+
+rLimit : Stream → ℕ
+rLimit (stream sl ss rl rr) = rl
+
+rRecv : Stream → ℕ
+rRecv (stream sl ss rl rr) = rr
+
+-- A finite list of streams, indexed from zero.
+data Streams : Type 0 where
+  noStream : Streams
+  consStream : Stream → Streams → Streams
+
+-- A message in the network (kept forever once sent).
+data Msg : Type 0 where
+  dataMsg : ℕ → ℕ → Msg
+  connCredit : ℕ → Msg
+  streamCredit : ℕ → ℕ → Msg
+
+-- The network history: oldest first, so the m-th message keeps index m forever.
+data MsgList : Type 0 where
+  noMsg : MsgList
+  consMsg : Msg → MsgList → MsgList
+
+-- Connection state for one direction:
+-- sender's known connection limit, receiver's announced connection limit,
+-- per-stream state list, network history, and whether FLOW_CONTROL_ERROR fired.
+data State : Type 0 where
+  state : ℕ → ℕ → Streams → MsgList → Bool → State
+
+sMaxOf : State → ℕ
+sMaxOf (state sm rm ss net v) = sm
+
+rMaxOf : State → ℕ
+rMaxOf (state sm rm ss net v) = rm
+
+streamsOf : State → Streams
+streamsOf (state sm rm ss net v) = ss
+
+netOf : State → MsgList
+netOf (state sm rm ss net v) = net
+
+violatedOf : State → Bool
+violatedOf (state sm rm ss net v) = v
+
+-- Events: extend stream i by k bytes (clamped to limits), announce connection
+-- credit c, announce stream i credit c, or deliver the m-th message sent so far.
+data Event : Type 0 where
+  send : ℕ → ℕ → Event
+  announce : ℕ → Event
+  announceStream : ℕ → ℕ → Event
+  deliver : ℕ → Event
+
+-- A finite sequence of events.
+data EventList : Type 0 where
+  finish : EventList
+  later : Event → EventList → EventList
+
+-- Boolean test for a ≤ b.
+leB : ℕ → ℕ → Bool
+leB zero m = true
+leB (suc n) zero = false
+leB (suc n) (suc m) = leB n m
+
+-- Sum of highest sent offsets across all streams.
+sumSent : Streams → ℕ
+sumSent noStream = zero
+sumSent (consStream st rest) = sSent st + sumSent rest
+
+-- Sum of highest received offsets across all streams.
+sumRecv : Streams → ℕ
+sumRecv noStream = zero
+sumRecv (consStream st rest) = rRecv st + sumRecv rest
+
+-- Look up stream i.
+getStream : ℕ → Streams → Option Stream
+getStream i noStream = none
+getStream zero (consStream st rest) = some st
+getStream (suc i) (consStream st rest) = getStream i rest
+
+-- Replace stream i; out-of-bounds indices leave the list unchanged.
+setStream : ℕ → Stream → Streams → Streams
+setStream i st noStream = noStream
+setStream zero st (consStream old rest) = consStream st rest
+setStream (suc i) st (consStream old rest) = consStream old (setStream i st rest)
+
+-- Look up the m-th message sent so far.
+getMsg : ℕ → MsgList → Option Msg
+getMsg m noMsg = none
+getMsg zero (consMsg msg rest) = some msg
+getMsg (suc m) (consMsg msg rest) = getMsg m rest
+
+-- Append a new message to the network history.
+snocMsg : MsgList → Msg → MsgList
+snocMsg noMsg msg = consMsg msg noMsg
+snocMsg (consMsg old rest) msg = consMsg old (snocMsg rest msg)
+
+-- Number of messages sent so far.
+msgCount : MsgList → ℕ
+msgCount noMsg = zero
+msgCount (consMsg msg rest) = suc (msgCount rest)
+
+-- Build initial streams from a list of per-stream windows (equal on both sides, offsets zero).
+initStreams : NatList → Streams
+initStreams noNat = noStream
+initStreams (consNat w rest) = consStream (stream w zero w zero) (initStreams rest)
+
+-- Initial state: matching connection and stream windows, zero offsets, empty network, not violated.
+start : ℕ → NatList → State
+start cMax ws = state cMax cMax (initStreams ws) noMsg false
+
+-- Send up to k new bytes on stream i, clamped to both stream and connection limits.
+applySendAt : Option Stream → ℕ → ℕ → State → State
+applySendAt none i k s = s
+applySendAt (some (stream sLim sSnt rLim rRcv)) i k (state sMax rMax ss net v) =
+  state sMax rMax
+    (setStream i (stream sLim newEnd rLim rRcv) ss)
+    (snocMsg net (dataMsg i newEnd))
+    v
+  where
+    streamRoom : ℕ
+    streamRoom = sLim - sSnt
+    connRoom : ℕ
+    connRoom = sMax - sumSent ss
+    delta : ℕ
+    delta = min k (min streamRoom connRoom)
+    newEnd : ℕ
+    newEnd = sSnt + delta
+
+-- Receiver raises stream i's announced limit to max(old, c) and puts a credit message in the network.
+applyAnnounceStreamAt : Option Stream → ℕ → ℕ → State → State
+applyAnnounceStreamAt none i c s = s
+applyAnnounceStreamAt (some (stream sLim sSnt rLim rRcv)) i c (state sMax rMax ss net v) =
+  state sMax rMax
+    (setStream i (stream sLim sSnt (max rLim c) rRcv) ss)
+    (snocMsg net (streamCredit i (max rLim c)))
+    v
+
+-- Receiver checks a data message against both announced limits.
+applyDeliverDataAt : Option Stream → ℕ → ℕ → State → State
+applyDeliverDataAt none i end s = s
+applyDeliverDataAt (some (stream sLim sSnt rLim rRcv)) i end (state sMax rMax ss net v) =
+  cond (leB end rLim && leB (end - rRcv) (rMax - sumRecv ss))
+    (state sMax rMax (setStream i (stream sLim sSnt rLim (max rRcv end)) ss) net v)
+    (state sMax rMax ss net true)
+
+-- Sender adopts a stream credit message if it raises the known stream limit.
+applyDeliverStreamCreditAt : Option Stream → ℕ → ℕ → State → State
+applyDeliverStreamCreditAt none i c s = s
+applyDeliverStreamCreditAt (some (stream sLim sSnt rLim rRcv)) i c (state sMax rMax ss net v) =
+  state sMax rMax
+    (setStream i (stream (max sLim c) sSnt rLim rRcv) ss)
+    net
+    v
+
+-- Deliver a message from the network.
+applyDeliverMsg : Msg → State → State
+applyDeliverMsg (dataMsg i end) s =
+  applyDeliverDataAt (getStream i (streamsOf s)) i end s
+applyDeliverMsg (connCredit c) (state sMax rMax ss net v) =
+  state (max sMax c) rMax ss net v
+applyDeliverMsg (streamCredit i c) s =
+  applyDeliverStreamCreditAt (getStream i (streamsOf s)) i c s
+
+applyDeliverOpt : Option Msg → State → State
+applyDeliverOpt none s = s
+applyDeliverOpt (some msg) s = applyDeliverMsg msg s
+
+-- Apply one event to a state.
+step : Event → State → State
+step (send i k) s = applySendAt (getStream i (streamsOf s)) i k s
+step (announce c) (state sMax rMax ss net v) =
+  state sMax (max rMax c) ss (snocMsg net (connCredit (max rMax c))) v
+step (announceStream i c) s =
+  applyAnnounceStreamAt (getStream i (streamsOf s)) i c s
+step (deliver m) s = applyDeliverOpt (getMsg m (netOf s)) s
+
+-- Run a finite sequence of events from a state.
+run : EventList → State → State
+run finish s = s
+run (later e es) s = run es (step e s)
+
+-- Helper lemmas (internal to the proofs below).
+
+-- Boolean and comparison helpers.
+and-true-intro : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+and-true-intro a b ha hb =
+  subst (λ x. (x && b) ≡ true) (sym ha)
+    (subst (λ y. (true && y) ≡ true) (sym hb) refl)
+
+leB-complete : (a b : ℕ) → a ≤ b → leB a b ≡ true
+unfolding leB
+leB-complete zero b h = refl
+leB-complete (suc a) zero h = absurd (not-suc-le-zero h)
+leB-complete (suc a) (suc b) h = leB-complete a b (le_of_suc-le-suc h)
+
+-- Arithmetic helpers.
+sub-le-sub-right : {a b : ℕ} → a ≤ b → (c : ℕ) → a - c ≤ b - c
+sub-le-sub-right h zero = h
+sub-le-sub-right h (suc c) = pred-le-pred (sub-le-sub-right h c)
+
+le-sub-of-add-le : (a b d : ℕ) → a + d ≤ b → d ≤ b - a
+le-sub-of-add-le a b d h =
+  subst (λ x. x ≤ b - a) (add-sub_cancel_left a d) (sub-le-sub-right h a)
+
+le-add-sub-of-le : (a b d : ℕ) → a ≤ b → d ≤ b - a → a + d ≤ b
+le-add-sub-of-le a b d hab hd =
+  le_trans (add-le-add (le_refl a) hd) (le_of_eq (add-sub_of_le hab))
+
+max-eq-add-sub : (r e : ℕ) → max r e ≡ r + (e - r)
+max-eq-add-sub zero e = sym (zero-add e)
+max-eq-add-sub (suc r) zero = ap (λ x. suc r + x) (sym (zero-sub (suc r)))
+max-eq-add-sub (suc r) (suc e) =
+  ap suc (max-eq-add-sub r e)
+  ∙ sym (suc-add r (e - r))
+  ∙ ap (λ x. suc r + x) (sym (suc-sub-suc e r))
+
+-- List lookup and update lemmas for Streams.
+getStream-set-same : (i : ℕ) → (old new : Stream) → (ss : Streams) →
+  getStream i ss ≡ some old →
+  getStream i (setStream i new ss) ≡ some new
+unfolding getStream setStream
+getStream-set-same i old new noStream h = absurd (none-ne-some old h)
+getStream-set-same zero old new (consStream st rest) h = refl
+getStream-set-same (suc i) old new (consStream st rest) h =
+  getStream-set-same i old new rest h
+
+getStream-set-at : (i j : ℕ) → (old new : Stream) → (ss : Streams) →
+  (st : Stream) →
+  getStream i ss ≡ some old →
+  getStream j ss ≡ some st →
+  sSent old ≤ sSent new →
+  rLimit old ≤ rLimit new →
+  (st' : Stream) × (getStream j (setStream i new ss) ≡ some st') ×
+    (sSent st ≤ sSent st') × (rLimit st ≤ rLimit st')
+unfolding getStream setStream
+getStream-set-at i j old new noStream st hi hj hs hr =
+  absurd (none-ne-some old hi)
+getStream-set-at zero zero old new (consStream hd rest) st hi hj hs hr =
+  (new, refl,
+   subst (λ x. sSent x ≤ sSent new) eq hs,
+   subst (λ x. rLimit x ≤ rLimit new) eq hr)
+  where
+    eq : old ≡ st
+    eq = some-injective old st (sym hi ∙ hj)
+getStream-set-at zero (suc j) old new (consStream hd rest) st hi hj hs hr =
+  (st, hj, le_refl (sSent st), le_refl (rLimit st))
+getStream-set-at (suc i) zero old new (consStream hd rest) st hi hj hs hr =
+  (st, hj, le_refl (sSent st), le_refl (rLimit st))
+getStream-set-at (suc i) (suc j) old new (consStream hd rest) st hi hj hs hr =
+  getStream-set-at i j old new rest st hi hj hs hr
+
+-- Sum lemmas.
+sumSent-set-add : (i : ℕ) → (old new : Stream) → (ss : Streams) → (delta : ℕ) →
+  getStream i ss ≡ some old →
+  sSent new ≡ sSent old + delta →
+  sumSent (setStream i new ss) ≡ sumSent ss + delta
+unfolding getStream setStream sumSent
+sumSent-set-add i old new noStream delta h heq = absurd (none-ne-some old h)
+sumSent-set-add zero old new (consStream hd rest) delta h heq =
+  ap (λ x. x + sumSent rest) (heq ∙ ap (λ y. y + delta) (ap sSent (some-injective old hd (sym h))))
+  ∙ add_assoc (sSent hd) delta (sumSent rest)
+  ∙ ap (λ x. sSent hd + x) (add_comm delta (sumSent rest))
+  ∙ sym (add_assoc (sSent hd) (sumSent rest) delta)
+sumSent-set-add (suc i) old new (consStream hd rest) delta h heq =
+  ap (λ x. sSent hd + x) (sumSent-set-add i old new rest delta h heq)
+  ∙ sym (add_assoc (sSent hd) (sumSent rest) delta)
+
+sumSent-set-same : (i : ℕ) → (old new : Stream) → (ss : Streams) →
+  getStream i ss ≡ some old →
+  sSent new ≡ sSent old →
+  sumSent (setStream i new ss) ≡ sumSent ss
+unfolding getStream setStream sumSent
+sumSent-set-same i old new noStream h heq = absurd (none-ne-some old h)
+sumSent-set-same zero old new (consStream hd rest) h heq =
+  ap (λ x. x + sumSent rest) (heq ∙ ap sSent (some-injective old hd (sym h)))
+sumSent-set-same (suc i) old new (consStream hd rest) h heq =
+  ap (λ x. sSent hd + x) (sumSent-set-same i old new rest h heq)
+
+sumRecv-set-add : (i : ℕ) → (old new : Stream) → (ss : Streams) → (delta : ℕ) →
+  getStream i ss ≡ some old →
+  rRecv new ≡ rRecv old + delta →
+  sumRecv (setStream i new ss) ≡ sumRecv ss + delta
+unfolding getStream setStream sumRecv
+sumRecv-set-add i old new noStream delta h heq = absurd (none-ne-some old h)
+sumRecv-set-add zero old new (consStream hd rest) delta h heq =
+  ap (λ x. x + sumRecv rest) (heq ∙ ap (λ y. y + delta) (ap rRecv (some-injective old hd (sym h))))
+  ∙ add_assoc (rRecv hd) delta (sumRecv rest)
+  ∙ ap (λ x. rRecv hd + x) (add_comm delta (sumRecv rest))
+  ∙ sym (add_assoc (rRecv hd) (sumRecv rest) delta)
+sumRecv-set-add (suc i) old new (consStream hd rest) delta h heq =
+  ap (λ x. rRecv hd + x) (sumRecv-set-add i old new rest delta h heq)
+  ∙ sym (add_assoc (rRecv hd) (sumRecv rest) delta)
+
+sumRecv-set-same : (i : ℕ) → (old new : Stream) → (ss : Streams) →
+  getStream i ss ≡ some old →
+  rRecv new ≡ rRecv old →
+  sumRecv (setStream i new ss) ≡ sumRecv ss
+unfolding getStream setStream sumRecv
+sumRecv-set-same i old new noStream h heq = absurd (none-ne-some old h)
+sumRecv-set-same zero old new (consStream hd rest) h heq =
+  ap (λ x. x + sumRecv rest) (heq ∙ ap rRecv (some-injective old hd (sym h)))
+sumRecv-set-same (suc i) old new (consStream hd rest) h heq =
+  ap (λ x. rRecv hd + x) (sumRecv-set-same i old new rest h heq)
+
+-- Universal predicates over Streams and MsgList.
+AllStreams : (Stream → Type 0) → Streams → Type 0
+AllStreams P noStream = Unit
+AllStreams P (consStream st rest) = P st × AllStreams P rest
+
+allStreams-get : (P : Stream → Type 0) → (i : ℕ) → (ss : Streams) → (st : Stream) →
+  AllStreams P ss → getStream i ss ≡ some st → P st
+unfolding AllStreams getStream
+allStreams-get P i noStream st hall hg = absurd (none-ne-some st hg)
+allStreams-get P zero (consStream hd rest) st hall hg =
+  subst P (some-injective hd st hg) hall.0
+allStreams-get P (suc i) (consStream hd rest) st hall hg =
+  allStreams-get P i rest st hall.1 hg
+
+allStreams-set : (P : Stream → Type 0) → (i : ℕ) → (new : Stream) → (ss : Streams) →
+  AllStreams P ss → P new → AllStreams P (setStream i new ss)
+unfolding AllStreams setStream
+allStreams-set P i new noStream hall hnew = tt
+allStreams-set P zero new (consStream hd rest) hall hnew = (hnew, hall.1)
+allStreams-set P (suc i) new (consStream hd rest) hall hnew =
+  (hall.0, allStreams-set P i new rest hall.1 hnew)
+
+AllMsgs : (Msg → Type 0) → MsgList → Type 0
+AllMsgs P noMsg = Unit
+AllMsgs P (consMsg msg rest) = P msg × AllMsgs P rest
+
+allMsgs-get : (P : Msg → Type 0) → (m : ℕ) → (net : MsgList) → (msg : Msg) →
+  AllMsgs P net → getMsg m net ≡ some msg → P msg
+unfolding AllMsgs getMsg
+allMsgs-get P m noMsg msg hall hg = absurd (none-ne-some msg hg)
+allMsgs-get P zero (consMsg hd rest) msg hall hg =
+  subst P (some-injective hd msg hg) hall.0
+allMsgs-get P (suc m) (consMsg hd rest) msg hall hg =
+  allMsgs-get P m rest msg hall.1 hg
+
+allMsgs-snoc : (P : Msg → Type 0) → (net : MsgList) → (msg : Msg) →
+  AllMsgs P net → P msg → AllMsgs P (snocMsg net msg)
+unfolding AllMsgs snocMsg
+allMsgs-snoc P noMsg msg hall hmsg = (hmsg, tt)
+allMsgs-snoc P (consMsg hd rest) msg hall hmsg =
+  (hall.0, allMsgs-snoc P rest msg hall.1 hmsg)
+
+allMsgs-mono : (P Q : Msg → Type 0) → ((msg : Msg) → P msg → Q msg) →
+  (net : MsgList) → AllMsgs P net → AllMsgs Q net
+unfolding AllMsgs
+allMsgs-mono P Q f noMsg hall = tt
+allMsgs-mono P Q f (consMsg hd rest) hall =
+  (f hd hall.0, allMsgs-mono P Q f rest hall.1)
+
+getMsg-snoc-end : (net : MsgList) → (msg : Msg) →
+  getMsg (msgCount net) (snocMsg net msg) ≡ some msg
+unfolding msgCount snocMsg getMsg
+getMsg-snoc-end noMsg msg = refl
+getMsg-snoc-end (consMsg hd rest) msg = getMsg-snoc-end rest msg
+
+-- Stream and connection invariants.
+streamGood : Stream → Type 0
+streamGood (stream sLim sSnt rLim rRcv) =
+  (sSnt ≤ sLim) × (sLim ≤ rLim) × (rRcv ≤ sSnt)
+
+sumRecv-le-sumSent : (ss : Streams) → AllStreams streamGood ss → sumRecv ss ≤ sumSent ss
+unfolding AllStreams sumRecv sumSent streamGood rRecv sSent
+sumRecv-le-sumSent noStream hall = zero-le
+sumRecv-le-sumSent (consStream (stream sl ss rl rr) rest) hall =
+  add-le-add hall.0.2 (sumRecv-le-sumSent rest hall.1)
+
+msgGood : ℕ → Streams → Msg → Type 0
+msgGood rMax ss (dataMsg i end) =
+  (st : Stream) × (getStream i ss ≡ some st) × (end ≤ sSent st)
+msgGood rMax ss (connCredit c) = c ≤ rMax
+msgGood rMax ss (streamCredit i c) =
+  (st : Stream) × (getStream i ss ≡ some st) × (c ≤ rLimit st)
+
+msgGood-mono : (rMax rMax' : ℕ) → (i : ℕ) → (old new : Stream) → (ss : Streams) →
+  getStream i ss ≡ some old →
+  rMax ≤ rMax' →
+  sSent old ≤ sSent new →
+  rLimit old ≤ rLimit new →
+  (msg : Msg) → msgGood rMax ss msg → msgGood rMax' (setStream i new ss) msg
+unfolding msgGood
+msgGood-mono rMax rMax' i old new ss hi hr hs hrl (dataMsg j end) hm =
+  (res.0, res.1, le_trans hm.2 res.2)
+  where
+    res : (st' : Stream) × (getStream j (setStream i new ss) ≡ some st') ×
+      (sSent hm.0 ≤ sSent st') × (rLimit hm.0 ≤ rLimit st')
+    res = getStream-set-at i j old new ss hm.0 hi hm.1 hs hrl
+msgGood-mono rMax rMax' i old new ss hi hr hs hrl (connCredit c) hm =
+  le_trans hm hr
+msgGood-mono rMax rMax' i old new ss hi hr hs hrl (streamCredit j c) hm =
+  (res.0, res.1, le_trans hm.2 res.3)
+  where
+    res : (st' : Stream) × (getStream j (setStream i new ss) ≡ some st') ×
+      (sSent hm.0 ≤ sSent st') × (rLimit hm.0 ≤ rLimit st')
+    res = getStream-set-at i j old new ss hm.0 hi hm.1 hs hrl
+
+msgGood-raise-rMax : (rMax rMax' : ℕ) → (ss : Streams) →
+  rMax ≤ rMax' →
+  (msg : Msg) → msgGood rMax ss msg → msgGood rMax' ss msg
+unfolding msgGood
+msgGood-raise-rMax rMax rMax' ss hr (dataMsg j end) hm = hm
+msgGood-raise-rMax rMax rMax' ss hr (connCredit c) hm = le_trans hm hr
+msgGood-raise-rMax rMax rMax' ss hr (streamCredit j c) hm = hm
+
+good : State → Type 0
+good (state sMax rMax ss net v) =
+  (v ≡ false) ×
+  (sumSent ss ≤ sMax) ×
+  (sMax ≤ rMax) ×
+  AllStreams streamGood ss ×
+  AllMsgs (msgGood rMax ss) net
+
+-- Initial state satisfies the invariant.
+sumSent-init : (ws : NatList) → sumSent (initStreams ws) ≡ zero
+unfolding sumSent initStreams sSent
+sumSent-init noNat = refl
+sumSent-init (consNat w rest) = zero-add (sumSent (initStreams rest)) ∙ sumSent-init rest
+
+allStreams-init : (ws : NatList) → AllStreams streamGood (initStreams ws)
+unfolding AllStreams streamGood initStreams
+allStreams-init noNat = tt
+allStreams-init (consNat w rest) = ((zero-le, le_refl w, zero-le), allStreams-init rest)
+
+good-start : (cMax : ℕ) → (ws : NatList) → good (start cMax ws)
+unfolding good start AllMsgs
+good-start cMax ws =
+  (refl,
+   subst (λ x. x ≤ cMax) (sym (sumSent-init ws)) zero-le,
+   le_refl cMax,
+   allStreams-init ws,
+   tt)
+
+-- Preservation of `good` by each event.
+good-send-at : (o : Option Stream) → (i k : ℕ) → (s : State) →
+  o ≡ getStream i (streamsOf s) →
+  good s → good (applySendAt o i k s)
+unfolding applySendAt good streamGood msgGood streamsOf sSent rLimit
+good-send-at none i k (state sMax rMax ss net v) ho hg = hg
+good-send-at (some (stream sLim sSnt rLim rRcv)) i k (state sMax rMax ss net v) ho hg =
+  (hg.0, newSumLe, hg.2, newAllStreams, newAllMsgs)
+  where
+    old : Stream
+    old = stream sLim sSnt rLim rRcv
+    hi : getStream i ss ≡ some old
+    hi = sym ho
+    hOldGood : streamGood old
+    hOldGood = allStreams-get streamGood i ss old hg.3 hi
+    streamRoom : ℕ
+    streamRoom = sLim - sSnt
+    connRoom : ℕ
+    connRoom = sMax - sumSent ss
+    delta : ℕ
+    delta = min k (min streamRoom connRoom)
+    newEnd : ℕ
+    newEnd = sSnt + delta
+    newSt : Stream
+    newSt = stream sLim newEnd rLim rRcv
+    hDeltaS : delta ≤ streamRoom
+    hDeltaS = le_trans (min-le_right k (min streamRoom connRoom)) (min-le_left streamRoom connRoom)
+    hDeltaC : delta ≤ connRoom
+    hDeltaC = le_trans (min-le_right k (min streamRoom connRoom)) (min-le_right streamRoom connRoom)
+    newSumEq : sumSent (setStream i newSt ss) ≡ sumSent ss + delta
+    newSumEq = sumSent-set-add i old newSt ss delta hi refl
+    newSumLe : sumSent (setStream i newSt ss) ≤ sMax
+    newSumLe = subst (λ x. x ≤ sMax) (sym newSumEq)
+      (le-add-sub-of-le (sumSent ss) sMax delta hg.1 hDeltaC)
+    newStGood : streamGood newSt
+    newStGood =
+      (le-add-sub-of-le sSnt sLim delta hOldGood.0 hDeltaS,
+       hOldGood.1,
+       le_trans hOldGood.2 (le-add_right sSnt delta))
+    newAllStreams : AllStreams streamGood (setStream i newSt ss)
+    newAllStreams = allStreams-set streamGood i newSt ss hg.3 newStGood
+    newMsgGood : msgGood rMax (setStream i newSt ss) (dataMsg i newEnd)
+    newMsgGood = (newSt, getStream-set-same i old newSt ss hi, le_refl newEnd)
+    oldMsgsGood : AllMsgs (msgGood rMax (setStream i newSt ss)) net
+    oldMsgsGood = allMsgs-mono (msgGood rMax ss) (msgGood rMax (setStream i newSt ss))
+      (msgGood-mono rMax rMax i old newSt ss hi (le_refl rMax)
+        (le-add_right sSnt delta) (le_refl rLim))
+      net hg.4
+    newAllMsgs : AllMsgs (msgGood rMax (setStream i newSt ss)) (snocMsg net (dataMsg i newEnd))
+    newAllMsgs = allMsgs-snoc (msgGood rMax (setStream i newSt ss)) net (dataMsg i newEnd)
+      oldMsgsGood newMsgGood
+
+good-announce : (c : ℕ) → (s : State) → good s → good (step (announce c) s)
+unfolding step good msgGood
+good-announce c (state sMax rMax ss net v) hg =
+  (hg.0, hg.1, le_trans hg.2 (le-max_left rMax c), hg.3, newAllMsgs)
+  where
+    rMax' : ℕ
+    rMax' = max rMax c
+    oldMsgs : AllMsgs (msgGood rMax' ss) net
+    oldMsgs = allMsgs-mono (msgGood rMax ss) (msgGood rMax' ss)
+      (msgGood-raise-rMax rMax rMax' ss (le-max_left rMax c))
+      net hg.4
+    newAllMsgs : AllMsgs (msgGood rMax' ss) (snocMsg net (connCredit rMax'))
+    newAllMsgs = allMsgs-snoc (msgGood rMax' ss) net (connCredit rMax') oldMsgs (le_refl rMax')
+
+good-announce-stream-at : (o : Option Stream) → (i c : ℕ) → (s : State) →
+  o ≡ getStream i (streamsOf s) →
+  good s → good (applyAnnounceStreamAt o i c s)
+unfolding applyAnnounceStreamAt good streamGood msgGood streamsOf sSent rLimit
+good-announce-stream-at none i c (state sMax rMax ss net v) ho hg = hg
+good-announce-stream-at (some (stream sLim sSnt rLim rRcv)) i c (state sMax rMax ss net v) ho hg =
+  (hg.0, newSumLe, hg.2, newAllStreams, newAllMsgs)
+  where
+    old : Stream
+    old = stream sLim sSnt rLim rRcv
+    hi : getStream i ss ≡ some old
+    hi = sym ho
+    hOldGood : streamGood old
+    hOldGood = allStreams-get streamGood i ss old hg.3 hi
+    rLim' : ℕ
+    rLim' = max rLim c
+    newSt : Stream
+    newSt = stream sLim sSnt rLim' rRcv
+    newSumLe : sumSent (setStream i newSt ss) ≤ sMax
+    newSumLe = subst (λ x. x ≤ sMax) (sym (sumSent-set-same i old newSt ss hi refl)) hg.1
+    newStGood : streamGood newSt
+    newStGood = (hOldGood.0, le_trans hOldGood.1 (le-max_left rLim c), hOldGood.2)
+    newAllStreams : AllStreams streamGood (setStream i newSt ss)
+    newAllStreams = allStreams-set streamGood i newSt ss hg.3 newStGood
+    newMsgGood : msgGood rMax (setStream i newSt ss) (streamCredit i rLim')
+    newMsgGood = (newSt, getStream-set-same i old newSt ss hi, le_refl rLim')
+    oldMsgsGood : AllMsgs (msgGood rMax (setStream i newSt ss)) net
+    oldMsgsGood = allMsgs-mono (msgGood rMax ss) (msgGood rMax (setStream i newSt ss))
+      (msgGood-mono rMax rMax i old newSt ss hi (le_refl rMax)
+        (le_refl sSnt) (le-max_left rLim c))
+      net hg.4
+    newAllMsgs : AllMsgs (msgGood rMax (setStream i newSt ss)) (snocMsg net (streamCredit i rLim'))
+    newAllMsgs = allMsgs-snoc (msgGood rMax (setStream i newSt ss)) net (streamCredit i rLim')
+      oldMsgsGood newMsgGood
+
+good-deliver-data-at : (o : Option Stream) → (i end : ℕ) → (s : State) →
+  o ≡ getStream i (streamsOf s) →
+  msgGood (rMaxOf s) (streamsOf s) (dataMsg i end) →
+  good s → good (applyDeliverDataAt o i end s)
+unfolding applyDeliverDataAt good streamGood msgGood streamsOf rMaxOf sSent rLimit rRecv
+good-deliver-data-at none i end (state sMax rMax ss net v) ho hm hg = hg
+good-deliver-data-at (some (stream sLim sSnt rLim rRcv)) i end (state sMax rMax ss net v) ho hm hg =
+  subst (λ b. good (cond b
+      (state sMax rMax (setStream i newSt ss) net v)
+      (state sMax rMax ss net true)))
+    (sym hOk)
+    (hg.0, newSumLe, hg.2, newAllStreams, newAllMsgs)
+  where
+    old : Stream
+    old = stream sLim sSnt rLim rRcv
+    hi : getStream i ss ≡ some old
+    hi = sym ho
+    hOldGood : streamGood old
+    hOldGood = allStreams-get streamGood i ss old hg.3 hi
+    hEndLeSent : end ≤ sSnt
+    hEndLeSent = subst (λ st. end ≤ sSent st) (some-injective hm.0 old (sym hm.1 ∙ hi)) hm.2
+    hEndLeRLim : end ≤ rLim
+    hEndLeRLim = le_trans hEndLeSent (le_trans hOldGood.0 hOldGood.1)
+    newRecv : ℕ
+    newRecv = max rRcv end
+    newSt : Stream
+    newSt = stream sLim sSnt rLim newRecv
+    hNewRecvLeSent : newRecv ≤ sSnt
+    hNewRecvLeSent = max-le hOldGood.2 hEndLeSent
+    newStGood : streamGood newSt
+    newStGood = (hOldGood.0, hOldGood.1, hNewRecvLeSent)
+    newAllStreams : AllStreams streamGood (setStream i newSt ss)
+    newAllStreams = allStreams-set streamGood i newSt ss hg.3 newStGood
+    hSumRecvNewEq : sumRecv (setStream i newSt ss) ≡ sumRecv ss + (end - rRcv)
+    hSumRecvNewEq = sumRecv-set-add i old newSt ss (end - rRcv) hi (max-eq-add-sub rRcv end)
+    hSumSentEq : sumSent (setStream i newSt ss) ≡ sumSent ss
+    hSumSentEq = sumSent-set-same i old newSt ss hi refl
+    hSumRecvNewLe : sumRecv ss + (end - rRcv) ≤ rMax
+    hSumRecvNewLe =
+      le_trans (le_of_eq (sym hSumRecvNewEq))
+        (le_trans (sumRecv-le-sumSent (setStream i newSt ss) newAllStreams)
+          (le_trans (le_of_eq hSumSentEq) (le_trans hg.1 hg.2)))
+    hGrowthLe : end - rRcv ≤ rMax - sumRecv ss
+    hGrowthLe = le-sub-of-add-le (sumRecv ss) rMax (end - rRcv) hSumRecvNewLe
+    hOk : (leB end rLim && leB (end - rRcv) (rMax - sumRecv ss)) ≡ true
+    hOk = and-true-intro (leB end rLim) (leB (end - rRcv) (rMax - sumRecv ss))
+      (leB-complete end rLim hEndLeRLim)
+      (leB-complete (end - rRcv) (rMax - sumRecv ss) hGrowthLe)
+    newSumLe : sumSent (setStream i newSt ss) ≤ sMax
+    newSumLe = subst (λ x. x ≤ sMax) (sym hSumSentEq) hg.1
+    newAllMsgs : AllMsgs (msgGood rMax (setStream i newSt ss)) net
+    newAllMsgs = allMsgs-mono (msgGood rMax ss) (msgGood rMax (setStream i newSt ss))
+      (msgGood-mono rMax rMax i old newSt ss hi (le_refl rMax)
+        (le_refl sSnt) (le_refl rLim))
+      net hg.4
+
+good-deliver-stream-credit-at : (o : Option Stream) → (i c : ℕ) → (s : State) →
+  o ≡ getStream i (streamsOf s) →
+  msgGood (rMaxOf s) (streamsOf s) (streamCredit i c) →
+  good s → good (applyDeliverStreamCreditAt o i c s)
+unfolding applyDeliverStreamCreditAt good streamGood msgGood streamsOf rMaxOf sSent rLimit
+good-deliver-stream-credit-at none i c (state sMax rMax ss net v) ho hm hg = hg
+good-deliver-stream-credit-at (some (stream sLim sSnt rLim rRcv)) i c (state sMax rMax ss net v) ho hm hg =
+  (hg.0, newSumLe, hg.2, newAllStreams, newAllMsgs)
+  where
+    old : Stream
+    old = stream sLim sSnt rLim rRcv
+    hi : getStream i ss ≡ some old
+    hi = sym ho
+    hOldGood : streamGood old
+    hOldGood = allStreams-get streamGood i ss old hg.3 hi
+    hCLeRLim : c ≤ rLim
+    hCLeRLim = subst (λ st. c ≤ rLimit st) (some-injective hm.0 old (sym hm.1 ∙ hi)) hm.2
+    newSt : Stream
+    newSt = stream (max sLim c) sSnt rLim rRcv
+    newSumLe : sumSent (setStream i newSt ss) ≤ sMax
+    newSumLe = subst (λ x. x ≤ sMax) (sym (sumSent-set-same i old newSt ss hi refl)) hg.1
+    newStGood : streamGood newSt
+    newStGood = (le_trans hOldGood.0 (le-max_left sLim c), max-le hOldGood.1 hCLeRLim, hOldGood.2)
+    newAllStreams : AllStreams streamGood (setStream i newSt ss)
+    newAllStreams = allStreams-set streamGood i newSt ss hg.3 newStGood
+    newAllMsgs : AllMsgs (msgGood rMax (setStream i newSt ss)) net
+    newAllMsgs = allMsgs-mono (msgGood rMax ss) (msgGood rMax (setStream i newSt ss))
+      (msgGood-mono rMax rMax i old newSt ss hi (le_refl rMax)
+        (le_refl sSnt) (le_refl rLim))
+      net hg.4
+
+good-deliver-msg : (msg : Msg) → (s : State) →
+  msgGood (rMaxOf s) (streamsOf s) msg →
+  good s → good (applyDeliverMsg msg s)
+unfolding applyDeliverMsg good msgGood rMaxOf streamsOf
+good-deliver-msg (dataMsg i end) s hm hg =
+  good-deliver-data-at (getStream i (streamsOf s)) i end s refl hm hg
+good-deliver-msg (connCredit c) (state sMax rMax ss net v) hm hg =
+  (hg.0, le_trans hg.1 (le-max_left sMax c), max-le hg.2 hm, hg.3, hg.4)
+good-deliver-msg (streamCredit i c) s hm hg =
+  good-deliver-stream-credit-at (getStream i (streamsOf s)) i c s refl hm hg
+
+good-deliver-opt : (o : Option Msg) → (m : ℕ) → (s : State) →
+  o ≡ getMsg m (netOf s) →
+  good s → good (applyDeliverOpt o s)
+unfolding applyDeliverOpt good netOf rMaxOf streamsOf
+good-deliver-opt none m s ho hg = hg
+good-deliver-opt (some msg) m (state sMax rMax ss net v) ho hg =
+  good-deliver-msg msg (state sMax rMax ss net v)
+    (allMsgs-get (msgGood rMax ss) m net msg hg.4 (sym ho))
+    hg
+
+good-step : (e : Event) → (s : State) → good s → good (step e s)
+unfolding step
+good-step (send i k) s hg = good-send-at (getStream i (streamsOf s)) i k s refl hg
+good-step (announce c) s hg = good-announce c s hg
+good-step (announceStream i c) s hg =
+  good-announce-stream-at (getStream i (streamsOf s)) i c s refl hg
+good-step (deliver m) s hg = good-deliver-opt (getMsg m (netOf s)) m s refl hg
+
+good-run-from : (es : EventList) → (s : State) → good s → good (run es s)
+unfolding run
+good-run-from finish s hg = hg
+good-run-from (later e es) s hg = good-run-from es (step e s) (good-step e s hg)
+
+good-run : (cMax : ℕ) → (ws : NatList) → (es : EventList) → good (run es (start cMax ws))
+good-run cMax ws es = good-run-from es (start cMax ws) (good-start cMax ws)
+
+never-violated-from : (s : State) → good s → violatedOf s ≡ false
+unfolding good violatedOf
+never-violated-from (state sm rm ss net v) hg = hg.0
+
+-- Theorem 1 (never violated): after any sequence of events from any valid start,
+-- the receiver never reports FLOW_CONTROL_ERROR.
+theorem-never-violated : (cMax : ℕ) → (ws : NatList) → (es : EventList) →
+  violatedOf (run es (start cMax ws)) ≡ false
+theorem-never-violated cMax ws es =
+  never-violated-from (run es (start cMax ws)) (good-run cMax ws es)
+
+streamGood-limits : (st : Stream) → streamGood st →
+  (sSent st ≤ sLimit st) × (sLimit st ≤ rLimit st)
+unfolding streamGood sSent sLimit rLimit
+streamGood-limits (stream sl ss rl rr) hs = (hs.0, hs.1)
+
+streamGood-recv : (st : Stream) → streamGood st → rRecv st ≤ sSent st
+unfolding streamGood rRecv sSent
+streamGood-recv (stream sl ss rl rr) hs = hs.2
+
+sender-within-limit-from : (s : State) → good s →
+  (sumSent (streamsOf s) ≤ sMaxOf s) ×
+  (sMaxOf s ≤ rMaxOf s) ×
+  ((i : ℕ) → (st : Stream) →
+    getStream i (streamsOf s) ≡ some st →
+    (sSent st ≤ sLimit st) × (sLimit st ≤ rLimit st))
+unfolding good sMaxOf rMaxOf streamsOf
+sender-within-limit-from (state sm rm ss net v) hg =
+  (hg.1, hg.2, λ i st h. streamGood-limits st (allStreams-get streamGood i ss st hg.3 h))
+
+-- Theorem 2 (sender within limit): the sum of the highest offsets sent stays within
+-- the connection limit the sender knows, which stays within the limit the receiver
+-- announced; and the same holds for every single stream.
+theorem-sender-within-limit : (cMax : ℕ) → (ws : NatList) → (es : EventList) →
+  (sumSent (streamsOf (run es (start cMax ws))) ≤ sMaxOf (run es (start cMax ws))) ×
+  (sMaxOf (run es (start cMax ws)) ≤ rMaxOf (run es (start cMax ws))) ×
+  ((i : ℕ) → (st : Stream) →
+    getStream i (streamsOf (run es (start cMax ws))) ≡ some st →
+    (sSent st ≤ sLimit st) × (sLimit st ≤ rLimit st))
+theorem-sender-within-limit cMax ws es =
+  sender-within-limit-from (run es (start cMax ws)) (good-run cMax ws es)
+
+received-was-sent-from : (s : State) → good s →
+  (i : ℕ) → (st : Stream) →
+  getStream i (streamsOf s) ≡ some st →
+  rRecv st ≤ sSent st
+unfolding good streamsOf
+received-was-sent-from (state sm rm ss net v) hg i st h =
+  streamGood-recv st (allStreams-get streamGood i ss st hg.3 h)
+
+-- Theorem 3 (received was sent): for every stream, the highest offset received
+-- never exceeds the highest offset sent.
+theorem-received-was-sent : (cMax : ℕ) → (ws : NatList) → (es : EventList) →
+  (i : ℕ) → (st : Stream) →
+  getStream i (streamsOf (run es (start cMax ws))) ≡ some st →
+  rRecv st ≤ sSent st
+theorem-received-was-sent cMax ws es =
+  received-was-sent-from (run es (start cMax ws)) (good-run cMax ws es)
+
+-- Stale credit helper.
+stale-credit-from : (s : State) → (m c : ℕ) →
+  getMsg m (netOf s) ≡ some (connCredit c) →
+  c ≤ sMaxOf s →
+  step (deliver m) s ≡ s
+unfolding step applyDeliverOpt applyDeliverMsg netOf sMaxOf
+stale-credit-from (state sMax rMax ss net v) m c hmsg hle =
+  subst (λ o. applyDeliverOpt o (state sMax rMax ss net v) ≡ state sMax rMax ss net v)
+    (sym hmsg)
+    (ap (λ x. state x rMax ss net v) (max-eq_left hle))
+
+-- Theorem 4 (stale credit): delivering a connection credit message that is not
+-- above the limit the sender already knows leaves the whole state unchanged.
+theorem-stale-credit : (cMax : ℕ) → (ws : NatList) → (es : EventList) →
+  (m c : ℕ) →
+  getMsg m (netOf (run es (start cMax ws))) ≡ some (connCredit c) →
+  c ≤ sMaxOf (run es (start cMax ws)) →
+  step (deliver m) (run es (start cMax ws)) ≡ run es (start cMax ws)
+theorem-stale-credit cMax ws es m c hmsg hle =
+  stale-credit-from (run es (start cMax ws)) m c hmsg hle
+
+-- Credit-arrives helpers.
+one-le-sub-of-lt : (a b : ℕ) → a < b → one ≤ b - a
+one-le-sub-of-lt zero zero h = absurd (not-suc-le-zero h)
+one-le-sub-of-lt zero (suc b) h = suc-le-suc zero-le
+one-le-sub-of-lt (suc a) zero h = absurd (not-suc-le-zero h)
+one-le-sub-of-lt (suc a) (suc b) h =
+  subst (λ x. one ≤ x) (sym (suc-sub-suc b a))
+    (one-le-sub-of-lt a b (le_of_suc-le-suc h))
+
+min-one-eq : (a b : ℕ) → one ≤ a → one ≤ b → min one (min a b) ≡ one
+min-one-eq zero b ha hb = absurd (not-suc-le-zero ha)
+min-one-eq (suc a) zero ha hb = absurd (not-suc-le-zero hb)
+min-one-eq (suc a) (suc b) ha hb = refl
+
+send-one-advances : (s : State) → (i : ℕ) → (st : Stream) →
+  getStream i (streamsOf s) ≡ some st →
+  sSent st < sLimit st →
+  sumSent (streamsOf s) < sMaxOf s →
+  (st' : Stream) ×
+    (getStream i (streamsOf (step (send i one) s)) ≡ some st') ×
+    (sSent st' ≡ suc (sSent st))
+unfolding step applySendAt streamsOf sMaxOf sSent sLimit
+send-one-advances (state sMax rMax ss net v) i (stream sLim sSnt rLim rRcv) hi hs hc =
+  subst (λ o. (st' : Stream) ×
+      (getStream i (streamsOf (applySendAt o i one (state sMax rMax ss net v))) ≡ some st') ×
+      (sSent st' ≡ suc sSnt))
+    (sym hi)
+    (newSt,
+     getStream-set-same i (stream sLim sSnt rLim rRcv) newSt ss hi,
+     ap (λ d. sSnt + d) hDelta)
+  where
+    hDelta : min one (min (sLim - sSnt) (sMax - sumSent ss)) ≡ one
+    hDelta = min-one-eq (sLim - sSnt) (sMax - sumSent ss)
+      (one-le-sub-of-lt sSnt sLim hs)
+      (one-le-sub-of-lt (sumSent ss) sMax hc)
+    newSt : Stream
+    newSt = stream sLim (sSnt + min one (min (sLim - sSnt) (sMax - sumSent ss))) rLim rRcv
+
+announce-deliver-eq : (s : State) → (c : ℕ) → sMaxOf s ≤ rMaxOf s →
+  sMaxOf (step (deliver (msgCount (netOf s))) (step (announce c) s)) ≡
+  rMaxOf (step (deliver (msgCount (netOf s))) (step (announce c) s))
+unfolding step applyDeliverOpt applyDeliverMsg sMaxOf rMaxOf netOf
+announce-deliver-eq (state sMax rMax ss net v) c hle =
+  subst (λ o. sMaxOf (applyDeliverOpt o (state sMax (max rMax c) ss (snocMsg net (connCredit (max rMax c))) v))
+              ≡ rMaxOf (applyDeliverOpt o (state sMax (max rMax c) ss (snocMsg net (connCredit (max rMax c))) v)))
+    (sym (getMsg-snoc-end net (connCredit (max rMax c))))
+    (max-eq_right (le_trans hle (le-max_left rMax c)))
+
+sMax-le-rMax-from : (s : State) → good s → sMaxOf s ≤ rMaxOf s
+unfolding good sMaxOf rMaxOf
+sMax-le-rMax-from (state sm rm ss net v) hg = hg.2
+
+-- Theorem 5 (credit arrives): after announcing connection credit c and delivering
+-- the message that announcement produced, the sender's connection limit equals the
+-- receiver's announced limit; and if stream i exists with room under its own limit
+-- and the total sent is below that connection limit, send i 1 advances stream i by 1.
+theorem-credit-arrives : (cMax : ℕ) → (ws : NatList) → (es : EventList) →
+  (c i : ℕ) →
+  (sMaxOf (step (deliver (msgCount (netOf (run es (start cMax ws)))))
+    (step (announce c) (run es (start cMax ws)))) ≡
+   rMaxOf (step (deliver (msgCount (netOf (run es (start cMax ws)))))
+    (step (announce c) (run es (start cMax ws))))) ×
+  ((st : Stream) →
+    getStream i (streamsOf (step (deliver (msgCount (netOf (run es (start cMax ws)))))
+      (step (announce c) (run es (start cMax ws))))) ≡ some st →
+    sSent st < sLimit st →
+    sumSent (streamsOf (step (deliver (msgCount (netOf (run es (start cMax ws)))))
+      (step (announce c) (run es (start cMax ws))))) <
+      sMaxOf (step (deliver (msgCount (netOf (run es (start cMax ws)))))
+        (step (announce c) (run es (start cMax ws)))) →
+    (st' : Stream) ×
+      (getStream i (streamsOf (step (send i one)
+        (step (deliver (msgCount (netOf (run es (start cMax ws)))))
+          (step (announce c) (run es (start cMax ws)))))) ≡ some st') ×
+      (sSent st' ≡ suc (sSent st)))
+theorem-credit-arrives cMax ws es c i =
+  (announce-deliver-eq (run es (start cMax ws)) c
+     (sMax-le-rMax-from (run es (start cMax ws)) (good-run cMax ws es)),
+   send-one-advances
+     (step (deliver (msgCount (netOf (run es (start cMax ws)))))
+       (step (announce c) (run es (start cMax ws))))
+     i)
+
+-- Closed examples by refl showing the non-trivial cases actually happen.
+
+-- Example 1a: the violated branch fires when data exceeds the receiver's stream limit.
+example-violated-stream :
+  violatedOf (step (deliver zero)
+    (state (suc (suc (suc zero))) (suc (suc (suc zero)))
+      (consStream (stream (suc (suc zero)) zero (suc (suc zero)) zero) noStream)
+      (consMsg (dataMsg zero (suc (suc (suc zero)))) noMsg)
+      false)) ≡ true
+unfolding violatedOf step applyDeliverOpt getMsg netOf applyDeliverMsg applyDeliverDataAt getStream streamsOf leB
+example-violated-stream = refl
+
+-- Example 1b: the violated branch fires when growth exceeds the receiver's connection limit.
+example-violated-conn :
+  violatedOf (step (deliver zero)
+    (state (suc (suc (suc zero))) (suc (suc (suc zero)))
+      (consStream (stream (suc (suc (suc (suc zero)))) zero (suc (suc (suc (suc zero)))) (suc (suc zero)))
+        (consStream (stream (suc (suc (suc (suc zero)))) zero (suc (suc (suc (suc zero)))) zero) noStream))
+      (consMsg (dataMsg (suc zero) (suc (suc zero))) noMsg)
+      false)) ≡ true
+unfolding violatedOf step applyDeliverOpt getMsg netOf applyDeliverMsg applyDeliverDataAt getStream streamsOf leB sumRecv rRecv
+example-violated-conn = refl
+
+-- Example 2: two streams share connection window 3; stream 0 sends 2 (stream limit 2),
+-- stream 1 asks for 2 but is clamped to 1 by the connection limit, and both arrive safely.
+example-within-limit :
+  let two : ℕ = suc one in
+  let three : ℕ = suc two in
+  let s : State = run
+    (later (send zero two)
+    (later (send one two)
+    (later (deliver zero)
+    (later (deliver one) finish))))
+    (start three (consNat two (consNat two noNat))) in
+  (violatedOf s ≡ false) ×
+  (sumSent (streamsOf s) ≡ three) ×
+  (sumRecv (streamsOf s) ≡ three) ×
+  (getStream zero (streamsOf s) ≡ some (stream two two two two)) ×
+  (getStream one (streamsOf s) ≡ some (stream two one two one))
+unfolding violatedOf sumSent sumRecv sSent rRecv streamsOf run step start initStreams
+  applySendAt applyDeliverOpt applyDeliverMsg applyDeliverDataAt getStream setStream
+  getMsg netOf snocMsg leB
+example-within-limit = (refl, refl, refl, refl, refl)
+
+-- Example 3: out-of-order and duplicate data delivery leaves received offset at 3 (<= sent 3).
+example-received-out-of-order :
+  let two : ℕ = suc one in
+  let three : ℕ = suc two in
+  let five : ℕ = suc (suc three) in
+  let s : State = run
+    (later (send zero one)
+    (later (send zero two)
+    (later (deliver one)
+    (later (deliver zero)
+    (later (deliver one) finish)))))
+    (start five (consNat five noNat)) in
+  (violatedOf s ≡ false) ×
+  (getStream zero (streamsOf s) ≡ some (stream five three five three))
+unfolding violatedOf sumSent sumRecv sSent rRecv streamsOf run step start initStreams
+  applySendAt applyDeliverOpt applyDeliverMsg applyDeliverDataAt getStream setStream
+  getMsg netOf snocMsg leB
+example-received-out-of-order = (refl, refl)
+
+-- Example 4: delivering a stale connection credit message (2 <= 4) leaves the state unchanged.
+example-stale-credit :
+  let two : ℕ = suc one in
+  let four : ℕ = suc (suc two) in
+  let five : ℕ = suc four in
+  let s : State = run
+    (later (announce one)
+    (later (announce four)
+    (later (deliver one) finish)))
+    (start two (consNat five noNat)) in
+  (sMaxOf s ≡ four) ×
+  (getMsg zero (netOf s) ≡ some (connCredit two)) ×
+  (step (deliver zero) s ≡ s)
+unfolding sMaxOf run step applyDeliverOpt getMsg netOf start initStreams snocMsg applyDeliverMsg
+example-stale-credit = (refl, refl, refl)
+
+-- Example 5: a sender stopped at connection limit 2 gets announce 4 + deliver,
+-- bringing sMax to rMax = 4, and send 0 1 advances stream 0 from 2 to 3.
+example-credit-arrives :
+  let two : ℕ = suc one in
+  let three : ℕ = suc two in
+  let four : ℕ = suc three in
+  let five : ℕ = suc four in
+  let s0 : State = run (later (send zero three) finish) (start two (consNat five noNat)) in
+  let s2 : State = step (deliver (msgCount (netOf s0))) (step (announce four) s0) in
+  let s3 : State = step (send zero one) s2 in
+  (sumSent (streamsOf s0) ≡ two) ×
+  (sMaxOf s2 ≡ four) ×
+  (rMaxOf s2 ≡ four) ×
+  (getStream zero (streamsOf s3) ≡ some (stream five three five zero))
+unfolding sumSent sSent streamsOf sMaxOf rMaxOf run step applySendAt applyDeliverOpt
+  applyDeliverMsg getStream setStream getMsg netOf snocMsg msgCount start initStreams
+example-credit-arrives = (refl, refl, refl, refl)
