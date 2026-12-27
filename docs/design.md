@@ -143,8 +143,9 @@ impl Streams {
 }
 
 // connection.rt
-pub enum Event { Connected, Closed(Close), Stream(StreamEvent), DatagramReceived, DatagramsUnblocked,
+pub enum Event { Connected, Closed(Reason), Drained, Stream(StreamEvent), DatagramReceived, DatagramsUnblocked,
                  CidIssued(Vec<u8>), CidRetired(Vec<u8>), PathAvailable, PathOpened(u32), PathClosed { path: u32, code: u64 } }
+pub enum Reason { Local(Close), Peer(Close), TimedOut, Reset }  // Closedは終わりが決まった時点で1回、Drainedは状態を捨ててよい時点で1回
 impl<C: Crypto> Connection<C> {
     pub fn client(config: Config, crypto: C, ids: Ids, route: u32, now: u64) -> Self;
     pub fn server(config: Config, crypto: C, ids: Ids, route: u32, now: u64) -> Self;
