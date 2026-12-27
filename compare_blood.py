@@ -24,8 +24,11 @@ GROUPS = (
     "recovery ",
     "acks ",
     "cids ",
+    "streams ",
+    "packet ",
 )
 STATE_GROUPS = ("buffers ", "recovery ", "acks ", "cids ")
+NEW_GROUP_MINIMUMS = {"streams ": 2500, "packet ": 300}
 
 
 def run(command, **kwargs):
@@ -70,9 +73,11 @@ def validate(lines):
                 break
     for prefix, count in counts.items():
         need = 300 if prefix in STATE_GROUPS else 200
+        if prefix in NEW_GROUP_MINIMUMS:
+            need = NEW_GROUP_MINIMUMS[prefix]
         if count < need:
             raise AssertionError(f"group {prefix.strip()!r} has only {count} lines, need at least {need}")
-    for prefix in ("buffers ", "cids "):
+    for prefix in ("buffers ", "cids ", "streams ", "packet "):
         subset = [line for line in lines if line.startswith(prefix)]
         if not any(" -> err " in line for line in subset):
             raise AssertionError(f"group {prefix.strip()!r} produced no error result")
