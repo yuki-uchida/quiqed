@@ -228,8 +228,15 @@ def main():
     languages = options.languages or list(LANGUAGES)
     if options.random and len(languages) < 2:
         sys.exit("--random compares two languages")
-    questions = list(random_questions(options.random, options.seed)) if options.random else [
-        (f"{name}: {case}", question, expected) for name in options.only.split(",") for case, question, expected in GROUPS[name]()]
+    if options.random:
+        questions = list(random_questions(options.random, options.seed))
+    else:
+        questions = []
+        for name in options.only.split(","):
+            some = [(f"{name}: {case}", question, expected) for case, question, expected in GROUPS[name]()]
+            if not some:
+                sys.exit(f"the group {name} has no questions")
+            questions += some
     WORK.mkdir(exist_ok=True)
     failed = False
     with tempfile.TemporaryDirectory(dir=WORK) as folder, ThreadPoolExecutor(2) as pool:

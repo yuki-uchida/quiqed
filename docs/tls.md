@@ -9,7 +9,7 @@ QUICの上のTLS 1.3だけを扱う。レコード層、TLS 1.2、0-RTT、セッ
 | 暗号スイート | `TLS_AES_128_GCM_SHA256`、`TLS_AES_256_GCM_SHA384`、`TLS_CHACHA20_POLY1305_SHA256` |
 | 鍵交換 | `X25519MLKEM768`、`x25519`、`secp256r1`、`secp384r1`。クライアントは最初の2つの鍵を最初から送る。残りは`HelloRetryRequest`で頼まれたら送る |
 | 署名 | `ecdsa_secp256r1_sha256`、`ecdsa_secp384r1_sha384`、`ed25519`、`rsa_pss_rsae_sha256/384/512`。証明書の中だけ`rsa_pkcs1_sha256/384/512`も |
-| 拡張 | `server_name`、`supported_groups`、`signature_algorithms`、`application_layer_protocol_negotiation`、`supported_versions`、`key_share`、`cookie`、`quic_transport_parameters` |
+| 拡張 | `server_name`、`supported_groups`、`signature_algorithms`、`application_layer_protocol_negotiation`、`supported_versions`、`key_share`、`cookie`、`quic_transport_parameters`。クライアントは`signature_algorithms_cert`も送り、証明書の中だけの署名はそちらにだけ書く。サーバーは持っている証明書の列を1つしか選べないので、読むだけで使わない |
 | 証明書 | 信頼する証明書までの列をたどる方法と、本人の証明書のSHA-256を指定する方法（WebTransportの`serverCertificateHashes`と同じ条件） |
 
 ## 分け方
@@ -89,9 +89,9 @@ impl<R: Random> Tls<R> {                                        // Cryptoを実�
 
 ## 決めたこと
 
-- 失敗は、QUICのエラー番号`0x100 + アラート`で返す。どの検査に落ちたかは、相手にも利用者にもアラートより詳しくは伝えない。
+- 失敗は、QUICのエラー番号`0x100 + アラート`で返す。RFC 9001が`PROTOCOL_VIOLATION`（0x0a）と決めているものだけは、その番号で返す: 空でない`legacy_session_id`（8.4）、鍵が次の段階に進んだときに前の段階のデータが余っていること（4.1.3）、ハンドシェイクの後の`CertificateRequest`（4.4）、`early_data`が`0xffffffff`でない`NewSessionTicket`（4.6.1）。どの検査に落ちたかは、相手にも利用者にもアラートより詳しくは伝えない。
 - ALPNは必ず使う。合うものがなければ`no_application_protocol`（RFC 9001 8.1）。
 - TLSの`KeyUpdate`を受け取ったら`unexpected_message`。鍵の更新はQUICの仕組みで行う。
-- `NewSessionTicket`は形だけ確かめて捨てる。`CertificateRequest`には空の証明書を返す。
+- `NewSessionTicket`は形だけ確かめて捨てる。ハンドシェイク中の`CertificateRequest`には空の証明書を返す。
 - 使い終わった秘密は、上書きしてから捨てる。Rattleの最適化で消えないことは確かめられないので、約束はしない。
 - 鍵の更新では、1つ前の鍵を次の更新まで持つ（[設計](design.md)の「経路の数によらない規則」と同じ）。
