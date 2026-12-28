@@ -19,7 +19,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PACKAGE = HERE / "proved"
 # A source of the package -> the file below rattle/ that is made from it.
-DERIVED = {"src/core.rt": "engine/core.rt", "src/packet.rt": "engine/packet.rt"}
+DERIVED = {"src/core.rt": "engine/core.rt", "src/packet.rt": "engine/packet.rt",
+           "src/ranges.rt": "engine/ranges.rt"}
 DISTRIBUTION = "quiqed"
 RATTLE = "/opt/rattle/rattle-x86_64-linux"
 NOT_CHECKED = 3
@@ -38,6 +39,9 @@ MUTATIONS = [
     ("src/packet.rt", "if candidate > expected + pn_hwin &&", "if candidate >= expected + pn_hwin &&"),
     ("src/packet.rt", "candidate < (1u64 << 62) - pn_win", "candidate <= (1u64 << 62) - pn_win"),
     ("src/packet.rt", "if truncated > pn_mask {", "if truncated >= pn_mask {"),
+    ("src/ranges.rt", "if self.ranges[mid].1 < n {", "if self.ranges[mid].1 <= n {"),
+    ("src/ranges.rt", "if n < end => start <= n,", "if n <= end => start <= n,"),
+    ("src/ranges.rt", "self.ranges[drop - 1].1;", "self.ranges[drop - 1].0;"),
 ]
 
 # Attributes and clauses that only the prover reads.

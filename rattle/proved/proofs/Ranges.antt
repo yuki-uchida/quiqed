@@ -1,0 +1,350 @@
+-- The goals of `src/ranges.rt`: the lookups mean what a set's lookups mean, and forgetting the
+-- lowest ranges forgets nothing at or above the floor it returns.
+from RattleGenerated.Prelude use ThisTarget
+mod Ranges ⦃this_target : ThisTarget⦄ where
+
+use Rattle.proved.crate.needs as needs
+from Rattle.proved.specs use Canonical, Member
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from RattleGenerated.Prelude use false, leb, ltb, true
+from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.List use drop, get_elem?, get_elem?-eq-none, length
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- lists
+
+at_drop : (xs : List (ℕ × ℕ)) (k i : ℕ) → get_elem? (drop k xs) i ≡ get_elem? xs (k + i)
+at_drop xs zero i = let same : i ≡ 0 + i = omega in ap (get_elem? xs) same
+at_drop [] (suc _) _ = refl
+at_drop (first ∷ rest) (suc k) i =
+  let same : suc (k + i) ≡ suc k + i = omega in
+  at_drop rest k i ∙ ap (get_elem? (first ∷ rest)) same
+
+inside : (xs : List (ℕ × ℕ)) (i : ℕ) (x : ℕ × ℕ) → get_elem? xs i ≡ some x → i < length xs
+inside [] _ _ found = absurd (grind only found)
+inside (_ ∷ _) zero _ _ = grind only
+inside (_ ∷ rest) (suc i) x found =
+  let smaller = inside rest i x found in grind only smaller
+
+beyond : (xs : List (ℕ × ℕ)) (i : ℕ) → get_elem? xs i ≡ none → length xs ≤ i
+beyond [] _ _ = grind only
+beyond (_ ∷ _) zero found = absurd (grind only found)
+beyond (_ ∷ rest) (suc i) found = let smaller = beyond rest i found in grind only smaller
+
+-- ---- canonical lists
+
+-- Of two ranges, the earlier one ends before the later one does.
+ends_rise : (ranges : List (ℕ × ℕ)) → Canonical ranges → (i j a b c d : ℕ) → i < j
+    → get_elem? ranges i ≡ some (a, b) → get_elem? ranges j ≡ some (c, d) → b < d
+ends_rise _ good i j a b c d less first second =
+  let gap : b < c = good.apart i j a b c d less first second in
+  let full : c < d = good.nonempty j c d second in
+  omega (gap, full)
+
+kept : (ranges : List (ℕ × ℕ)) (k : ℕ) → Canonical ranges → Canonical (drop k ranges)
+kept ranges k good = record {
+  nonempty = λ i a b found. good.nonempty (k + i) a b (sym (at_drop ranges k i) ∙ found);
+  apart = λ i j a b c d less first second.
+    let later : k + i < k + j = omega less in
+    good.apart (k + i) (k + j) a b c d later
+      (sym (at_drop ranges k i) ∙ first) (sym (at_drop ranges k j) ∙ second);
+}
+
+pub ranges-impl-RangeSet-new-returns-clause-canonical {𝓁}
+    : needs.ranges-impl-RangeSet-new-returns-clause-canonical-goal {𝓁}
+ranges-impl-RangeSet-new-returns-clause-canonical known =
+  let empty : Canonical [] = record {
+    nonempty = λ _ _ _ found. absurd (grind only found);
+    apart = λ _ _ _ _ _ _ _ found _. absurd (grind only found);
+  } in
+  subst Canonical (sym known.new.ensures.value) empty
+
+-- ---- the binary search
+
+pub ranges-impl-RangeSet-at_or_after-loop-low-init {𝓁}
+    : needs.ranges-impl-RangeSet-at_or_after-loop-low-init-goal {𝓁}
+ranges-impl-RangeSet-at_or_after-loop-low-init known =
+  let ranges = known.args.self.now.ranges in
+  let all : known.len-high.result ≡ length ranges = known.len-high.ensures.value in
+  (
+    omega,
+    omega only all,
+    λ i a b less _. absurd (omega only less),
+    λ i a b over found.
+      let past : length ranges ≤ i = omega (all, over) in
+      absurd (grind only (get_elem?-eq-none ranges {n = i} past, found)))
+
+pub ranges-impl-RangeSet-at_or_after-loop-low-preserved {𝓁}
+    : needs.ranges-impl-RangeSet-at_or_after-loop-low-preserved-goal {𝓁}
+ranges-impl-RangeSet-at_or_after-loop-low-preserved known =
+  let ranges = known.args.self.now.ranges in
+  let good = known.requires.canonical in
+  let inv = known.loop-low.invariant in
+  let low = known.loop-low.low in
+  let high = known.loop-low.high in
+  let mid = known.mid.result in
+  let start = known.element-value.value.0 in
+  let end = known.element-value.value.1 in
+  let n = known.args.n in
+  let same : known.deref.result.now ≡ ranges = known.deref.ensures.value in
+  let here : get_elem? ranges mid ≡ some (start, end) =
+    sym (ap (λ xs. get_elem? xs mid) same) ∙ known.element-value.is in
+  let middle : low ≤ mid = omega (known.mid.is, known.loop-low-test.is) in
+  let under : mid < high = omega (known.mid.is, known.loop-low-test.is) in
+  let Holds = λ (l h : ℕ). (l ≤ h) × (h ≤ length ranges)
+      × ((i a b : ℕ) → i < l → get_elem? ranges i ≡ some (a, b) → b < n)
+      × ((i a b : ℕ) → h ≤ i → get_elem? ranges i ≡ some (a, b) → n ≤ b) in
+  elim known.if-deref-n.branch [
+    inl way ↦
+      let short : end < n = way.if-deref-n.is in
+      let before : (i a b : ℕ) → i < mid + 1 → get_elem? ranges i ≡ some (a, b) → b < n =
+        λ i a b less found.
+          by_bool (ltb i mid)
+            (λ earlier.
+              let smaller : b < end =
+                ends_rise ranges good i mid a b start end (grind only earlier) found here in
+              omega (smaller, short))
+            λ not_earlier.
+              let equal : i ≡ mid = grind only (not_earlier, less) in
+              let again : some (a, b) ≡ some (start, end) =
+                sym found ∙ ap (get_elem? ranges) equal ∙ here in
+              let ends : b ≡ end = grind only again in
+              omega (ends, short) in
+      let goal : Holds (mid + 1) high =
+        (omega only under, inv.1, before, inv.3) in
+      let first : known.if-deref-n.low ≡ mid + 1 = way.low-is in
+      let second : known.if-deref-n.high ≡ high = way.high-is in
+      subst (λ l. Holds l known.if-deref-n.high) (sym first)
+        (subst (Holds (mid + 1)) (sym second) goal)
+  | inr way ↦
+      let long : n ≤ end = way.if-deref-n.is in
+      let after : (i a b : ℕ) → mid ≤ i → get_elem? ranges i ≡ some (a, b) → n ≤ b =
+        λ i a b over found.
+          by_bool (ltb mid i)
+            (λ later.
+              let larger : end < b =
+                ends_rise ranges good mid i start end a b (grind only later) here found in
+              omega (larger, long))
+            λ not_later.
+              let equal : i ≡ mid = grind only (not_later, over) in
+              let again : some (a, b) ≡ some (start, end) =
+                sym found ∙ ap (get_elem? ranges) equal ∙ here in
+              let ends : b ≡ end = grind only again in
+              omega (ends, long) in
+      let shorter : mid ≤ length ranges = omega (under, inv.1) in
+      let goal : Holds low mid = (middle, shorter, inv.2, after) in
+      let first : known.if-deref-n.low ≡ low = way.low-is in
+      let second : known.if-deref-n.high ≡ mid = way.high-is in
+      subst (λ l. Holds l known.if-deref-n.high) (sym first)
+        (subst (Holds low) (sym second) goal)
+  ]
+
+-- ---- get and contains
+
+pub ranges-impl-RangeSet-get-returns {𝓁} : needs.ranges-impl-RangeSet-get-returns-goal {𝓁}
+ranges-impl-RangeSet-get-returns known =
+  let ranges = known.args.self.now.ranges in
+  let index = known.args.index in
+  elim known.if-index-len.branch [
+    inl way ↦
+      let same : way.deref.result.now ≡ ranges = way.deref.ensures.value in
+      let here : get_elem? ranges index ≡ some way.element-value.value =
+        sym (ap (λ xs. get_elem? xs index) same) ∙ way.element-value.is in
+      way.value-is ∙ sym here
+  | inr way ↦
+      let past : length ranges ≤ index =
+        omega (known.len.ensures.value, way.if-index-len.is) in
+      way.value-is ∙ sym (get_elem?-eq-none ranges {n = index} past)
+  ]
+
+pub ranges-impl-RangeSet-contains-returns-clause-held {𝓁}
+    : needs.ranges-impl-RangeSet-contains-returns-clause-held-goal {𝓁}
+ranges-impl-RangeSet-contains-returns-clause-held known =
+  λ yes.
+    let ranges = known.args.self.now.ranges in
+    let good = known.requires.canonical in
+    let n = known.args.n in
+    let at = known.at_or_after-at.result in
+    let looked : known.get.result ≡ get_elem? ranges at = known.get.ensures.value in
+    elim known.after-match-get.branch [
+      inl way ↦
+        let start = way.in-Some.field-0.0 in
+        let end = way.in-Some.field-0.1 in
+        let here : get_elem? ranges at ≡ some (start, end) = sym looked ∙ way.in-Some.is in
+        let flag : leb start n ≡ true = sym way.value-is ∙ yes in
+        let below : start ≤ n = grind only flag in
+        (at, start, end, here, below, way.if-n-get.is)
+    | inr rest ↦ elim rest [
+        inl way ↦
+          let start = way.in-Some.field-0.0 in
+          let end = way.in-Some.field-0.1 in
+          let here : get_elem? ranges at ≡ some (start, end) = sym looked ∙ way.in-Some.is in
+          let shut : end ≤ n = way.if-n-get.is in
+          let reached : n ≤ end =
+            known.at_or_after-at.ensures.after at start end (omega) here in
+          let next : way.get-else-n-get.result ≡ get_elem? ranges (at + 1) =
+            way.get-else-n-get.ensures.value in
+          let inner : way.match-get-else-n-get.value ≡ true =
+            sym way.value-is ∙ yes in
+          elim way.match-get-else-n-get.branch [
+            inl found ↦
+              let start2 = found.in-Some-get.field-0.0 in
+              let end2 = found.in-Some-get.field-0.1 in
+              let there : get_elem? ranges (at + 1) ≡ some (start2, end2) =
+                sym next ∙ found.in-Some-get.is in
+              let flag : leb start2 n ≡ true = sym found.value-is ∙ inner in
+              let below : start2 ≤ n = grind only flag in
+              let gap : end < start2 =
+                good.apart at (at + 1) start end start2 end2 (omega) here there in
+              absurd (omega only (gap, below, reached, shut))
+          | inr missing ↦
+              let clash : false ≡ true = sym missing.value-is ∙ inner in
+              absurd (grind only clash)
+          ]
+      | inr way ↦
+          let clash : false ≡ true = sym way.value-is ∙ yes in
+          absurd (grind only clash)
+      ]
+    ]
+
+pub ranges-impl-RangeSet-contains-returns-clause-found {𝓁}
+    : needs.ranges-impl-RangeSet-contains-returns-clause-found-goal {𝓁}
+ranges-impl-RangeSet-contains-returns-clause-found known =
+  λ member.
+    let ranges = known.args.self.now.ranges in
+    let good = known.requires.canonical in
+    let n = known.args.n in
+    let at = known.at_or_after-at.result in
+    let looked : known.get.result ≡ get_elem? ranges at = known.get.ensures.value in
+    let i = member.0 in
+    let a = member.1 in
+    let b = member.2 in
+    let found : get_elem? ranges i ≡ some (a, b) = member.3 in
+    let starts_low : a ≤ n = member.4 in
+    let ends_high : n < b = member.5 in
+    let here_on : at ≤ i =
+      by_bool (ltb i at)
+        (λ earlier.
+          let ended : b < n =
+            known.at_or_after-at.ensures.before i a b (grind only earlier) found in
+          absurd (omega only (ended, ends_high)))
+        λ not_earlier. grind only not_earlier in
+    elim known.after-match-get.branch [
+      inl way ↦
+        let start = way.in-Some.field-0.0 in
+        let end = way.in-Some.field-0.1 in
+        let here : get_elem? ranges at ≡ some (start, end) = sym looked ∙ way.in-Some.is in
+        let reached : n ≤ end =
+          known.at_or_after-at.ensures.after at start end (omega) here in
+        let first : start ≤ n =
+          by_bool (ltb at i)
+            (λ later.
+              let gap : end < a =
+                good.apart at i start end a b (grind only later) here found in
+              absurd (omega only (gap, starts_low, reached)))
+            λ not_later.
+              let equal : i ≡ at = grind only (not_later, here_on) in
+              let again : some (a, b) ≡ some (start, end) =
+                sym found ∙ ap (get_elem? ranges) equal ∙ here in
+              let starts : a ≡ start = grind only again in
+              omega (starts, starts_low) in
+        let flag : leb start n ≡ true = grind only first in
+        way.value-is ∙ flag
+    | inr rest ↦ elim rest [
+        inl way ↦
+          let start = way.in-Some.field-0.0 in
+          let end = way.in-Some.field-0.1 in
+          let here : get_elem? ranges at ≡ some (start, end) = sym looked ∙ way.in-Some.is in
+          let shut : end ≤ n = way.if-n-get.is in
+          let reached : n ≤ end =
+            known.at_or_after-at.ensures.after at start end (omega) here in
+          by_bool (ltb at i)
+            (λ later.
+              let gap : end < a =
+                good.apart at i start end a b (grind only later) here found in
+              absurd (omega only (gap, starts_low, reached)))
+            λ not_later.
+              let equal : i ≡ at = grind only (not_later, here_on) in
+              let again : some (a, b) ≡ some (start, end) =
+                sym found ∙ ap (get_elem? ranges) equal ∙ here in
+              let ends : b ≡ end = grind only again in
+              absurd (omega only (ends, ends_high, shut))
+      | inr way ↦
+          let none_at : get_elem? ranges at ≡ none = sym looked ∙ way.in-None-get.is in
+          by_bool (ltb at i)
+            (λ later.
+              let stored : i < length ranges = inside ranges i (a, b) found in
+              let order : at < i = grind only later in
+              let short : at < length ranges = omega (order, stored) in
+              let past : length ranges ≤ at = beyond ranges at none_at in
+              absurd (omega only (past, short)))
+            λ not_later.
+              let equal : i ≡ at = grind only (not_later, here_on) in
+              let clash : some (a, b) ≡ none =
+                sym found ∙ ap (get_elem? ranges) equal ∙ none_at in
+              absurd (grind only clash)
+      ]
+    ]
+
+-- ---- keep_highest
+
+-- What is left is the old list from `len - limit` on.
+left : (old new others : List (ℕ × ℕ)) (seen : List (ℕ × ℕ)) (k : ℕ)
+    → seen ≡ new → seen ≡ others → others ≡ drop k old → new ≡ drop k old
+left _ _ _ _ _ returned emptied cut = sym returned ∙ emptied ∙ cut
+
+pub ranges-impl-RangeSet-keep_highest-returns-clause-canonical {𝓁}
+    : needs.ranges-impl-RangeSet-keep_highest-returns-clause-canonical-goal {𝓁}
+ranges-impl-RangeSet-keep_highest-returns-clause-canonical known =
+  let old = known.args.self.old.ranges in
+  let k = known.drop.result in
+  let cut = known.drain.ensures.cuts in
+  let rest : known.borrow-drain.new ≡ drop k old = grind only (cut, known.drain.ensures.returns, known.drop-value) in
+  let good : Canonical (drop k old) = kept old k known.requires.canonical in
+  subst (λ value. Canonical value.ranges) (sym known.end-self) (subst Canonical (sym rest) good)
+
+pub ranges-impl-RangeSet-keep_highest-returns-clause-floor {𝓁}
+    : needs.ranges-impl-RangeSet-keep_highest-returns-clause-floor-goal {𝓁}
+ranges-impl-RangeSet-keep_highest-returns-clause-floor known =
+  λ floor n reported above member.
+    let old = known.args.self.old.ranges in
+    let k = known.drop.result in
+    let good = known.requires.canonical in
+    let cut = known.drain.ensures.cuts in
+    let rest : known.borrow-drain.new ≡ drop k old = grind only (cut, known.drain.ensures.returns, known.drop-value) in
+    let value = known.element-value.value in
+    let same : known.deref.result.now ≡ old = known.deref.ensures.value in
+    let last : get_elem? old (k - 1) ≡ some (value.0, value.1) =
+      sym (ap (λ xs. get_elem? xs (k - 1)) same) ∙ known.element-value.is in
+    let bound : floor ≡ value.1 = grind only reported in
+    let i = member.0 in
+    let a = member.1 in
+    let b = member.2 in
+    let found : get_elem? old i ≡ some (a, b) = member.3 in
+    let ends_high : n < b = member.5 in
+    let positive : 1 ≤ k = known.sub.passed in
+    let stays : k ≤ i =
+      by_bool (ltb i k)
+        (λ under.
+          by_bool (ltb i (k - 1))
+            (λ earlier.
+              let lower : b < value.1 =
+                ends_rise old good i (k - 1) a b value.0 value.1 (grind only earlier) found last in
+              absurd (omega only (lower, bound, above, ends_high)))
+            λ not_earlier.
+              let equal : i ≡ k - 1 = grind only (not_earlier, under, positive) in
+              let again : some (a, b) ≡ some (value.0, value.1) =
+                sym found ∙ ap (get_elem? old) equal ∙ last in
+              let ends : b ≡ value.1 = grind only again in
+              absurd (omega only (ends, bound, above, ends_high)))
+        λ not_under. grind only not_under in
+    let j = i - k in
+    let back : k + j ≡ i = omega stays in
+    let moved : get_elem? (drop k old) j ≡ some (a, b) =
+      at_drop old k j ∙ ap (get_elem? old) back ∙ found in
+    let held : Member (drop k old) n = (j, a, b, moved, member.4, ends_high) in
+    subst (λ self. Member self.ranges n) (sym known.end-self)
+      (subst (λ xs. Member xs n) (sym rest) held)
