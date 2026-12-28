@@ -1,0 +1,82 @@
+# エンドポイントとUDPの設計
+
+`rattle/net/`と`blood/net/`の共通の設計。1つの接続の処理（`engine/`）の上に、複数の接続、複数のソケット、本物のUDPを載せる。[TLSの設計](tls.md)と同じく、名前と意味をここで決め、中身は互いのソースを見ずに書く。
+
+| モジュール | 受け持つこと |
+|---|---|
+| `endpoint` | 届いたデータグラムを接続IDで接続に振り分け、送るものと次の時刻をまとめる。I/O、時計、乱数を持たない |
+| `udp` | ソケットと時計を`endpoint`につなぐ。1つのスレッドで全部の接続を動かす |
+
+`endpoint`を分けるのは、Bloodのシミュレーションと照合の試験で、両端をまるごと、本物のネットワークなしに動かすため。
+
+## `endpoint`
+
+Rattleの書き方で示す。Bloodでは、同じ名前と意味をBloodの普通の書き方に直す。
+
+```rust
+pub struct Address { pub ip: [u8; 16], pub port: u16 }          // IPv4は::ffff:a.b.c.dの形
+pub struct Handle(pub u64);                                      // 接続の番号。使い回さない
+
+impl<C: Crypto> Endpoint<C> {
+    pub fn new(server: Option<Config>) -> Endpoint<C>;           // Noneなら接続を受け付けない
+
+    // クライアント。TLSを作る前に、TLSに渡すものを決める。random は8バイト以上の新しい乱数2つ
+    pub fn prepare(config: &Config, local: Vec<u8>, original: Vec<u8>) -> Start;
+    pub fn connect(&mut self, config: Config, start: Start, crypto: C, socket: u32, peer: Address, now: u64) -> Handle;
+
+    // サーバー。届いた接続の申し込みを1つずつ取り出し、TLSを作って受けるか、断るか、無視する
+    pub fn incoming(&mut self, local: Vec<u8>) -> Option<Attempt>;  // localは、自分が使う新しい接続ID
+    pub fn accept(&mut self, attempt: Attempt, crypto: C, now: u64) -> Handle;
+    pub fn refuse(&mut self, attempt: Attempt, crypto: C, now: u64); // CONNECTION_REFUSEDを1回だけ返し、何も覚えない
+
+    pub fn receive(&mut self, now: u64, socket: u32, peer: Address, datagram: &mut [u8]);
+    pub fn transmit(&mut self, now: u64, out: &mut Vec<u8>) -> Option<(u32, Address)>;  // どのソケットから、どこへ
+    pub fn timeout(&self) -> Option<u64>;
+    pub fn on_timeout(&mut self, now: u64);
+    pub fn event(&mut self) -> Option<(Handle, Event)>;          // Eventはengineのもの
+    pub fn connection(&mut self, handle: Handle) -> Option<&mut Connection<C>>; // Drainedの後はNone
+    pub fn open_path(&mut self, now: u64, handle: Handle, socket: u32, peer: Address) -> Result<u32, PathError>;
+    pub fn len(&self) -> usize;                                  // 覚えている接続の数
+}
+pub struct Start { pub params: Vec<u8>, pub original: Vec<u8>, /* ... */ }
+pub struct Attempt { pub params: Vec<u8>, pub original: Vec<u8>, pub peer: Address, /* ... */ }
+```
+
+- `params`は、TLSに渡す自分のトランスポートパラメーター。`original`は、Initialの鍵の元になる接続ID。
+- 振り分けは宛先の接続IDだけで行い、送信元アドレスでは行わない。接続が発行した接続IDは`Event::CidIssued`と`CidRetired`で増減する。この2つは`event`から外に出さない。
+- 経路の番号`Route`は、（ソケット、相手のアドレス）の組に`endpoint`が割り当てる。使われていない番号は`uses_route`で確かめてから使い回す。
+- 知らない接続IDのデータグラムは、サーバーの設定があり、1200バイト以上で、正しい形のv1のInitialなら申し込みになる。知らない版のロングヘッダーで1200バイト以上なら、バージョンネゴシエーションを返す（RFC 9000 6、RFC 8999）。それ以外は捨てる。
+- 受け付け前の申し込みは1,024件まで、1件につき64データグラムかつ64 KiBまで。同じ申し込みの続きのデータグラムは、受け付けるまで貯める。
+- 1つの接続が送り続けて、ほかの接続を待たせない。`transmit`は接続を順番に回る。
+- 時間がたった接続だけを動かす。接続が増えても、1つのデータグラムを処理する手間は増えないようにする。
+- 相手から届いたどんなデータグラムでも止まらない。
+
+## `udp`
+
+```rust
+impl<C: Crypto> Driver<C> {
+    pub fn new(endpoint: Endpoint<C>) -> Driver<C>;
+    pub fn bind(&mut self, address: &str) -> io::Result<u32>;    // ソケットの番号。"127.0.0.1:0"なら空きポート
+    pub fn local_address(&self, socket: u32) -> io::Result<Address>;
+    pub fn now(&self) -> u64;                                    // Driverを作ってからのマイクロ秒
+    pub fn step(&mut self, until: u64) -> io::Result<()>;        // 何か届くか、期限が来るか、untilになるまで待ち、届いたものと送るものを片付ける
+    pub fn endpoint(&mut self) -> &mut Endpoint<C>;
+}
+```
+
+- 複数のソケットを1つのスレッドで待つ。待っている間はCPUを使わない。
+- 相手がいないポートへの送信の後にWindowsが返す`WSAECONNRESET`は、エラーとして扱わない。送れなかったデータグラムは、失われたものとして扱う。
+
+## 相互接続の試験に使うプログラム
+
+言語ごとに同じ使い方のプログラムを1つずつ置く（`rattle/peer.rt`、`blood/peer/`）。Quinnを使う同じプログラムは`interop/`に置く。やり取りはQUIC Interop Runnerの`hq-interop`と同じで、ALPNは`hq-interop`。クライアントは双方向ストリームごとに`GET /大きさ`と改行を送って閉じ、サーバーはその大きさのデータを返して閉じる。データの`i`バイト目は、`i`を251で割った余り。
+
+```text
+peer server 127.0.0.1:0 CERTIFICATE.der KEY.der [--paths N]
+    最初に`listening 127.0.0.1:PORT`と1行書く。標準入力が閉じたら終わる
+peer client 127.0.0.1:PORT NAME ROOT.der STREAMS SIZE [--local ADDRESS]...
+    STREAMS本で、それぞれSIZEバイトを受け取る。中身がすべて正しければ`ok 全バイト数 ミリ秒`と書き、0で終わる
+    --localを足すたびに、そのアドレスのソケットからも経路を開く
+```
+
+失敗したら、理由を1行で標準エラー出力に書き、0以外で終わる。
