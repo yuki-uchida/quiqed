@@ -56,11 +56,12 @@ pub enum Output {
     Keys(Level, Suite, Secrets),
 }
 
+/// On the heap, so that a move leaves no copy behind that nothing overwrites.
 enum Private {
-    X25519([u8; 32]),
+    X25519(Vec<u8>),
     Nist(Curve, Vec<u8>),
     /// ML-KEM-768 beside X25519.
-    Hybrid(DecapsKey, [u8; 32]),
+    Hybrid(Box<DecapsKey>, Vec<u8>),
 }
 
 /// One side's share of a key exchange.
@@ -99,7 +100,7 @@ impl KeyShare {
         match group {
             X25519 => {
                 let key = random_32(random);
-                Some(KeyShare { group, public: x25519_public(&key).to_vec(), private: Private::X25519(key) })
+                Some(KeyShare { group, public: x25519_public(&key).to_vec(), private: Private::X25519(key.to_vec()) })
             }
             X25519MLKEM768 => {
                 let mut d = random_32(random);
@@ -110,7 +111,7 @@ impl KeyShare {
                 let classic = random_32(random);
                 let mut both = key.encaps_key().to_vec();
                 both.extend_from_slice(&x25519_public(&classic));
-                Some(KeyShare { group, public: both, private: Private::Hybrid(key, classic) })
+                Some(KeyShare { group, public: both, private: Private::Hybrid(Box::new(key), classic.to_vec()) })
             }
             SECP256R1 | SECP384R1 => {
                 let curve = if group == SECP256R1 { Curve::P256 } else { Curve::P384 };
@@ -135,7 +136,7 @@ impl KeyShare {
                 if peer.len() != 32 {
                     return Err(ILLEGAL_PARAMETER);
                 }
-                Ok(x25519(key, &array_32(peer)).ok_or(ILLEGAL_PARAMETER)?.to_vec())
+                Ok(x25519(&array_32(key), &array_32(peer)).ok_or(ILLEGAL_PARAMETER)?.to_vec())
             }
             Private::Nist(curve, key) => ecdh(*curve, key, peer).ok_or(ILLEGAL_PARAMETER),
             Private::Hybrid(key, classic) => {
@@ -143,7 +144,7 @@ impl KeyShare {
                     return Err(ILLEGAL_PARAMETER);
                 }
                 let mut first = key.decaps(&peer[..MLKEM_CIPHERTEXT]).ok_or(INTERNAL_ERROR)?;
-                let second = x25519(classic, &array_32(&peer[MLKEM_CIPHERTEXT..])).ok_or(ILLEGAL_PARAMETER);
+                let second = x25519(&array_32(classic), &array_32(&peer[MLKEM_CIPHERTEXT..])).ok_or(ILLEGAL_PARAMETER);
                 let out = second.map(|mut second| {
                     // Made at its full length: a list that grew would leave the first half behind.
                     let out = [first, second].concat();
