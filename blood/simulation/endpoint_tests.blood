@@ -1,0 +1,648 @@
+namespace quiqed.simulation.endpoints
+
+// Clients and a server, each a whole endpoint with the library's own TLS, over one network of
+// addresses that loses, repeats and reorders, cuts a client off for a while and gives it a new
+// port. Connections come at any time, several of one client among them, and go once their data
+// is through.
+//
+// The faults end, and from then on the network lets everything through. So every connection to an
+// address of the server has to end with its request and its answers complete, and every one to an
+// address where nobody listens with a timeout. No datagram may count at a connection other than
+// the peer of the one that sent it. In the end the endpoints hold nothing.
+
+const MS: u64 = 1000
+const IDLE_MS: u64 = 30_000
+// Every connection has ended long before; a run that gets here is stuck.
+const LIMIT: u64 = 90_000_000
+const MAX_DATAGRAMS: u64 = 5_000
+// The server's two addresses and one where nobody listens.
+const DEAD: u32 = 2
+
+priv struct Stream {
+    id: u64
+    sent: u64
+    finished: bool
+    got: u64
+    ended: bool
+}
+
+// One connection that a client starts.
+priv struct Call {
+    node: u64
+    at: u64
+    // The server's address it goes to.
+    to: u32
+    refused: bool
+    // Opens a second path to the server's other address.
+    second_path: bool
+    streams: u64
+    request: u64
+    response: u64
+    original: Vec<u8>
+    // The client's side.
+    handle: Option<quiqed.net.endpoint.Handle>
+    connected: bool
+    closed: Option<quiqed.engine.connection.Reason>
+    drained: bool
+    path_opened: bool
+    client: Vec<Stream>
+    // The server's side.
+    served: Option<quiqed.net.endpoint.Handle>
+    served_connected: bool
+    served_drained: bool
+    server: Vec<Stream>
+}
+
+priv struct Datagram {
+    at: u64
+    // 0 is the server.
+    node: u64
+    socket: u32
+    from: quiqed.net.endpoint.Address
+    to: quiqed.net.endpoint.Address
+    // The call whose connection sent it; none for what an endpoint says by itself.
+    call: Option<u64>
+    data: Vec<u8>
+}
+
+priv struct World {
+    // The server, then one endpoint for each client.
+    ends: Vec<quiqed.net.endpoint.Endpoint<quiqed.simulation.tls.Either>>
+    // The port that each client is seen under.
+    ports: Vec<u16>
+    cut_until: Vec<u64>
+    calls: Vec<Call>
+    wire: Vec<Datagram>
+    now: u64
+    // Until when there are faults, and how many of 1000 datagrams are lost, repeated.
+    faults: u64
+    loss: u64
+    dup: u64
+    delay: u64
+    jitter: u64
+    seed: u64
+    multipath: bool
+    sent: u64
+    failure: Option<str>
+}
+
+priv fn address(node: u64, port: u16) -> quiqed.net.endpoint.Address {
+    let ip = [0u8; 16]
+    ip[10] = 0xff
+    ip[11] = 0xff
+    ip[12] = 10
+    ip[15] = node.to_u8() + 1
+    quiqed.net.endpoint.Address { ip, port }
+}
+
+priv fn server_address(socket: u32) -> quiqed.net.endpoint.Address {
+    address(0, 443 + socket.to_u16())
+}
+
+priv fn World.fail(mut w: World, what: str) {
+    if w.failure.is_none() {
+        let full = "at ${w.now} us: ${what}"
+        w.failure = .Some(full)
+    }
+}
+
+priv fn World.config(w: World, client: bool) -> quiqed.engine.connection.Config {
+    let c = quiqed.engine.connection.Config.new()
+    c.params.max_idle_timeout = IDLE_MS
+    c.initial_rtt = 100 * MS
+    c.max_paths = if w.multipath { 2 } else { 1 }
+    // A new port is learnt only from what the client sends.
+    if client {
+        c.keep_alive = .Some(500 * MS)
+    }
+    c
+}
+
+// Connection IDs that no other call or side draws.
+priv fn World.fresh_id(mut w: World) -> Vec<u8> {
+    w.seed += 1
+    let word = std.rand.splitmix_mix(w.seed)
+    let out: Vec<u8> = []
+    for i in 0..8u64 {
+        out.push(((word >> (8 * i)) & 0xff).to_u8())
+    }
+    out
+}
+
+priv fn World.new(mut t: std.Tape) -> World {
+    let multipath = t.bool()
+    let w = World {
+        ends: [],
+        ports: [],
+        cut_until: [],
+        calls: [],
+        wire: [],
+        now: 0,
+        faults: t.pick(4_000) * MS,
+        loss: t.pick(150),
+        dup: t.pick(50),
+        delay: (1 + t.pick(40)) * MS,
+        jitter: t.pick(30) * MS,
+        seed: t.pick(1_000_000),
+        multipath,
+        sent: 0,
+        failure: .None,
+    }
+    w.ends.push(quiqed.net.endpoint.Endpoint.new(.Some(w.config(false))))
+    w.ports.push(0)
+    w.cut_until.push(0)
+    let clients = 2 + t.pick(2)
+    for i in 0..clients {
+        w.ends.push(quiqed.net.endpoint.Endpoint.new(.None))
+        w.ports.push(1000)
+        w.cut_until.push(0)
+    }
+    let calls = 1 + t.pick(6)
+    for _ in 0..calls {
+        let to = t.pick(12)
+        w.calls.push(Call {
+            node: 1 + t.pick(clients),
+            at: t.pick(3) * t.pick(2_000) * MS,
+            to: if to == 11 { DEAD } else { (to % 2).to_u32() },
+            refused: t.pick(10) == 9,
+            second_path: multipath && t.bool(),
+            // Encryption is what a run costs, so the streams are short.
+            streams: 1 + t.pick(2),
+            request: t.pick(2_000),
+            response: t.pick(6_000),
+            original: w.fresh_id(),
+            handle: .None,
+            connected: false,
+            closed: .None,
+            drained: false,
+            path_opened: false,
+            client: [],
+            served: .None,
+            served_connected: false,
+            served_drained: false,
+            server: [],
+        })
+    }
+    w
+}
+
+// The connections of an endpoint that are not yet drained, with the call of each.
+priv fn World.live(w: World, node: u64) -> Vec<(u64, quiqed.net.endpoint.Handle)> {
+    let out: Vec<(u64, quiqed.net.endpoint.Handle)> = []
+    for i in 0..w.calls.len() {
+        if node == 0 {
+            if w.calls[i].served is .Some(h) && !w.calls[i].served_drained {
+                out.push((i, h))
+            }
+        } else if w.calls[i].node == node {
+            if w.calls[i].handle is .Some(h) && !w.calls[i].drained {
+                out.push((i, h))
+            }
+        }
+    }
+    out
+}
+
+// The packets each connection of an endpoint has sent, and the bytes it was handed, which it
+// counts whether or not it can read them.
+priv fn World.counts(mut w: World, node: u64) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    for entry in w.live(node) {
+        let got = w.ends[node].connection(entry.1) { (mut c: quiqed.engine.connection.Connection<quiqed.simulation.tls.Either>) -> (u64, u64) =>
+            (c.stats().sent_packets, c.stats().received_bytes)
+        }
+        if got is .Some((sent, received)) {
+            out.push((entry.0, sent, received))
+        }
+    }
+    out
+}
+
+priv fn World.connect(mut w: World, i: u64) {
+    let node = w.calls[i].node
+    let settings = w.config(true)
+    let local = w.fresh_id()
+    let start = quiqed.net.endpoint.Endpoint.prepare(settings, move local, w.calls[i].original.clone())
+    let crypto = quiqed.simulation.tls.Either.new(true, .Client, start.params.clone(), start.original.view_of(), w.seed)
+    let to = if w.calls[i].to == DEAD { address(9, 443) } else { server_address(w.calls[i].to) }
+    let handle = w.ends[node].connect(move settings, move start, move crypto, 0, to, w.now)
+    w.calls[i].handle = .Some(handle)
+}
+
+priv fn pattern(call: u64, id: u64, server: bool, at: u64) -> u8 {
+    let side: u64 = if server { 1 } else { 0 }
+    ((call * 67 + id * 13 + side * 101 + at * 7 + at / 251) % 256).to_u8()
+}
+
+// Writes what flow control allows of `total` bytes, then finishes.
+priv fn write(mut c: quiqed.engine.connection.Connection<quiqed.simulation.tls.Either>, mut s: Stream, call: u64, server: bool, total: u64) {
+    while s.sent < total {
+        let chunk: Vec<u8> = []
+        let n = std.num.min(total - s.sent, 3_000)
+        for i in 0..n {
+            chunk.push(pattern(call, s.id, server, s.sent + i))
+        }
+        let wrote = try { c.streams.write(s.id, chunk.view_of())? } catch { _ => return }
+        s.sent += wrote
+        if wrote < n {
+            return
+        }
+    }
+    if !s.finished {
+        try {
+            c.streams.finish(s.id)?
+            s.finished = true
+        } catch {
+            _ => {}
+        }
+    }
+}
+
+// Reads what has come. False when a byte is not the one the peer wrote there.
+priv fn read(mut c: quiqed.engine.connection.Connection<quiqed.simulation.tls.Either>, mut s: Stream, call: u64, from_server: bool) -> bool {
+    let buf = [0u8; 1200]
+    while !s.ended {
+        let got = try { c.streams.read(s.id, mut buf)? } catch { _ => return true }
+        match got {
+            .Data(n) => {
+                for i in 0..n {
+                    if buf[i] != pattern(call, s.id, from_server, s.got + i) {
+                        return false
+                    }
+                }
+                s.got += n
+            }
+            .Blocked => return true,
+            .Finished => s.ended = true,
+        }
+    }
+    true
+}
+
+priv fn stream(id: u64) -> Stream {
+    Stream { id, sent: 0, finished: false, got: 0, ended: false }
+}
+
+// The client's application: the requests out, the answers in, then it closes.
+priv fn ask(mut c: quiqed.engine.connection.Connection<quiqed.simulation.tls.Either>, mut call: Call, i: u64, now: u64) -> bool {
+    while call.client.len() < call.streams {
+        let .Some(id) = c.streams.open(.Bi) else { break }
+        call.client.push(stream(id))
+    }
+    let good = true
+    let done: u64 = 0
+    for k in 0..call.client.len() {
+        write(mut c, mut call.client[k], i, false, call.request)
+        good = read(mut c, mut call.client[k], i, true) && good
+        if call.client[k].ended {
+            done += 1
+        }
+    }
+    if done == call.streams {
+        c.close(now, 0, b"done")
+    }
+    good
+}
+
+// The server's application answers each request once it has all of it.
+priv fn answer(mut c: quiqed.engine.connection.Connection<quiqed.simulation.tls.Either>, mut call: Call, i: u64) -> bool {
+    while c.streams.accept(.Bi) is .Some(id) {
+        call.server.push(stream(id))
+    }
+    let good = true
+    for k in 0..call.server.len() {
+        good = read(mut c, mut call.server[k], i, false) && good
+        if call.server[k].ended {
+            write(mut c, mut call.server[k], i, true, call.response)
+        }
+    }
+    good
+}
+
+priv fn World.call_of(w: World, original: [u8]) -> Option<u64> {
+    for i in 0..w.calls.len() {
+        if std.slice.eq(w.calls[i].original.view_of(), original) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn World.apps(mut w: World) {
+    for i in 0..w.calls.len() {
+        if w.calls[i].handle.is_none() && w.calls[i].at <= w.now {
+            w.connect(i)
+        }
+    }
+    loop {
+        let local = w.fresh_id()
+        let .Some(attempt) = w.ends[0].incoming(move local) else { break }
+        let .Some(i) = w.call_of(attempt.original.view_of()) else {
+            w.fail("an attempt that no client made")
+            break
+        }
+        w.seed += 1
+        let crypto = quiqed.simulation.tls.Either.new(true, .Server, attempt.params.clone(), attempt.original.view_of(), w.seed)
+        if w.calls[i].refused {
+            w.ends[0].refuse(move attempt, move crypto, w.now)
+        } else {
+            // A late copy of the first flight may open a connection again after it has gone,
+            // which nobody answers and which the idle timeout ends.
+            let handle = w.ends[0].accept(move attempt, move crypto, w.now)
+            w.calls[i].served = .Some(handle)
+            w.calls[i].served_drained = false
+        }
+    }
+    while w.ends[0].event() is .Some((handle, event)) {
+        for i in 0..w.calls.len() {
+            if w.calls[i].served != .Some(handle) {
+                continue
+            }
+            match event {
+                .Connected => w.calls[i].served_connected = true,
+                .Drained => w.calls[i].served_drained = true,
+                _ => {}
+            }
+        }
+    }
+    for node in 1..w.ends.len() {
+        while w.ends[node].event() is .Some((handle, event)) {
+            for i in 0..w.calls.len() {
+                if w.calls[i].node != node || w.calls[i].handle != .Some(handle) {
+                    continue
+                }
+                match event {
+                    .Connected => w.calls[i].connected = true,
+                    .Closed(reason) => w.calls[i].closed = .Some(reason.clone()),
+                    .Drained => w.calls[i].drained = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    for i in 0..w.calls.len() {
+        // Out of the list, as the application changes it while the endpoint holds the connection.
+        let .Some(call) = w.calls.try_remove(i) else { return }
+        w.work(mut call, i)
+        w.calls.insert(i, move call) ?? ()
+    }
+}
+
+// What the two applications of a call do with their connections.
+priv fn World.work(mut w: World, mut call: Call, i: u64) {
+    if call.served is .Some(h) && !call.served_drained {
+        let good = w.ends[0].connection(h) { (mut c: quiqed.engine.connection.Connection<quiqed.simulation.tls.Either>) -> bool =>
+            answer(mut c, mut call, i)
+        }
+        if good is .Some(false) {
+            w.fail("the server read bytes that call ${i} did not write")
+        }
+    }
+    if call.handle is .Some(h) && call.connected && !call.drained && call.closed.is_none() {
+        let now = w.now
+        let good = w.ends[call.node].connection(h) { (mut c: quiqed.engine.connection.Connection<quiqed.simulation.tls.Either>) -> bool =>
+            ask(mut c, mut call, i, now)
+        }
+        if good is .Some(false) {
+            w.fail("call ${i} read bytes that the server did not write for it")
+        }
+        if call.second_path && !call.path_opened {
+            let other = server_address(1 - call.to % 2)
+            call.path_opened = try {
+                w.ends[call.node].open_path(now, h, 0, other)?
+                true
+            } catch {
+                _ => false
+            }
+        }
+    }
+}
+
+priv fn World.send(mut w: World, mut t: std.Tape, node: u64) {
+    let out: Vec<u8> = []
+    let before = w.counts(node)
+    loop {
+        let .Some((socket, to)) = w.ends[node].transmit(w.now, mut out) else { return }
+        let after = w.counts(node)
+        let call: Option<u64> = .None
+        for a in after {
+            for b in before {
+                if a.0 == b.0 && a.1 > b.1 {
+                    call = .Some(a.0)
+                }
+            }
+        }
+        before = move after
+        w.sent += 1
+        if w.sent > MAX_DATAGRAMS {
+            w.fail("more than ${MAX_DATAGRAMS} datagrams")
+            return
+        }
+        let from = if node == 0 { server_address(socket) } else { address(node, w.ports[node]) }
+        let receiver: u64 = if node == 0 { to.ip[15].to_u64() - 1 } else { 0 }
+        let faulty = w.now < w.faults
+        if faulty && t.pick(1000) >= 1000 - w.loss {
+            continue
+        }
+        // Nobody listens at the third address.
+        if node > 0 && to.ip[15] != 1 {
+            continue
+        }
+        let copies: u64 = if faulty && t.pick(1000) >= 1000 - w.dup { 2 } else { 1 }
+        for _ in 0..copies {
+            let jitter = if faulty && w.jitter > 0 { t.pick(w.jitter) } else { 0 }
+            w.wire.push(Datagram {
+                at: w.now + w.delay + jitter,
+                node: receiver,
+                socket: if node == 0 { 0 } else { to.port.to_u32() - 443 },
+                from,
+                to,
+                call,
+                data: out.clone(),
+            })
+        }
+    }
+}
+
+priv fn World.deliver(mut w: World) {
+    let i: u64 = 0
+    while i < w.wire.len() {
+        if w.wire[i].at > w.now {
+            i += 1
+            continue
+        }
+        let .Some(d) = w.wire.try_remove(i) else { return }
+        // A client that was cut off hears and says nothing, and its old port is gone.
+        let client = if d.node == 0 { d.from.ip[15].to_u64() - 1 } else { d.node }
+        if w.cut_until[client] > w.now || d.node > 0 && d.to.port != w.ports[d.node] {
+            continue
+        }
+        let before = w.counts(d.node)
+        let data = d.data.clone()
+        w.ends[d.node].receive(w.now, d.socket, d.from, mut data.slice_mut(0, data.len()))
+        let after = w.counts(d.node)
+        for a in after {
+            for b in before {
+                if a.0 == b.0 && a.2 > b.2 && d.call != .None && d.call != .Some(a.0) {
+                    w.fail("a datagram of call ${d.call} was handed to the connection of call ${a.0}")
+                }
+            }
+        }
+    }
+}
+
+// RFC 9000 section 9: no migration before the handshake is confirmed.
+priv fn World.settled(mut w: World, node: u64) -> bool {
+    for entry in w.live(node) {
+        let confirmed = w.ends[node].connection(entry.1) { (mut c: quiqed.engine.connection.Connection<quiqed.simulation.tls.Either>) -> bool =>
+            c.handshake_confirmed
+        }
+        if confirmed == .Some(false) {
+            return false
+        }
+    }
+    true
+}
+
+// Now and then a client is cut off or gets a new port.
+priv fn World.disturb(mut w: World, mut t: std.Tape) {
+    if w.now >= w.faults || t.pick(40) != 0 {
+        return
+    }
+    let node = 1 + t.pick(w.ends.len() - 1)
+    if t.bool() {
+        w.cut_until[node] = std.num.min(w.now + t.pick(800) * MS, w.faults)
+    } else if w.settled(node) {
+        w.ports[node] += 1
+    }
+}
+
+// How the two sides of a call ended. `.None` when they may have ended so.
+priv fn World.verdict(w: World, i: u64) -> Option<str> {
+    let call = w.calls[i]
+    let ended = call.closed
+    if call.to == DEAD {
+        let timed_out = ended is .Some(.TimedOut)
+        return if timed_out && call.served.is_none() { .None } else { .Some("call ${i} to a dead address did not end in a timeout") }
+    }
+    if call.refused {
+        let refused = match ended {
+            .Some(.Peer(c)) => c.code == quiqed.net.endpoint.CONNECTION_REFUSED,
+            _ => false,
+        }
+        return if refused { .None } else { .Some("call ${i} was refused and did not learn it") }
+    }
+    let by_itself = ended is .Some(.Local(_))
+    if !by_itself || call.client.len() != call.streams {
+        return .Some("call ${i} did not finish: ${call.client.len()} of ${call.streams} streams, connected ${call.connected}")
+    }
+    for s in call.client {
+        if !s.ended || s.got != call.response {
+            return .Some("call ${i} got ${s.got} of ${call.response} answer bytes on stream ${s.id}")
+        }
+    }
+    if !call.served_connected || call.server.len() != call.streams {
+        return .Some("call ${i} finished and the server saw ${call.server.len()} of ${call.streams} streams")
+    }
+    for s in call.server {
+        if !s.ended || s.got != call.request {
+            return .Some("call ${i} left ${s.got} of ${call.request} request bytes at the server on stream ${s.id}")
+        }
+    }
+    .None
+}
+
+priv fn World.over(w: World) -> bool {
+    for call in w.calls {
+        if !call.drained || call.served.is_some() && !call.served_drained {
+            return false
+        }
+    }
+    w.wire.is_empty()
+}
+
+priv fn World.turn(mut w: World, mut t: std.Tape) {
+    w.apps()
+    for node in 0..w.ends.len() {
+        w.send(mut t, node)
+    }
+    // The next thing to happen: a new call, an arrival or a deadline.
+    let next = w.now + 100 * MS
+    for call in w.calls {
+        if call.handle.is_none() {
+            next = std.num.min(next, call.at)
+        }
+    }
+    for d in w.wire {
+        next = std.num.min(next, d.at)
+    }
+    for i in 0..w.ends.len() {
+        if w.ends[i].timeout() is .Some(at) {
+            next = std.num.min(next, at)
+        }
+    }
+    w.now = std.num.max(next, w.now + 1)
+    w.disturb(mut t)
+    w.deliver()
+    for i in 0..w.ends.len() {
+        if w.ends[i].timeout() is .Some(at) {
+            if at <= w.now {
+                w.ends[i].on_timeout(w.now)
+            }
+        }
+        if !quiqed.net.endpoint.consistent(w.ends[i]) {
+            w.fail("the tables of endpoint ${i} disagree")
+        }
+    }
+}
+
+priv fn World.describe(w: World) -> str {
+    let out = "multipath ${w.multipath}, faults until ${w.faults}, loss ${w.loss}, dup ${w.dup}, delay ${w.delay}, jitter ${w.jitter}"
+    for i in 0..w.calls.len() {
+        let c = w.calls[i]
+        let line = "\ncall ${i}: client ${c.node} at ${c.at} to ${c.to}, refused ${c.refused}, second path ${c.second_path}, ${c.streams} streams of ${c.request}/${c.response}"
+        out.push(line)
+    }
+    out
+}
+
+// One run. The description of the world and of what failed, or nothing.
+pub fn run(mut t: std.Tape) -> Option<str> {
+    let w = World.new(mut t)
+    while w.failure.is_none() && !w.over() {
+        if w.now >= LIMIT {
+            w.fail("connections are still up")
+            break
+        }
+        w.turn(mut t)
+    }
+    if w.failure.is_none() {
+        for i in 0..w.calls.len() {
+            if w.verdict(i) is .Some(what) {
+                w.fail(what)
+            }
+        }
+        for i in 0..w.ends.len() {
+            if !quiqed.net.endpoint.empty(w.ends[i]) {
+                w.fail("endpoint ${i} still holds something after everything closed")
+            }
+        }
+    }
+    if w.failure is .Some(f) {
+        let out = "${f}\n${w.describe()}"
+        return .Some(out)
+    }
+    .None
+}
+
+@timeout(ms: 120_000)
+test "clients come and go at one server over a bad network" {
+    // A replay costs as much as a run, so a failure is shrunk only a little.
+    verify.property(.{ seed: 4, trials: 100, shrink_replays: 40 }) { mut t =>
+        if run(mut t) is .Some(f) {
+            t.show("failure", f)
+            return false
+        }
+        true
+    }
+}
