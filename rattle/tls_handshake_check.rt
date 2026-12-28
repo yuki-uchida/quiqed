@@ -17,7 +17,7 @@ use crate::engine::streams::{Dir, Read};
 use crate::tls::client::*;
 use crate::tls::der::{single, Reader, OCTET_STRING, SEQUENCE};
 use crate::tls::messages::*;
-use crate::tls::schedule::{self, Schedule, Secrets, Suite};
+use crate::tls::schedule::{self, Schedule, Secret, Secrets, Suite};
 use crate::tls::server::Server;
 use crate::tls::session::{ClientConfig, ServerConfig, Tls};
 use crate::tls::signature::{self, Random, SigningKey};
@@ -385,7 +385,7 @@ fn sent(step: &Output) -> Vec<u8> {
 
 fn secrets_of(step: &Output) -> Secrets {
     match step {
-        Output::Keys(_, _, secrets) => *secrets,
+        Output::Keys(_, _, secrets) => secrets.clone(),
         _ => panic!("not keys"),
     }
 }
@@ -1694,7 +1694,47 @@ fn connections() {
     connection(200, 33, &groups(&[SECP256R1]));
 }
 
+/// Does not compile for a type that is Clone: then both impls fit, and neither is chosen.
+trait NotClone<A> {
+    fn holds() {}
+}
+
+impl<T> NotClone<()> for T {}
+impl<T: Clone> NotClone<u8> for T {}
+
+/// A handshake that has ended lets go of what it needed to go on.
+fn let_go() {
+    let (mut client, mut random, hello) = offering();
+    let config = server_config(Kind::P256);
+    let mut server = Server::new(&config, &Choices::all(), SERVER_PARAMS.to_vec());
+    let mut out = Vec::new();
+    assert!(server.handle(&hello, &mut random, &mut out) == Ok(()));
+    // The client, told to give up, has no private key for the answer.
+    client.abandon();
+    assert!(client.handle(&sent(&out[0]), &mut random, &mut Vec::new()) == Err(ILLEGAL_PARAMETER));
+    // The server lets the client's secret go at the first Finished, so that a second one has
+    // nothing to be held against.
+    let wrong = encode(&Message::Finished(vec![0; 32]));
+    assert!(server.handle(&wrong, &mut random, &mut Vec::new()) == Err(DECRYPT_ERROR));
+    assert!(server.handle(&wrong, &mut random, &mut Vec::new()) == Err(INTERNAL_ERROR));
+    // A server that was given up has no key to sign with.
+    let mut server = Server::new(&config, &Choices::all(), SERVER_PARAMS.to_vec());
+    server.abandon();
+    assert!(server.handle(&hello, &mut random, &mut Vec::new()) == Err(INTERNAL_ERROR));
+
+    // None of these is copied by accident.
+    let _ = <Client as NotClone<_>>::holds;
+    let _ = <Server as NotClone<_>>::holds;
+    let _ = <Schedule as NotClone<_>>::holds;
+    let _ = <Tls<Rng> as NotClone<_>>::holds;
+    assert!(std::mem::needs_drop::<Secret>());
+    let mut secret = Secret::new(digest(Alg::Sha384, b"secret"));
+    secret.wipe();
+    assert!(secret.as_slice() == [0; 48]);
+}
+
 fn main() {
+    let_go();
     simple_trace();
     retry_trace();
     hybrid_order();

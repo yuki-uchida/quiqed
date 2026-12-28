@@ -1,4 +1,5 @@
 //! HMAC (RFC 2104).
+use super::constant_time::wipe;
 use super::hash::{digest, Alg, Digest, Hasher};
 
 /// The key is hashed already, so a clone is the cheap way to use it again.
@@ -13,14 +14,24 @@ impl Hmac {
         let size = alg.block_len();
         let mut block = [0u8; 128];
         if key.len() > size {
-            block[..alg.len()].copy_from_slice(digest(alg, key).as_slice());
+            let mut short = digest(alg, key);
+            block[..alg.len()].copy_from_slice(short.as_slice());
+            short.wipe();
         } else {
             block[..key.len()].copy_from_slice(key);
         }
+        // The padded key is made in place, so that there is one of it to overwrite.
+        for byte in block.iter_mut() {
+            *byte ^= 0x36;
+        }
         let mut inner = Hasher::new(alg);
-        inner.update(&block.map(|byte| byte ^ 0x36)[..size]);
+        inner.update(&block[..size]);
+        for byte in block.iter_mut() {
+            *byte ^= 0x36 ^ 0x5c;
+        }
         let mut outer = Hasher::new(alg);
-        outer.update(&block.map(|byte| byte ^ 0x5c)[..size]);
+        outer.update(&block[..size]);
+        wipe(&mut block);
         Hmac { inner, outer }
     }
 
@@ -29,7 +40,9 @@ impl Hmac {
     }
 
     pub fn finish(mut self) -> Digest {
-        self.outer.update(self.inner.finish().as_slice());
+        let mut inner = self.inner.finish();
+        self.outer.update(inner.as_slice());
+        inner.wipe();
         self.outer.finish()
     }
 }

@@ -1,5 +1,5 @@
 //! One end of a connection: the handshake, its bytes by level, and the keys of the packets.
-use super::client::{sendable, wipe_secrets, Choices, Client, Output};
+use super::client::{sendable, Choices, Client, Output};
 use super::messages::*;
 use super::protection::Protection;
 use super::server::Server;
@@ -28,6 +28,15 @@ pub struct ServerConfig {
 enum Handshake {
     Client(Client),
     Server(Server),
+}
+
+impl Handshake {
+    fn abandon(&mut self) {
+        match self {
+            Handshake::Client(client) => client.abandon(),
+            Handshake::Server(server) => server.abandon(),
+        }
+    }
 }
 
 pub struct Tls<R: Random> {
@@ -67,6 +76,7 @@ impl<R: Random> Tls<R> {
             tls.apply(steps);
         } else {
             tls.failed = Some(INTERNAL_ERROR);
+            tls.handshake.abandon();
         }
         tls
     }
@@ -114,14 +124,12 @@ impl<R: Random> Tls<R> {
         }
     }
 
-    fn apply(&mut self, steps: Vec<Output>) {
-        for step in steps {
+    fn apply(&mut self, mut steps: Vec<Output>) {
+        // The secrets stay where they are, so that dropping the list overwrites them.
+        for step in &mut steps {
             match step {
-                Output::Send(level, bytes) => self.out.push_back((level, bytes)),
-                Output::Keys(level, suite, mut secrets) => {
-                    self.protection.install(level, suite, &secrets);
-                    wipe_secrets(&mut secrets);
-                }
+                Output::Send(level, bytes) => self.out.push_back((*level, std::mem::take(bytes))),
+                Output::Keys(level, suite, secrets) => self.protection.install(*level, *suite, secrets),
             }
         }
     }
@@ -152,7 +160,8 @@ impl<R: Random> Tls<R> {
                 break;
             }
             let message = &self.received[at..at + 4 + len];
-            let mut steps = Vec::new();
+            // As many as a step gives at most: a list that grew would leave secrets behind.
+            let mut steps = Vec::with_capacity(4);
             match &mut self.handshake {
                 Handshake::Client(client) => client.handle(message, &mut self.random, &mut steps)?,
                 Handshake::Server(server) => server.handle(message, &mut self.random, &mut steps)?,
@@ -177,6 +186,7 @@ impl<R: Random> Crypto for Tls<R> {
         let result = self.take(level, data);
         if let Err(error) = result {
             self.failed = Some(error);
+            self.handshake.abandon();
             self.received = Vec::new();
             self.out.clear();
         }

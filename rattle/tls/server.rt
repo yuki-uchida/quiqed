@@ -1,11 +1,11 @@
 //! The handshake of a server (RFC 8446, sections 2 and 4).
-use super::client::{respond, wipe, wipe_digest, wipe_secrets, Choices, Output, X25519MLKEM768};
+use super::client::{respond, Choices, Output, X25519MLKEM768};
 use super::messages::*;
-use super::schedule::{self, Schedule, Suite};
+use super::schedule::{self, Schedule, Secret, Suite};
 use super::session::ServerConfig;
 use super::signature::{Random, SigningKey};
-use crate::crypto::constant_time::equal;
-use crate::crypto::hash::{Alg, Digest, Hasher};
+use crate::crypto::constant_time::{equal, wipe};
+use crate::crypto::hash::{Alg, Hasher};
 use crate::engine::crypto::Level;
 
 /// What the server waits for.
@@ -19,7 +19,8 @@ enum State {
 pub struct Server {
     state: State,
     chain: Vec<Vec<u8>>,
-    key: SigningKey,
+    /// Gone once it has signed.
+    key: Option<SigningKey>,
     protocols: Vec<Vec<u8>>,
     choices: Choices,
     params: Vec<u8>,
@@ -28,7 +29,7 @@ pub struct Server {
     alg: Alg,
     transcript: Hasher,
     /// What the client's Finished is made with.
-    client_secret: Option<Digest>,
+    client_secret: Option<Secret>,
     pub alpn: Option<Vec<u8>>,
     pub peer_params: Option<Vec<u8>>,
     pub server_name: Option<Vec<u8>>,
@@ -52,7 +53,7 @@ impl Server {
         Server {
             state: State::ClientHello,
             chain: config.chain.clone(),
-            key: config.key.clone(),
+            key: Some(config.key.clone()),
             protocols: config.alpn.clone(),
             choices: choices.clone(),
             params,
@@ -64,6 +65,12 @@ impl Server {
             peer_params: None,
             server_name: None,
         }
+    }
+
+    /// Overwrites what is secret of a handshake that ends here. Dropping the server does the same.
+    pub fn abandon(&mut self) {
+        self.client_secret = None;
+        self.key = None;
     }
 
     pub fn connected(&self) -> bool {
@@ -169,7 +176,8 @@ impl Server {
                 return Err(ILLEGAL_PARAMETER);
             }
         }
-        let scheme = self.key.schemes().iter().copied().find(|scheme| schemes.contains(scheme));
+        let key = self.key.as_ref().ok_or(INTERNAL_ERROR)?;
+        let scheme = key.schemes().iter().copied().find(|scheme| schemes.contains(scheme));
         let scheme = scheme.ok_or(HANDSHAKE_FAILURE)?;
         // Without ALPN, or with nothing in common (RFC 9001, 8.1).
         let protocols = protocols.ok_or(NO_APPLICATION_PROTOCOL)?;
@@ -249,9 +257,9 @@ impl Server {
         self.transcript.update(&server_hello);
         out.push(Output::Send(Level::Initial, server_hello));
         let mut schedule = Schedule::new(self.alg);
-        let mut secrets = schedule.handshake(&shared, &self.transcript.clone().finish());
+        let secrets = schedule.handshake(&shared, &self.transcript.clone().finish());
         wipe(&mut shared);
-        out.push(Output::Keys(Level::Handshake, suite, secrets));
+        out.push(Output::Keys(Level::Handshake, suite, secrets.clone()));
 
         let protocol = self.alpn.clone().ok_or(INTERNAL_ERROR)?;
         let mut flight = encode(&Message::EncryptedExtensions(vec![
@@ -265,7 +273,9 @@ impl Server {
         flight.extend_from_slice(&encode(&Message::Certificate(Vec::new(), entries)));
         self.transcript.update(&flight);
         let content = signed_content(true, self.transcript.clone().finish().as_slice());
-        let signature = self.key.sign(scheme, &content, random).ok_or(INTERNAL_ERROR)?;
+        let key = self.key.as_ref().ok_or(INTERNAL_ERROR)?;
+        let signature = key.sign(scheme, &content, random).ok_or(INTERNAL_ERROR)?;
+        self.key = None;
         let verify = encode(&Message::CertificateVerify(scheme, signature));
         self.transcript.update(&verify);
         flight.extend_from_slice(&verify);
@@ -277,19 +287,19 @@ impl Server {
 
         let application = schedule.application(&self.transcript.clone().finish());
         out.push(Output::Keys(Level::OneRtt, suite, application));
-        self.client_secret = Some(secrets.client);
-        wipe_secrets(&mut secrets);
+        self.client_secret = Some(secrets.client.clone());
         self.state = State::Finished;
         Ok(())
     }
 
     fn finished(&mut self, data: &[u8], bytes: &[u8]) -> Result<(), u64> {
-        let mut secret = self.client_secret.take().ok_or(INTERNAL_ERROR)?;
+        let secret = self.client_secret.as_ref().ok_or(INTERNAL_ERROR)?;
+        let expected = schedule::finished(self.alg, secret, &self.transcript.clone().finish());
+        // Used up, whether the client's Finished holds or not.
+        self.client_secret = None;
         if data.len() != self.alg.len() {
             return Err(DECODE_ERROR);
         }
-        let expected = schedule::finished(self.alg, &secret, &self.transcript.clone().finish());
-        wipe_digest(&mut secret);
         if !equal(data, expected.as_slice()) {
             return Err(DECRYPT_ERROR);
         }

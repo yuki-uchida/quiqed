@@ -3,7 +3,6 @@ use crate::crypto::constant_time::wipe;
 use crate::crypto::hash::{digest, Alg, Digest};
 use crate::crypto::hkdf;
 use crate::crypto::hmac::Hmac;
-use core::hint::black_box;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Suite {
@@ -46,11 +45,36 @@ impl Suite {
     }
 }
 
+/// A secret of the key schedule or of one direction's traffic, overwritten when it is dropped.
+/// It is cloned where two hold it.
+#[derive(Clone)]
+pub struct Secret(Digest);
+
+impl Secret {
+    pub fn new(digest: Digest) -> Secret {
+        Secret(digest)
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    pub(crate) fn wipe(&mut self) {
+        self.0.wipe();
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
 /// The traffic secrets of both directions.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 pub struct Secrets {
-    pub client: Digest,
-    pub server: Digest,
+    pub client: Secret,
+    pub server: Secret,
 }
 
 /// HKDF-Expand-Label. False, and `out` as it was, when the label, the context or the length
@@ -91,8 +115,8 @@ pub fn derive(alg: Alg, secret: &[u8], label: &[u8], context: &[u8]) -> Digest {
 
 fn pair(alg: Alg, secret: &[u8], client: &[u8], server: &[u8], context: &[u8]) -> Secrets {
     Secrets {
-        client: derive(alg, secret, client, context),
-        server: derive(alg, secret, server, context),
+        client: Secret::new(derive(alg, secret, client, context)),
+        server: Secret::new(derive(alg, secret, server, context)),
     }
 }
 
@@ -102,7 +126,7 @@ pub fn initial(dcid: &[u8]) -> Secrets {
         0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb,
         0x7f, 0x0a,
     ];
-    let secret = hkdf::extract(Alg::Sha256, &salt, dcid);
+    let secret = Secret::new(hkdf::extract(Alg::Sha256, &salt, dcid));
     pair(Alg::Sha256, secret.as_slice(), b"client in", b"server in", &[])
 }
 
@@ -141,26 +165,19 @@ pub fn material(suite: Suite, alg: Alg, secret: &[u8]) -> Material {
 pub struct Schedule {
     alg: Alg,
     /// The Early, the Handshake or the Master Secret.
-    secret: Digest,
-}
-
-impl Drop for Schedule {
-    fn drop(&mut self) {
-        self.secret = digest(self.alg, &[]);
-        black_box(&self.secret);
-    }
+    secret: Secret,
 }
 
 impl Schedule {
     pub fn new(alg: Alg) -> Schedule {
         let zeros = [0u8; 64];
-        Schedule { alg, secret: hkdf::extract(alg, &zeros[..alg.len()], &zeros[..alg.len()]) }
+        Schedule { alg, secret: Secret::new(hkdf::extract(alg, &zeros[..alg.len()], &zeros[..alg.len()])) }
     }
 
     fn advance(&mut self, input: &[u8]) {
         let empty = digest(self.alg, &[]);
-        let salt = derive(self.alg, self.secret.as_slice(), b"derived", empty.as_slice());
-        self.secret = hkdf::extract(self.alg, salt.as_slice(), input);
+        let salt = Secret::new(derive(self.alg, self.secret.as_slice(), b"derived", empty.as_slice()));
+        self.secret = Secret::new(hkdf::extract(self.alg, salt.as_slice(), input));
     }
 
     /// `transcript` is the hash up to ServerHello.
@@ -188,19 +205,19 @@ impl Schedule {
 }
 
 /// The verify_data of Finished, from the handshake secret of the sender.
-pub fn finished(alg: Alg, secret: &Digest, transcript: &Digest) -> Digest {
+pub fn finished(alg: Alg, secret: &Secret, transcript: &Digest) -> Digest {
     verify_data(alg, secret.as_slice(), transcript.as_slice())
 }
 
 /// `finished` for a secret and a hash that come as bytes.
 pub fn verify_data(alg: Alg, secret: &[u8], transcript: &[u8]) -> Digest {
-    let key = derive(alg, secret, b"finished", &[]);
+    let key = Secret::new(derive(alg, secret, b"finished", &[]));
     let mut mac = Hmac::new(alg, key.as_slice());
     mac.update(transcript);
     mac.finish()
 }
 
 /// The secret after a key update (RFC 9001, section 6.1).
-pub fn next(alg: Alg, secret: &Digest) -> Digest {
-    derive(alg, secret.as_slice(), b"quic ku", &[])
+pub fn next(alg: Alg, secret: &Secret) -> Secret {
+    Secret::new(derive(alg, secret.as_slice(), b"quic ku", &[]))
 }
