@@ -1,4 +1,4 @@
-"""Build and run rattle/*_check.rt with Rattle and rustc, in parallel.
+"""Build and run rattle/*_check.rt and crypto/*_check.rt with Rattle and rustc, in parallel.
 
 python check.py            every module
 python check.py buffers    only rattle/buffers_check.rt
@@ -17,6 +17,7 @@ from toolchain import ROOT, WORK
 
 RATTLE = toolchain.RATTLE / "build.cmd"
 DIALECT = "#![dialect(Rust)]"
+SOURCES = {path.name: path for folder in ("rattle", "crypto") for path in (ROOT / folder).glob("*.rt")}
 
 
 def run(command, **kwargs):
@@ -29,9 +30,9 @@ def check(module, compiler, mutation=None):
     with tempfile.TemporaryDirectory(dir=WORK) as td:
         exe = Path(td) / "check.exe"
         if compiler == "rattle":
-            built = run([RATTLE, f"rattle/{module}_check.rt", exe], cwd=ROOT)
+            built = run([RATTLE, SOURCES[f"{module}_check.rt"], exe], cwd=ROOT)
         else:
-            for source in (ROOT / "rattle").glob("*.rt"):
+            for source in SOURCES.values():
                 text = source.read_text(encoding="utf-8").replace(DIALECT, "", 1)
                 if mutation and source.name == mutation[0]:
                     text = text.replace(mutation[1], mutation[2])
@@ -55,9 +56,9 @@ def main():
         module, *rest = sys.argv[2:]
         mutations = [rest[i:i + 3] for i in range(0, len(rest), 3)]
         for name, old, _ in mutations:
-            found = (ROOT / "rattle" / name).read_text(encoding="utf-8").count(old)
+            found = SOURCES[name].read_text(encoding="utf-8").count(old)
             if found != 1:
-                sys.exit(f"rattle/{name} contains {found} times: {old}")
+                sys.exit(f"{name} contains {found} times: {old}")
         missed = False
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
             for m, error in zip(mutations, pool.map(lambda m: check(module, "rustc", m), mutations)):
@@ -65,12 +66,12 @@ def main():
                 missed |= not noticed
                 print("noticed" if noticed else f"NOT NOTICED {error or ''}", f"{m[1]!r} -> {m[2]!r}")
         sys.exit(missed)
-    known = sorted(p.stem.removesuffix("_check") for p in (ROOT / "rattle").glob("*_check.rt"))
+    known = sorted(name.removesuffix("_check.rt") for name in SOURCES if name.endswith("_check.rt"))
     modules = sys.argv[1:] or known
     if not modules or set(modules) - set(known):
         sys.exit(f"unknown module, choose from {known}")
     # The long ones first, so that none of them runs alone at the end.
-    modules = sorted(modules, key=lambda m: -(ROOT / f"rattle/{m}_check.rt").stat().st_size)
+    modules = sorted(modules, key=lambda m: -SOURCES[f"{m}_check.rt"].stat().st_size)
     jobs = [(m, c) for c in ("rattle", "rustc") for m in modules]
     failed = False
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
