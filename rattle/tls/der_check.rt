@@ -1,0 +1,116 @@
+#![dialect(Rust)]
+// The rules of X.690 that make DER the only encoding of a value.
+mod der;
+
+use crate::der::{single, Reader, BIT_STRING, INTEGER, OCTET_STRING, SEQUENCE};
+
+/// The only value of `data`, or nothing.
+fn value(data: &[u8]) -> Option<(u8, usize)> {
+    let mut reader = Reader::new(data);
+    let (tag, content, whole) = reader.element()?;
+    reader.end()?;
+    assert!(whole == data);
+    Some((tag, content.len()))
+}
+
+/// A header and then `len` zeros.
+fn with_zeros(header: &[u8], len: usize) -> Vec<u8> {
+    let mut out = header.to_vec();
+    out.resize(header.len() + len, 0);
+    out
+}
+
+fn lengths() {
+    assert!(value(&[4, 0]) == Some((OCTET_STRING, 0)));
+    assert!(value(&with_zeros(&[4, 0x7f], 127)) == Some((OCTET_STRING, 127)));
+    assert!(value(&with_zeros(&[4, 0x81, 0x80], 128)) == Some((OCTET_STRING, 128)));
+    assert!(value(&with_zeros(&[4, 0x82, 0x01, 0x00], 256)) == Some((OCTET_STRING, 256)));
+    // Longer than needed, indefinite, more bytes than the value has, and a huge one.
+    assert!(value(&with_zeros(&[4, 0x81, 0x7f], 127)).is_none());
+    assert!(value(&with_zeros(&[4, 0x82, 0x00, 0x80], 128)).is_none());
+    assert!(value(&[0x30, 0x80, 0, 0]).is_none());
+    assert!(value(&[4, 1]).is_none());
+    assert!(value(&[4, 0x84, 0xff, 0xff, 0xff, 0xff, 0]).is_none());
+    assert!(value(&[4, 0x85, 1, 0, 0, 0, 0, 0]).is_none());
+    assert!(value(&[4, 0xff, 0]).is_none());
+    // A tag number of more than one byte, and a byte left over.
+    assert!(value(&[0x1f, 0x20, 0]).is_none());
+    assert!(value(&[4, 0, 0]).is_none());
+    assert!(value(&[]).is_none() && value(&[4]).is_none());
+}
+
+fn integers() {
+    let integer = |content: &[u8]| {
+        let mut data = vec![INTEGER, content.len() as u8];
+        data.extend_from_slice(content);
+        let signed = Reader::new(&data).integer().map(|value| value.to_vec());
+        let unsigned = Reader::new(&data).unsigned().map(|value| value.to_vec());
+        (signed, unsigned)
+    };
+    assert!(integer(&[0]) == (Some(vec![0]), Some(vec![])));
+    assert!(integer(&[0x7f]) == (Some(vec![0x7f]), Some(vec![0x7f])));
+    assert!(integer(&[0, 0x80]) == (Some(vec![0, 0x80]), Some(vec![0x80])));
+    assert!(integer(&[0x80]) == (Some(vec![0x80]), None));
+    assert!(integer(&[0xff, 0x7f]) == (Some(vec![0xff, 0x7f]), None));
+    assert!(integer(&[]) == (None, None));
+    assert!(integer(&[0, 0x7f]) == (None, None));
+    assert!(integer(&[0xff, 0x80]) == (None, None));
+}
+
+fn bits_and_booleans() {
+    let bits = |content: &[u8]| {
+        let mut data = vec![BIT_STRING, content.len() as u8];
+        data.extend_from_slice(content);
+        Reader::new(&data).bit_string().map(|(unused, bytes)| (unused, bytes.to_vec()))
+    };
+    assert!(bits(&[0]) == Some((0, vec![])));
+    assert!(bits(&[0, 0xff]) == Some((0, vec![0xff])));
+    assert!(bits(&[7, 0x80]) == Some((7, vec![0x80])));
+    assert!(bits(&[]).is_none() && bits(&[1]).is_none() && bits(&[8, 0]).is_none() && bits(&[1, 0x01]).is_none());
+    assert!(Reader::new(&[3, 2, 1, 2]).bytes().is_none());
+
+    assert!(Reader::new(&[1, 1, 0xff]).flag() == Some(true));
+    assert!(Reader::new(&[1, 1, 0]).flag() == Some(false));
+    assert!(Reader::new(&[4, 0]).flag() == Some(false));
+    assert!(Reader::new(&[1, 1, 1]).flag().is_none());
+    assert!(Reader::new(&[1, 2, 0, 0]).flag().is_none());
+}
+
+/// A sequence of an integer and a sequence of a string, read as a whole.
+fn read_nested(data: &[u8]) -> Option<usize> {
+    let mut outer = Reader::new(single(data, SEQUENCE)?);
+    let number = outer.unsigned()?.len();
+    if outer.optional(BIT_STRING)?.is_some() {
+        return None;
+    }
+    let mut inner = outer.sequence()?;
+    let text = inner.read(OCTET_STRING)?.len();
+    inner.end()?;
+    outer.end()?;
+    Some(number + text)
+}
+
+fn hostile() {
+    let good = [0x30, 10, 2, 2, 1, 0, 0x30, 4, 4, 2, 7, 8];
+    assert!(read_nested(&good) == Some(4));
+    for end in 0..good.len() {
+        assert!(read_nested(&good[..end]).is_none());
+    }
+    for at in 0..good.len() {
+        for byte in 0..=255u8 {
+            let mut changed = good.to_vec();
+            changed[at] = byte;
+            read_nested(&changed);
+        }
+    }
+    // An optional value that is there but cut off is broken, not absent.
+    assert!(Reader::new(&[3, 5, 0]).optional(BIT_STRING).is_none());
+}
+
+fn main() {
+    lengths();
+    integers();
+    bits_and_booleans();
+    hostile();
+    println!("der ok");
+}
