@@ -1,0 +1,53 @@
+namespace quiqed.engine.connection
+
+fn id(seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..8 {
+        out.push(seed * 31 + i.to_u8())
+    }
+    out
+}
+
+// Gives one side what the other has to send. False when it had nothing.
+fn carry(
+    mut from: Connection<quiqed.engine.fake_crypto.FakeCrypto>,
+    mut to: Connection<quiqed.engine.fake_crypto.FakeCrypto>,
+    now: u64,
+) -> bool {
+    let wire: Vec<Vec<u8>> = Vec.new()
+    let out: Vec<u8> = Vec.new()
+    while from.transmit(now, mut out) is .Some(_) {
+        wire.push(out.clone())
+    }
+    for i in 0..wire.len() {
+        let datagram = wire[i].clone()
+        to.receive(now, 0, mut datagram)
+    }
+    wire.len() > 0
+}
+
+// A ServerHello with a post-quantum key share does not fit beside a Handshake packet. A
+// Handshake packet sent there reaches a client that cannot derive its keys yet, and is lost.
+test "a long ServerHello costs no packet" {
+    let client_ids = Ids { local: id(1), original: id(2), peer: .None }
+    let server_ids = Ids { local: id(3), original: id(2), peer: .Some(id(1)) }
+    let cp = quiqed.engine.params.encode(Config.new().params_for(.Client, client_ids))
+    let sp = quiqed.engine.params.encode(Config.new().params_for(.Server, server_ids))
+    let cc = quiqed.engine.fake_crypto.FakeCrypto.new(.Client, move cp, client_ids.original.view_of(), 7)
+    let sc = quiqed.engine.fake_crypto.FakeCrypto.new(.Server, move sp, server_ids.original.view_of(), 7)
+    sc.server_hello_len = 1216
+    let client = Connection.client(Config.new(), move cc, move client_ids, 0, 0)
+    let server = Connection.server(Config.new(), move sc, move server_ids, 0, 0)
+
+    // Virtual time: 5 ms a flight, and the timers when nothing is under way.
+    let now: u64 = 0
+    for _ in 0..200 {
+        now += 5_000
+        client.on_timeout(now)
+        server.on_timeout(now)
+        let _ = carry(mut client, mut server, now)
+        let _ = carry(mut server, mut client, now)
+    }
+    assert client.handshake_complete && server.handshake_complete
+    assert server.stats().lost_packets == 0
+}
