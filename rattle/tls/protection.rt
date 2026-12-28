@@ -2,6 +2,7 @@
 use super::schedule::{initial, material, next, Material, Secrets, Suite};
 use crate::crypto::aes::Aes;
 use crate::crypto::chacha::{block, ChaCha20Poly1305};
+use crate::crypto::constant_time::wipe;
 use crate::crypto::gcm::AesGcm;
 use crate::crypto::hash::{Alg, Digest};
 use crate::engine::crypto::{Level, Opened, Side};
@@ -22,6 +23,13 @@ enum Aead {
 struct PacketKey {
     aead: Aead,
     iv: [u8; 12],
+}
+
+/// The ciphers wipe themselves.
+impl Drop for PacketKey {
+    fn drop(&mut self) {
+        wipe(&mut self.iv);
+    }
 }
 
 impl PacketKey {
@@ -71,6 +79,14 @@ impl PacketKey {
 enum HeaderKey {
     Aes(Aes),
     ChaCha([u8; 32]),
+}
+
+impl Drop for HeaderKey {
+    fn drop(&mut self) {
+        if let HeaderKey::ChaCha(key) = self {
+            wipe(key);
+        }
+    }
 }
 
 impl HeaderKey {
@@ -323,7 +339,7 @@ impl Protection {
         let Some(keys) = &mut self.levels[slot(Level::OneRtt)] else {
             return;
         };
-        let Some(update) = self.update.take() else {
+        let Some(update) = &mut self.update else {
             return;
         };
         let suite = keys.suite;
@@ -332,13 +348,16 @@ impl Protection {
         else {
             return;
         };
-        keys.send_secret = update.send.secret;
-        keys.send.packet = update.send.key;
-        keys.receive_secret = update.receive.secret;
-        let previous = std::mem::replace(&mut keys.receive.packet, update.receive.key);
+        // What is replaced is dropped where it lies, which wipes it.
+        let send = std::mem::replace(&mut update.send, send);
+        let receive = std::mem::replace(&mut update.receive, receive);
+        keys.send_secret = send.secret;
+        keys.send.packet = send.key;
+        keys.receive_secret = receive.secret;
+        update.previous = Some(std::mem::replace(&mut keys.receive.packet, receive.key));
+        update.lowest.clear();
         keys.sealed = 0;
         self.phase = !self.phase;
-        self.update = Some(Update { send, receive, previous: Some(previous), lowest: Vec::new() });
     }
 
     /// False, and the packet as it was, without keys, for a packet number that the path used
