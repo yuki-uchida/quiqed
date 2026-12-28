@@ -200,61 +200,88 @@ priv fn in_subtree(name: GeneralName, subtree: GeneralName, all: bool) -> bool {
         }
         return true
     }
+    if name.tag == DIRECTORY_NAME {
+        // Whole RDNs, byte for byte, from the first on.
+        let .Some(rdns) = quiqed.tls.der.only(name.value, quiqed.tls.der.SEQUENCE) else { return false }
+        let .Some(base) = quiqed.tls.der.only(subtree.value, quiqed.tls.der.SEQUENCE) else { return false }
+        return rdns.len() >= base.len() && rdns[..base.len()] == base
+    }
+    // A period in front leaves out the domain itself.
+    let below = subtree.value.len() != 0 && subtree.value[0] == '.'
+    let domain = if below { subtree.value[1..] } else { subtree.value[..] }
     if !is_wildcard(name.value) {
-        return within(name.value, subtree.value)
+        return within(name.value, domain) && !(below && same(name.value, domain))
     }
     let base = name.value[2..]
-    if within(base, subtree.value) {
+    if within(base, domain) {
         return true
     }
-    if all {
+    if all || below {
         return false
     }
     // The subtree can also be one of the names: one label before the base.
-    let domain = subtree.value.view_of()
     domain.len() > base.len()
         && within(domain, base)
         && !has_dot(domain[..domain.len() - base.len() - 1])
 }
 
-/// Whether the constraints of an authority allow all names of a certificate below it. Takes from
+priv fn is_readable(name: GeneralName) -> bool {
+    if name.tag == DNS_NAME {
+        is_presented(name.value)
+    } else if name.tag == IP_ADDRESS {
+        name.value.len() == 4 || name.value.len() == 16
+    } else {
+        name.tag == DIRECTORY_NAME && quiqed.tls.der.only(name.value, quiqed.tls.der.SEQUENCE).is_some()
+    }
+}
+
+/// Whether the constraints of an authority allow one name of a certificate below it. Takes from
 /// `left` what it compares, and says no when that runs out.
-priv fn allows(constraints: Constraints, certificate: Certificate, mut left: u64) -> bool {
-    for name in certificate.names {
-        // Names of directories are not compared: no name of a server is one.
-        if name.tag == DIRECTORY_NAME {
-            continue
-        }
-        let readable = if name.tag == DNS_NAME {
-            is_presented(name.value)
-        } else {
-            name.tag == IP_ADDRESS && (name.value.len() == 4 || name.value.len() == 16)
-        }
-        let restricted = false
-        let permitted = false
-        for subtree in constraints.permitted {
-            if left == 0 {
-                return false
-            }
-            left -= 1
-            if subtree.tag == name.tag {
-                restricted = true
-                if readable && in_subtree(name, subtree, true) {
-                    permitted = true
-                }
-            }
-        }
-        if restricted && !permitted {
+priv fn allows_name(constraints: Constraints, name: GeneralName, mut left: u64) -> bool {
+    let readable = is_readable(name)
+    let restricted = false
+    let permitted = false
+    for subtree in constraints.permitted {
+        if left == 0 {
             return false
         }
-        for subtree in constraints.excluded {
-            if left == 0 {
-                return false
+        left -= 1
+        if subtree.tag == name.tag {
+            restricted = true
+            if readable && in_subtree(name, subtree, true) {
+                permitted = true
             }
-            left -= 1
-            if subtree.tag == name.tag && (!readable || in_subtree(name, subtree, false)) {
-                return false
-            }
+        }
+    }
+    if restricted && !permitted {
+        return false
+    }
+    for subtree in constraints.excluded {
+        if left == 0 {
+            return false
+        }
+        left -= 1
+        // Comparing bytes can miss that two names of directories are the same, so any such name
+        // counts as excluded.
+        if subtree.tag == name.tag && (!readable || name.tag == DIRECTORY_NAME || in_subtree(name, subtree, false)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether the constraints allow the subject and all alternative names of a certificate.
+priv fn allows(constraints: Constraints, certificate: Certificate, mut left: u64) -> bool {
+    // An empty subject, two bytes of DER, is no name.
+    if certificate.subject.len() > 2 {
+        let subject = GeneralName { tag: DIRECTORY_NAME, value: certificate.subject.clone() }
+        if !allows_name(constraints, subject, mut left) {
+            return false
+        }
+    }
+    for name in certificate.names {
+        if !allows_name(constraints, name, mut left) {
+            return false
         }
     }
     true
@@ -301,6 +328,16 @@ priv fn is_mask(mask: [u8]) -> bool {
     true
 }
 
+/// A Name: a sequence of relative distinguished names, each a set.
+priv fn is_name(der: [u8]) -> bool {
+    let .Some(rest) = quiqed.tls.der.only(der, quiqed.tls.der.SEQUENCE) else { return false }
+    while rest.len() != 0 {
+        let .Some(part) = quiqed.tls.der.take(rest, quiqed.tls.der.SET) else { return false }
+        rest = part.rest
+    }
+    true
+}
+
 priv fn subtrees(list: [u8]) -> Option<Vec<GeneralName>> {
     let rest = list
     let out: Vec<GeneralName> = []
@@ -311,7 +348,10 @@ priv fn subtrees(list: [u8]) -> Option<Vec<GeneralName>> {
         if base.rest.len() != 0 || !is_general_name(base.tag) {
             return .None
         }
-        if base.tag == DNS_NAME && base.body.len() != 0 && !is_host(base.body) {
+        if base.tag == DNS_NAME && base.body.len() != 0 && !is_host(if base.body[0] == '.' { base.body[1..] } else { base.body }) {
+            return .None
+        }
+        if base.tag == DIRECTORY_NAME && !is_name(base.body) {
             return .None
         }
         if base.tag == IP_ADDRESS && !(base.body.len() == 8 && is_mask(base.body[4..]))

@@ -730,44 +730,113 @@ test "names, wildcards and constraints" {
         ("*.example.com", "b.a.example.com", false, false),
         ("*.example.com", "example.net", false, false),
         ("*.example.com", "", true, true),
+        ("www.example.com", ".example.com", true, true),
+        ("a.b.EXAMPLE.com", ".example.com", true, true),
+        ("example.com", ".example.com", false, false),
+        ("badexample.com", ".example.com", false, false),
+        ("*.example.com", ".example.com", true, true),
+        ("*.example.com", ".www.example.com", false, false),
     ] {
         assert in_subtree(dns(name), dns(domain), true) == all
         assert in_subtree(dns(name), dns(domain), false) == some
     }
     assert is_mask(b"\xff\xff\x80\x00") && is_mask(b"\x00\x00") && is_mask(b"\xff")
     assert !is_mask(b"\x00\xff") && !is_mask(b"\xff\x01") && !is_mask(b"\x80\x80")
-    for bytes in [dns(".example.com"), dns("*.example.com"), address(b"\x7f\x00\x00\x01"), prefix(b"\x0a\x00", 8)] {
+    for bytes in [dns("..example.com"), dns("."), dns("*.example.com"), GeneralName { tag: DIRECTORY_NAME, value: [0x30, 0x02, 0x04, 0x00] }, address(b"\x7f\x00\x00\x01"), prefix(b"\x0a\x00", 8)] {
         assert subtrees(sequence([quiqed.tls.der.element(bytes.tag, bytes.value).view_of()])).is_none()
     }
-    assert subtrees(sequence([general([dns("")]).view_of()])).is_some()
+    for name in [dns(""), dns(".example.com"), directory(["a", "b"])] {
+        assert subtrees(sequence([quiqed.tls.der.element(name.tag, name.value).view_of()])).is_none() == false
+    }
+}
+
+/// A chain without anything that could be left out: `depth` intermediates named c1, c2 and so on.
+priv fn plain(depth: u64) -> World {
+    let drafts: Vec<Draft> = []
+    for i in 0..depth + 2 {
+        let subject: str = "c".clone()
+        std.text.push_u64(mut subject, i)
+        let issuer: str = "c".clone()
+        std.text.push_u64(mut issuer, std.num.min(i + 1, depth + 1))
+        let d = draft(ed((i + 1).to_u8()), subject, issuer)
+        d.ca = i != 0
+        drafts.push(d)
+    }
+    drafts[0].names = [dns("www.example.com")]
+    World { drafts, host: std.bytes.of_str("www.example.com"), address: false }
+}
+
+/// The alert for the drafts as they are, the root trusted and the others sent.
+priv fn judged(w: World) -> Option<u8> {
+    let all = certificates(w)
+    let chain: Vec<Vec<u8>> = []
+    for i in 0..all.len() - 1 {
+        chain.push(all[i].clone())
+    }
+    let s = Sent { chain, roots: [all[all.len() - 1].clone()] }
+    verdict(s, w.name(), NOW)
 }
 
 test "a path of eight intermediates is found, and no longer one" {
-    verify.property(seed: 51, trials: 1) { mut t =>
-        let found = true
-        for depth in [8u64, 9] {
-            let keys: Vec<quiqed.tls.signature.SigningKey> = []
-            for i in 0..depth + 2 {
-                keys.push(ed((i + 1).to_u8()))
-            }
-            let drafts: Vec<Draft> = []
-            for i in 0..depth + 2 {
-                let subject: str = "c".clone()
-                std.text.push_u64(mut subject, i)
-                let issuer: str = "c".clone()
-                std.text.push_u64(mut issuer, std.num.min(i + 1, depth + 1))
-                let d = draft(keys[i].clone(), subject, issuer)
-                d.ca = i != 0
-                drafts.push(d)
-            }
-            drafts[0].names = [dns("www.example.com")]
-            let w = World { drafts, host: std.bytes.of_str("www.example.com"), address: false }
-            let all = certificates(w)
-            let s = sent(w, all, mut t)
-            found = found && verdict(s, w.name(), NOW).is_none() == (depth == 8)
+    assert judged(plain(8)).is_none()
+    assert judged(plain(9)) == .Some(UNKNOWN_CA)
+}
+
+/// A name of one common name in each of its parts.
+priv fn directory(parts: [view str]) -> GeneralName {
+    let body: Vec<u8> = []
+    for part in parts {
+        let one = distinguished_name(part)
+        let .Some(set) = quiqed.tls.der.only(one, quiqed.tls.der.SEQUENCE) else { continue }
+        for byte in set {
+            body.push(byte)
         }
-        found
     }
+    GeneralName { tag: DIRECTORY_NAME, value: sequence([body.view_of()]) }
+}
+
+/// Whether a root with these constraints allows the chain of `depth` intermediates, whose leaf
+/// has this subject and these names beside its DNS name.
+priv fn under(depth: u64, move permitted: Vec<GeneralName>, move excluded: Vec<GeneralName>, subject: str, move more: Vec<GeneralName>) -> bool {
+    let w = plain(depth)
+    let root = depth + 1
+    w.drafts[root].permitted = permitted
+    w.drafts[root].excluded = excluded
+    w.drafts[0].subject = subject.clone()
+    for name in more {
+        w.drafts[0].names.push(name.clone())
+    }
+    judged(w).is_none()
+}
+
+test "constraints on directory names" {
+    // Each of the permitted subtrees is enough, and they compare whole parts from the first on.
+    assert under(0, [directory(["c0"])], [], "c0", [])
+    assert under(0, [directory(["other"]), directory(["c0"])], [], "c0", [])
+    assert under(0, [directory([])], [], "c0", [])
+    assert !under(0, [directory(["other"])], [], "c0", [])
+    assert !under(0, [directory(["c0", "more"])], [], "c0", [])
+    assert !under(0, [directory(["c"])], [], "c0", [])
+    // The subject of an intermediate is a name, too.
+    assert !under(1, [directory(["c0"])], [], "c0", [])
+    assert under(1, [directory(["c0"]), directory(["c1"])], [], "c0", [])
+    // So are the directory names among the alternative names.
+    assert under(0, [directory(["c0"])], [], "c0", [directory(["c0", "more"])])
+    assert !under(0, [directory(["c0"])], [], "c0", [directory(["more", "c0"])])
+    // An excluded subtree refuses every name of a directory, and an empty subject is none.
+    assert !under(0, [], [directory(["other"])], "c0", [])
+    assert under(0, [], [directory(["other"])], "", [])
+    assert under(0, [directory(["other"])], [], "", [])
+    assert !under(0, [], [directory(["other"])], "", [directory(["c0"])])
+    // Constraints on other kinds of names leave the subject alone.
+    assert under(0, [dns("example.com")], [dns("example.net")], "c0", [])
+}
+
+test "a DNS subtree with a period in front holds what is below only" {
+    assert under(0, [dns(".example.com")], [], "c0", [])
+    assert !under(0, [dns(".www.example.com")], [], "c0", [])
+    assert under(0, [], [dns(".www.example.com")], "c0", [])
+    assert !under(0, [], [dns(".example.com")], "c0", [])
 }
 
 test "authorities that sign each other and many of one name end the search" {
