@@ -1,0 +1,917 @@
+namespace quic_engine.fake_crypto
+
+// This is NOT cryptography. It is a deterministic stand-in for TLS, used only
+// to exercise the QUIC connection engine. Same inputs give the same bytes and
+// the same Opened results as rattle/fake_crypto.rt.
+
+const MAX_PN: u64 = 4611686018427387903
+const TAG_LEN: u64 = 16
+const SAMPLE_LEN: u64 = 16
+const ALERT_UNEXPECTED: u64 = 0x100 + 10
+const ALERT_FAILURE: u64 = 0x100 + 40
+
+const TYPE_CLIENT_HELLO: u8 = 1
+const TYPE_SERVER_HELLO: u8 = 2
+const TYPE_SERVER_FLIGHT: u8 = 3
+const TYPE_CLIENT_FINISHED: u8 = 4
+const TYPE_TICKET: u8 = 5
+
+const LEVEL_INITIAL: u64 = 0
+const LEVEL_HANDSHAKE: u64 = 1
+const LEVEL_ONE_RTT: u64 = 2
+
+const INITIAL_DOMAIN: u64 = 0x494E495449414C01
+const RAND_DOMAIN: u64 = 0x52414E444F4D0002
+const HELLO_DOMAIN: u64 = 0x48454C4C4F000003
+const KEY_DOMAIN: u64 = 0x4B4559444F4D0004
+const STREAM_DOMAIN: u64 = 0x53545245414D0005
+const TAG_DOMAIN: u64 = 0x544147444F4D0006
+const MASK_DOMAIN: u64 = 0x4D41534B444F0007
+const PATH_DOMAIN: u64 = 0x50415448444F0008
+const PN_DOMAIN: u64 = 0x504E00444F4D0009
+const RNG_DOMAIN: u64 = 0x524E47444F4D000A
+const GOLDEN: u64 = 0x9E3779B97F4A7C15
+
+priv fn mix(x: u64) -> u64 {
+    let z = x.wrapping_add(GOLDEN)
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    z ^ (z >> 31)
+}
+
+priv fn add_checked(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b {
+        return .None
+    }
+    .Some(a + b)
+}
+
+priv fn next_u64(mut state: u64) -> u64 {
+    state = state.wrapping_add(GOLDEN)
+    mix(state)
+}
+
+priv fn copy_bytes(data: [u8]) -> Vec<u8> {
+    let out = Vec.new()
+    for b in data {
+        out.push(b)
+    }
+    out
+}
+
+priv fn hash_bytes(bytes: [u8], domain: u64) -> u64 {
+    let h = mix(domain)
+    let i: u64 = 0
+    while i < bytes.len() {
+        h = mix(h ^ (bytes[i].to_u64() + 0x100))
+        i += 1
+    }
+    mix(h ^ bytes.len())
+}
+
+priv fn derive_key(seed: u64, level: u64, dir: u64, phase: u64) -> u64 {
+    let h = mix(seed ^ KEY_DOMAIN)
+    h = mix(h ^ mix(level.wrapping_add(0x1100000000)))
+    h = mix(h ^ mix(dir.wrapping_add(0x2200000000)))
+    h = mix(h ^ mix(phase.wrapping_add(0x3300000000)))
+    h
+}
+
+priv fn dir_of(side: quic_engine.crypto.Side) -> u64 {
+    match side {
+        .Client => 0
+        .Server => 1
+    }
+}
+
+priv fn read_u32_be(bytes: [u8], at: u64) -> Option<u32> {
+    if at > bytes.len() || bytes.len() - at < 4 {
+        return .None
+    }
+    let value = (bytes[at].to_u64() << 24)
+        | (bytes[at + 1].to_u64() << 16)
+        | (bytes[at + 2].to_u64() << 8)
+        | bytes[at + 3].to_u64()
+    .Some(value.to_u32())
+}
+
+priv fn message(typ: u8, body: [u8]) -> Vec<u8> {
+    let len = body.len()
+    let out: Vec<u8> = Vec.new()
+    out.push(typ)
+    out.push(((len >> 16) & 0xff).to_u8())
+    out.push(((len >> 8) & 0xff).to_u8())
+    out.push((len & 0xff).to_u8())
+    out.push_bytes(body)
+    out
+}
+
+priv fn padded(move body: Vec<u8>, min_total: u64) -> Vec<u8> {
+    let want = if min_total > 4 { min_total - 4 } else { 0 }
+    while body.len() < want {
+        body.push(0)
+    }
+    body
+}
+
+priv fn make_client_hello(random: [u8], params: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = Vec.new()
+    body.push_bytes(random)
+    let n = params.len()
+    body.push(((n >> 24) & 0xff).to_u8())
+    body.push(((n >> 16) & 0xff).to_u8())
+    body.push(((n >> 8) & 0xff).to_u8())
+    body.push((n & 0xff).to_u8())
+    body.push_bytes(params)
+    message(TYPE_CLIENT_HELLO, padded(move body, 300).view_of())
+}
+
+priv fn make_server_hello(random: [u8]) -> Vec<u8> {
+    message(TYPE_SERVER_HELLO, random)
+}
+
+priv fn make_server_flight(params: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = Vec.new()
+    let n = params.len()
+    body.push(((n >> 24) & 0xff).to_u8())
+    body.push(((n >> 16) & 0xff).to_u8())
+    body.push(((n >> 8) & 0xff).to_u8())
+    body.push((n & 0xff).to_u8())
+    body.push_bytes(params)
+    message(TYPE_SERVER_FLIGHT, padded(move body, 3000).view_of())
+}
+
+priv fn make_client_finished() -> Vec<u8> {
+    message(TYPE_CLIENT_FINISHED, b"")
+}
+
+priv fn make_ticket() -> Vec<u8> {
+    let empty: Vec<u8> = Vec.new()
+    message(TYPE_TICKET, padded(move empty, 100).view_of())
+}
+
+priv fn parse_client_hello(body: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if body.len() < 36 {
+        return .None
+    }
+    let random = copy_bytes(body[0..32])
+    let plen = match read_u32_be(body, 32) {
+        .Some(v) => v.to_u64(),
+        .None => return .None,
+    }
+    if plen > body.len() - 36 {
+        return .None
+    }
+    .Some((random, copy_bytes(body[36..36 + plen])))
+}
+
+priv fn parse_server_hello(body: [u8]) -> Option<Vec<u8>> {
+    if body.len() < 32 {
+        return .None
+    }
+    .Some(copy_bytes(body[0..32]))
+}
+
+priv fn parse_server_flight(body: [u8]) -> Option<Vec<u8>> {
+    let plen = match read_u32_be(body, 0) {
+        .Some(v) => v.to_u64(),
+        .None => return .None,
+    }
+    if plen > body.len() - 4 {
+        return .None
+    }
+    .Some(copy_bytes(body[4..4 + plen]))
+}
+
+@derive(Copy, Eq, Show)
+priv struct DirKeys {
+    local: u64
+    remote: u64
+}
+
+priv struct OneRtt {
+    local_cur: u64
+    local_prev: Option<u64>
+    local_next: u64
+    remote_cur: u64
+    remote_prev: Option<u64>
+    remote_next: u64
+    phase: bool
+    counter: u64
+    phase_start: Vec<(u32, u64)>
+}
+
+priv fn OneRtt.start(k: OneRtt, id: u32) -> Option<u64> {
+    let i: u64 = 0
+    while i < k.phase_start.len() {
+        if k.phase_start[i].0 == id {
+            return .Some(k.phase_start[i].1)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn OneRtt.note(mut k: OneRtt, id: u32, pn: u64) {
+    let i: u64 = 0
+    while i < k.phase_start.len() {
+        if k.phase_start[i].0 == id {
+            if pn < k.phase_start[i].1 {
+                k.phase_start[i].1 = pn
+            }
+            return
+        }
+        i += 1
+    }
+    k.phase_start.push((id, pn))
+}
+
+priv fn OneRtt.set_start(mut k: OneRtt, id: u32, pn: u64) {
+    k.phase_start.clear()
+    k.phase_start.push((id, pn))
+}
+
+priv struct PendingMsg {
+    level: quic_engine.crypto.Level
+    data: Vec<u8>
+}
+
+pub struct FakeCrypto {
+    side: quic_engine.crypto.Side
+    params: Vec<u8>
+    rng: u64
+    client_random: Vec<u8>
+    server_random: Vec<u8>
+    hello_seed: u64
+    peer_params: Option<Vec<u8>>
+    initial: Option<DirKeys>
+    handshake: Option<DirKeys>
+    one_rtt: Option<OneRtt>
+    stage: u8
+    handshaking: bool
+    fail_next: bool
+    pending: std.VecDeque<PendingMsg>
+    buf_initial: Vec<u8>
+    buf_handshake: Vec<u8>
+    buf_one_rtt: Vec<u8>
+}
+
+pub fn FakeCrypto.new(
+    side: quic_engine.crypto.Side,
+    move params: Vec<u8>,
+    initial_dcid: [u8],
+    seed: u64,
+) -> FakeCrypto {
+    let side_tag: u64 = match side {
+        .Client => 0x1111000000000000
+        .Server => 0x2222000000000000
+    }
+    let rng = mix(seed ^ mix(RNG_DOMAIN ^ side_tag))
+    let own_random: Vec<u8> = Vec.new()
+    let blocks: u64 = 0
+    while blocks < 4 {
+        let v = next_u64(mut rng)
+        let k: u64 = 0
+        while k < 8 {
+            own_random.push((v >> (8 * k)).to_u8())
+            k += 1
+        }
+        blocks += 1
+    }
+    let local_dir = dir_of(side)
+    let remote_dir = 1 - local_dir
+    let initial_seed = hash_bytes(initial_dcid, INITIAL_DOMAIN)
+    let initial = DirKeys {
+        local: derive_key(initial_seed, LEVEL_INITIAL, local_dir, 0),
+        remote: derive_key(initial_seed, LEVEL_INITIAL, remote_dir, 0),
+    }
+    let client_random: Vec<u8> = Vec.new()
+    let server_random: Vec<u8> = Vec.new()
+    if side == quic_engine.crypto.Side.Client {
+        client_random = own_random.clone()
+    } else {
+        server_random = own_random.clone()
+    }
+    let pending: std.VecDeque<PendingMsg> = std.VecDeque.new()
+    if side == quic_engine.crypto.Side.Client {
+        pending.push_back(PendingMsg {
+            level: .Initial,
+            data: make_client_hello(own_random.view_of(), params.view_of()),
+        })
+    }
+    FakeCrypto {
+        side,
+        params,
+        rng,
+        client_random,
+        server_random,
+        hello_seed: 0,
+        peer_params: .None,
+        initial: .Some(initial),
+        handshake: .None,
+        one_rtt: .None,
+        stage: 0,
+        handshaking: true,
+        fail_next: false,
+        pending,
+        buf_initial: Vec.new(),
+        buf_handshake: Vec.new(),
+        buf_one_rtt: Vec.new(),
+    }
+}
+
+pub fn FakeCrypto.fail_handshake(mut c: FakeCrypto) {
+    c.fail_next = true
+}
+priv fn FakeCrypto.derive_hello(mut c: FakeCrypto) {
+    let cr = hash_bytes(c.client_random.view_of(), RAND_DOMAIN)
+    let sr = hash_bytes(c.server_random.view_of(), RAND_DOMAIN)
+    let seed = mix(cr ^ mix(sr ^ HELLO_DOMAIN))
+    c.hello_seed = seed
+    let ld = dir_of(c.side)
+    let rd = 1 - ld
+    c.handshake = .Some(DirKeys {
+        local: derive_key(seed, LEVEL_HANDSHAKE, ld, 0),
+        remote: derive_key(seed, LEVEL_HANDSHAKE, rd, 0),
+    })
+}
+
+priv fn FakeCrypto.install_one_rtt(mut c: FakeCrypto) {
+    let seed = c.hello_seed
+    let ld = dir_of(c.side)
+    let rd = 1 - ld
+    c.one_rtt = .Some(OneRtt {
+        local_cur: derive_key(seed, LEVEL_ONE_RTT, ld, 0),
+        local_prev: .None,
+        local_next: derive_key(seed, LEVEL_ONE_RTT, ld, 1),
+        remote_cur: derive_key(seed, LEVEL_ONE_RTT, rd, 0),
+        remote_prev: .None,
+        remote_next: derive_key(seed, LEVEL_ONE_RTT, rd, 1),
+        phase: false,
+        counter: 0,
+        phase_start: Vec.new(),
+    })
+}
+
+priv fn FakeCrypto.rotate_one_rtt(mut c: FakeCrypto) {
+    let seed = c.hello_seed
+    let ld = dir_of(c.side)
+    let rd = 1 - ld
+    match move c.one_rtt {
+        .Some(k) => {
+            let next_counter = k.counter + 1
+            k.local_prev = .Some(k.local_cur)
+            k.remote_prev = .Some(k.remote_cur)
+            k.local_cur = k.local_next
+            k.remote_cur = k.remote_next
+            k.local_next = derive_key(seed, LEVEL_ONE_RTT, ld, next_counter + 1)
+            k.remote_next = derive_key(seed, LEVEL_ONE_RTT, rd, next_counter + 1)
+            k.counter = next_counter
+            k.phase = !k.phase
+            k.phase_start = Vec.new()
+            c.one_rtt = .Some(k)
+        }
+        .None => {
+            c.one_rtt = .None
+        }
+    }
+}
+
+priv fn FakeCrypto.accept(
+    mut c: FakeCrypto,
+    level: quic_engine.crypto.Level,
+    typ: u8,
+    body: [u8],
+) -> () fails { quic_engine.crypto.CryptoError } {
+    let bad = false
+    if c.side == quic_engine.crypto.Side.Client {
+        if c.stage == 0 {
+            if level != .Initial || typ != TYPE_SERVER_HELLO {
+                bad = true
+            } else {
+                let random = match parse_server_hello(body) {
+                    .Some(r) => r,
+                    .None => {
+                        bad = true
+                        Vec.new()
+                    }
+                }
+                if !bad {
+                    c.server_random = random
+                    c.derive_hello()
+                    c.stage = 1
+                }
+            }
+        } else if c.stage == 1 {
+            if level != .Handshake || typ != TYPE_SERVER_FLIGHT {
+                bad = true
+            } else {
+                let params = match parse_server_flight(body) {
+                    .Some(p) => p,
+                    .None => {
+                        bad = true
+                        Vec.new()
+                    }
+                }
+                if !bad {
+                    c.peer_params = .Some(params)
+                    c.install_one_rtt()
+                    c.handshaking = false
+                    c.pending.push_back(PendingMsg {
+                        level: .Handshake,
+                        data: make_client_finished(),
+                    })
+                    c.stage = 2
+                }
+            }
+        } else if c.stage == 2 {
+            if level != .OneRtt || typ != TYPE_TICKET {
+                bad = true
+            } else {
+                c.stage = 3
+            }
+        } else {
+            bad = true
+        }
+    } else {
+        if c.stage == 0 {
+            if level != .Initial || typ != TYPE_CLIENT_HELLO {
+                bad = true
+            } else {
+                let pair = parse_client_hello(body)
+                if pair is .Some(p) {
+                    c.client_random = p.0.clone()
+                    c.peer_params = .Some(p.1.clone())
+                    c.derive_hello()
+                    let hello = make_server_hello(c.server_random.view_of())
+                    c.pending.push_back(PendingMsg { level: .Initial, data: hello })
+                    let flight = make_server_flight(c.params.view_of())
+                    c.pending.push_back(PendingMsg { level: .Handshake, data: flight })
+                    c.stage = 1
+                } else {
+                    bad = true
+                }
+            }
+        } else if c.stage == 1 {
+            if level != .Handshake || typ != TYPE_CLIENT_FINISHED {
+                bad = true
+            } else {
+                c.handshaking = false
+                c.pending.push_back(PendingMsg {
+                    level: .OneRtt,
+                    data: make_ticket(),
+                })
+                c.stage = 2
+            }
+        } else {
+            bad = true
+        }
+    }
+    if bad {
+        fail quic_engine.crypto.CryptoError { code: ALERT_UNEXPECTED }
+    }
+}
+
+priv fn stream_base(key: u64, path: u64, pn: u64) -> u64 {
+    let h = mix(key ^ STREAM_DOMAIN)
+    h = mix(h ^ mix(path.wrapping_add(PATH_DOMAIN)))
+    h = mix(h ^ mix(pn.wrapping_add(PN_DOMAIN)))
+    h
+}
+
+priv fn stream_byte(base: u64, offset: u64) -> u8 {
+    let block = offset / 8
+    let index = offset % 8
+    let v = mix(base ^ mix(block.wrapping_add(0x5500000000)))
+    ((v >> (8 * index)) & 0xff).to_u8()
+}
+
+priv fn mask_of(sample: [u8]) -> [u8; 5] {
+    let h = hash_bytes(sample, MASK_DOMAIN)
+    let a = mix(h)
+    let b = mix(a ^ 0x7777)
+    [
+        (a & 0xff).to_u8(),
+        ((a >> 8) & 0xff).to_u8(),
+        ((a >> 16) & 0xff).to_u8(),
+        (b & 0xff).to_u8(),
+        ((b >> 8) & 0xff).to_u8(),
+    ]
+}
+
+priv fn compute_tag(key: u64, header: [u8], payload: [u8], path: u64, pn: u64) -> [u8; 16] {
+    let h = mix(key ^ TAG_DOMAIN)
+    h = mix(h ^ header.len())
+    let i: u64 = 0
+    while i < header.len() {
+        h = mix(h ^ (header[i].to_u64() + 0x100))
+        i += 1
+    }
+    h = mix(h ^ payload.len())
+    i = 0
+    while i < payload.len() {
+        h = mix(h ^ (payload[i].to_u64() + 0x100))
+        i += 1
+    }
+    h = mix(h ^ mix(path.wrapping_add(PATH_DOMAIN)))
+    h = mix(h ^ mix(pn.wrapping_add(PN_DOMAIN)))
+    let a = mix(h ^ 0x1111)
+    let b = mix(a ^ 0x2222)
+    let out = [0u8; 16]
+    let k: u64 = 0
+    while k < 8 {
+        out[k] = ((a >> (8 * (7 - k))) & 0xff).to_u8()
+        out[k + 8] = ((b >> (8 * (7 - k))) & 0xff).to_u8()
+        k += 1
+    }
+    out
+}
+
+priv fn try_open(
+    key: u64,
+    path: Option<u32>,
+    pn: u64,
+    header_end: u64,
+    first: u8,
+    mut packet: [u8],
+) -> Option<quic_engine.crypto.Opened> {
+    let len = packet.len()
+    if header_end > len || len - header_end < TAG_LEN {
+        return .None
+    }
+    let payload_end = len - TAG_LEN
+    let id: u64 = match path {
+        .Some(p) => p.to_u64(),
+        .None => 0,
+    }
+    let tag = compute_tag(key, packet[..header_end], packet[header_end..payload_end], id, pn)
+    let i: u64 = 0
+    while i < TAG_LEN {
+        if tag[i] != packet[payload_end + i] {
+            return .None
+        }
+        i += 1
+    }
+    let base = stream_base(key, id, pn)
+    let j = header_end
+    while j < payload_end {
+        packet[j] ^= stream_byte(base, j - header_end)
+        j += 1
+    }
+    .Some(quic_engine.crypto.Opened {
+        pn,
+        first,
+        start: header_end,
+        end: payload_end,
+    })
+}
+
+impl quic_engine.crypto.Crypto for FakeCrypto {
+    fn read(
+        mut s: Self,
+        level: quic_engine.crypto.Level,
+        data: [u8],
+    ) -> () fails { quic_engine.crypto.CryptoError } {
+        if s.fail_next {
+            s.fail_next = false
+            fail quic_engine.crypto.CryptoError { code: ALERT_FAILURE }
+        }
+        let buf: Vec<u8> = match level {
+            .Initial => s.buf_initial.clone(),
+            .Handshake => s.buf_handshake.clone(),
+            .OneRtt => s.buf_one_rtt.clone(),
+        }
+        buf.push_bytes(data)
+        let err: u64 = 0
+        loop {
+            if buf.len() < 4 {
+                break
+            }
+            let typ = buf[0]
+            let len = (buf[1].to_u64() << 16) | (buf[2].to_u64() << 8) | buf[3].to_u64()
+            if len > buf.len() - 4 {
+                break
+            }
+            let total = 4 + len
+            let msg = copy_bytes(buf[4..total])
+            buf = copy_bytes(buf[total..])
+            let code = try {
+                s.accept(level, typ, msg.view_of())?
+                0
+            } catch {
+                e => e.code
+            }
+            if code != 0 {
+                err = code
+                break
+            }
+        }
+        if level == .Initial {
+            s.buf_initial = move buf
+        } else if level == .Handshake {
+            s.buf_handshake = move buf
+        } else {
+            s.buf_one_rtt = move buf
+        }
+        if err != 0 {
+            fail quic_engine.crypto.CryptoError { code: err }
+        }
+    }
+
+    fn write(mut s: Self) -> Option<(quic_engine.crypto.Level, Vec<u8>)> {
+        let item = match s.pending.pop_front() {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        if s.side == quic_engine.crypto.Side.Server
+            && item.level == .Handshake
+            && item.data.len() > 0
+            && item.data[0] == TYPE_SERVER_FLIGHT
+            && s.one_rtt.is_none()
+        {
+            s.install_one_rtt()
+        }
+        .Some((item.level, item.data))
+    }
+
+    fn handshaking(s: Self) -> bool {
+        s.handshaking
+    }
+
+    fn peer_params(s: Self) -> Option<Vec<u8>> {
+        s.peer_params.clone()
+    }
+
+    fn ready(s: Self, level: quic_engine.crypto.Level) -> bool {
+        match level {
+            .Initial => s.initial.is_some(),
+            .Handshake => s.handshake.is_some(),
+            .OneRtt => s.one_rtt.is_some(),
+        }
+    }
+
+    fn discard(mut s: Self, level: quic_engine.crypto.Level) {
+        match level {
+            .Initial => s.initial = .None,
+            .Handshake => s.handshake = .None,
+            .OneRtt => s.one_rtt = .None,
+        }
+    }
+
+    fn key_phase(s: Self) -> bool {
+        match s.one_rtt {
+            .Some(k) => k.phase,
+            .None => false,
+        }
+    }
+
+    fn update_keys(mut s: Self) {
+        if s.one_rtt.is_some() {
+            s.rotate_one_rtt()
+        }
+    }
+
+    fn seal(
+        mut s: Self,
+        level: quic_engine.crypto.Level,
+        path: Option<u32>,
+        pn: u64,
+        pn_offset: u64,
+        mut packet: Vec<u8>,
+    ) -> bool {
+        if pn > MAX_PN || pn_offset == 0 || packet.len() == 0 {
+            return false
+        }
+        let key = match level {
+            .Initial => match s.initial {
+                .Some(k) => k.local,
+                .None => return false,
+            },
+            .Handshake => match s.handshake {
+                .Some(k) => k.local,
+                .None => return false,
+            },
+            .OneRtt => match s.one_rtt {
+                .Some(k) => k.local_cur,
+                .None => return false,
+            },
+        }
+        let first = packet[0]
+        let long = first & 0x80 != 0
+        let pn_len = (first & 3).to_u64() + 1
+        let header_end = match add_checked(pn_offset, pn_len) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        if header_end > packet.len() {
+            return false
+        }
+        let i: u64 = 0
+        while i < pn_len {
+            let shift = 8 * (pn_len - 1 - i)
+            if packet[pn_offset + i] != ((pn >> shift) & 0xff).to_u8() {
+                return false
+            }
+            i += 1
+        }
+        let sample_start = match add_checked(pn_offset, 4) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        let sample_end = match add_checked(sample_start, SAMPLE_LEN) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        let final_len = match add_checked(packet.len(), TAG_LEN) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        if final_len < sample_end {
+            return false
+        }
+        let id: u64 = match path {
+            .Some(p) => p.to_u64(),
+            .None => 0,
+        }
+        let base = stream_base(key, id, pn)
+        let payload_end = packet.len()
+        let j = header_end
+        while j < payload_end {
+            packet[j] ^= stream_byte(base, j - header_end)
+            j += 1
+        }
+        let tag = compute_tag(key, packet[..header_end], packet[header_end..payload_end], id, pn)
+        packet.push_bytes(tag)
+        let sample = copy_bytes(packet[sample_start..sample_end])
+        let mask = mask_of(sample.view_of())
+        if long {
+            packet[0] ^= mask[0] & 0x0f
+        } else {
+            packet[0] ^= mask[0] & 0x1f
+        }
+        let k: u64 = 0
+        while k < pn_len {
+            packet[pn_offset + k] ^= mask[1 + k]
+            k += 1
+        }
+        true
+    }
+
+    fn open(
+        mut s: Self,
+        level: quic_engine.crypto.Level,
+        path: Option<u32>,
+        largest: Option<u64>,
+        pn_offset: u64,
+        mut packet: [u8],
+    ) -> Option<quic_engine.crypto.Opened> {
+        if pn_offset == 0 || packet.len() == 0 {
+            return .None
+        }
+        match level {
+            .Initial => {
+                if s.initial.is_none() {
+                    return .None
+                }
+            }
+            .Handshake => {
+                if s.handshake.is_none() {
+                    return .None
+                }
+            }
+            .OneRtt => {
+                if s.one_rtt.is_none() {
+                    return .None
+                }
+            }
+        }
+        let sample_start = add_checked(pn_offset, 4)?
+        let sample_end = add_checked(sample_start, SAMPLE_LEN)?
+        if packet.len() < sample_end {
+            return .None
+        }
+        let long = packet[0] & 0x80 != 0
+        let sample = copy_bytes(packet[sample_start..sample_end])
+        let mask = mask_of(sample.view_of())
+        let first = packet[0] ^ (mask[0] & if long { 0x0f } else { 0x1f })
+        let pn_len = (first & 3).to_u64() + 1
+        let header_end = add_checked(pn_offset, pn_len)?
+        if header_end > packet.len() {
+            return .None
+        }
+        let i: u64 = 0
+        while i < pn_len {
+            packet[pn_offset + i] ^= mask[1 + i]
+            i += 1
+        }
+        packet[0] = first
+        let truncated = match quic_engine.packet.read_truncated_pn(packet[pn_offset..header_end]) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let pn = match quic_engine.packet.decode_pn(largest, truncated, pn_len) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        match level {
+            .Initial => {
+                let key = match s.initial {
+                    .Some(k) => k.remote,
+                    .None => return .None,
+                }
+                try_open(key, path, pn, header_end, first, mut packet)
+            }
+            .Handshake => {
+                let key = match s.handshake {
+                    .Some(k) => k.remote,
+                    .None => return .None,
+                }
+                try_open(key, path, pn, header_end, first, mut packet)
+            }
+            .OneRtt => {
+                let id: u32 = match path {
+                    .Some(v) => v,
+                    .None => 0,
+                }
+                let same: bool = false
+                let start: Option<u64> = .None
+                let cur: u64 = 0
+                let prev: Option<u64> = .None
+                let next: u64 = 0
+                match s.one_rtt {
+                    .Some(k) => {
+                        same = ((first & 0x04) != 0) == k.phase
+                        start = k.start(id)
+                        cur = k.remote_cur
+                        prev = k.remote_prev
+                        next = k.remote_next
+                    }
+                    .None => return .None,
+                }
+                if same {
+                    let opened = match try_open(cur, path, pn, header_end, first, mut packet) {
+                        .Some(v) => v,
+                        .None => return .None,
+                    }
+                    match move s.one_rtt {
+                        .Some(k) => {
+                            k.note(id, pn)
+                            s.one_rtt = .Some(k)
+                        }
+                        .None => {
+                            s.one_rtt = .None
+                        }
+                    }
+                    return .Some(opened)
+                }
+                if prev is .Some(p) {
+                    let allow_prev = true
+                    if start is .Some(st) {
+                        if pn >= st {
+                            allow_prev = false
+                        }
+                    }
+                    if allow_prev {
+                        match try_open(p, path, pn, header_end, first, mut packet) {
+                            .Some(opened) => return .Some(opened),
+                            .None => {}
+                        }
+                    }
+                }
+                if start is .Some(st) {
+                    if pn < st {
+                        return .None
+                    }
+                }
+                let opened = match try_open(next, path, pn, header_end, first, mut packet) {
+                    .Some(v) => v,
+                    .None => return .None,
+                }
+                s.rotate_one_rtt()
+                match move s.one_rtt {
+                    .Some(k) => {
+                        k.set_start(id, pn)
+                        s.one_rtt = .Some(k)
+                    }
+                    .None => {
+                        s.one_rtt = .None
+                    }
+                }
+                .Some(opened)
+            }
+        }
+    }
+
+    fn random(mut s: Self, mut out: [u8]) {
+        let i: u64 = 0
+        while i < out.len() {
+            let v = next_u64(mut s.rng)
+            let k: u64 = 0
+            while k < 8 && i + k < out.len() {
+                out[i + k] = (v >> (8 * k)).to_u8()
+                k += 1
+            }
+            i += 8
+        }
+    }
+}

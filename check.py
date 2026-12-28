@@ -13,9 +13,8 @@ import tempfile
 from pathlib import Path
 
 import toolchain
+from toolchain import ROOT, WORK
 
-ROOT = Path(__file__).resolve().parent
-WORK = ROOT / ".work"
 RATTLE = toolchain.RATTLE / "build.cmd"
 DIALECT = "#![dialect(Rust)]"
 

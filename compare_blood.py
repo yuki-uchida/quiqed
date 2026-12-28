@@ -11,12 +11,11 @@ import sys
 import tempfile
 from pathlib import Path
 
-import toolchain as bench
+import toolchain
+from toolchain import ROOT, WORK
 
-ROOT = Path(__file__).resolve().parent
-WORK = ROOT / ".work"
-RATTLE = bench.RATTLE / "build.cmd"
-BLOOD = bench.TOOLS / "bin/blood.exe"
+RATTLE = toolchain.RATTLE / "build.cmd"
+BLOOD = toolchain.TOOLS / "bin/blood.exe"
 GROUPS = (
     "ranges ",
     "encode ",
@@ -28,9 +27,23 @@ GROUPS = (
     "cids ",
     "streams ",
     "packet ",
+    "connection ",
 )
 STATE_GROUPS = ("buffers ", "recovery ", "acks ", "cids ")
-NEW_GROUP_MINIMUMS = {"streams ": 2500, "packet ": 300}
+NEW_GROUP_MINIMUMS = {"streams ": 2500, "packet ": 300, "connection ": 6000}
+CONNECTION_EVENT_KINDS = (
+    "Connected",
+    "Closed",
+    "Drained",
+    "Stream",
+    "DatagramReceived",
+    "DatagramsUnblocked",
+    "CidIssued",
+    "CidRetired",
+    "PathAvailable",
+    "PathOpened",
+    "PathClosed",
+)
 
 
 def run(command, **kwargs):
@@ -96,6 +109,14 @@ def validate(lines):
             raise AssertionError(f"{name} produced no success result")
         if not any(" -> err " in line for line in subset):
             raise AssertionError(f"{name} produced no error result")
+    connection = [line for line in lines if line.startswith("connection ")]
+    events = [line for line in connection if line.startswith("connection event ")]
+    for kind in CONNECTION_EVENT_KINDS:
+        if not any(f"kind={kind} " in line or line.endswith(f"kind={kind}") for line in events):
+            raise AssertionError(f"connection trace has no {kind} event")
+    for prefix in ("connection tx ", "connection recv ", "connection timeout ", "connection stats ", "connection paths ", "connection end "):
+        if not any(line.startswith(prefix) for line in connection):
+            raise AssertionError(f"connection trace has no {prefix.strip()!r} lines")
     return counts
 
 

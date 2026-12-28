@@ -2,7 +2,7 @@ use crate::acks::Received;
 use crate::buffers::{Chunk, RecvBuffer, SendBuffer};
 use crate::cids::{LocalIds, RemoteIds};
 use crate::core::MAX_VARINT;
-use crate::recovery::{persistent_congestion, NewReno, Rtt, Sent, SentPackets};
+use crate::recovery::{persistent_congestion, NewReno, Pacer, Rtt, Sent, SentPackets};
 use crate::ranges::RangeSet;
 use crate::stream::StreamError;
 use crate::{put_bool, put_hex, put_opt_u64, put_set, put_u64, Lcg};
@@ -251,6 +251,8 @@ fn put_recovery_state(
     put_opt_u64(out, sent.loss_time());
     out.push_str(" last_eliciting=");
     put_opt_u64(out, sent.last_eliciting());
+    out.push_str(" first_eliciting=");
+    put_opt_u64(out, sent.first_eliciting());
     out.push_str(" rtt=");
     put_u64(out, rtt.latest);
     out.push(',');
@@ -473,10 +475,225 @@ fn trace_persistent(out: &mut String, lcg: &mut Lcg) {
     }
 }
 
+fn put_rtt_state(out: &mut String, rtt: &Rtt) {
+    out.push_str(" rtt=");
+    put_u64(out, rtt.latest);
+    out.push(',');
+    put_u64(out, rtt.smoothed);
+    out.push(',');
+    put_u64(out, rtt.variance);
+    out.push(',');
+    put_u64(out, rtt.min);
+    out.push(',');
+    put_bool(out, rtt.sampled());
+}
+
+fn trace_restart(out: &mut String) {
+    let initials: [u64; 5] = [0, 1, 100_000, 333_000, u64::MAX];
+    let pairs: [(u64, u64); 9] = [
+        (0, 0),
+        (0, u64::MAX),
+        (1, 0),
+        (1, 1),
+        (100_000, 90_000),
+        (45_000, 25_000),
+        (u64::MAX, 0),
+        (u64::MAX, u64::MAX),
+        (20_000, u64::MAX),
+    ];
+    let mut step = 0u64;
+    let mut i = 0;
+    while i < initials.len() {
+        let initial = initials[i];
+        let mut j = 0;
+        while j < pairs.len() {
+            let latest = pairs[j].0;
+            let delay = pairs[j].1;
+            let mut rtt = Rtt::new(initial);
+            rtt.restart(latest, delay);
+            out.push_str("recovery restart step=");
+            put_u64(out, step);
+            out.push_str(" op=restart initial=");
+            put_u64(out, initial);
+            out.push_str(" latest=");
+            put_u64(out, latest);
+            out.push_str(" delay=");
+            put_u64(out, delay);
+            put_rtt_state(out, &rtt);
+            out.push_str(" pto=");
+            put_u64(out, rtt.pto(25_000));
+            out.push('\n');
+            step += 1;
+            rtt.update(20_000, 0);
+            rtt.restart(delay, latest);
+            out.push_str("recovery restart step=");
+            put_u64(out, step);
+            out.push_str(" op=restart2 initial=");
+            put_u64(out, initial);
+            out.push_str(" latest=");
+            put_u64(out, delay);
+            out.push_str(" delay=");
+            put_u64(out, latest);
+            put_rtt_state(out, &rtt);
+            out.push_str(" pto=");
+            put_u64(out, rtt.pto(25_000));
+            out.push('\n');
+            step += 1;
+            j += 1;
+        }
+        i += 1;
+    }
+}
+
+fn put_pacer_state(out: &mut String, p: &Pacer, now: u64, window: u64, rtt: u64) {
+    let credit = p.credit(now, window, rtt);
+    let ready = p.ready_at(window, rtt);
+    out.push_str(" credit=");
+    put_u64(out, credit);
+    out.push_str(" ready=");
+    put_u64(out, ready);
+    out.push_str(" ready_credit=");
+    put_u64(out, p.credit(ready, window, rtt));
+    if ready > 0 {
+        out.push_str(" before_ready=");
+        put_u64(out, p.credit(ready - 1, window, rtt));
+    }
+}
+
+fn trace_pacer(out: &mut String) {
+    let mtus: [u64; 5] = [0, 1, 1200, 1 << 20, u64::MAX];
+    let windows: [u64; 7] = [0, 1, 1200, 12_000, 120_000, 1 << 40, u64::MAX];
+    let rtts: [u64; 6] = [0, 1, 50_000, 333_000, 10_000_000, u64::MAX];
+    let nows: [u64; 4] = [0, 1, 7, u64::MAX];
+    let sent_bytes: [u64; 6] = [0, 1, 1200, 12_000, 24_000, u64::MAX];
+    let mut step = 0u64;
+    // Fresh pacers over extreme MTUs.
+    let mut i = 0;
+    while i < mtus.len() {
+        let mtu = mtus[i];
+        let p = Pacer::new(mtu);
+        out.push_str("recovery pacer step=");
+        put_u64(out, step);
+        out.push_str(" op=new mtu=");
+        put_u64(out, mtu);
+        out.push_str(" c0=");
+        put_u64(out, p.credit(0, 120_000, 50_000));
+        out.push_str(" c7=");
+        put_u64(out, p.credit(7, 120_000, 50_000));
+        out.push_str(" cmax=");
+        put_u64(out, p.credit(u64::MAX, 120_000, 50_000));
+        out.push_str(" cmax2=");
+        put_u64(out, p.credit(u64::MAX, u64::MAX, 0));
+        out.push_str(" ready=");
+        put_u64(out, p.ready_at(120_000, 50_000));
+        out.push_str(" ready_max=");
+        put_u64(out, p.ready_at(u64::MAX, 0));
+        out.push('\n');
+        step += 1;
+        let mut q = Pacer::new(mtu);
+        q.on_sent(1200, 7, 120_000, 50_000);
+        out.push_str("recovery pacer step=");
+        put_u64(out, step);
+        out.push_str(" op=new_sent mtu=");
+        put_u64(out, mtu);
+        put_pacer_state(out, &q, 7, 120_000, 50_000);
+        put_pacer_state(out, &q, 1_000, 120_000, 50_000);
+        out.push('\n');
+        step += 1;
+        i += 1;
+    }
+    // Credit and ready_at over edge windows, RTTs and times.
+    let mut w = 0;
+    while w < windows.len() {
+        let window = windows[w];
+        let mut r = 0;
+        while r < rtts.len() {
+            let rtt = rtts[r];
+            let mut n = 0;
+            while n < nows.len() {
+                let now = nows[n];
+                let p = Pacer::new(1200);
+                out.push_str("recovery pacer step=");
+                put_u64(out, step);
+                out.push_str(" op=credit window=");
+                put_u64(out, window);
+                out.push_str(" rtt=");
+                put_u64(out, rtt);
+                out.push_str(" now=");
+                put_u64(out, now);
+                put_pacer_state(out, &p, now, window, rtt);
+                out.push('\n');
+                step += 1;
+                n += 1;
+            }
+            r += 1;
+        }
+        w += 1;
+    }
+    // on_sent with edge byte counts.
+    let ow: [u64; 4] = [0, 1200, 120_000, u64::MAX];
+    let ortt: [u64; 4] = [0, 1, 50_000, u64::MAX];
+    let mut wi = 0;
+    while wi < ow.len() {
+        let window = ow[wi];
+        let mut ri = 0;
+        while ri < ortt.len() {
+            let rtt = ortt[ri];
+            let mut bi = 0;
+            while bi < sent_bytes.len() {
+                let bytes = sent_bytes[bi];
+                let mut p = Pacer::new(1200);
+                p.on_sent(bytes, 5, window, rtt);
+                out.push_str("recovery pacer step=");
+                put_u64(out, step);
+                out.push_str(" op=on_sent bytes=");
+                put_u64(out, bytes);
+                out.push_str(" window=");
+                put_u64(out, window);
+                out.push_str(" rtt=");
+                put_u64(out, rtt);
+                put_pacer_state(out, &p, 5, window, rtt);
+                put_pacer_state(out, &p, 1_000_000, window, rtt);
+                out.push('\n');
+                step += 1;
+                bi += 1;
+            }
+            ri += 1;
+        }
+        wi += 1;
+    }
+    // Sending one packet at a time, waiting for ready_at between bursts.
+    let mut p = Pacer::new(1200);
+    let mut now = 5_000_000u64;
+    let mut s = 0;
+    while s < 18 {
+        let credit = p.credit(now, 120_000, 50_000);
+        out.push_str("recovery pacer step=");
+        put_u64(out, step);
+        out.push_str(" op=drain now=");
+        put_u64(out, now);
+        out.push_str(" credit=");
+        put_u64(out, credit);
+        if credit >= 1200 {
+            p.on_sent(1200, now, 120_000, 50_000);
+            out.push_str(" sent=1200");
+        } else {
+            now = p.ready_at(120_000, 50_000);
+            out.push_str(" wait_to=");
+            put_u64(out, now);
+        }
+        out.push('\n');
+        step += 1;
+        s += 1;
+    }
+}
+
 fn trace_recovery_group(out: &mut String, lcg: &mut Lcg) {
     trace_recovery(out, lcg);
     trace_persistent(out, lcg);
     trace_first_loss(out);
+    trace_restart(out);
+    trace_pacer(out);
 }
 
 // A packet sent at time zero, looked at just before and just after its loss delay.

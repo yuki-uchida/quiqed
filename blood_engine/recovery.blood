@@ -44,14 +44,7 @@ pub fn Rtt.update(mut rtt: Rtt, latest: u64, ack_delay: u64) {
         rtt.variance = latest / 2
         return
     }
-    rtt.min = lo(rtt.min, latest)
-    // Adjust only if the result stays at or above min_rtt. The two checks
-    // avoid overflowing min + ack_delay.
-    let adjusted = if latest >= ack_delay && latest - ack_delay >= rtt.min {
-        latest - ack_delay
-    } else {
-        latest
-    }
+    let adjusted = rtt.adjust(latest, ack_delay)
     let diff = if rtt.smoothed >= adjusted {
         rtt.smoothed - adjusted
     } else {
@@ -390,4 +383,141 @@ pub fn persistent_congestion(
         i += 1
     }
     false
+}
+
+pub fn SentPackets.in_flight_count<T>(sp: SentPackets<T>) -> u64 {
+    sp.packets.len()
+}
+
+// Hands the payload of the oldest unanswered packets back for sending, at most
+// `most` of them. The packets stay tracked so that a late ACK still counts.
+// `records` is the list to append the handed-back records to.
+pub fn SentPackets.requeue_payloads(
+    mut sp: SentPackets<quic_engine.connection.Payload>,
+    most: u64,
+    move records: Vec<quic_engine.connection.Record>,
+) -> Vec<quic_engine.connection.Record> {
+    let left = most
+    let packets = sp.packets
+    sp.packets = std.VecDeque.new()
+    while packets.pop_front() is .Some(pkt) {
+        if left > 0 && pkt.eliciting && !pkt.payload.requeued {
+            pkt.payload.requeued = true
+            for r in pkt.payload.records {
+                records.push(r)
+            }
+            left -= 1
+        }
+        sp.packets.push_back(pkt)
+    }
+    records
+}
+
+// Packets sent on the old route no longer count (RFC 9000 section 9.4).
+pub fn SentPackets.clear_bytes<T>(mut sp: SentPackets<T>) {
+    let packets = sp.packets
+    sp.packets = std.VecDeque.new()
+    while packets.pop_front() is .Some(pkt) {
+        pkt.bytes = 0
+        sp.packets.push_back(pkt)
+    }
+}
+
+// The sample without the delay the peer reports, unless that makes it too short.
+pub fn Rtt.adjust(mut rtt: Rtt, latest: u64, ack_delay: u64) -> u64 {
+    rtt.min = lo(rtt.min, latest)
+    // The two checks avoid overflowing min + ack_delay.
+    if latest >= ack_delay && latest - ack_delay >= rtt.min {
+        latest - ack_delay
+    } else {
+        latest
+    }
+}
+
+// Starts again from this sample, when those before it are too old to say much.
+pub fn Rtt.restart(mut rtt: Rtt, latest: u64, ack_delay: u64) {
+    if !rtt.sampled {
+        rtt.update(latest, ack_delay)
+        return
+    }
+    rtt.latest = latest
+    rtt.smoothed = rtt.adjust(latest, ack_delay)
+    rtt.variance = rtt.smoothed / 2
+}
+
+// What a path may send at once is its share of this time, in full packets within bounds: enough
+// that coarse timers do not slow it down.
+const BURST_TIME: u64 = 10_000
+const MIN_BURST: u64 = 10
+const MAX_BURST: u64 = 256
+
+// Spreads the packets of a path over its round trips, RFC 9002 section 7.7. Sending uses up
+// credit, which comes back at 5/4 of a congestion window per round trip.
+@derive(Copy, Eq, Show)
+pub struct Pacer {
+    credit: u64
+    updated: u64
+    mtu: u64
+}
+
+priv fn Pacer.burst(p: Pacer, window: u64, rtt: u64) -> u64 {
+    let denom = if rtt > 1 { rtt } else { 1 }
+    let share = window.saturating_mul(BURST_TIME) / denom
+    let floor = p.mtu.saturating_mul(MIN_BURST)
+    let cap = p.mtu.saturating_mul(MAX_BURST)
+    let at_least = if share > floor { share } else { floor }
+    if at_least < cap { at_least } else { cap }
+}
+
+pub fn Pacer.new(mtu: u64) -> Pacer {
+    Pacer {
+        credit: mtu.saturating_mul(MIN_BURST),
+        updated: 0,
+        mtu,
+    }
+}
+
+// Bytes that may go now.
+pub fn Pacer.credit(p: Pacer, now: u64, window: u64, rtt: u64) -> u64 {
+    let elapsed = now.saturating_sub(p.updated)
+    let rate = rtt.saturating_mul(4)
+    let denom = if rate > 1 { rate } else { 1 }
+    let earned = elapsed.saturating_mul(window).saturating_mul(5) / denom
+    let total = p.credit.saturating_add(earned)
+    let cap = p.burst(window, rtt)
+    if total < cap { total } else { cap }
+}
+
+pub fn Pacer.on_sent(mut p: Pacer, bytes: u64, now: u64, window: u64, rtt: u64) {
+    p.credit = p.credit(now, window, rtt).saturating_sub(bytes)
+    p.updated = now
+}
+
+// When a quarter of a burst may go. Waiting for single packets would take a timer for each.
+pub fn Pacer.ready_at(p: Pacer, window: u64, rtt: u64) -> u64 {
+    let quarter = p.burst(window, rtt) / 4
+    let target = if quarter > p.mtu { quarter } else { p.mtu }
+    let missing = target.saturating_sub(p.credit)
+    let five = window.saturating_mul(5)
+    let rate = if five > 1 { five } else { 1 }
+    let time = missing.saturating_mul(rtt.saturating_mul(4))
+    let rest = if time % rate == 0 { 0 } else { 1 }
+    p.updated.saturating_add(time / rate + rest)
+}
+
+// When the packet was sent that has waited longest for an answer.
+pub fn SentPackets.first_eliciting<T>(sp: SentPackets<T>) -> Option<u64> {
+    let i: u64 = 0
+    while i < sp.packets.len() {
+        match sp.packets.get(i) {
+            .Some(p) => {
+                if p.eliciting {
+                    return .Some(p.time)
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    .None
 }

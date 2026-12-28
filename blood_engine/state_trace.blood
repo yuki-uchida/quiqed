@@ -246,6 +246,8 @@ priv fn Trace.put_recovery_state(
     t.opt_u64(sent.loss_time())
     t.text(" last_eliciting=")
     t.opt_u64(sent.last_eliciting())
+    t.text(" first_eliciting=")
+    t.opt_u64(sent.first_eliciting())
     t.text(" rtt=")
     t.num(rtt.latest)
     t.ch(',')
@@ -476,6 +478,8 @@ priv fn Trace.trace_recovery_group(mut t: Trace) {
     t.trace_recovery()
     t.trace_persistent()
     t.trace_first_loss()
+    t.trace_restart()
+    t.trace_pacer()
 }
 
 // A packet sent at time zero, looked at just before and just after its loss delay.
@@ -927,4 +931,223 @@ pub fn Trace.trace_state(mut t: Trace) {
     t.trace_recovery_group()
     t.trace_acks_group()
     t.trace_cids_group()
+}
+
+priv fn Trace.put_rtt_state(mut t: Trace, rtt: quic_engine.recovery.Rtt) {
+    t.text(" rtt=")
+    t.num(rtt.latest)
+    t.ch(',')
+    t.num(rtt.smoothed)
+    t.ch(',')
+    t.num(rtt.variance)
+    t.ch(',')
+    t.num(rtt.min)
+    t.ch(',')
+    t.boolean(rtt.sampled())
+}
+
+priv fn Trace.trace_restart(mut t: Trace) {
+    let initials: [u64; 5] = [0, 1, 100000, 333000, std.u64.MAX]
+    let pairs: [(u64, u64); 9] = [
+        (0, 0),
+        (0, std.u64.MAX),
+        (1, 0),
+        (1, 1),
+        (100000, 90000),
+        (45000, 25000),
+        (std.u64.MAX, 0),
+        (std.u64.MAX, std.u64.MAX),
+        (20000, std.u64.MAX),
+    ]
+    let step: u64 = 0
+    let i: u64 = 0
+    while i < initials.len() {
+        let initial = initials[i]
+        let j: u64 = 0
+        while j < pairs.len() {
+            let latest = pairs[j].0
+            let delay = pairs[j].1
+            let rtt = quic_engine.recovery.Rtt.new(initial)
+            rtt.restart(latest, delay)
+            t.text("recovery restart step=")
+            t.num(step)
+            t.text(" op=restart initial=")
+            t.num(initial)
+            t.text(" latest=")
+            t.num(latest)
+            t.text(" delay=")
+            t.num(delay)
+            t.put_rtt_state(rtt)
+            t.text(" pto=")
+            t.num(rtt.pto(25000))
+            t.nl()
+            step += 1
+            rtt.update(20000, 0)
+            rtt.restart(delay, latest)
+            t.text("recovery restart step=")
+            t.num(step)
+            t.text(" op=restart2 initial=")
+            t.num(initial)
+            t.text(" latest=")
+            t.num(delay)
+            t.text(" delay=")
+            t.num(latest)
+            t.put_rtt_state(rtt)
+            t.text(" pto=")
+            t.num(rtt.pto(25000))
+            t.nl()
+            step += 1
+            j += 1
+        }
+        i += 1
+    }
+}
+
+priv fn Trace.put_pacer_state(
+    mut t: Trace,
+    p: quic_engine.recovery.Pacer,
+    now: u64,
+    window: u64,
+    rtt: u64,
+) {
+    let credit = p.credit(now, window, rtt)
+    let ready = p.ready_at(window, rtt)
+    t.text(" credit=")
+    t.num(credit)
+    t.text(" ready=")
+    t.num(ready)
+    t.text(" ready_credit=")
+    t.num(p.credit(ready, window, rtt))
+    if ready > 0 {
+        t.text(" before_ready=")
+        t.num(p.credit(ready - 1, window, rtt))
+    }
+}
+
+priv fn Trace.trace_pacer(mut t: Trace) {
+    let mtus: [u64; 5] = [0, 1, 1200, 1 << 20, std.u64.MAX]
+    let windows: [u64; 7] = [0, 1, 1200, 12000, 120000, 1 << 40, std.u64.MAX]
+    let rtts: [u64; 6] = [0, 1, 50000, 333000, 10000000, std.u64.MAX]
+    let nows: [u64; 4] = [0, 1, 7, std.u64.MAX]
+    let sent_bytes: [u64; 6] = [0, 1, 1200, 12000, 24000, std.u64.MAX]
+    let step: u64 = 0
+    // Fresh pacers over extreme MTUs.
+    let i: u64 = 0
+    while i < mtus.len() {
+        let mtu = mtus[i]
+        let p = quic_engine.recovery.Pacer.new(mtu)
+        t.text("recovery pacer step=")
+        t.num(step)
+        t.text(" op=new mtu=")
+        t.num(mtu)
+        t.text(" c0=")
+        t.num(p.credit(0, 120000, 50000))
+        t.text(" c7=")
+        t.num(p.credit(7, 120000, 50000))
+        t.text(" cmax=")
+        t.num(p.credit(std.u64.MAX, 120000, 50000))
+        t.text(" cmax2=")
+        t.num(p.credit(std.u64.MAX, std.u64.MAX, 0))
+        t.text(" ready=")
+        t.num(p.ready_at(120000, 50000))
+        t.text(" ready_max=")
+        t.num(p.ready_at(std.u64.MAX, 0))
+        t.nl()
+        step += 1
+        let q = quic_engine.recovery.Pacer.new(mtu)
+        q.on_sent(1200, 7, 120000, 50000)
+        t.text("recovery pacer step=")
+        t.num(step)
+        t.text(" op=new_sent mtu=")
+        t.num(mtu)
+        t.put_pacer_state(q, 7, 120000, 50000)
+        t.put_pacer_state(q, 1000, 120000, 50000)
+        t.nl()
+        step += 1
+        i += 1
+    }
+    // Credit and ready_at over edge windows, RTTs and times.
+    let w: u64 = 0
+    while w < windows.len() {
+        let window = windows[w]
+        let r: u64 = 0
+        while r < rtts.len() {
+            let rtt = rtts[r]
+            let n: u64 = 0
+            while n < nows.len() {
+                let now = nows[n]
+                let p = quic_engine.recovery.Pacer.new(1200)
+                t.text("recovery pacer step=")
+                t.num(step)
+                t.text(" op=credit window=")
+                t.num(window)
+                t.text(" rtt=")
+                t.num(rtt)
+                t.text(" now=")
+                t.num(now)
+                t.put_pacer_state(p, now, window, rtt)
+                t.nl()
+                step += 1
+                n += 1
+            }
+            r += 1
+        }
+        w += 1
+    }
+    // on_sent with edge byte counts.
+    let ow: [u64; 4] = [0, 1200, 120000, std.u64.MAX]
+    let ortt: [u64; 4] = [0, 1, 50000, std.u64.MAX]
+    let wi: u64 = 0
+    while wi < ow.len() {
+        let window = ow[wi]
+        let ri: u64 = 0
+        while ri < ortt.len() {
+            let rtt = ortt[ri]
+            let bi: u64 = 0
+            while bi < sent_bytes.len() {
+                let bytes = sent_bytes[bi]
+                let p = quic_engine.recovery.Pacer.new(1200)
+                p.on_sent(bytes, 5, window, rtt)
+                t.text("recovery pacer step=")
+                t.num(step)
+                t.text(" op=on_sent bytes=")
+                t.num(bytes)
+                t.text(" window=")
+                t.num(window)
+                t.text(" rtt=")
+                t.num(rtt)
+                t.put_pacer_state(p, 5, window, rtt)
+                t.put_pacer_state(p, 1000000, window, rtt)
+                t.nl()
+                step += 1
+                bi += 1
+            }
+            ri += 1
+        }
+        wi += 1
+    }
+    // Sending one packet at a time, waiting for ready_at between bursts.
+    let p = quic_engine.recovery.Pacer.new(1200)
+    let now = 5000000
+    let s: u64 = 0
+    while s < 18 {
+        let credit = p.credit(now, 120000, 50000)
+        t.text("recovery pacer step=")
+        t.num(step)
+        t.text(" op=drain now=")
+        t.num(now)
+        t.text(" credit=")
+        t.num(credit)
+        if credit >= 1200 {
+            p.on_sent(1200, now, 120000, 50000)
+            t.text(" sent=1200")
+        } else {
+            now = p.ready_at(120000, 50000)
+            t.text(" wait_to=")
+            t.num(now)
+        }
+        t.nl()
+        step += 1
+        s += 1
+    }
 }

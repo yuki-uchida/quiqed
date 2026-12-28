@@ -1,0 +1,1845 @@
+// Connection engine trace: a small two-link virtual network driven by the
+// same seeded LCG as the other trace groups. Ported line for line to
+// blood_engine/connection_trace.blood.
+use crate::connection::{Close, Config, Connection, DatagramError, Event, Ids, PathStats, Reason, Stats};
+use crate::crypto::Side;
+use crate::fake_crypto::FakeCrypto;
+use crate::params;
+use crate::streams::{self, StreamEvent};
+use crate::Lcg;
+use crate::{put_bool, put_hex, put_opt_u64, put_u64};
+
+const APP_STEPS: u64 = 13;
+
+fn fnv_init() -> u64 {
+    0xcbf2_9ce4_8422_2325
+}
+
+fn fnv_update(mut h: u64, data: &[u8]) -> u64 {
+    let mut i = 0;
+    while i < data.len() {
+        h ^= data[i] as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    h
+}
+
+fn payload_byte(tag: u64, i: u64) -> u8 {
+    let x = tag
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(i.wrapping_mul(1442695040888963407));
+    ((x >> 33) & 0xff) as u8
+}
+
+fn make_payload(tag: u64, len: usize) -> Vec<u8> {
+    let mut v = Vec::new();
+    let mut i = 0u64;
+    while (i as usize) < len {
+        v.push(payload_byte(tag, i));
+        i += 1;
+    }
+    v
+}
+
+fn side_name(is_server: bool) -> &'static str {
+    if is_server { "server" } else { "client" }
+}
+
+fn dir_name(d: streams::Dir) -> &'static str {
+    match d {
+        streams::Dir::Bi => "Bi",
+        streams::Dir::Uni => "Uni",
+    }
+}
+
+fn put_close(out: &mut String, c: &Close) {
+    out.push_str("app=");
+    put_bool(out, c.application);
+    out.push_str(" code=");
+    put_u64(out, c.code);
+    out.push_str(" frame=");
+    put_opt_u64(out, c.frame_type);
+    out.push_str(" reason=");
+    put_hex(out, &c.reason);
+}
+
+fn put_stream_event(out: &mut String, ev: StreamEvent) {
+    match ev {
+        StreamEvent::Opened(d) => {
+            out.push_str(" streamkind=Opened dir=");
+            out.push_str(dir_name(d));
+        }
+        StreamEvent::Available(d) => {
+            out.push_str(" streamkind=Available dir=");
+            out.push_str(dir_name(d));
+        }
+        StreamEvent::Readable(id) => {
+            out.push_str(" streamkind=Readable id=");
+            put_u64(out, id);
+        }
+        StreamEvent::Writable(id) => {
+            out.push_str(" streamkind=Writable id=");
+            put_u64(out, id);
+        }
+        StreamEvent::Stopped { id, code } => {
+            out.push_str(" streamkind=Stopped id=");
+            put_u64(out, id);
+            out.push_str(" code=");
+            put_u64(out, code);
+        }
+        StreamEvent::Finished(id) => {
+            out.push_str(" streamkind=Finished id=");
+            put_u64(out, id);
+        }
+    }
+}
+
+fn put_event(out: &mut String, now: u64, is_server: bool, ev: Event) {
+    out.push_str("connection event t=");
+    put_u64(out, now);
+    out.push_str(" side=");
+    out.push_str(side_name(is_server));
+    match ev {
+        Event::Connected => out.push_str(" kind=Connected"),
+        Event::Closed(reason) => {
+            out.push_str(" kind=Closed reason=");
+            match reason {
+                Reason::Local(c) => {
+                    out.push_str("local ");
+                    put_close(out, &c);
+                }
+                Reason::Peer(c) => {
+                    out.push_str("peer ");
+                    put_close(out, &c);
+                }
+                Reason::TimedOut => out.push_str("timedout"),
+                Reason::Reset => out.push_str("reset"),
+            }
+        }
+        Event::Drained => out.push_str(" kind=Drained"),
+        Event::Stream(ev) => {
+            out.push_str(" kind=Stream");
+            put_stream_event(out, ev);
+        }
+        Event::DatagramReceived => out.push_str(" kind=DatagramReceived"),
+        Event::DatagramsUnblocked => out.push_str(" kind=DatagramsUnblocked"),
+        Event::CidIssued(id) => {
+            out.push_str(" kind=CidIssued id=");
+            put_hex(out, &id);
+        }
+        Event::CidRetired(id) => {
+            out.push_str(" kind=CidRetired id=");
+            put_hex(out, &id);
+        }
+        Event::PathAvailable => out.push_str(" kind=PathAvailable"),
+        Event::PathOpened(p) => {
+            out.push_str(" kind=PathOpened path=");
+            put_u64(out, p as u64);
+        }
+        Event::PathClosed { path, code } => {
+            out.push_str(" kind=PathClosed path=");
+            put_u64(out, path as u64);
+            out.push_str(" code=");
+            put_u64(out, code);
+        }
+    }
+    out.push('\n');
+}
+
+struct TimeoutLog {
+    seen: bool,
+    last: Option<u64>,
+}
+
+impl TimeoutLog {
+    fn new() -> Self {
+        Self { seen: false, last: None }
+    }
+}
+
+fn log_timeout(
+    out: &mut String,
+    now: u64,
+    is_server: bool,
+    conn: &Connection<FakeCrypto>,
+    log: &mut TimeoutLog,
+) {
+    let cur = conn.timeout();
+    if !log.seen || cur != log.last {
+        log.seen = true;
+        log.last = cur;
+        out.push_str("connection timeout t=");
+        put_u64(out, now);
+        out.push_str(" side=");
+        out.push_str(side_name(is_server));
+        out.push_str(" value=");
+        put_opt_u64(out, cur);
+        out.push('\n');
+    }
+}
+
+// A cheap summary of observable connection state, used to decide whether a
+// received datagram changed something.
+fn fingerprint(c: &Connection<FakeCrypto>) -> (u64, u64, u64, u64, u64, u64, u64, Option<u64>) {
+    let s: Stats = c.stats();
+    (
+        s.received_packets,
+        s.lost_packets,
+        s.key_updates,
+        s.congestion_events,
+        s.received_max_stream_data + s.received_reset_stream + s.received_stop_sending + s.received_data_blocked,
+        c.paths().len() as u64,
+        s.received_stream_data_blocked,
+        c.timeout(),
+    )
+}
+
+fn drain_events(
+    out: &mut String,
+    now: u64,
+    is_server: bool,
+    conn: &mut Connection<FakeCrypto>,
+    connected: &mut bool,
+) -> u64 {
+    let mut count = 0u64;
+    while let Some(ev) = conn.event() {
+        match ev {
+            Event::Connected => { *connected = true; }
+            _ => {}
+        }
+        put_event(out, now, is_server, ev);
+        count += 1;
+    }
+    count
+}
+
+fn put_stats(out: &mut String, now: u64, is_server: bool, s: &Stats) {
+    out.push_str("connection stats t=");
+    put_u64(out, now);
+    out.push_str(" side=");
+    out.push_str(side_name(is_server));
+    let fields: [(&str, u64); 20] = [
+        ("rtt", s.rtt),
+        ("min_rtt", s.min_rtt),
+        ("cwnd", s.cwnd),
+        ("mtu", s.mtu as u64),
+        ("sent_bytes", s.sent_bytes),
+        ("sent_packets", s.sent_packets),
+        ("received_bytes", s.received_bytes),
+        ("received_packets", s.received_packets),
+        ("lost_packets", s.lost_packets),
+        ("lost_bytes", s.lost_bytes),
+        ("congestion_events", s.congestion_events),
+        ("sent_stream_data_blocked", s.sent_stream_data_blocked),
+        ("sent_data_blocked", s.sent_data_blocked),
+        ("received_max_stream_data", s.received_max_stream_data),
+        ("received_stream_data_blocked", s.received_stream_data_blocked),
+        ("received_data_blocked", s.received_data_blocked),
+        ("received_reset_stream", s.received_reset_stream),
+        ("received_stop_sending", s.received_stop_sending),
+        ("key_updates", s.key_updates),
+        ("in_flight", s.in_flight),
+    ];
+    let mut i = 0;
+    while i < fields.len() {
+        out.push(' ');
+        out.push_str(fields[i].0);
+        out.push('=');
+        put_u64(out, fields[i].1);
+        i += 1;
+    }
+    out.push('\n');
+}
+
+fn put_paths(out: &mut String, now: u64, is_server: bool, conn: &Connection<FakeCrypto>) {
+    let paths: Vec<PathStats> = conn.paths();
+    out.push_str("connection paths t=");
+    put_u64(out, now);
+    out.push_str(" side=");
+    out.push_str(side_name(is_server));
+    out.push_str(" count=");
+    put_u64(out, paths.len() as u64);
+    let mut i = 0;
+    while i < paths.len() {
+        let p = &paths[i];
+        let live = &conn.paths[&p.id];
+        out.push_str(" path[");
+        put_u64(out, p.id as u64);
+        out.push_str("]=route:");
+        put_u64(out, p.route as u64);
+        out.push_str(",validated:");
+        put_bool(out, p.validated);
+        out.push_str(",suspect:");
+        put_bool(out, p.suspect);
+        out.push_str(",backup:");
+        put_bool(out, p.backup);
+        out.push_str(",rtt:");
+        put_u64(out, p.rtt);
+        out.push_str(",smoothed:");
+        put_u64(out, live.rtt.smoothed);
+        out.push_str(",window:");
+        put_u64(out, p.window);
+        out.push_str(",bytes_sent:");
+        put_u64(out, p.bytes_sent);
+        out.push_str(",bytes_received:");
+        put_u64(out, p.bytes_received);
+        out.push_str(",lost_packets:");
+        put_u64(out, p.lost_packets);
+        out.push_str(",credit:");
+        put_u64(out, live.credit(now));
+        out.push_str(",paced_until:");
+        put_opt_u64(out, live.paced_until);
+        out.push_str(",ping_due:");
+        put_bool(out, live.ping_due);
+        out.push_str(",keep_alive_at:");
+        put_opt_u64(out, live.keep_alive_at);
+        out.push_str(",last_rtt_sample:");
+        put_u64(out, live.last_rtt_sample);
+        i += 1;
+    }
+    out.push_str(" uses(0):");
+    put_bool(out, conn.uses_route(0));
+    out.push_str(",uses(1):");
+    put_bool(out, conn.uses_route(1));
+    out.push_str(",uses(2):");
+    put_bool(out, conn.uses_route(2));
+    out.push_str(",uses(9):");
+    put_bool(out, conn.uses_route(9));
+    out.push('\n');
+}
+
+// Everything the engine watches on its paths and streams at one moment.
+fn put_state(
+    out: &mut String,
+    now: u64,
+    is_server: bool,
+    conn: &mut Connection<FakeCrypto>,
+    app: &App,
+) {
+    out.push_str("connection state t=");
+    put_u64(out, now);
+    out.push_str(" side=");
+    out.push_str(side_name(is_server));
+    out.push_str(" paths=");
+    put_u64(out, conn.paths.len() as u64);
+    for (id, p) in &conn.paths {
+        out.push_str(" p");
+        put_u64(out, *id as u64);
+        out.push_str("{credit:");
+        put_u64(out, p.credit(now));
+        out.push_str(",paced_until:");
+        put_opt_u64(out, p.paced_until);
+        out.push_str(",ping_due:");
+        put_bool(out, p.ping_due);
+        out.push_str(",keep_alive_at:");
+        put_opt_u64(out, p.keep_alive_at);
+        out.push_str(",last_rtt_sample:");
+        put_u64(out, p.last_rtt_sample);
+        out.push_str(",smoothed:");
+        put_u64(out, p.rtt.smoothed);
+        out.push('}');
+    }
+    out.push_str(" uses=0:");
+    put_bool(out, conn.uses_route(0));
+    out.push_str(",1:");
+    put_bool(out, conn.uses_route(1));
+    out.push_str(",2:");
+    put_bool(out, conn.uses_route(2));
+    out.push_str(",9:");
+    put_bool(out, conn.uses_route(9));
+    out.push_str(" streams=");
+    put_u64(out, app.recv.len() as u64);
+    let mut i = 0;
+    while i < app.recv.len() {
+        let id = app.recv[i];
+        out.push_str(" s");
+        put_u64(out, id);
+        out.push_str("{stop_code:");
+        put_opt_u64(out, conn.streams().stop_code(id));
+        out.push_str(",readable:");
+        put_u64(out, conn.streams().readable(id) as u64);
+        out.push('}');
+        i += 1;
+    }
+    out.push('\n');
+}
+
+#[derive(Clone, Copy)]
+struct RunSpec {
+    kind: u64,
+    round: u64,
+    max_paths: u32,
+    window: u64,
+    key_update_after: u64,
+    keep_alive: Option<u64>,
+    idle_ms: u64,
+    datagram_size: u64,
+    datagram_buffer: usize,
+    bidi_streams: u64,
+    uni_streams: u64,
+    initial_rtt: u64,
+    delay0: u64,
+    bw0: u64,
+    loss0: u64,
+    dup0: u64,
+    jitter0: u64,
+    delay1: u64,
+    bw1: u64,
+    loss1: u64,
+    dup1: u64,
+    jitter1: u64,
+    link0_down: Option<u64>,
+    link0_up: Option<u64>,
+    link1_down: Option<u64>,
+    link1_up: Option<u64>,
+    route_change: Option<(u64, u32)>,
+    vanish_at: Option<u64>,
+    vanish_server: bool,
+    until: u64,
+    bidi_len: usize,
+    uni_len: usize,
+    close_side_server: bool,
+    abandon: bool,
+    inject: bool,
+    packet_threshold: u64,
+    app_interval: u64,
+    write_chunk: usize,
+    client_small: bool,
+    backup_path: bool,
+    open_early: bool,
+    first_burst: u64,
+    pause_until: u64,
+    stall_from: u64,
+    stall_to: u64,
+    late: Option<(u64, u64, u64)>,
+}
+
+fn spec_for(index: u64) -> RunSpec {
+    let kind;
+    let round;
+    if index < 44 {
+        kind = index % 11;
+        round = index / 11;
+    } else {
+        kind = 11 + (index - 44);
+        round = 0;
+    }
+    let mut s = RunSpec {
+        kind,
+        round,
+        max_paths: 1,
+        window: 1 << 20,
+        key_update_after: 1 << 23,
+        keep_alive: None,
+        idle_ms: 10_000,
+        datagram_size: 0,
+        datagram_buffer: 65536,
+        bidi_streams: 64,
+        uni_streams: 64,
+        initial_rtt: 120_000 + round * 40_000,
+        delay0: 12_000 + round * 4_000,
+        bw0: 1_000_000 + round * 100_000,
+        loss0: 0,
+        dup0: 0,
+        jitter0: 0,
+        delay1: 34_000 + round * 6_000,
+        bw1: 600_000 + round * 50_000,
+        loss1: 0,
+        dup1: 0,
+        jitter1: 0,
+        link0_down: None,
+        link0_up: None,
+        link1_down: None,
+        link1_up: None,
+        route_change: None,
+        vanish_at: None,
+        vanish_server: false,
+        until: 1_800_000 + round * 150_000,
+        bidi_len: 700 + (round as usize) * 120,
+        uni_len: 360 + (round as usize) * 50,
+        close_side_server: round % 2 == 1,
+        abandon: false,
+        inject: false,
+        packet_threshold: 3,
+        app_interval: 70_000,
+        write_chunk: 420,
+        client_small: false,
+        backup_path: true,
+        open_early: false,
+        first_burst: 0,
+        pause_until: 0,
+        stall_from: 0,
+        stall_to: 0,
+        late: None,
+    };
+    if kind == 0 {
+        s.window = if round % 2 == 0 { 1024 } else { 1 << 20 };
+        s.bidi_len = 900 + (round as usize) * 150;
+        s.uni_len = 480 + (round as usize) * 80;
+        if round >= 2 {
+            s.jitter0 = 4_000;
+        }
+        s.bw0 = 400_000;
+    } else if kind == 1 {
+        s.datagram_size = 1200;
+        s.datagram_buffer = (260 + round * 160) as usize;
+        s.bidi_len = 260;
+        s.uni_len = 140;
+        s.delay0 = 8_000;
+        s.bw0 = 600_000;
+        s.until = 2_000_000 + round * 150_000;
+        if round == 3 {
+            s.link0_down = Some(700_000);
+            s.link0_up = Some(1_050_000);
+        }
+    } else if kind == 2 {
+        s.max_paths = 3 + (round % 2) as u32;
+        s.datagram_size = 1200;
+        s.window = if round % 2 == 0 { 1536 } else { 1 << 20 };
+        s.bidi_len = 800 + (round as usize) * 100;
+        s.uni_len = 400;
+        s.abandon = round > 0;
+        s.delay0 = 10_000;
+        s.bw0 = 800_000;
+        s.delay1 = 22_000;
+        s.bw1 = 400_000;
+        s.until = 2_600_000 + round * 200_000;
+        if round >= 2 {
+            s.loss0 = 15;
+            s.dup0 = 30;
+            s.jitter0 = 3_000;
+        }
+    } else if kind == 3 {
+        s.max_paths = 2 + (round % 2) as u32;
+        s.datagram_size = 1200;
+        s.window = if round % 2 == 0 { 1536 } else { 1 << 20 };
+        s.bidi_len = 1000 + (round as usize) * 100;
+        s.uni_len = 500;
+        s.abandon = true;
+        s.initial_rtt = 100_000 + round * 30_000;
+        s.delay0 = 18_000 + round * 3_000;
+        s.bw0 = 180_000 + round * 30_000;
+        s.loss0 = 25 + round * 10;
+        s.dup0 = 40 + round * 10;
+        s.jitter0 = 8_000 + round * 1_000;
+        s.delay1 = 30_000;
+        s.bw1 = 150_000;
+        s.loss1 = 50;
+        s.dup1 = 50;
+        s.jitter1 = 15_000;
+        s.link0_down = Some(1_000_000 + round * 100_000);
+        s.link0_up = Some(1_500_000 + round * 100_000);
+        if round >= 1 {
+            s.link1_down = Some(2_000_000);
+            s.link1_up = Some(2_300_000);
+        }
+        s.until = 4_200_000 + round * 200_000;
+    } else if kind == 4 {
+        s.key_update_after = 2 + round;
+        s.bidi_len = 1200 + (round as usize) * 100;
+        s.uni_len = 600;
+        s.datagram_size = 1200;
+        s.delay0 = 10_000;
+        s.bw0 = 500_000;
+        if round >= 1 {
+            s.loss0 = 30;
+            s.jitter0 = 5_000;
+            if round >= 2 {
+                s.dup0 = 40;
+            }
+        }
+        s.until = 3_200_000 + round * 200_000;
+    } else if kind == 5 {
+        s.keep_alive = Some(60_000 + round * 15_000);
+        s.idle_ms = 160 + round * 40;
+        s.vanish_at = Some(650_000 + round * 50_000);
+        s.vanish_server = round % 2 == 0;
+        s.bidi_len = 220;
+        s.uni_len = 120;
+        s.delay0 = 10_000;
+        s.bw0 = 800_000;
+        s.until = 2_400_000 + round * 200_000;
+    } else if kind == 6 {
+        s.close_side_server = round % 2 == 1;
+        s.bidi_len = 600 + (round as usize) * 80;
+        s.uni_len = 300;
+        s.window = if round % 2 == 0 { 1536 } else { 1 << 20 };
+        s.datagram_size = 1200;
+        s.delay0 = 12_000;
+        s.bw0 = 500_000;
+        if round >= 2 {
+            s.loss0 = 20;
+            s.dup0 = 30;
+        }
+        s.until = 2_200_000 + round * 150_000;
+    } else if kind == 7 {
+        s.bidi_len = 500 + (round as usize) * 80;
+        s.uni_len = 260;
+        s.delay0 = 12_000;
+        s.bw0 = 600_000;
+        s.until = 2_000_000 + round * 150_000;
+    } else if kind == 8 {
+        let change = 700_000 + round * 80_000;
+        s.route_change = Some((change, 1));
+        s.bidi_len = 900 + (round as usize) * 100;
+        s.uni_len = 450;
+        s.window = if round % 2 == 0 { 1536 } else { 1 << 20 };
+        s.datagram_size = 1200;
+        s.delay0 = 14_000;
+        s.bw0 = 500_000;
+        s.delay1 = 20_000 + round * 4_000;
+        s.bw1 = 200_000 + round * 30_000;
+        if round >= 2 {
+            s.loss1 = 20;
+        }
+        if round >= 1 {
+            s.jitter1 = 5_000;
+        }
+        s.link0_down = Some(change);
+        s.link0_up = None;
+        s.until = 3_200_000 + round * 200_000;
+    } else if kind == 9 {
+        s.inject = true;
+        s.max_paths = if round % 2 == 1 { 2 } else { 1 };
+        s.datagram_size = 1200;
+        s.window = if round % 2 == 0 { 1536 } else { 1 << 20 };
+        s.bidi_len = 800 + (round as usize) * 100;
+        s.uni_len = 400;
+        s.delay0 = 12_000;
+        s.bw0 = 500_000;
+        s.loss0 = 8 + round * 4;
+        s.dup0 = 25;
+        s.jitter0 = 4_000;
+        s.delay1 = 25_000;
+        s.bw1 = 300_000;
+        s.loss1 = 10;
+        s.dup1 = 20;
+        s.jitter1 = 6_000;
+        s.until = 2_800_000 + round * 200_000;
+    } else if kind == 10 {
+        s.bidi_streams = 1;
+        s.uni_streams = 1;
+        s.bidi_len = 140 + (round as usize) * 20;
+        s.uni_len = 90 + (round as usize) * 10;
+        s.delay0 = 10_000;
+        s.bw0 = 800_000;
+        s.until = 2_200_000 + round * 150_000;
+    } else if kind == 11 {
+        // Keep-alive on with two paths, one of them idle.
+        s.max_paths = 2;
+        s.keep_alive = Some(60_000);
+        s.backup_path = true;
+        s.app_interval = 30_000;
+        s.bidi_len = 6000;
+        s.uni_len = 3000;
+        s.delay0 = 10_000;
+        s.bw0 = 800_000;
+        s.delay1 = 25_000;
+        s.bw1 = 400_000;
+        s.until = 2_500_000;
+    } else if kind == 12 || kind == 13 {
+        // A packet threshold other than 3 under reordering.
+        s.packet_threshold = if kind == 12 { 1000 } else { 1 };
+        s.app_interval = 50_000;
+        s.write_chunk = 20_000;
+        s.bidi_len = 100_000;
+        s.uni_len = 50_000;
+        s.delay0 = 30_000;
+        s.bw0 = 2_000_000;
+        s.jitter0 = 12_000;
+        s.loss0 = 0;
+        s.dup0 = 0;
+        s.until = 2_500_000;
+    } else if kind == 14 {
+        // A congestion window larger than one pacer burst, so packets are held back.
+        s.app_interval = 70_000;
+        s.write_chunk = 500_000;
+        s.bidi_len = 300_000;
+        s.uni_len = 150_000;
+        s.delay0 = 20_000;
+        s.bw0 = 2_000_000;
+        s.until = 3_000_000;
+    } else if kind == 15 {
+        // A path cut while small writes go on every 5 ms.
+        s.max_paths = 2;
+        s.backup_path = false;
+        s.app_interval = 5_000;
+        s.write_chunk = 50;
+        s.bidi_len = 20_000;
+        s.uni_len = 15_000;
+        s.delay0 = 5_000;
+        s.bw0 = 1_000_000;
+        s.delay1 = 8_000;
+        s.bw1 = 1_000_000;
+        s.link0_down = Some(600_000);
+        s.link0_up = None;
+        s.until = 2_000_000;
+    } else if kind == 16 {
+        // One path idle for more than a second while the other sends.
+        s.max_paths = 2;
+        s.backup_path = false;
+        s.app_interval = 5_000;
+        s.write_chunk = 50;
+        s.bidi_len = 25_000;
+        s.uni_len = 25_000;
+        s.delay0 = 5_000;
+        s.bw0 = 2_000_000;
+        s.delay1 = 120_000;
+        s.bw1 = 2_000_000;
+        s.until = 3_000_000;
+    } else if kind == 17 {
+        // A peer whose address is not validated yet and has an ACK due.
+        s.client_small = true;
+        s.keep_alive = Some(40_000);
+        s.app_interval = 5_000;
+        s.write_chunk = 200_000;
+        s.bidi_len = 200_000;
+        s.uni_len = 200_000;
+        s.delay0 = 5_000;
+        s.bw0 = 2_000_000;
+        s.delay1 = 5_000;
+        s.bw1 = 2_000_000;
+        s.link0_down = Some(700_000);
+        s.route_change = Some((700_000, 1));
+        s.until = 2_000_000;
+    } else if kind == 18 {
+        // The slow path does not fill in for the pacer of the fast one.
+        s.max_paths = 2;
+        s.backup_path = false;
+        s.open_early = true;
+        s.app_interval = 70_000;
+        s.write_chunk = 500_000;
+        s.bidi_len = 300_000;
+        s.uni_len = 150_000;
+        s.delay0 = 10_000;
+        s.bw0 = 2_000_000;
+        s.delay1 = 15_000;
+        s.bw1 = 2_000_000;
+        s.until = 3_000_000;
+    } else if kind == 20 {
+        // The faster path is the backup, and stays unused although the other one is full.
+        s.max_paths = 2;
+        s.app_interval = 60_000;
+        s.write_chunk = 60_000;
+        s.bidi_len = 300_000;
+        s.uni_len = 200_000;
+        s.delay0 = 20_000;
+        s.delay1 = 5_000;
+        s.bw1 = 1_000_000;
+        s.until = 1_500_000;
+    } else if kind == 21 {
+        // The server is not heard until its window is full, and then its first packet is lost.
+        s.late = Some((0, 11_175_000, 100_000_000));
+        s.idle_ms = 60_000;
+        s.app_interval = 500_000;
+        s.until = 14_000_000;
+    } else if kind == 22 {
+        // Answers that come after the path was given up.
+        s.max_paths = 2;
+        s.backup_path = false;
+        s.app_interval = 5_000;
+        s.write_chunk = 50;
+        s.bidi_len = 20_000;
+        s.uni_len = 15_000;
+        s.delay0 = 5_000;
+        s.bw0 = 1_000_000;
+        s.delay1 = 8_000;
+        s.bw1 = 1_000_000;
+        s.late = Some((600_000, 900_000, 60_000));
+        s.until = 2_000_000;
+    } else {
+        // The window grows while ACKs arrive with the pacer holding the rest.
+        s.app_interval = 70_000;
+        s.write_chunk = 500_000;
+        s.bidi_len = 310_000;
+        s.uni_len = 0;
+        s.first_burst = 250_000;
+        s.pause_until = 500_000;
+        s.stall_from = 560_001;
+        s.stall_to = 640_000;
+        s.delay0 = 25_000;
+        s.bw0 = 10_000_000;
+        s.until = 1_500_000;
+    }
+    s
+}
+
+fn cid_of(seed: u8, len: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < len {
+        out.push(seed.wrapping_mul(31).wrapping_add(i as u8).wrapping_add(1));
+        i += 1;
+    }
+    out
+}
+
+struct Link {
+    delay: u64,
+    bandwidth: u64,
+    loss: u64,
+    dup: u64,
+    jitter: u64,
+    up: bool,
+    free_to_server: u64,
+    free_to_client: u64,
+    down_at: Option<u64>,
+    up_at: Option<u64>,
+}
+
+struct Flight {
+    at: u64,
+    seq: u64,
+    to_server: bool,
+    route: u32,
+    data: Vec<u8>,
+}
+
+struct Net {
+    links: [Link; 2],
+    // What the server sends on the first link from one time to another takes so much longer.
+    late: Option<(u64, u64, u64)>,
+    flights: Vec<Flight>,
+    seq: u64,
+    remapped: bool,
+    remap_old: u32,
+    remap_new: u32,
+    route_change_at: Option<(u64, u32)>,
+    vanish_at: Option<u64>,
+    vanish_server: bool,
+    captured: Vec<Vec<u8>>,
+    inject_at: Option<u64>,
+    inject_step: u64,
+}
+
+impl Net {
+    fn new(spec: &RunSpec) -> Self {
+        Self {
+            links: [
+                Link {
+                    delay: spec.delay0,
+                    bandwidth: spec.bw0,
+                    loss: spec.loss0,
+                    dup: spec.dup0,
+                    jitter: spec.jitter0,
+                    up: true,
+                    free_to_server: 0,
+                    free_to_client: 0,
+                    down_at: spec.link0_down,
+                    up_at: spec.link0_up,
+                },
+                Link {
+                    delay: spec.delay1,
+                    bandwidth: spec.bw1,
+                    loss: spec.loss1,
+                    dup: spec.dup1,
+                    jitter: spec.jitter1,
+                    up: true,
+                    free_to_server: 0,
+                    free_to_client: 0,
+                    down_at: spec.link1_down,
+                    up_at: spec.link1_up,
+                },
+            ],
+            late: spec.late,
+            flights: Vec::new(),
+            seq: 0,
+            remapped: false,
+            remap_old: 0,
+            remap_new: 0,
+            route_change_at: spec.route_change,
+            vanish_at: spec.vanish_at,
+            vanish_server: spec.vanish_server,
+            captured: Vec::new(),
+            inject_at: if spec.inject { Some(420_000) } else { None },
+            inject_step: 0,
+        }
+    }
+
+    fn push_flight(&mut self, f: Flight) {
+        self.flights.push(f);
+    }
+
+    fn emit(
+        &mut self,
+        out: &mut String,
+        lcg: &mut Lcg,
+        now: u64,
+        from_server: bool,
+        engine_route: u32,
+        data: &[u8],
+    ) {
+        if let Some(v) = self.vanish_at {
+            if now >= v && ((from_server && self.vanish_server) || (!from_server && !self.vanish_server)) {
+                return;
+            }
+        }
+        let mut wire = engine_route;
+        if !from_server && self.remapped && engine_route == self.remap_old {
+            wire = self.remap_new;
+        }
+        if wire > 2 {
+            return;
+        }
+        let idx = if wire == 0 { 0usize } else { 1usize };
+        if !self.links[idx].up {
+            return;
+        }
+        let loss = self.links[idx].loss;
+        if loss > 0 && lcg.next(1000) < loss {
+            return;
+        }
+        let len = data.len() as u64;
+        let bw = self.links[idx].bandwidth;
+        let serial = if bw > 0 { (len * 1_000_000 + bw - 1) / bw } else { 0 };
+        let free = if from_server {
+            self.links[idx].free_to_client
+        } else {
+            self.links[idx].free_to_server
+        };
+        let begin = if free > now { free } else { now };
+        let depart = begin + serial;
+        if from_server {
+            self.links[idx].free_to_client = depart;
+        } else {
+            self.links[idx].free_to_server = depart;
+        }
+        let jitter = self.links[idx].jitter;
+        let extra = if jitter > 0 { lcg.next(jitter + 1) } else { 0 };
+        let mut at = depart.saturating_add(self.links[idx].delay).saturating_add(extra);
+        if let Some((from, to, longer)) = self.late {
+            if from_server && idx == 0 && depart >= from && depart < to {
+                at = at.saturating_add(longer);
+            }
+        }
+        let to_server = !from_server;
+        self.seq += 1;
+        self.push_flight(Flight {
+            at,
+            seq: self.seq,
+            to_server,
+            route: wire,
+            data: data.to_vec(),
+        });
+        let dup = self.links[idx].dup;
+        if dup > 0 && lcg.next(1000) < dup {
+            let late = 1 + lcg.next(20_000);
+            self.seq += 1;
+            self.push_flight(Flight {
+                at: at.saturating_add(late),
+                seq: self.seq,
+                to_server,
+                route: wire,
+                data: data.to_vec(),
+            });
+        }
+        if self.inject_at.is_some() {
+            self.captured.push(data.to_vec());
+            if self.captured.len() > 8 {
+                self.captured.remove(0);
+            }
+        }
+        let mut inject_due = false;
+        match self.inject_at {
+            Some(t) => { if now >= t { inject_due = true; } }
+            None => {}
+        }
+        if inject_due {
+            self.inject_at = Some(now + 180_000);
+            // one bad datagram from the recent traffic
+            if !self.captured.is_empty() {
+                let pick = lcg.next(self.captured.len() as u64) as usize;
+                let mut bad = self.captured[pick].clone();
+                let kind = self.inject_step % 3;
+                self.inject_step += 1;
+                if bad.is_empty() {
+                    bad.push(lcg.next(256) as u8);
+                }
+                if kind == 0 {
+                    let keep = lcg.next(bad.len() as u64 + 1) as usize;
+                    bad.truncate(keep);
+                } else if kind == 1 {
+                    let flips = 1 + lcg.next(4);
+                    let mut j = 0;
+                    while j < flips {
+                        let pos = lcg.next(bad.len() as u64) as usize;
+                        let bit = lcg.next(8);
+                        bad[pos] ^= 1u8 << bit;
+                        j += 1;
+                    }
+                } else {
+                    let len = 1 + lcg.next(1200) as usize;
+                    bad.clear();
+                    let mut j = 0;
+                    while j < len {
+                        bad.push(lcg.next(256) as u8);
+                        j += 1;
+                    }
+                }
+                let to_bad_server = lcg.next(2) == 0;
+                let bad_route = if to_bad_server { 0 } else { wire };
+                self.seq += 1;
+                self.push_flight(Flight {
+                    at: at.saturating_add(1 + lcg.next(25_000)),
+                    seq: self.seq,
+                    to_server: to_bad_server,
+                    route: bad_route,
+                    data: bad,
+                });
+            }
+        }
+    }
+}
+
+fn process_net_changes(out: &mut String, now: u64, net: &mut Net) {
+    let mut i = 0;
+    while i < 2 {
+        if net.links[i].up {
+            if let Some(d) = net.links[i].down_at {
+                if now >= d {
+                    net.links[i].up = false;
+                    net.links[i].down_at = None;
+                    out.push_str("connection net t=");
+                    put_u64(out, now);
+                    out.push_str(" route=");
+                    put_u64(out, i as u64);
+                    out.push_str(" up=false\n");
+                }
+            }
+        } else if let Some(u) = net.links[i].up_at {
+            if now >= u {
+                net.links[i].up = true;
+                net.links[i].up_at = None;
+                out.push_str("connection net t=");
+                put_u64(out, now);
+                out.push_str(" route=");
+                put_u64(out, i as u64);
+                out.push_str(" up=true\n");
+            }
+        }
+        i += 1;
+    }
+    if let Some((t, new_route)) = net.route_change_at {
+        if now >= t {
+            net.remapped = true;
+            net.remap_old = 0;
+            net.remap_new = new_route;
+            net.route_change_at = None;
+            out.push_str("connection net t=");
+            put_u64(out, now);
+            out.push_str(" route_change=old:");
+            put_u64(out, net.remap_old as u64);
+            out.push_str(",new:");
+            put_u64(out, new_route as u64);
+            out.push('\n');
+        }
+    }
+}
+
+// Pops the earliest flight due at `now` (ties by insertion order).
+fn pop_due(net: &mut Net, now: u64) -> Option<Flight> {
+    let mut best: Option<usize> = None;
+    let mut i = 0;
+    while i < net.flights.len() {
+        let f = &net.flights[i];
+        if f.at <= now {
+            match best {
+                None => best = Some(i),
+                Some(b) => {
+                    let cur = &net.flights[b];
+                    if f.at < cur.at || (f.at == cur.at && f.seq < cur.seq) {
+                        best = Some(i);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    match best {
+        Some(b) => Some(net.flights.remove(b)),
+        None => None,
+    }
+}
+
+fn next_flight_time(net: &Net) -> Option<u64> {
+    let mut best: Option<u64> = None;
+    let mut i = 0;
+    while i < net.flights.len() {
+        let at = net.flights[i].at;
+        best = match best {
+            None => Some(at),
+            Some(b) => Some(if at < b { at } else { b }),
+        };
+        i += 1;
+    }
+    best
+}
+
+fn datagram_error_name(e: DatagramError) -> &'static str {
+    match e {
+        DatagramError::Unsupported => "Unsupported",
+        DatagramError::TooLarge => "TooLarge",
+        DatagramError::Full => "Full",
+        DatagramError::Closed => "Closed",
+    }
+}
+
+fn path_error_name(e: crate::connection::PathError) -> &'static str {
+    match e {
+        crate::connection::PathError::Unavailable => "Unavailable",
+        crate::connection::PathError::LastPath => "LastPath",
+        crate::connection::PathError::Unknown => "Unknown",
+    }
+}
+
+struct App {
+    is_server: bool,
+    connected: bool,
+    bidi: Option<u64>,
+    uni: Option<u64>,
+    extra_path: Option<u32>,
+    recv: Vec<u64>,
+    out_bidi: Vec<u8>,
+    bidi_off: usize,
+    out_uni: Vec<u8>,
+    uni_off: usize,
+    finish_bidi: bool,
+    finish_uni: bool,
+    bidi_fin_sent: bool,
+    uni_fin_sent: bool,
+    step: u64,
+    hash: u64,
+    total_read: u64,
+    dgrams_sent: u64,
+    dgrams_got: u64,
+    dgram_seq: u64,
+    tag: u64,
+    extra_opens: u64,
+}
+
+impl App {
+    fn new(is_server: bool, spec: &RunSpec, seed: u64) -> Self {
+        let side_tag = if is_server { 0x2222_0000_0000_0000u64 } else { 0x1111_0000_0000_0000u64 };
+        Self {
+            is_server,
+            connected: false,
+            bidi: None,
+            uni: None,
+            extra_path: None,
+            recv: Vec::new(),
+            out_bidi: make_payload(
+                seed ^ side_tag ^ 0x0b1d_0001,
+                if is_server || !spec.client_small { spec.bidi_len } else { 0 },
+            ),
+            bidi_off: 0,
+            out_uni: make_payload(
+                seed ^ side_tag ^ 0x0a11_0002,
+                if is_server || !spec.client_small { spec.uni_len } else { 0 },
+            ),
+            uni_off: 0,
+            finish_bidi: false,
+            finish_uni: false,
+            bidi_fin_sent: false,
+            uni_fin_sent: false,
+            step: 0,
+            hash: fnv_init(),
+            total_read: 0,
+            dgrams_sent: 0,
+            dgrams_got: 0,
+            dgram_seq: 0,
+            tag: seed ^ side_tag ^ 0x0d00_0003,
+            extra_opens: 0,
+        }
+    }
+}
+
+fn app_drain_writes(conn: &mut Connection<FakeCrypto>, app: &mut App, spec: &RunSpec, now: u64) {
+    let chunk = spec.write_chunk;
+    if let Some(id) = app.bidi {
+        let len = app.out_bidi.len();
+        let cap = if spec.first_burst > 0 && now < spec.pause_until {
+            if len < spec.first_burst as usize { len } else { spec.first_burst as usize }
+        } else {
+            len
+        };
+        if app.bidi_off < cap {
+            let left = cap - app.bidi_off;
+            let n = if left < chunk { left } else { chunk };
+            match conn.streams().write(id, &app.out_bidi[app.bidi_off..app.bidi_off + n]) {
+                Ok(w) => app.bidi_off += w,
+                Err(_) => app.bidi_off = len,
+            }
+        }
+        if app.bidi_off == len && app.finish_bidi && !app.bidi_fin_sent {
+            let _ = conn.streams().finish(id);
+            app.bidi_fin_sent = true;
+        }
+    }
+    if let Some(id) = app.uni {
+        let len = app.out_uni.len();
+        let cap = if spec.first_burst > 0 && now < spec.pause_until {
+            if len < spec.first_burst as usize { len } else { spec.first_burst as usize }
+        } else {
+            len
+        };
+        if app.uni_off < cap {
+            let left = cap - app.uni_off;
+            let n = if left < chunk { left } else { chunk };
+            match conn.streams().write(id, &app.out_uni[app.uni_off..app.uni_off + n]) {
+                Ok(w) => app.uni_off += w,
+                Err(_) => app.uni_off = len,
+            }
+        }
+        if app.uni_off == len && app.finish_uni && !app.uni_fin_sent {
+            let _ = conn.streams().finish(id);
+            app.uni_fin_sent = true;
+        }
+    }
+}
+
+fn app_drain_reads(conn: &mut Connection<FakeCrypto>, app: &mut App, spec: &RunSpec) {
+    loop {
+        match conn.streams().accept(streams::Dir::Bi) {
+            Some(id) => app.recv.push(id),
+            None => break,
+        }
+    }
+    loop {
+        match conn.streams().accept(streams::Dir::Uni) {
+            Some(id) => app.recv.push(id),
+            None => break,
+        }
+    }
+    let mut i = 0;
+    while i < app.recv.len() {
+        let id = app.recv[i];
+        loop {
+            let mut buf = [0u8; 160];
+            match conn.streams().read(id, &mut buf) {
+                Ok(streams::Read::Data(n)) => {
+                    app.hash = fnv_update(app.hash, &buf[..n as usize]);
+                    app.total_read += n as u64;
+                }
+                Ok(streams::Read::Blocked) => break,
+                Ok(streams::Read::Finished) => {
+                    if spec.kind == 10 {
+                        let _ = conn.streams().finish(id);
+                    }
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        i += 1;
+    }
+}
+
+fn app_drain_datagrams(conn: &mut Connection<FakeCrypto>, app: &mut App) {
+    while let Some(d) = conn.receive_datagram() {
+        app.dgrams_got += 1;
+        let _ = d.len();
+    }
+}
+
+fn app_send_dgram(
+    out: &mut String,
+    now: u64,
+    conn: &mut Connection<FakeCrypto>,
+    app: &mut App,
+    drop_oldest: bool,
+) {
+    let size = 24 + ((app.dgram_seq * 37) % 5) * 19;
+    let tag = app.tag ^ app.dgram_seq.wrapping_mul(0x9e37_79b9);
+    let data = make_payload(tag, size as usize);
+    let res = conn.send_datagram(data, drop_oldest);
+    out.push_str("connection dgram t=");
+    put_u64(out, now);
+    out.push_str(" side=");
+    out.push_str(side_name(app.is_server));
+    out.push_str(" seq=");
+    put_u64(out, app.dgram_seq);
+    out.push_str(" size=");
+    put_u64(out, size);
+    out.push_str(" drop=");
+    put_bool(out, drop_oldest);
+    out.push_str(" -> ");
+    match res {
+        Ok(()) => {
+            app.dgrams_sent += 1;
+            out.push_str("ok");
+        }
+        Err(e) => {
+            out.push_str("err ");
+            out.push_str(datagram_error_name(e));
+        }
+    }
+    out.push('\n');
+    app.dgram_seq += 1;
+}
+
+fn app_send_batch(
+    out: &mut String,
+    now: u64,
+    conn: &mut Connection<FakeCrypto>,
+    app: &mut App,
+    count: u64,
+    keep_first: bool,
+) {
+    let mut i = 0;
+    while i < count {
+        let drop_oldest = !keep_first || (i % 2 == 1);
+        app_send_dgram(out, now, conn, app, drop_oldest);
+        i += 1;
+    }
+}
+
+fn path_exists(conn: &Connection<FakeCrypto>, id: u32) -> bool {
+    let paths = conn.paths();
+    let mut i = 0;
+    while i < paths.len() {
+        if paths[i].id == id {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn app_open_path(
+    out: &mut String,
+    now: u64,
+    is_server: bool,
+    conn: &mut Connection<FakeCrypto>,
+    route: u32,
+) {
+    let res = conn.open_path(now, route);
+    out.push_str("connection path t=");
+    put_u64(out, now);
+    out.push_str(" side=");
+    out.push_str(side_name(is_server));
+    out.push_str(" action=open route=");
+    put_u64(out, route as u64);
+    out.push_str(" -> ");
+    match res {
+        Ok(path) => {
+            out.push_str("ok path=");
+            put_u64(out, path as u64);
+        }
+        Err(e) => {
+            out.push_str("err ");
+            out.push_str(path_error_name(e));
+        }
+    }
+    out.push('\n');
+}
+
+fn app_set_backup(
+    out: &mut String,
+    now: u64,
+    is_server: bool,
+    conn: &mut Connection<FakeCrypto>,
+    path: u32,
+) {
+    let res = conn.set_path_status(path, true);
+    out.push_str("connection path t=");
+    put_u64(out, now);
+    out.push_str(" side=");
+    out.push_str(side_name(is_server));
+    out.push_str(" action=backup path=");
+    put_u64(out, path as u64);
+    out.push_str(" -> ");
+    match res {
+        Ok(()) => out.push_str("ok"),
+        Err(e) => {
+            out.push_str("err ");
+            out.push_str(path_error_name(e));
+        }
+    }
+    out.push('\n');
+}
+
+fn app_abandon(
+    out: &mut String,
+    now: u64,
+    is_server: bool,
+    conn: &mut Connection<FakeCrypto>,
+    path: u32,
+    code: u64,
+) {
+    let res = conn.abandon_path(now, path, code);
+    out.push_str("connection path t=");
+    put_u64(out, now);
+    out.push_str(" side=");
+    out.push_str(side_name(is_server));
+    out.push_str(" action=abandon path=");
+    put_u64(out, path as u64);
+    out.push_str(" -> ");
+    match res {
+        Ok(()) => out.push_str("ok"),
+        Err(e) => {
+            out.push_str("err ");
+            out.push_str(path_error_name(e));
+        }
+    }
+    out.push('\n');
+}
+
+fn app_step_action(
+    out: &mut String,
+    now: u64,
+    conn: &mut Connection<FakeCrypto>,
+    app: &mut App,
+    spec: &RunSpec,
+) {
+    let step = app.step;
+    if step >= APP_STEPS {
+        return;
+    }
+    app.step += 1;
+    if spec.kind == 10 && step >= 3 {
+        // Retry opening streams while the peer's limit blocks them; once the
+        // peer's MAX_STREAMS arrives the blocked open wakes with Available.
+        match conn.streams().open(streams::Dir::Bi) {
+            Some(id) => {
+                app.recv.push(id);
+                let _ = conn.streams().finish(id);
+                app.extra_opens += 1;
+            }
+            None => {}
+        }
+        match conn.streams().open(streams::Dir::Uni) {
+            Some(id) => {
+                let _ = conn.streams().finish(id);
+                app.extra_opens += 1;
+            }
+            None => {}
+        }
+    }
+    if step == 0 {
+        match conn.streams().open(streams::Dir::Bi) {
+            Some(id) => {
+                app.bidi = Some(id);
+                app.recv.push(id);
+            }
+            None => {}
+        }
+    } else if step == 1 {
+        match conn.streams().open(streams::Dir::Uni) {
+            Some(id) => app.uni = Some(id),
+            None => {}
+        }
+        if spec.kind == 10 {
+            app.finish_bidi = true;
+            app.finish_uni = true;
+        }
+        if spec.open_early && !app.is_server && spec.max_paths >= 2 {
+            app_open_path(out, now, false, conn, 1);
+            app.extra_path = Some(1);
+        }
+    } else if step == 2 {
+        if spec.datagram_size > 0 {
+            app_send_batch(out, now, conn, app, 5, true);
+        }
+    } else if step == 3 {
+        if spec.max_paths >= 2 && !spec.open_early && !app.is_server {
+            app_open_path(out, now, false, conn, 1);
+            app.extra_path = Some(1);
+        }
+    } else if step == 4 {
+        if spec.kind == 7 {
+            // handled at steps 5 and 6
+        } else {
+            app.finish_bidi = true;
+            app.finish_uni = true;
+        }
+        if spec.max_paths >= 4 && !app.is_server && spec.kind != 10 {
+            app_open_path(out, now, false, conn, 2);
+        }
+    } else if step == 5 {
+        if spec.kind == 7 {
+            if !app.is_server {
+                if let Some(id) = app.bidi {
+                    let _ = conn.streams().reset(id, 42);
+                }
+            } else if !app.recv.is_empty() {
+                let id = app.recv[0];
+                let _ = conn.streams().stop(id, 7);
+            }
+        } else if spec.datagram_size > 0 {
+            app_send_batch(out, now, conn, app, 4, false);
+        }
+    } else if step == 6 {
+        if spec.kind == 7 {
+            if app.is_server {
+                if let Some(id) = app.bidi {
+                    let _ = conn.streams().reset(id, 43);
+                }
+                app.finish_uni = true;
+            } else if !app.recv.is_empty() {
+                let id = app.recv[0];
+                let _ = conn.streams().stop(id, 8);
+            }
+        } else if spec.max_paths >= 2 && spec.backup_path && !app.is_server {
+            if app.extra_path.is_some() {
+                app_set_backup(out, now, false, conn, 1);
+            }
+        }
+        if spec.kind == 7 && !app.is_server {
+            app.finish_uni = true;
+        }
+    } else if step == 7 {
+        if spec.max_paths >= 2 && spec.backup_path && app.is_server && spec.kind != 10 {
+            if path_exists(conn, 1) {
+                app_set_backup(out, now, true, conn, 1);
+            }
+        }
+        if spec.datagram_size > 0 {
+            app_send_batch(out, now, conn, app, 3, true);
+        }
+    } else if step == 8 {
+        if spec.abandon && spec.max_paths >= 2 && !app.is_server {
+            if app.extra_path.is_some() && path_exists(conn, 1) {
+                app_abandon(out, now, false, conn, 1, 9 + spec.round);
+            }
+        }
+    } else if step == 9 {
+        if spec.datagram_size > 0 {
+            app_send_batch(out, now, conn, app, 3, false);
+        }
+    } else if step == 10 {
+        if spec.kind == 6 && app.is_server == spec.close_side_server {
+            conn.close(now, 200 + spec.round, b"bye");
+            out.push_str("connection close t=");
+            put_u64(out, now);
+            out.push_str(" side=");
+            out.push_str(side_name(app.is_server));
+            out.push_str(" code=");
+            put_u64(out, 200 + spec.round);
+            out.push('\n');
+        }
+    } else if step == 11 {
+        if spec.datagram_size > 0 {
+            app_send_batch(out, now, conn, app, 3, true);
+        }
+    }
+}
+
+fn one_app(
+    out: &mut String,
+    now: u64,
+    is_server: bool,
+    conn: &mut Connection<FakeCrypto>,
+    app: &mut App,
+    spec: &RunSpec,
+    tlog: &mut TimeoutLog,
+) {
+    if !app.connected {
+        return;
+    }
+    app_drain_writes(conn, app, spec, now);
+    put_state(out, now, is_server, conn, app);
+    app_drain_reads(conn, app, spec);
+    app_drain_datagrams(conn, app);
+    app_step_action(out, now, conn, app, spec);
+    let ec = drain_events(out, now, is_server, conn, &mut app.connected);
+    let _ = ec;
+    log_timeout(out, now, is_server, conn, tlog);
+}
+
+fn transmit_side(
+    out: &mut String,
+    lcg: &mut Lcg,
+    net: &mut Net,
+    now: u64,
+    is_server: bool,
+    conn: &mut Connection<FakeCrypto>,
+    tlog: &mut TimeoutLog,
+    connected: &mut bool,
+) {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut calls = 0u32;
+    loop {
+        let result = conn.transmit(now, &mut buf);
+        match result {
+            Some(route) => {
+                let hash = fnv_update(fnv_init(), &buf);
+                out.push_str("connection tx t=");
+                put_u64(out, now);
+                out.push_str(" side=");
+                out.push_str(side_name(is_server));
+                out.push_str(" route=");
+                put_u64(out, route as u64);
+                out.push_str(" len=");
+                put_u64(out, buf.len() as u64);
+                out.push_str(" hash=");
+                put_u64(out, hash);
+                out.push('\n');
+                net.emit(out, lcg, now, is_server, route, &buf);
+                let ec = drain_events(out, now, is_server, conn, connected);
+                let _ = ec;
+                log_timeout(out, now, is_server, conn, tlog);
+            }
+            None => break,
+        }
+        calls += 1;
+        if calls >= 128 {
+            break;
+        }
+    }
+}
+
+fn make_config(spec: &RunSpec) -> Config {
+    let mut c = Config::new();
+    c.params.max_idle_timeout = spec.idle_ms;
+    c.params.initial_max_data = spec.window;
+    c.params.initial_max_stream_data_bidi_local = spec.window;
+    c.params.initial_max_stream_data_bidi_remote = spec.window;
+    c.params.initial_max_stream_data_uni = spec.window;
+    c.params.initial_max_streams_bidi = spec.bidi_streams;
+    c.params.initial_max_streams_uni = spec.uni_streams;
+    c.params.max_datagram_frame_size = spec.datagram_size;
+    c.params.active_connection_id_limit = 4;
+    c.mtu = 1200;
+    c.keep_alive = spec.keep_alive;
+    c.send_window = (if spec.window < 8192 { spec.window * 2 } else { spec.window }) as usize;
+    c.datagram_buffer = spec.datagram_buffer;
+    c.initial_rtt = spec.initial_rtt;
+    c.packet_threshold = spec.packet_threshold;
+    c.key_update_after = spec.key_update_after;
+    c.max_paths = spec.max_paths;
+    c
+}
+
+fn recv_print(
+    out: &mut String,
+    now: u64,
+    is_server: bool,
+    route: u32,
+    data: &[u8],
+) {
+    out.push_str("connection recv t=");
+    put_u64(out, now);
+    out.push_str(" side=");
+    out.push_str(side_name(is_server));
+    out.push_str(" route=");
+    put_u64(out, route as u64);
+    out.push_str(" len=");
+    put_u64(out, data.len() as u64);
+    out.push_str(" hash=");
+    put_u64(out, fnv_update(fnv_init(), data));
+    out.push('\n');
+}
+
+fn run_one(out: &mut String, lcg: &mut Lcg, index: u64) {
+    let spec = spec_for(index);
+    out.push_str("connection run index=");
+    put_u64(out, index);
+    out.push_str(" kind=");
+    put_u64(out, spec.kind);
+    out.push_str(" round=");
+    put_u64(out, spec.round);
+    out.push_str(" max_paths=");
+    put_u64(out, spec.max_paths as u64);
+    out.push_str(" window=");
+    put_u64(out, spec.window);
+    out.push_str(" threshold=");
+    put_u64(out, spec.packet_threshold);
+    out.push('\n');
+    let seed = lcg.full();
+    let client_ids = Ids {
+        local: cid_of(1, 8),
+        original: cid_of(2, 8),
+        peer: None,
+    };
+    let server_ids = Ids {
+        local: cid_of(3, 8),
+        original: cid_of(2, 8),
+        peer: Some(cid_of(1, 8)),
+    };
+    let client_config = make_config(&spec);
+    let server_config = make_config(&spec);
+    let cp = client_config.params_for(Side::Client, &client_ids);
+    let sp = server_config.params_for(Side::Server, &server_ids);
+    let cc = FakeCrypto::new(Side::Client, params::encode(&cp), &client_ids.original, seed);
+    let sc = FakeCrypto::new(Side::Server, params::encode(&sp), &server_ids.original, seed);
+    let mut client = Connection::client(client_config, cc, client_ids, 0, 0);
+    let mut server = Connection::server(server_config, sc, server_ids, 0, 0);
+    let mut net = Net::new(&spec);
+    let mut c_app = App::new(false, &spec, seed);
+    let mut s_app = App::new(true, &spec, seed);
+    let mut c_log = TimeoutLog::new();
+    let mut s_log = TimeoutLog::new();
+    let mut now = 0u64;
+    log_timeout(out, now, false, &client, &mut c_log);
+    log_timeout(out, now, true, &server, &mut s_log);
+    let mut next_app = 1u64;
+    let mut guard = 0u64;
+    while now < spec.until {
+        guard += 1;
+        if guard > 50000 {
+            out.push_str("connection guard\n");
+            break;
+        }
+        process_net_changes(out, now, &mut net);
+        loop {
+            let f = match pop_due(&mut net, now) {
+                Some(f) => f,
+                None => break,
+            };
+            if f.to_server {
+                let before = fingerprint(&server);
+                let mut data = f.data;
+                let len = data.len();
+                let hash = fnv_update(fnv_init(), &data);
+                let route = f.route;
+                server.receive(now, route, &mut data);
+                let ec = drain_events(out, now, true, &mut server, &mut s_app.connected);
+                let after = fingerprint(&server);
+                if ec > 0 || before != after {
+                    out.push_str("connection recv t=");
+                    put_u64(out, now);
+                    out.push_str(" side=server route=");
+                    put_u64(out, route as u64);
+                    out.push_str(" len=");
+                    put_u64(out, len as u64);
+                    out.push_str(" hash=");
+                    put_u64(out, hash);
+                    out.push('\n');
+                }
+                log_timeout(out, now, true, &server, &mut s_log);
+            } else {
+                let recv_route = if net.remapped && f.route == net.remap_new {
+                    net.remap_old
+                } else {
+                    f.route
+                };
+                let before = fingerprint(&client);
+                let mut data = f.data;
+                let len = data.len();
+                let hash = fnv_update(fnv_init(), &data);
+                client.receive(now, recv_route, &mut data);
+                let ec = drain_events(out, now, false, &mut client, &mut c_app.connected);
+                let after = fingerprint(&client);
+                if ec > 0 || before != after {
+                    out.push_str("connection recv t=");
+                    put_u64(out, now);
+                    out.push_str(" side=client route=");
+                    put_u64(out, recv_route as u64);
+                    out.push_str(" len=");
+                    put_u64(out, len as u64);
+                    out.push_str(" hash=");
+                    put_u64(out, hash);
+                    out.push('\n');
+                }
+                log_timeout(out, now, false, &client, &mut c_log);
+            }
+        }
+        while now >= next_app {
+            one_app(out, now, false, &mut client, &mut c_app, &spec, &mut c_log);
+            one_app(out, now, true, &mut server, &mut s_app, &spec, &mut s_log);
+            next_app += spec.app_interval;
+        }
+        if let Some(d) = client.timeout() {
+            if d <= now {
+                client.on_timeout(now);
+                let ec = drain_events(out, now, false, &mut client, &mut c_app.connected);
+                let _ = ec;
+                log_timeout(out, now, false, &client, &mut c_log);
+            }
+        }
+        if let Some(d) = server.timeout() {
+            if d <= now {
+                server.on_timeout(now);
+                let ec = drain_events(out, now, true, &mut server, &mut s_app.connected);
+                let _ = ec;
+                log_timeout(out, now, true, &server, &mut s_log);
+            }
+        }
+        let stalled = spec.stall_to > spec.stall_from && now > spec.stall_from && now < spec.stall_to;
+        if !stalled {
+            transmit_side(out, lcg, &mut net, now, false, &mut client, &mut c_log, &mut c_app.connected);
+        }
+        transmit_side(out, lcg, &mut net, now, true, &mut server, &mut s_log, &mut s_app.connected);
+        let mut t = spec.until;
+        if let Some(at) = next_flight_time(&net) {
+            if at > now && at < t {
+                t = at;
+            }
+        }
+        if let Some(d) = client.timeout() {
+            if d > now && d < t {
+                t = d;
+            }
+        }
+        if let Some(d) = server.timeout() {
+            if d > now && d < t {
+                t = d;
+            }
+        }
+        if next_app > now && next_app < t {
+            t = next_app;
+        }
+        let mut i = 0;
+        while i < 2 {
+            if let Some(d) = net.links[i].down_at {
+                if d > now && d < t {
+                    t = d;
+                }
+            }
+            if let Some(u) = net.links[i].up_at {
+                if u > now && u < t {
+                    t = u;
+                }
+            }
+            i += 1;
+        }
+        if let Some((at, _)) = net.route_change_at {
+            if at > now && at < t {
+                t = at;
+            }
+        }
+        if t <= now {
+            t = now + 1;
+        }
+        now = t;
+    }
+    let cs = client.stats();
+    let ss = server.stats();
+    put_stats(out, now, false, &cs);
+    put_stats(out, now, true, &ss);
+    put_paths(out, now, false, &client);
+    put_paths(out, now, true, &server);
+    out.push_str("connection end run=");
+    put_u64(out, index);
+    out.push_str(" side=client hash=");
+    put_u64(out, c_app.hash);
+    out.push_str(" read=");
+    put_u64(out, c_app.total_read);
+    out.push_str(" dgrams_sent=");
+    put_u64(out, c_app.dgrams_sent);
+    out.push_str(" dgrams_got=");
+    put_u64(out, c_app.dgrams_got);
+    out.push('\n');
+    out.push_str("connection end run=");
+    put_u64(out, index);
+    out.push_str(" side=server hash=");
+    put_u64(out, s_app.hash);
+    out.push_str(" read=");
+    put_u64(out, s_app.total_read);
+    out.push_str(" dgrams_sent=");
+    put_u64(out, s_app.dgrams_sent);
+    out.push_str(" dgrams_got=");
+    put_u64(out, s_app.dgrams_got);
+    out.push('\n');
+    put_state(out, now, false, &mut client, &c_app);
+    put_state(out, now, true, &mut server, &s_app);
+}
+
+pub fn trace_connection(out: &mut String, lcg: &mut Lcg) {
+    let mut index = 0u64;
+    while index < 56 {
+        run_one(out, lcg, index);
+        index += 1;
+    }
+}
