@@ -94,6 +94,7 @@ impl<R: Random> Tls<R> {                                        // Cryptoを実�
 - 失敗は、QUICのエラー番号`0x100 + アラート`で返す。RFC 9001が`PROTOCOL_VIOLATION`（0x0a）と決めているものだけは、その番号で返す: 空でない`legacy_session_id`（8.4）、鍵が次の段階に進んだときに前の段階のデータが余っていること（4.1.3）、ハンドシェイクの後の`CertificateRequest`（4.4）、`early_data`が`0xffffffff`でない`NewSessionTicket`（4.6.1）。どの検査に落ちたかは、相手にも利用者にもアラートより詳しくは伝えない。
 - こちらは事前共有鍵（PSK）を使わないが、出してきたものの形は確かめる。`psk_key_exchange_modes`のない`pre_shared_key`は`missing_extension`（RFC 8446 4.2.9。アラートの種類はRFCが決めていない）。`legacy_version`が0x0300以下のhelloは`protocol_version`（同 D.5）。
 - 失敗した後は、ハンドシェイク中として扱う（`handshaking()`が真）。ALPN、相手のパラメーター、名前も返さない。失敗した相手について何も成り立っていないため。
+- `server_name`のホスト名は、目に見えるASCII（0x21〜0x7e）だけでなければ`illegal_parameter`。知らない種類の名前は読み飛ばし、同じ種類が2つあれば`illegal_parameter`（RFC 6066 3）。
 - ALPNは必ず使う。合うものがなければ`no_application_protocol`（RFC 9001 8.1）。
 - クライアントのALPNかパラメーターが`ClientHello`に書けないもの（空の一覧、空の名前、255バイトを超える名前、一覧かパラメーターが16 KiBを超える）なら、何も送らず`internal_error`にする。黙って落とすことはしない。
 - メッセージは64 KiBまで。長さはヘッダーで分かるので、超えるものは貯める前に断る。普通の証明書の列は16 KiBに収まる。
