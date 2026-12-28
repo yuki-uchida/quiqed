@@ -28,9 +28,10 @@ GROUPS = (
     "streams ",
     "packet ",
     "connection ",
+    "peer ",
 )
 STATE_GROUPS = ("buffers ", "recovery ", "acks ", "cids ")
-NEW_GROUP_MINIMUMS = {"streams ": 2500, "packet ": 300, "connection ": 6000}
+NEW_GROUP_MINIMUMS = {"streams ": 2500, "packet ": 300, "connection ": 6000, "peer ": 12000}
 CONNECTION_EVENT_KINDS = (
     "Connected",
     "Closed",
@@ -116,7 +117,20 @@ def validate(lines):
     for prefix in ("connection tx ", "connection recv ", "connection timeout ", "connection stats ", "connection paths ", "connection end "):
         if not any(line.startswith(prefix) for line in connection):
             raise AssertionError(f"connection trace has no {prefix.strip()!r} lines")
+    validate_peer(lines)
     return counts
+
+
+def validate_peer(lines):
+    """A hostile peer gets the error code of the RFC, and the random payloads reach far enough."""
+    peer = [line for line in lines if line.startswith("peer ")]
+    for line in peer:
+        if line.endswith(" WRONG") or line.startswith(("peer invariant ", "peer unsendable", "peer setup-closed")):
+            raise AssertionError(line)
+    total = dict(part.split("=") for part in peer[-1].removeprefix("peer total ").split())
+    packets, accepted, frames = (int(total[key]) for key in ("packets", "accepted", "frames"))
+    if packets < 2000 or frames < 3000 or accepted * 3 < packets:
+        raise AssertionError(peer[-1])
 
 
 def compare(rattle_lines, blood_lines):

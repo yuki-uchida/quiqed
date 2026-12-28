@@ -1,0 +1,1636 @@
+// The "peer " group: a peer that breaks the rules, speaking with the keys of one honest side.
+// Each table entry carries the error code that RFC 9000, RFC 9001 or the multipath draft
+// (draft-ietf-quic-multipath-21) demands. Ported line for line to blood/trace/peer.blood.
+use super::connection::{self, Config, Connection, Event, Ids, Reason, SpaceId, State};
+use super::crypto::{Crypto, Level, Side};
+use super::fake_crypto::FakeCrypto;
+use super::frames;
+use super::packet::{self, PacketType};
+use super::params::{self, Params};
+use super::streams::{Dir, Read};
+use super::trace_connection::{fnv_init, fnv_update, put_event, put_stats, side_name};
+use super::Lcg;
+use super::{put_bool, put_hex, put_opt_u64, put_u64};
+
+// No error.
+const NONE: u64 = 0xffff_ffff_ffff_ffff;
+
+// The moments at which a packet arrives.
+const FRESH: u64 = 0; // the client has sent its first flight, which is still on the way
+const HS: u64 = 1; // the client waits for HANDSHAKE_DONE, the server for Finished
+const OPEN: u64 = 2;
+const PATHS: u64 = 3; // two paths
+const LEAVING: u64 = 4; // the client has given up path 1, and the server's answer is on the way
+const CLOSING: u64 = 5; // the receiver has closed
+
+#[derive(Clone, Copy)]
+struct Setup {
+    max_paths: u32,
+    client_cid_len: usize,
+    server_cid_len: usize,
+    seed: u64,
+}
+
+fn setup(max_paths: u32) -> Setup {
+    Setup { max_paths, client_cid_len: 8, server_cid_len: 8, seed: 7 }
+}
+
+struct Pair {
+    client: Connection<FakeCrypto>,
+    server: Connection<FakeCrypto>,
+    now: u64,
+    client_gone: bool,
+    server_gone: bool,
+}
+
+fn cid(seed: u64, len: usize) -> Vec<u8> {
+    let mut v = Vec::new();
+    let mut i = 0;
+    while i < len {
+        v.push((seed * 31 + i as u64 + 1) as u8);
+        i += 1;
+    }
+    v
+}
+
+fn config(s: Setup) -> Config {
+    let mut c = Config::new();
+    c.params.max_idle_timeout = 30_000;
+    c.params.initial_max_data = 4096;
+    c.params.initial_max_stream_data_bidi_local = 2048;
+    c.params.initial_max_stream_data_bidi_remote = 2048;
+    c.params.initial_max_stream_data_uni = 2048;
+    c.params.initial_max_streams_bidi = 4;
+    c.params.initial_max_streams_uni = 4;
+    c.params.max_datagram_frame_size = 10;
+    c.params.active_connection_id_limit = 4;
+    c.send_window = 8192;
+    c.initial_rtt = 100_000;
+    c.max_paths = s.max_paths;
+    c
+}
+
+fn client_ids(s: Setup) -> Ids {
+    Ids { local: cid(1, s.client_cid_len), original: cid(2, 8), peer: None }
+}
+
+fn server_ids(s: Setup) -> Ids {
+    Ids { local: cid(3, s.server_cid_len), original: cid(2, 8), peer: Some(cid(1, s.client_cid_len)) }
+}
+
+fn honest_client(s: Setup) -> Params {
+    config(s).params_for(Side::Client, &client_ids(s))
+}
+
+fn honest_server(s: Setup) -> Params {
+    config(s).params_for(Side::Server, &server_ids(s))
+}
+
+// A pair with the given transport parameters on the wire.
+fn pair_with(s: Setup, client_params: Vec<u8>, server_params: Vec<u8>) -> Pair {
+    let original = cid(2, 8);
+    let cc = FakeCrypto::new(Side::Client, client_params, &original, s.seed);
+    let sc = FakeCrypto::new(Side::Server, server_params, &original, s.seed);
+    Pair {
+        client: Connection::client(config(s), cc, client_ids(s), 0, 0),
+        server: Connection::server(config(s), sc, server_ids(s), 0, 0),
+        now: 0,
+        client_gone: false,
+        server_gone: false,
+    }
+}
+
+fn pair(s: Setup) -> Pair {
+    pair_with(s, params::encode(&honest_client(s)), params::encode(&honest_server(s)))
+}
+
+fn ended(c: &Connection<FakeCrypto>) -> bool {
+    match &c.state {
+        State::Handshaking | State::Connected => false,
+        _ => true,
+    }
+}
+
+// Sends all that one side has, to the other one or into the void.
+fn flush(p: &mut Pair, from_server: bool, deliver: bool) {
+    let mut buf = Vec::new();
+    let mut guard = 0;
+    while guard < 200 {
+        let route = if from_server {
+            p.server.transmit(p.now, &mut buf)
+        } else {
+            p.client.transmit(p.now, &mut buf)
+        };
+        match route {
+            Some(route) => {
+                if deliver {
+                    if from_server {
+                        p.client.receive(p.now, route, &mut buf);
+                    } else {
+                        p.server.receive(p.now, route, &mut buf);
+                    }
+                }
+            }
+            None => break,
+        }
+        guard += 1;
+    }
+}
+
+fn violation(out: &mut String, what: &str, now: u64, is_server: bool) {
+    out.push_str("peer invariant ");
+    out.push_str(what);
+    out.push_str(" t=");
+    put_u64(out, now);
+    out.push_str(" side=");
+    out.push_str(side_name(is_server));
+    out.push('\n');
+}
+
+// A timer that is due is served, after which the next one lies ahead.
+fn serve_timer(out: &mut String, p: &mut Pair, is_server: bool, deliver: bool) {
+    let due = if is_server { p.server.timeout() } else { p.client.timeout() };
+    match due {
+        Some(t) if t <= p.now => {}
+        _ => return,
+    }
+    if is_server {
+        p.server.on_timeout(p.now);
+    } else {
+        p.client.on_timeout(p.now);
+    }
+    flush(p, is_server, deliver);
+    let next = if is_server { p.server.timeout() } else { p.client.timeout() };
+    match next {
+        Some(t) if t <= p.now => violation(out, "timeout", p.now, is_server),
+        _ => {}
+    }
+}
+
+// A connection that is closed stays closed.
+fn check_closed(out: &mut String, p: &mut Pair) {
+    let client = ended(&p.client);
+    let server = ended(&p.server);
+    if p.client_gone && !client {
+        violation(out, "reopened", p.now, false);
+    }
+    if p.server_gone && !server {
+        violation(out, "reopened", p.now, true);
+    }
+    p.client_gone = p.client_gone || client;
+    p.server_gone = p.server_gone || server;
+}
+
+fn step(out: &mut String, p: &mut Pair) {
+    flush(p, false, true);
+    flush(p, true, true);
+    p.now += 10_000;
+    serve_timer(out, p, false, true);
+    serve_timer(out, p, true, true);
+    check_closed(out, p);
+}
+
+fn steps(out: &mut String, p: &mut Pair, count: u64) {
+    let mut i = 0;
+    while i < count {
+        step(out, p);
+        i += 1;
+    }
+}
+
+fn drop_events(c: &mut Connection<FakeCrypto>) {
+    while let Some(_) = c.event() {}
+}
+
+fn at_setup(out: &mut String, moment: u64, s: Setup) -> Pair {
+    let mut p = pair(s);
+    if moment == FRESH {
+        flush(&mut p, false, false);
+    } else if moment == HS {
+        flush(&mut p, false, true);
+        flush(&mut p, true, true);
+    } else {
+        steps(out, &mut p, 6);
+        if moment == PATHS || moment == LEAVING {
+            let _ = p.client.open_path(p.now, 1);
+            steps(out, &mut p, 6);
+        }
+        if moment == LEAVING {
+            let _ = p.client.abandon_path(p.now, 1, 0);
+            flush(&mut p, false, true);
+        }
+    }
+    drop_events(&mut p.client);
+    drop_events(&mut p.server);
+    p
+}
+
+fn at(out: &mut String, moment: u64) -> Pair {
+    at_setup(out, moment, setup(if moment == PATHS || moment == LEAVING { 3 } else { 1 }))
+}
+
+// A packet to write with the keys of one side. Level 0 is Initial, 1 Handshake, 2 1-RTT.
+struct Hostile {
+    level: u64,
+    path: u32,
+    // None takes the next number of the side.
+    pn: Option<u64>,
+    // Flipped in the first byte before protection.
+    bits: u8,
+    // Instead of the one that the side would use.
+    dcid: Option<Vec<u8>>,
+    token: Vec<u8>,
+    // An Initial packet of the client is padded to a full datagram.
+    pad: bool,
+    payload: Vec<u8>,
+}
+
+fn hostile(level: u64, payload: Vec<u8>) -> Hostile {
+    Hostile { level, path: 0, pn: None, bits: 0, dcid: None, token: Vec::new(), pad: true, payload }
+}
+
+fn space_of(level: u64, path: u32) -> SpaceId {
+    if level == 0 {
+        SpaceId::Initial
+    } else if level == 1 {
+        SpaceId::Handshake
+    } else {
+        SpaceId::Path(path)
+    }
+}
+
+fn level_of(level: u64) -> Level {
+    if level == 0 {
+        Level::Initial
+    } else if level == 1 {
+        Level::Handshake
+    } else {
+        Level::OneRtt
+    }
+}
+
+fn next_pn(c: &Connection<FakeCrypto>, id: SpaceId) -> u64 {
+    match c.space(id) {
+        Some(s) => s.sent.next_pn().unwrap_or(0),
+        None => 0,
+    }
+}
+
+fn remote_id(c: &Connection<FakeCrypto>, path: u32) -> Option<Vec<u8>> {
+    if let Some(p) = c.paths.get(&path) {
+        return p.remote_ids.current().map(|id| id.to_vec());
+    }
+    match c.pending.get(&path) {
+        Some(unused) => unused.remote_ids.current().map(|id| id.to_vec()),
+        None => None,
+    }
+}
+
+// The datagram, or nothing if the side has given up the keys.
+fn seal(from: &mut Connection<FakeCrypto>, h: &Hostile) -> Vec<u8> {
+    let level = level_of(h.level);
+    if !from.tls.ready(level) {
+        return Vec::new();
+    }
+    let id = space_of(h.level, h.path);
+    let pn = match h.pn {
+        Some(n) => n,
+        None => {
+            let n = next_pn(from, id);
+            if let Some(s) = from.space_mut(id) {
+                s.sent.skip();
+            }
+            n
+        }
+    };
+    let dcid = match &h.dcid {
+        Some(d) => d.clone(),
+        None => match remote_id(from, h.path) {
+            Some(d) => d,
+            None => match remote_id(from, 0) {
+                Some(d) => d,
+                None => from.ids.original.clone(),
+            },
+        },
+    };
+    let kind = if h.level == 0 {
+        PacketType::Initial
+    } else if h.level == 1 {
+        PacketType::Handshake
+    } else {
+        PacketType::Short
+    };
+    let short = h.level == 2;
+    let scid = if short { Vec::new() } else { from.ids.local.clone() };
+    let mut payload = h.payload.clone();
+    if h.level == 0 && h.pad && from.side == Side::Client && !payload.is_empty() {
+        while payload.len() < 1162 {
+            payload.push(0);
+        }
+    }
+    let header = packet::HeaderParams {
+        kind,
+        dcid: &dcid,
+        scid: &scid,
+        token: &h.token,
+        spin: false,
+        key_phase: short && from.tls.key_phase(),
+    };
+    let mut buf = vec![0u8; 1500];
+    let mut writer = match packet::begin(&mut buf, &header, pn, 4, payload.len(), 16) {
+        Ok(w) => w,
+        Err(_) => return Vec::new(),
+    };
+    if writer.write(&payload).is_err() {
+        return Vec::new();
+    }
+    let pn_offset = writer.pn_offset();
+    let end = writer.finish();
+    buf.truncate(end - 16);
+    buf[0] ^= h.bits;
+    let crypto_path = if short && from.multipath { Some(h.path) } else { None };
+    if !from.tls.seal(level, crypto_path, pn, pn_offset, &mut buf) {
+        return Vec::new();
+    }
+    buf
+}
+
+fn send_from(p: &mut Pair, to_server: bool, h: &Hostile) -> Vec<u8> {
+    if to_server {
+        seal(&mut p.client, h)
+    } else {
+        seal(&mut p.server, h)
+    }
+}
+
+fn deliver(p: &mut Pair, to_server: bool, path: u32, datagram: &mut Vec<u8>) {
+    let route = if to_server { p.client.route(path) } else { p.server.route(path) };
+    let route = route.unwrap_or(if path == 0 { 0 } else { 1 });
+    if to_server {
+        p.server.receive(p.now, route, datagram);
+    } else {
+        p.client.receive(p.now, route, datagram);
+    }
+}
+
+// Whether every frame that `reader` finds in the datagram is padding or a close.
+fn only_close(reader: &mut Connection<FakeCrypto>, datagram: &[u8]) -> bool {
+    let mut copy = datagram.to_vec();
+    let mut start = 0;
+    while start < copy.len() {
+        let header = match packet::parse(&copy, start, reader.ids.local.len()) {
+            Ok(h) => h,
+            Err(_) => return false,
+        };
+        let pn_offset = header.pn_offset;
+        let end = header.packet_end;
+        let level = match header.kind {
+            PacketType::Initial => Level::Initial,
+            PacketType::Handshake => Level::Handshake,
+            PacketType::Short => Level::OneRtt,
+            _ => return false,
+        };
+        let path = if level == Level::OneRtt {
+            reader.local_cids.get(header.dcid).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let id = match level {
+            Level::Initial => SpaceId::Initial,
+            Level::Handshake => SpaceId::Handshake,
+            _ => SpaceId::Path(path),
+        };
+        let largest = match reader.space(id) {
+            Some(s) => s.received.largest(),
+            None => None,
+        };
+        let crypto_path = if level == Level::OneRtt && reader.multipath { Some(path) } else { None };
+        let packet = &mut copy[start..end];
+        // A reader that has given up the keys of a level cannot look.
+        if let Some(opened) = reader.tls.open(level, crypto_path, largest, pn_offset - start, packet) {
+            let mut at = opened.start;
+            while at < opened.end {
+                match frames::parse(&packet[at..opened.end]) {
+                    Ok((frames::Frame::Padding, used)) => at += used,
+                    Ok((frames::Frame::ConnectionClose { .. }, used)) => at += used,
+                    _ => return false,
+                }
+            }
+        }
+        start = end;
+    }
+    true
+}
+
+fn put_state(out: &mut String, p: &Pair, is_server: bool) {
+    let c = if is_server { &p.server } else { &p.client };
+    out.push_str("peer state t=");
+    put_u64(out, p.now);
+    out.push_str(" side=");
+    out.push_str(side_name(is_server));
+    match &c.state {
+        State::Handshaking => out.push_str(" handshaking"),
+        State::Connected => out.push_str(" connected"),
+        State::Closing { close, .. } => {
+            out.push_str(" closing app=");
+            put_bool(out, close.application);
+            out.push_str(" code=");
+            put_u64(out, close.code);
+            out.push_str(" frame=");
+            put_opt_u64(out, close.frame_type);
+        }
+        State::Draining { .. } => out.push_str(" draining"),
+        State::Closed => out.push_str(" closed"),
+    }
+    out.push_str(" timeout=");
+    put_opt_u64(out, c.timeout());
+    out.push('\n');
+}
+
+// Prints the events of one side; returns the code with which it closed the connection itself.
+fn put_events(out: &mut String, p: &mut Pair, is_server: bool, only_closes: bool) -> u64 {
+    let mut code = NONE;
+    loop {
+        let ev = if is_server { p.server.event() } else { p.client.event() };
+        let ev = match ev {
+            Some(e) => e,
+            None => break,
+        };
+        let mut shown = !only_closes;
+        match &ev {
+            Event::Closed(reason) => {
+                shown = true;
+                if let Reason::Local(c) = reason {
+                    code = c.code;
+                }
+            }
+            _ => {}
+        }
+        if shown {
+            out.push_str("peer ");
+            put_event(out, p.now, is_server, ev);
+        }
+    }
+    code
+}
+
+// What one side sends next: length and hash of each datagram.
+fn put_sends(out: &mut String, p: &mut Pair, is_server: bool, deliver: bool) {
+    let mut buf = Vec::new();
+    let mut guard = 0;
+    while guard < 40 {
+        let route = if is_server {
+            p.server.transmit(p.now, &mut buf)
+        } else {
+            p.client.transmit(p.now, &mut buf)
+        };
+        let route = match route {
+            Some(r) => r,
+            None => break,
+        };
+        out.push_str("peer tx side=");
+        out.push_str(side_name(is_server));
+        out.push_str(" route=");
+        put_u64(out, route as u64);
+        out.push_str(" len=");
+        put_u64(out, buf.len() as u64);
+        out.push_str(" hash=");
+        put_u64(out, fnv_update(fnv_init(), &buf));
+        out.push('\n');
+        // Nothing but the close follows a close.
+        let closed = if is_server { ended(&p.server) } else { ended(&p.client) };
+        if closed {
+            let fine = if is_server {
+                only_close(&mut p.client, &buf)
+            } else {
+                only_close(&mut p.server, &buf)
+            };
+            if !fine {
+                violation(out, "sent-after-close", p.now, is_server);
+            }
+        }
+        if deliver {
+            if is_server {
+                p.client.receive(p.now, route, &mut buf);
+            } else {
+                p.server.receive(p.now, route, &mut buf);
+            }
+        }
+        guard += 1;
+    }
+}
+
+// Events, close, stats and what goes out next on the receiving side.
+fn report(out: &mut String, p: &mut Pair, is_server: bool, deliver: bool) -> u64 {
+    let code = put_events(out, p, is_server, false);
+    put_state(out, p, is_server);
+    let stats = if is_server { p.server.stats() } else { p.client.stats() };
+    out.push_str("peer ");
+    put_stats(out, p.now, is_server, &stats);
+    put_sends(out, p, is_server, deliver);
+    check_closed(out, p);
+    code
+}
+
+fn put_code(out: &mut String, code: u64) {
+    if code == NONE {
+        out.push('-');
+    } else {
+        put_u64(out, code);
+    }
+}
+
+fn verdict(out: &mut String, name: &str, code: u64, want: u64, alt: u64) {
+    out.push_str("peer verdict name=");
+    out.push_str(name);
+    out.push_str(" code=");
+    put_code(out, code);
+    out.push_str(" want=");
+    put_code(out, want);
+    if alt != want {
+        out.push_str(" or=");
+        put_code(out, alt);
+    }
+    out.push_str(if code == want || code == alt { " ok\n" } else { " WRONG\n" });
+}
+
+fn header(out: &mut String, name: &str, to_server: bool, h: &Hostile) {
+    out.push_str("peer rule name=");
+    out.push_str(name);
+    out.push_str(" to=");
+    out.push_str(side_name(to_server));
+    out.push_str(" level=");
+    put_u64(out, h.level);
+    out.push_str(" path=");
+    put_u64(out, h.path as u64);
+    out.push_str(" bits=");
+    put_u64(out, h.bits as u64);
+    out.push_str(" payload=");
+    put_hex(out, &h.payload);
+    out.push('\n');
+}
+
+// Sends the packet and returns the code with which the receiver closes.
+fn strike(out: &mut String, p: &mut Pair, name: &str, to_server: bool, h: &Hostile) -> u64 {
+    header(out, name, to_server, h);
+    let mut datagram = send_from(p, to_server, h);
+    if datagram.is_empty() {
+        out.push_str("peer unsendable\n");
+        return NONE - 1;
+    }
+    let before = received(p, to_server);
+    deliver(p, to_server, h.path, &mut datagram);
+    out.push_str("peer processed=");
+    put_bool(out, received(p, to_server) > before);
+    out.push('\n');
+    let code = report(out, p, to_server, false);
+    p.now += 1_000_000;
+    serve_timer(out, p, to_server, false);
+    check_closed(out, p);
+    code
+}
+
+fn hit(out: &mut String, p: &mut Pair, name: &str, to_server: bool, h: Hostile, want: u64, alt: u64) {
+    if p.client_gone || p.server_gone {
+        out.push_str("peer setup-closed\n");
+    }
+    let code = strike(out, p, name, to_server, &h);
+    verdict(out, name, code, want, alt);
+}
+
+fn varints(values: &[u64]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < values.len() {
+        let mut bytes = [0u8; 8];
+        if let Some(used) = super::core::encode(values[i], &mut bytes) {
+            out.extend_from_slice(&bytes[..used]);
+        }
+        i += 1;
+    }
+    out
+}
+
+// The usual entry: at a moment, one packet with these frames.
+fn either(out: &mut String, name: &str, moment: u64, to_server: bool, level: u64, frames: &[u64], want: u64, alt: u64) {
+    let mut p = at(out, moment);
+    if moment == CLOSING {
+        if to_server {
+            p.server.close(p.now, 7, b"bye");
+        } else {
+            p.client.close(p.now, 7, b"bye");
+        }
+        flush(&mut p, to_server, false);
+        drop_events(&mut p.client);
+        drop_events(&mut p.server);
+    }
+    hit(out, &mut p, name, to_server, hostile(level, varints(frames)), want, alt);
+}
+
+fn rule(out: &mut String, name: &str, moment: u64, to_server: bool, level: u64, frames: &[u64], want: u64) {
+    either(out, name, moment, to_server, level, frames, want, want);
+}
+
+// A frame with a connection ID and token made of one repeated byte each.
+fn new_cid(head: &[u64], cid_len: u64, tag: u64) -> Vec<u64> {
+    let mut v = head.to_vec();
+    v.push(cid_len);
+    let mut i = 0;
+    while i < cid_len {
+        v.push(tag);
+        i += 1;
+    }
+    i = 0;
+    while i < 16 {
+        v.push(tag + 1);
+        i += 1;
+    }
+    v
+}
+
+fn join(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let mut v = a.to_vec();
+    v.extend_from_slice(b);
+    v
+}
+
+// RFC 9000 sections 4, 19.4 to 19.14: flow control, stream limits, stream states.
+fn stream_rules(out: &mut String) {
+    let big = 1u64 << 60;
+    let top = (1u64 << 62) - 1;
+    rule(out, "stream-over-count", OPEN, true, 2, &[0x0a, 16, 1, 7], 0x04);
+    rule(out, "uni-stream-over-count", OPEN, true, 2, &[0x0a, 18, 1, 7], 0x04);
+    rule(out, "stream-over-count-far", OPEN, true, 2, &[0x0a, 400, 1, 7], 0x04);
+    rule(out, "stream-within-count", OPEN, true, 2, &[0x0a, 12, 1, 7, 0x0a, 14, 1, 7], NONE);
+    rule(out, "reset-over-count", OPEN, true, 2, &[0x04, 16, 0, 0], 0x04);
+    rule(out, "stop-sending-over-count", OPEN, true, 2, &[0x05, 16, 0], 0x04);
+    rule(out, "max-stream-data-over-count", OPEN, true, 2, &[0x11, 16, 100], 0x04);
+    rule(out, "stream-data-blocked-over-count", OPEN, true, 2, &[0x15, 16, 100], 0x04);
+    rule(out, "stream-over-window", OPEN, true, 2, &[0x0e, 0, 2048, 1, 7], 0x03);
+    rule(out, "stream-at-window", OPEN, true, 2, &[0x0e, 0, 2047, 1, 7], NONE);
+    let full = [0x0e, 0, 2047, 1, 7, 0x0e, 4, 2047, 1, 7];
+    rule(out, "connection-at-window", OPEN, true, 2, &full, NONE);
+    rule(out, "connection-over-window", OPEN, true, 2, &join(&full, &[0x0a, 8, 1, 7]), 0x03);
+    rule(out, "reset-over-window", OPEN, true, 2, &[0x04, 0, 0, 2049], 0x03);
+    let reset_full = [0x04, 0, 0, 2048, 0x04, 4, 0, 2048];
+    rule(out, "reset-at-connection-window", OPEN, true, 2, &reset_full, NONE);
+    rule(out, "reset-over-connection-window", OPEN, true, 2, &join(&reset_full, &[0x04, 8, 0, 1]), 0x03);
+    rule(out, "data-past-final-size", OPEN, true, 2, &[0x0b, 0, 1, 7, 0x0e, 0, 5, 1, 7], 0x06);
+    rule(out, "final-size-changed-by-reset", OPEN, true, 2, &[0x0b, 0, 1, 7, 0x04, 0, 0, 2], 0x06);
+    rule(out, "final-size-changed-by-fin", OPEN, true, 2, &[0x0b, 0, 1, 7, 0x0f, 0, 1, 1, 7], 0x06);
+    rule(out, "final-size-below-data", OPEN, true, 2, &[0x0e, 0, 9, 1, 7, 0x0b, 0, 1, 7], 0x06);
+    rule(out, "reset-below-data", OPEN, true, 2, &[0x0e, 0, 9, 1, 7, 0x04, 0, 0, 3], 0x06);
+    rule(out, "reset-changed", OPEN, true, 2, &[0x04, 0, 0, 3, 0x04, 0, 0, 4], 0x06);
+    rule(out, "same-stream-frames-twice", OPEN, true, 2, &[0x0b, 0, 1, 7, 0x0b, 0, 1, 7, 0x04, 0, 0, 1, 0x04, 0, 0, 1], NONE);
+    rule(out, "stream-past-2-62", OPEN, true, 2, &[0x0e, 0, top, 1, 7], 0x07);
+    either(out, "stream-ends-at-2-62", OPEN, true, 2, &[0x0e, 0, top - 1, 1, 7], 0x07, 0x03);
+    rule(out, "max-data-lower", OPEN, true, 2, &[0x10, 1], NONE);
+    rule(out, "max-stream-data-lower", OPEN, true, 2, &[0x0a, 0, 1, 7, 0x11, 0, 1], NONE);
+    rule(out, "max-streams-lower", OPEN, true, 2, &[0x12, 1, 0x13, 1], NONE);
+    rule(out, "max-streams-2-60", OPEN, true, 2, &[0x12, big, 0x13, big], NONE);
+    rule(out, "max-streams-over-2-60", OPEN, true, 2, &[0x12, big + 1], 0x07);
+    rule(out, "max-streams-uni-over-2-60", OPEN, false, 2, &[0x13, big + 1], 0x07);
+    either(out, "streams-blocked-over-2-60", OPEN, true, 2, &[0x16, big + 1], 0x07, 0x04);
+    rule(out, "streams-blocked-at-2-60", OPEN, true, 2, &[0x17, big], NONE);
+    rule(out, "blocked-frames", OPEN, true, 2, &[0x14, 9, 0x15, 0, 9, 0x16, 4, 0x17, 4], NONE);
+    rule(out, "reset-on-send-only", OPEN, true, 2, &[0x04, 3, 0, 0], 0x05);
+    rule(out, "stream-on-send-only", OPEN, true, 2, &[0x0a, 3, 1, 7], 0x05);
+    rule(out, "stream-on-uncreated-local", OPEN, true, 2, &[0x0a, 1, 1, 7], 0x05);
+    rule(out, "stream-on-uncreated-client", OPEN, false, 2, &[0x0a, 0, 1, 7], 0x05);
+    rule(out, "stop-sending-uncreated-local", OPEN, true, 2, &[0x05, 1, 0], 0x05);
+    rule(out, "stop-sending-receive-only", OPEN, true, 2, &[0x05, 2, 0], 0x05);
+    rule(out, "max-stream-data-uncreated-local", OPEN, true, 2, &[0x11, 1, 100], 0x05);
+    rule(out, "max-stream-data-receive-only", OPEN, true, 2, &[0x11, 2, 100], 0x05);
+    rule(out, "stream-data-blocked-send-only", OPEN, true, 2, &[0x15, 3, 0], 0x05);
+    rule(out, "datagram-at-size", OPEN, true, 2, &[0x31, 8, 1, 2, 3, 4, 5, 6, 7, 8], NONE);
+    rule(out, "datagram-over-size", OPEN, true, 2, &[0x31, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9], 0x0a);
+    rule(out, "datagram-without-length-over-size", OPEN, false, 2, &[0x30, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 0x0a);
+}
+
+// Reads all that has arrived on a stream of the server.
+fn server_reads(p: &mut Pair, id: u64) {
+    let mut buf = [0u8; 2048];
+    loop {
+        match p.server.streams().read(id, &mut buf) {
+            Ok(Read::Data(_)) => {}
+            _ => break,
+        }
+    }
+}
+
+// RFC 9000 section 4.1: what counts is the limit that the peer was told, not one that is
+// still waiting to be sent.
+fn credit_rules(out: &mut String) {
+    let mut p = at(out, OPEN);
+    hit(out, &mut p, "reset-to-free-a-stream", true, hostile(2, varints(&[0x04, 2, 0, 0])), NONE, NONE);
+    server_reads(&mut p, 2);
+    hit(out, &mut p, "stream-count-not-yet-granted", true, hostile(2, varints(&[0x0a, 18, 1, 7])), 0x04, 0x04);
+    let mut q = at(out, OPEN);
+    let mut data = vec![0x0a, 0, 1100];
+    let mut i = 0;
+    while i < 1100 {
+        data.push(3);
+        i += 1;
+    }
+    hit(out, &mut q, "half-a-window-of-data", true, hostile(2, varints(&data)), NONE, NONE);
+    server_reads(&mut q, 0);
+    hit(out, &mut q, "stream-window-not-yet-granted", true, hostile(2, varints(&[0x0e, 0, 2048, 1, 7])), 0x03, 0x03);
+}
+
+// RFC 9000 section 12.4 table 3 and draft-21 section 4: what Initial and Handshake packets
+// must not carry.
+fn forbidden(out: &mut String, name: &str, frames: &[u64]) {
+    out.push_str("peer forbidden ");
+    out.push_str(name);
+    out.push('\n');
+    rule(out, "forbidden-in-handshake-to-server", HS, true, 1, frames, 0x0a);
+    rule(out, "forbidden-in-handshake-to-client", HS, false, 1, frames, 0x0a);
+    rule(out, "forbidden-in-initial-to-server", FRESH, true, 0, frames, 0x0a);
+    rule(out, "forbidden-in-initial-to-client", FRESH, false, 0, frames, 0x0a);
+}
+
+fn level_rules(out: &mut String) {
+    let cid = new_cid(&[0x18, 1, 0], 8, 9);
+    let path_cid = new_cid(&[0x3e78, 1, 0, 0], 8, 9);
+    forbidden(out, "reset-stream", &[0x04, 0, 0, 0]);
+    forbidden(out, "stop-sending", &[0x05, 0, 0]);
+    forbidden(out, "new-token", &[0x07, 1, 7]);
+    forbidden(out, "stream", &[0x0a, 0, 1, 7]);
+    forbidden(out, "max-data", &[0x10, 1]);
+    forbidden(out, "max-stream-data", &[0x11, 0, 1]);
+    forbidden(out, "max-streams", &[0x12, 1]);
+    forbidden(out, "data-blocked", &[0x14, 1]);
+    forbidden(out, "stream-data-blocked", &[0x15, 0, 1]);
+    forbidden(out, "streams-blocked", &[0x16, 1]);
+    forbidden(out, "new-connection-id", &cid);
+    forbidden(out, "retire-connection-id", &[0x19, 0]);
+    forbidden(out, "path-challenge", &[0x1a, 1, 2, 3, 4, 5, 6, 7, 8]);
+    forbidden(out, "path-response", &[0x1b, 1, 2, 3, 4, 5, 6, 7, 8]);
+    forbidden(out, "application-close", &[0x1d, 0, 0]);
+    forbidden(out, "handshake-done", &[0x1e]);
+    forbidden(out, "datagram", &[0x31, 1, 7]);
+    forbidden(out, "path-ack", &[0x3e, 0, 0, 0, 0, 0]);
+    forbidden(out, "path-ack-ecn", &[0x3f, 0, 0, 0, 0, 0, 0, 0, 0]);
+    forbidden(out, "path-abandon", &[0x3e75, 0, 0]);
+    forbidden(out, "path-backup", &[0x3e76, 0, 1]);
+    forbidden(out, "path-available", &[0x3e77, 0, 1]);
+    forbidden(out, "path-new-cid", &path_cid);
+    forbidden(out, "path-retire-cid", &[0x3e79, 0, 0]);
+    forbidden(out, "max-path-id", &[0x3e7a, 5]);
+    forbidden(out, "paths-blocked", &[0x3e7b, 1]);
+    forbidden(out, "path-cids-blocked", &[0x3e7c, 0, 1]);
+    forbidden(out, "stream-fin", &[0x0b, 0, 1, 7]);
+    rule(out, "allowed-in-handshake", HS, true, 1, &[0x01, 0x00, 0x02, 0, 0, 0, 0], NONE);
+    rule(out, "close-in-handshake", HS, true, 1, &[0x1c, 10, 0, 0], NONE);
+    rule(out, "close-in-initial", FRESH, false, 0, &[0x1c, 10, 0, 0], NONE);
+    rule(out, "no-frames", OPEN, true, 2, &[], 0x0a);
+    rule(out, "no-frames-handshake", HS, true, 1, &[], 0x0a);
+    rule(out, "no-frames-client", HS, false, 2, &[], 0x0a);
+    rule(out, "unknown-frame-type", OPEN, true, 2, &[0x1f], 0x07);
+    rule(out, "unknown-frame-type-large", OPEN, false, 2, &[0x3e70], 0x07);
+    rule(out, "unknown-frame-type-handshake", HS, true, 1, &[0x1f], 0x07);
+    rule(out, "truncated-frame", OPEN, true, 2, &[0x04, 0], 0x07);
+}
+
+// RFC 9000 section 13.1: an ACK for a packet that was never sent. Sections 19.3, 19.6, 19.7,
+// 19.20 and RFC 9001 sections 4 and 6.
+fn handshake_rules(out: &mut String) {
+    let top = (1u64 << 62) - 1;
+    rule(out, "ack-unsent", OPEN, true, 2, &[0x02, 1000, 0, 0, 0], 0x0a);
+    rule(out, "ack-unsent-client", OPEN, false, 2, &[0x02, 1000, 0, 0, 0], 0x0a);
+    rule(out, "ack-unsent-range", OPEN, true, 2, &[0x02, 1000, 0, 1, 0, 5, 0], 0x0a);
+    rule(out, "ack-unsent-ecn", OPEN, true, 2, &[0x03, 1000, 0, 0, 0, 0, 0, 0], 0x0a);
+    rule(out, "ack-unsent-handshake", HS, true, 1, &[0x02, 1000, 0, 0, 0], 0x0a);
+    rule(out, "ack-unsent-handshake-client", HS, false, 1, &[0x02, 1000, 0, 0, 0], 0x0a);
+    rule(out, "ack-unsent-initial", FRESH, true, 0, &[0x02, 1000, 0, 0, 0], 0x0a);
+    rule(out, "ack-unsent-initial-client", FRESH, false, 0, &[0x02, 1000, 0, 0, 0], 0x0a);
+    let mut moment = OPEN;
+    while moment <= PATHS {
+        // The first number that was not sent, and the one before it.
+        let mut p = at(out, moment);
+        let next = next_pn(&p.server, SpaceId::Path(0));
+        hit(out, &mut p, "ack-next-number", true, hostile(2, varints(&[0x02, next, 0, 0, 0])), 0x0a, 0x0a);
+        let mut q = at(out, moment);
+        let last = next_pn(&q.server, SpaceId::Path(0)).saturating_sub(1);
+        hit(out, &mut q, "ack-last-number", true, hostile(2, varints(&[0x02, last, 0, 0, 0])), NONE, NONE);
+        moment += 1;
+    }
+    rule(out, "ack-range-below-zero", OPEN, true, 2, &[0x02, 0, 0, 0, 1], 0x07);
+    rule(out, "ack-gap-below-zero", OPEN, true, 2, &[0x02, 3, 0, 1, 0, 5, 0], 0x07);
+    rule(out, "crypto-buffer-exceeded", OPEN, true, 2, &[0x06, 65537, 1, 7], 0x0d);
+    rule(out, "crypto-buffer-exceeded-handshake", HS, true, 1, &[0x06, 65537, 1, 7], 0x0d);
+    rule(out, "crypto-buffer-enough", OPEN, true, 2, &[0x06, 4000, 1, 7], NONE);
+    either(out, "crypto-past-2-62", OPEN, true, 2, &[0x06, top, 1, 7], 0x07, 0x0d);
+    rule(out, "new-token-empty", OPEN, false, 2, &[0x07, 0], 0x07);
+    rule(out, "new-token-at-server", OPEN, true, 2, &[0x07, 1, 7], 0x0a);
+    rule(out, "new-token-at-client", OPEN, false, 2, &[0x07, 1, 7], NONE);
+    rule(out, "handshake-done-at-server", OPEN, true, 2, &[0x1e], 0x0a);
+    rule(out, "handshake-done-twice", OPEN, false, 2, &[0x1e, 0x1e], NONE);
+    rule(out, "handshake-done-awaited", HS, false, 2, &[0x1e], NONE);
+    // RFC 9001 section 5.7: a server does not process 1-RTT packets before its handshake ends.
+    rule(out, "one-rtt-before-handshake", HS, true, 2, &[0x1e], NONE);
+    // RFC 9001 section 4.1.3: no data past what TLS read at a level that it has left.
+    rule(out, "crypto-past-earlier-level", HS, false, 0, &[0x06, 1000, 1, 7], 0x0a);
+    rule(out, "crypto-old-data", HS, false, 0, &[0x06, 0, 1, 2], NONE);
+    // A TLS message that nobody expects is for TLS to report: alert unexpected_message.
+    rule(out, "unexpected-tls-message", OPEN, true, 2, &[0x06, 0, 4, 9, 0, 0, 0], 0x10a);
+    rule(out, "path-response-unasked", OPEN, true, 2, &[0x1b, 1, 2, 3, 4, 5, 6, 7, 8], NONE);
+    rule(out, "path-challenge", OPEN, true, 2, &[0x1a, 1, 2, 3, 4, 5, 6, 7, 8], NONE);
+}
+
+// RFC 9000 sections 5.1, 19.15 and 19.16.
+fn cid_rules(out: &mut String) {
+    // The peer holds sequence numbers 0 to 3 under a limit of 4.
+    let four = new_cid(&[0x18, 4, 0], 8, 9);
+    let fourth = new_cid(&[0x18, 4, 1], 8, 9);
+    rule(out, "cid-over-limit", OPEN, true, 2, &four, 0x09);
+    rule(out, "cid-at-limit", OPEN, true, 2, &fourth, NONE);
+    rule(out, "cid-same-frame-twice", OPEN, true, 2, &join(&fourth, &fourth), NONE);
+    either(out, "cid-same-id-other-number", OPEN, true, 2, &join(&fourth, &new_cid(&[0x18, 5, 2], 8, 9)), 0x0a, NONE);
+    either(out, "cid-same-number-other-id", OPEN, true, 2, &join(&fourth, &new_cid(&[0x18, 4, 1], 8, 11)), 0x0a, NONE);
+    rule(out, "cid-already-retired", OPEN, true, 2, &join(&new_cid(&[0x18, 5, 5], 8, 13), &four), NONE);
+    rule(out, "cid-length-zero", OPEN, true, 2, &new_cid(&[0x18, 4, 1], 0, 9), 0x07);
+    rule(out, "cid-length-21", OPEN, true, 2, &new_cid(&[0x18, 4, 1], 21, 9), 0x07);
+    rule(out, "cid-retire-prior-above-number", OPEN, true, 2, &new_cid(&[0x18, 4, 5], 8, 9), 0x07);
+    rule(out, "retire-unsent", OPEN, true, 2, &[0x19, 100], 0x0a);
+    rule(out, "retire-next-number", OPEN, true, 2, &[0x19, 4], 0x0a);
+    rule(out, "retire-unsent-client", OPEN, false, 2, &[0x19, 100], 0x0a);
+    either(out, "retire-the-id-in-use", OPEN, true, 2, &[0x19, 0], 0x0a, NONE);
+    rule(out, "retire-twice", OPEN, true, 2, &[0x19, 1, 0x19, 1], NONE);
+    // An ID that was retired names no connection any more.
+    let mut to_server = true;
+    loop {
+        let mut p = at(out, OPEN);
+        let mut held: Vec<Vec<u8>> = Vec::new();
+        {
+            let c = if to_server { &p.server } else { &p.client };
+            for (id, _) in &c.local_cids {
+                held.push(id.clone());
+            }
+        }
+        let code = strike(out, &mut p, "retire-one", to_server, &hostile(2, varints(&[0x19, 1])));
+        verdict(out, "retire-one", code, NONE, NONE);
+        let mut gone = Vec::new();
+        {
+            let c = if to_server { &p.server } else { &p.client };
+            let mut i = 0;
+            while i < held.len() {
+                if !c.local_cids.contains_key(&held[i]) {
+                    gone = held[i].clone();
+                }
+                i += 1;
+            }
+        }
+        let frame: &[u64] = if to_server { &[0x1e] } else { &[0x19, 100] };
+        let mut h = hostile(2, varints(frame));
+        h.dcid = Some(gone);
+        hit(out, &mut p, "retired-id-used-again", to_server, h, NONE, NONE);
+        if !to_server {
+            break;
+        }
+        to_server = false;
+    }
+    // A side whose peer asked for no connection ID may not send it one.
+    let mut s = setup(1);
+    s.client_cid_len = 0;
+    let mut p = at_setup(out, OPEN, s);
+    hit(out, &mut p, "cid-for-empty-destination", true, hostile(2, varints(&fourth)), 0x0a, 0x0a);
+    let mut q = at_setup(out, OPEN, s);
+    hit(out, &mut q, "retire-at-empty-id", false, hostile(2, varints(&[0x19, 0])), 0x0a, 0x0a);
+}
+
+// RFC 9000 sections 10, 12.3, 14.1 and 17, and RFC 9001 section 6.6.
+fn packet_rules(out: &mut String) {
+    let mut bits: u8 = 0x08;
+    while bits <= 0x10 {
+        let mut p = at(out, OPEN);
+        let mut h = hostile(2, varints(&[0x01]));
+        h.bits = bits;
+        hit(out, &mut p, "reserved-bits-short", true, h, 0x0a, 0x0a);
+        bits += 0x08;
+    }
+    bits = 0x04;
+    while bits <= 0x08 {
+        let mut p = at(out, HS);
+        let mut h = hostile(1, varints(&[0x01]));
+        h.bits = bits;
+        hit(out, &mut p, "reserved-bits-handshake", true, h, 0x0a, 0x0a);
+        let mut q = at(out, FRESH);
+        let mut h = hostile(0, varints(&[0x01]));
+        h.bits = bits;
+        hit(out, &mut q, "reserved-bits-initial", true, h, 0x0a, 0x0a);
+        bits += 0x04;
+    }
+    let mut p = at(out, OPEN);
+    let mut h = hostile(2, varints(&[0x01]));
+    h.bits = 0x20;
+    hit(out, &mut p, "spin-bit", true, h, NONE, NONE);
+    let mut p = at(out, FRESH);
+    let mut h = hostile(0, varints(&[0x1e]));
+    h.pad = false;
+    hit(out, &mut p, "initial-in-small-datagram", true, h, NONE, NONE);
+    let mut p = at(out, FRESH);
+    let mut h = hostile(0, varints(&[0x1e]));
+    h.token.push(1);
+    hit(out, &mut p, "server-initial-with-token", false, h, NONE, 0x0a);
+    // RFC 9000 section 7.2: packets with another source connection ID are not ours.
+    let mut to_server = true;
+    loop {
+        let mut p = at(out, HS);
+        if to_server {
+            p.client.ids.local = cid(5, 8);
+        } else {
+            p.server.ids.local = cid(5, 8);
+        }
+        let level = if to_server { 1 } else { 0 };
+        hit(out, &mut p, "other-source-id", to_server, hostile(level, varints(&[0x1e])), NONE, NONE);
+        if !to_server {
+            break;
+        }
+        to_server = false;
+    }
+    let mut p = at(out, OPEN);
+    let number = next_pn(&p.client, SpaceId::Path(0));
+    hit(out, &mut p, "first-of-a-number", true, hostile(2, varints(&[0x01])), NONE, NONE);
+    let mut h = hostile(2, varints(&[0x1e]));
+    h.pn = Some(number);
+    hit(out, &mut p, "second-of-a-number", true, h, NONE, NONE);
+    let mut left = 1;
+    loop {
+        let mut p = at(out, OPEN);
+        p.server.forged = connection::MAX_FORGED - left;
+        let mut h = hostile(2, varints(&[0x01]));
+        h.pn = Some(1000);
+        header(out, "forged", true, &h);
+        let mut datagram = send_from(&mut p, true, &h);
+        let at_end = datagram.len() - 1;
+        datagram[at_end] ^= 1;
+        deliver(&mut p, true, 0, &mut datagram);
+        let code = report(out, &mut p, true, false);
+        let want = if left == 0 { 0x0f } else { NONE };
+        verdict(out, "forged-packet", code, want, want);
+        if left == 0 {
+            break;
+        }
+        left = 0;
+    }
+    // Nothing that arrives after a close makes a second one.
+    rule(out, "closing-handshake-done", CLOSING, true, 2, &[0x1e], NONE);
+    rule(out, "closing-ack-unsent", CLOSING, false, 2, &[0x02, 1000, 0, 0, 0], NONE);
+    rule(out, "closing-stream", CLOSING, true, 2, &[0x0a, 16, 1, 7], NONE);
+    rule(out, "closing-close", CLOSING, true, 2, &[0x1c, 0, 0, 0], NONE);
+}
+
+// Draft-21 sections 2 to 4.
+fn path_rules(out: &mut String) {
+    let over = 1u64 << 32;
+    rule(out, "path-frame-without-multipath", OPEN, true, 2, &[0x3e7a, 5], 0x0a);
+    // Both sides allow path IDs up to 3.
+    rule(out, "path-ack-over-limit", PATHS, true, 2, &[0x3e, 4, 0, 0, 0, 0], 0x0a);
+    rule(out, "path-abandon-over-limit", PATHS, true, 2, &[0x3e75, 4, 0], 0x0a);
+    rule(out, "path-backup-over-limit", PATHS, true, 2, &[0x3e76, 4, 0], 0x0a);
+    rule(out, "path-available-over-limit", PATHS, true, 2, &[0x3e77, 4, 0], 0x0a);
+    rule(out, "path-new-cid-over-limit-id", PATHS, true, 2, &new_cid(&[0x3e78, 4, 0, 0], 8, 9), 0x0a);
+    rule(out, "path-retire-over-limit", PATHS, true, 2, &[0x3e79, 4, 0], 0x0a);
+    rule(out, "path-cids-blocked-over-limit", PATHS, true, 2, &[0x3e7c, 4, 0], 0x0a);
+    rule(out, "paths-blocked-over-limit", PATHS, true, 2, &[0x3e7b, 4], 0x0a);
+    rule(out, "paths-blocked-at-limit", PATHS, true, 2, &[0x3e7b, 3], NONE);
+    rule(out, "max-path-id-below-initial", PATHS, true, 2, &[0x3e7a, 2], 0x0a);
+    rule(out, "max-path-id-same", PATHS, true, 2, &[0x3e7a, 3], NONE);
+    rule(out, "max-path-id-higher-then-lower", PATHS, true, 2, &[0x3e7a, 9, 0x3e7a, 4], NONE);
+    // docs/design.md: path IDs that do not fit are a FRAME_ENCODING_ERROR here, on purpose.
+    rule(out, "max-path-id-over-32-bits-deliberate", PATHS, true, 2, &[0x3e7a, over], 0x07);
+    rule(out, "path-id-over-32-bits-deliberate", PATHS, true, 2, &[0x3e75, over, 0], 0x07);
+    rule(out, "path-cids-blocked-next", PATHS, true, 2, &[0x3e7c, 0, 4], NONE);
+    rule(out, "path-cids-blocked-too-high", PATHS, true, 2, &[0x3e7c, 0, 5], 0x0a);
+    rule(out, "path-cids-blocked-unused-too-high", PATHS, true, 2, &[0x3e7c, 2, 100], 0x0a);
+    rule(out, "path-ack-unsent-open", PATHS, true, 2, &[0x3e, 1, 1000, 0, 0, 0], 0x0a);
+    rule(out, "path-ack-unsent-first", PATHS, false, 2, &[0x3e, 0, 1000, 0, 0, 0], 0x0a);
+    rule(out, "path-ack-unsent-unused", PATHS, true, 2, &[0x3e, 2, 0, 0, 0, 0], 0x0a);
+    rule(out, "path-ack-unsent-last-unused", PATHS, true, 2, &[0x3e, 3, 0, 0, 0, 0], 0x0a);
+    rule(out, "ack-unsent-multipath", PATHS, true, 2, &[0x02, 1000, 0, 0, 0], 0x0a);
+    // The peer holds sequence numbers 0 and 1 of the other paths.
+    let mut path: u64 = 1;
+    while path <= 2 {
+        let two = join(&new_cid(&[0x3e78, path, 2, 0], 8, 9), &new_cid(&[0x3e78, path, 3, 0], 8, 11));
+        rule(out, "path-new-cid-at-limit", PATHS, true, 2, &two, NONE);
+        let three = join(&two, &new_cid(&[0x3e78, path, 4, 0], 8, 13));
+        rule(out, "path-new-cid-over-limit", PATHS, true, 2, &three, 0x09);
+        path += 1;
+    }
+    rule(out, "path-retire-unsent", PATHS, true, 2, &[0x3e79, 1, 100], 0x0a);
+    rule(out, "path-retire-unsent-unused", PATHS, true, 2, &[0x3e79, 2, 4], 0x0a);
+    rule(out, "path-status-older", PATHS, true, 2, &[0x3e76, 1, 5, 0x3e77, 1, 3], NONE);
+    rule(out, "path-abandon-unused", PATHS, true, 2, &[0x3e75, 2, 0], NONE);
+    rule(out, "path-abandon-twice", PATHS, true, 2, &[0x3e75, 1, 0, 0x3e75, 1, 0], NONE);
+    rule(out, "path-abandon-both", PATHS, true, 2, &[0x3e75, 1, 0, 0x3e75, 0, 0], 0x00);
+    rule(out, "leaving-path-abandon-again", LEAVING, true, 2, &[0x3e75, 1, 0], NONE);
+    rule(out, "leaving-path-ack-old", LEAVING, true, 2, &[0x3e, 1, 0, 0, 0, 0], NONE);
+    rule(out, "leaving-path-status", LEAVING, true, 2, &[0x3e76, 1, 9], NONE);
+    rule(out, "leaving-path-new-cid", LEAVING, true, 2, &new_cid(&[0x3e78, 1, 4, 0], 8, 9), NONE);
+    // Draft-21 section 4 has frames for an abandoned path ignored if they cannot be processed.
+    either(out, "leaving-path-retire", LEAVING, true, 2, &[0x3e79, 1, 100], NONE, 0x0a);
+    rule(out, "leaving-handshake-done", LEAVING, true, 2, &[0x1e], 0x0a);
+    // A packet that was on its way when the path was given up.
+    let mut p = at(out, PATHS);
+    let mut h = hostile(2, varints(&[0x0a, 0, 1, 7]));
+    h.path = 1;
+    h.dcid = remote_id(&p.client, 1);
+    let _ = p.client.abandon_path(p.now, 1, 0);
+    flush(&mut p, false, true);
+    drop_events(&mut p.client);
+    drop_events(&mut p.server);
+    hit(out, &mut p, "leaving-stream-on-the-path", true, h, NONE, NONE);
+}
+
+// A transport parameter with these bytes.
+fn raw_param(wire: &mut Vec<u8>, id: u64, value: &[u8]) {
+    wire.extend_from_slice(&varints(&[id, value.len() as u64]));
+    wire.extend_from_slice(value);
+}
+
+fn preferred_address(cid_len: u8, spare: usize) -> Vec<u8> {
+    let mut v = vec![10u8; 24];
+    v.push(cid_len);
+    let mut i = 0;
+    while i < cid_len {
+        v.push(11);
+        i += 1;
+    }
+    i = 0;
+    while (i as usize) < 16 + spare {
+        v.push(12);
+        i += 1;
+    }
+    v
+}
+
+// The handshake with these parameters from one side, seen by the other.
+fn tp(out: &mut String, name: &str, to_server: bool, s: Setup, wire: Vec<u8>, want: u64, alt: u64) {
+    out.push_str("peer params name=");
+    out.push_str(name);
+    out.push_str(" to=");
+    out.push_str(side_name(to_server));
+    out.push_str(" wire=");
+    put_hex(out, &wire);
+    out.push('\n');
+    let mut p = if to_server {
+        pair_with(s, wire, params::encode(&honest_server(s)))
+    } else {
+        pair_with(s, params::encode(&honest_client(s)), wire)
+    };
+    flush(&mut p, false, true);
+    flush(&mut p, true, true);
+    if to_server {
+        flush(&mut p, false, true);
+    }
+    let code = report(out, &mut p, to_server, false);
+    verdict(out, name, code, want, alt);
+}
+
+fn tp_one(out: &mut String, name: &str, to_server: bool, s: Setup, value: Params, want: u64, alt: u64) {
+    tp(out, name, to_server, s, params::encode(&value), want, alt);
+}
+
+fn tp_more(out: &mut String, name: &str, to_server: bool, s: Setup, id: u64, value: &[u8], want: u64) {
+    let mut wire = params::encode(&if to_server { honest_client(s) } else { honest_server(s) });
+    raw_param(&mut wire, id, value);
+    tp(out, name, to_server, s, wire, want, want);
+}
+
+// RFC 9000 sections 7.3, 7.4 and 18.2.
+fn param_rules(out: &mut String) {
+    let s = setup(1);
+    let mut v = honest_server(s);
+    v.original_dcid = None;
+    tp_one(out, "no-original-id", false, s, v, 0x08, 0x08);
+    let mut v = honest_server(s);
+    v.original_dcid = Some(cid(9, 8));
+    tp_one(out, "wrong-original-id", false, s, v, 0x08, 0x0a);
+    let mut v = honest_server(s);
+    v.initial_source_cid = None;
+    tp_one(out, "no-source-id-server", false, s, v, 0x08, 0x08);
+    let mut v = honest_server(s);
+    v.initial_source_cid = Some(cid(9, 8));
+    tp_one(out, "wrong-source-id-server", false, s, v, 0x08, 0x0a);
+    let mut v = honest_server(s);
+    v.retry_source_cid = Some(cid(9, 8));
+    tp_one(out, "retry-id-without-retry", false, s, v, 0x08, 0x0a);
+    let mut v = honest_client(s);
+    v.initial_source_cid = None;
+    tp_one(out, "no-source-id-client", true, s, v, 0x08, 0x08);
+    let mut v = honest_client(s);
+    v.initial_source_cid = Some(cid(9, 8));
+    tp_one(out, "wrong-source-id-client", true, s, v, 0x08, 0x0a);
+    let mut v = honest_client(s);
+    v.initial_source_cid = Some(cid(9, 21));
+    tp_one(out, "source-id-21-bytes", true, s, v, 0x08, 0x08);
+    let mut v = honest_client(s);
+    v.max_udp_payload_size = 1199;
+    tp_one(out, "udp-size-1199", true, s, v, 0x08, 0x08);
+    let mut v = honest_client(s);
+    v.ack_delay_exponent = 21;
+    tp_one(out, "ack-delay-exponent-21", true, s, v, 0x08, 0x08);
+    let mut v = honest_client(s);
+    v.ack_delay_exponent = 20;
+    tp_one(out, "ack-delay-exponent-20", true, s, v, NONE, NONE);
+    let mut v = honest_client(s);
+    v.max_ack_delay = 1 << 14;
+    tp_one(out, "max-ack-delay-2-14", true, s, v, 0x08, 0x08);
+    let mut v = honest_client(s);
+    v.active_connection_id_limit = 1;
+    tp_one(out, "id-limit-1", true, s, v, 0x08, 0x08);
+    let mut v = honest_server(s);
+    v.active_connection_id_limit = 0;
+    tp_one(out, "id-limit-0", false, s, v, 0x08, 0x08);
+    let mut v = honest_client(s);
+    v.initial_max_streams_bidi = (1 << 60) + 1;
+    tp_one(out, "streams-bidi-over-2-60", true, s, v, 0x08, 0x08);
+    let mut v = honest_server(s);
+    v.initial_max_streams_uni = (1 << 60) + 1;
+    tp_one(out, "streams-uni-over-2-60", false, s, v, 0x08, 0x08);
+    tp_more(out, "client-original-id", true, s, 0x00, &[1, 2, 3, 4], 0x08);
+    tp_more(out, "client-reset-token", true, s, 0x02, &[5; 16], 0x08);
+    tp_more(out, "client-preferred-address", true, s, 0x0d, &preferred_address(8, 0), 0x08);
+    tp_more(out, "client-retry-id", true, s, 0x10, &[1, 2, 3, 4], 0x08);
+    tp_more(out, "reset-token-15-bytes", false, s, 0x02, &[5; 15], 0x08);
+    tp_more(out, "preferred-address", false, s, 0x0d, &preferred_address(8, 0), NONE);
+    tp_more(out, "preferred-address-empty-id", false, s, 0x0d, &preferred_address(0, 0), 0x08);
+    tp_more(out, "preferred-address-long-id", false, s, 0x0d, &preferred_address(21, 0), 0x08);
+    tp_more(out, "preferred-address-cut-off", false, s, 0x0d, &[10; 30], 0x08);
+    tp_more(out, "preferred-address-too-long", false, s, 0x0d, &preferred_address(8, 1), 0x08);
+    tp_more(out, "parameter-twice", true, s, 0x01, &[9], 0x08);
+    tp_more(out, "unknown-parameter", true, s, 0x3b5, &[1, 2, 3], NONE);
+    tp_more(out, "migration-with-value", true, s, 0x0c, &[0], 0x08);
+    tp_more(out, "integer-with-tail", true, s, 0x0a, &[3, 0], 0x08);
+    tp_more(out, "integer-empty", true, s, 0x0a, &[], 0x08);
+    let mut wire = params::encode(&honest_client(s));
+    wire.extend_from_slice(&[0x0a, 0x05, 0x03]);
+    tp(out, "parameter-cut-off", true, s, wire, 0x08, 0x08);
+    let m = setup(3);
+    let mut v = honest_client(m);
+    v.initial_max_path_id = None;
+    let mut wire = params::encode(&v);
+    raw_param(&mut wire, 0x3e, &varints(&[1 << 32]));
+    tp(out, "path-id-parameter-over-32-bits", true, m, wire, 0x08, 0x08);
+    // Zero-length connection IDs.
+    let mut empty = setup(3);
+    empty.client_cid_len = 0;
+    let mut v = honest_client(empty);
+    v.initial_max_path_id = Some(3);
+    tp_one(out, "multipath-with-empty-id-client", true, empty, v, 0x0a, 0x0a);
+    let mut empty = setup(3);
+    empty.server_cid_len = 0;
+    let mut v = honest_server(empty);
+    v.initial_max_path_id = Some(3);
+    tp_one(out, "multipath-with-empty-id-server", false, empty, v, 0x0a, 0x0a);
+    let mut empty = setup(1);
+    empty.server_cid_len = 0;
+    tp_more(out, "preferred-address-from-empty-id", false, empty, 0x0d, &preferred_address(8, 0), 0x08);
+}
+
+fn table(out: &mut String) {
+    stream_rules(out);
+    credit_rules(out);
+    level_rules(out);
+    handshake_rules(out);
+    cid_rules(out);
+    packet_rules(out);
+    path_rules(out);
+    param_rules(out);
+}
+
+// ---------------------------------------------------------------------------
+// random payloads in connections that also carry honest traffic
+// ---------------------------------------------------------------------------
+
+fn app(p: &mut Pair, lcg: &mut Lcg, is_server: bool) {
+    let op = lcg.next(10);
+    let now = p.now;
+    let c = if is_server { &mut p.server } else { &mut p.client };
+    let own: u64 = if is_server { 1 } else { 0 };
+    let ids = [own, own + 4, own + 2, 1 - own];
+    let id = ids[lcg.next(4) as usize];
+    let data = [3u8; 40];
+    let size = lcg.next(41) as usize;
+    if op == 0 {
+        let _ = c.streams().open(Dir::Bi);
+    } else if op == 1 {
+        let _ = c.streams().open(Dir::Uni);
+    } else if op <= 3 {
+        let _ = c.streams().write(id, &data[..size]);
+    } else if op == 4 {
+        let _ = c.streams().finish(id);
+    } else if op == 5 {
+        let _ = c.send_datagram(cid(4, size % 8), true);
+    } else if op == 6 {
+        if size == 0 {
+            let _ = c.streams().reset(id, 3);
+        } else {
+            let _ = c.streams().stop(id, 3);
+        }
+    } else if op == 7 && !is_server {
+        let _ = c.open_path(now, 1);
+    } else if op == 8 && !is_server && size < 6 {
+        let _ = c.abandon_path(now, 1, 0);
+    }
+    while let Some(_) = c.streams().accept(Dir::Bi) {}
+    while let Some(_) = c.streams().accept(Dir::Uni) {}
+    let mut i = 0;
+    while i < 4 {
+        let mut buf = [0u8; 64];
+        let _ = c.streams().read(ids[i], &mut buf);
+        i += 1;
+    }
+}
+
+fn pick(lcg: &mut Lcg, values: &[u64]) -> u64 {
+    values[lcg.next(values.len() as u64) as usize]
+}
+
+// A stream the receiver may hear about, now and then any other.
+fn some_stream(lcg: &mut Lcg, to_server: bool) -> u64 {
+    if lcg.next(24) == 0 {
+        lcg.next(24)
+    } else if to_server {
+        pick(lcg, &[0, 0, 4, 8, 2, 6])
+    } else {
+        pick(lcg, &[0, 1, 1, 5, 3, 7])
+    }
+}
+
+fn some_offset(lcg: &mut Lcg) -> u64 {
+    if lcg.next(24) == 0 {
+        2040 + lcg.next(10)
+    } else {
+        lcg.next(5) * 40
+    }
+}
+
+fn some_path(lcg: &mut Lcg) -> u64 {
+    if lcg.next(16) == 0 {
+        lcg.next(6)
+    } else {
+        lcg.next(3)
+    }
+}
+
+// A packet number that the receiver has sent on the path, now and then one it has not.
+fn some_acked(lcg: &mut Lcg, to: &Connection<FakeCrypto>, id: SpaceId) -> u64 {
+    let next = next_pn(to, id);
+    if next == 0 || lcg.next(32) == 0 {
+        next + lcg.next(3)
+    } else {
+        next - 1 - lcg.next(next.min(8))
+    }
+}
+
+fn some_ack(lcg: &mut Lcg, v: &mut Vec<u64>, to: &Connection<FakeCrypto>, id: SpaceId) {
+    let largest = some_acked(lcg, to, id);
+    let first = if lcg.next(24) == 0 { largest + 1 } else { lcg.next(largest.min(6) + 1) };
+    v.push(largest);
+    v.push(lcg.next(100));
+    let more = largest >= first + 3 && lcg.next(4) == 0;
+    v.push(if more { 1 } else { 0 });
+    v.push(first);
+    if more {
+        v.push(0);
+        v.push(0);
+    }
+}
+
+// A connection ID frame whose number, bytes and token mostly agree with one another.
+fn some_cid(lcg: &mut Lcg, head: &[u64]) -> Vec<u64> {
+    let sequence = 2 + lcg.next(8);
+    let back = lcg.next(4);
+    let retire = if lcg.next(24) == 0 { sequence + 1 } else { sequence.saturating_sub(back) };
+    let tag = if lcg.next(24) == 0 { 20 + lcg.next(3) } else { 20 + sequence * 2 };
+    let len = if lcg.next(32) == 0 { pick(lcg, &[0, 1, 20, 21]) } else { 8 };
+    let mut v = head.to_vec();
+    v.push(sequence);
+    v.push(retire);
+    new_cid(&v, len, tag)
+}
+
+fn some_path_frame(lcg: &mut Lcg, v: &mut Vec<u64>, to: &Connection<FakeCrypto>) {
+    let which = lcg.next(10);
+    let path = some_path(lcg);
+    if which <= 2 {
+        v.push(0x3e);
+        v.push(path);
+        some_ack(lcg, v, to, SpaceId::Path(path as u32));
+    } else if which == 3 {
+        let kind = if lcg.next(4) == 0 { 0x3e75 } else { 0x3e76 };
+        v.push(kind);
+        v.push(path);
+        v.push(lcg.next(4));
+    } else if which == 4 {
+        v.push(0x3e76 + lcg.next(2));
+        v.push(path);
+        v.push(lcg.next(8));
+    } else if which == 5 {
+        v.extend_from_slice(&some_cid(lcg, &[0x3e78, path]));
+    } else if which == 6 {
+        v.push(0x3e79);
+        v.push(path);
+        v.push(if lcg.next(8) == 0 { 4 + lcg.next(100) } else { lcg.next(4) });
+    } else if which == 7 {
+        v.push(0x3e7a);
+        v.push(if lcg.next(12) == 0 { lcg.next(3) } else { 3 + lcg.next(6) });
+    } else if which == 8 {
+        v.push(0x3e7b);
+        v.push(if lcg.next(12) == 0 { 4 + lcg.next(3) } else { lcg.next(4) });
+    } else {
+        v.push(0x3e7c);
+        v.push(path);
+        v.push(if lcg.next(8) == 0 { 5 + lcg.next(100) } else { lcg.next(5) });
+    }
+}
+
+// One frame as bytes. `to` is the receiver, whose state the fields are taken from.
+fn some_frame(
+    lcg: &mut Lcg,
+    to: &Connection<FakeCrypto>,
+    level: u64,
+    path: u32,
+    samples: &[Vec<u8>],
+) -> Vec<u8> {
+    let to_server = to.side == Side::Server;
+    let mut kind = lcg.next(32);
+    // Initial and Handshake packets mostly hold what they may.
+    if level < 2 && lcg.next(16) != 0 {
+        kind = pick(lcg, &[0, 1, 2, 3, 21]);
+    }
+    let mut v: Vec<u64> = Vec::new();
+    if kind == 0 {
+        v.push(0x00);
+        v.push(0x00);
+    } else if kind == 1 {
+        v.push(0x01);
+    } else if kind <= 5 {
+        let ecn = lcg.next(8) == 0;
+        v.push(if ecn { 0x03 } else { 0x02 });
+        let id = space_of(level, if to.multipath { 0 } else { path });
+        some_ack(lcg, &mut v, to, id);
+        if ecn {
+            v.push(lcg.next(4));
+            v.push(lcg.next(4));
+            v.push(lcg.next(4));
+        }
+    } else if kind <= 10 {
+        let fin = if lcg.next(12) == 0 { 1 } else { 0 };
+        let id = some_stream(lcg, to_server);
+        let offset = some_offset(lcg);
+        let len = lcg.next(5);
+        v.push(0x0e + fin);
+        v.push(id);
+        v.push(offset);
+        v.push(len);
+        let mut i = 0;
+        while i < len {
+            v.push(3);
+            i += 1;
+        }
+    } else if kind == 11 {
+        v.push(0x04);
+        v.push(some_stream(lcg, to_server));
+        v.push(lcg.next(4));
+        v.push(if lcg.next(16) == 0 { 2048 + lcg.next(3) } else { 164 + lcg.next(3) });
+    } else if kind == 12 {
+        v.push(0x05);
+        v.push(some_stream(lcg, to_server));
+        v.push(lcg.next(4));
+    } else if kind == 13 {
+        v.push(0x10);
+        v.push(if lcg.next(2) == 0 { 4096 + lcg.next(5000) } else { lcg.next(5000) });
+    } else if kind == 14 {
+        v.push(0x11);
+        v.push(some_stream(lcg, to_server));
+        v.push(lcg.next(9000));
+    } else if kind == 15 {
+        v.push(0x12 + lcg.next(2));
+        v.push(if lcg.next(32) == 0 { (1 << 60) + 1 } else { lcg.next(20) });
+    } else if kind == 16 {
+        let which = lcg.next(3);
+        if which == 0 {
+            v.push(0x14);
+            v.push(lcg.next(5000));
+        } else if which == 1 {
+            v.push(0x15);
+            v.push(some_stream(lcg, to_server));
+            v.push(lcg.next(3000));
+        } else {
+            v.push(0x16 + lcg.next(2));
+            v.push(lcg.next(9));
+        }
+    } else if kind <= 18 {
+        v = some_cid(lcg, &[0x18]);
+    } else if kind == 19 {
+        v.push(0x19);
+        v.push(if lcg.next(12) == 0 { 4 + lcg.next(100) } else { lcg.next(4) });
+    } else if kind == 20 {
+        v.push(0x1a + lcg.next(2));
+        let mut i = 0;
+        while i < 8 {
+            v.push(lcg.next(3));
+            i += 1;
+        }
+    } else if kind == 21 {
+        // A message that never gets whole, unless it starts at the front.
+        let offset = if lcg.next(64) == 0 {
+            0
+        } else if lcg.next(64) == 0 {
+            65536 + lcg.next(4)
+        } else {
+            5000 + lcg.next(100)
+        };
+        v.push(0x06);
+        v.push(offset);
+        v.push(4);
+        v.push(9);
+        v.push(0);
+        v.push(0);
+        v.push(lcg.next(2));
+    } else if kind == 22 {
+        let len = if lcg.next(24) == 0 { 9 + lcg.next(3) } else { lcg.next(9) };
+        v.push(0x31);
+        v.push(len);
+        let mut i = 0;
+        while i < len {
+            v.push(5);
+            i += 1;
+        }
+    } else if kind <= 26 {
+        if to.multipath || lcg.next(16) == 0 {
+            some_path_frame(lcg, &mut v, to);
+        } else {
+            v.push(0x01);
+        }
+    } else if kind == 27 {
+        if !to_server || lcg.next(12) == 0 {
+            v.push(if lcg.next(2) == 0 { 0x1e } else { 0x07 });
+            if v[0] == 0x07 {
+                v.push(1);
+                v.push(7);
+            }
+        } else {
+            v.push(0x01);
+        }
+    } else if kind == 28 {
+        if lcg.next(12) == 0 {
+            v.push(0x1c + lcg.next(2));
+            v.push(lcg.next(20));
+            if v[0] == 0x1c {
+                v.push(0);
+            }
+            v.push(0);
+        } else {
+            v.push(0x01);
+        }
+    } else if kind == 29 {
+        // Bytes that the encoders of the trace wrote, most of them with extreme values.
+        if lcg.next(4) == 0 && !samples.is_empty() {
+            let sample = &samples[lcg.next(samples.len() as u64) as usize];
+            if sample.len() <= 200 {
+                return sample.clone();
+            }
+        }
+        v.push(0x01);
+    } else if kind == 30 {
+        let mut bytes = Vec::new();
+        if lcg.next(6) == 0 {
+            let len = 1 + lcg.next(8);
+            let mut i = 0;
+            while i < len {
+                bytes.push(lcg.byte());
+                i += 1;
+            }
+            return bytes;
+        }
+        v.push(0x01);
+    } else {
+        v.push(0x01);
+    }
+    varints(&v)
+}
+
+struct Tally {
+    packets: u64,
+    accepted: u64,
+    frames: u64,
+}
+
+fn received(p: &Pair, is_server: bool) -> u64 {
+    if is_server {
+        p.server.stats().received_packets
+    } else {
+        p.client.stats().received_packets
+    }
+}
+
+fn inject(out: &mut String, p: &mut Pair, lcg: &mut Lcg, samples: &[Vec<u8>], tally: &mut Tally) {
+    let mut to_server = lcg.next(2) == 0;
+    // A side that is gone hears nothing more, so the other one gets the packet.
+    if if to_server { ended(&p.server) } else { ended(&p.client) } {
+        to_server = !to_server;
+    }
+    let mut h = hostile(2, Vec::new());
+    {
+        let from = if to_server { &p.client } else { &p.server };
+        let early = !from.handshake_confirmed && lcg.next(2) == 0;
+        if early {
+            h.level = lcg.next(3);
+        }
+        if !from.tls.ready(level_of(h.level)) {
+            h.level = 1;
+        }
+        if !from.tls.ready(level_of(h.level)) {
+            h.level = 0;
+        }
+        if h.level == 2 && from.multipath && lcg.next(3) == 0 {
+            h.path = lcg.next(3) as u32;
+        }
+        if lcg.next(48) == 0 {
+            h.pn = Some(next_pn(from, space_of(h.level, h.path)).saturating_sub(1));
+        }
+    }
+    if lcg.next(128) == 0 {
+        h.bits = if h.level == 2 { 0x08 } else { 0x04 };
+    }
+    let count = 1 + lcg.next(3);
+    let mut i = 0;
+    while i < count {
+        let to = if to_server { &p.server } else { &p.client };
+        let frame = some_frame(lcg, to, h.level, h.path, samples);
+        h.payload.extend_from_slice(&frame);
+        i += 1;
+    }
+    let open = if to_server { !ended(&p.server) } else { !ended(&p.client) };
+    let before = received(p, to_server);
+    let mut datagram = send_from(p, to_server, &h);
+    header(out, "random", to_server, &h);
+    if datagram.is_empty() {
+        out.push_str("peer unsendable\n");
+        return;
+    }
+    deliver(p, to_server, h.path, &mut datagram);
+    if open {
+        tally.packets += 1;
+        tally.frames += count;
+        let still = if to_server { !ended(&p.server) } else { !ended(&p.client) };
+        if still && received(p, to_server) > before {
+            tally.accepted += 1;
+        }
+    }
+    report(out, p, to_server, true);
+}
+
+fn random_run(out: &mut String, lcg: &mut Lcg, samples: &[Vec<u8>], index: u64, tally: &mut Tally) {
+    let multipath = lcg.next(2) == 0;
+    let mut s = setup(if multipath { 3 } else { 1 });
+    s.seed = 100 + index;
+    let mut p = pair(s);
+    // The first moment of a hostile packet, at times within the handshake.
+    let first = lcg.next(8);
+    out.push_str("peer run=");
+    put_u64(out, index);
+    out.push_str(" multipath=");
+    put_bool(out, multipath);
+    out.push('\n');
+    let mut round = 0;
+    while round < 24 {
+        if round >= 3 {
+            app(&mut p, lcg, false);
+            app(&mut p, lcg, true);
+        }
+        step(out, &mut p);
+        put_events(out, &mut p, false, true);
+        put_events(out, &mut p, true, true);
+        if ended(&p.client) && ended(&p.server) {
+            break;
+        }
+        if round >= first && lcg.next(2) == 0 {
+            inject(out, &mut p, lcg, samples, tally);
+        }
+        round += 1;
+    }
+    put_state(out, &p, false);
+    put_state(out, &p, true);
+}
+
+pub fn trace_peer(out: &mut String, lcg: &mut Lcg, samples: &[Vec<u8>]) {
+    table(out);
+    let mut tally = Tally { packets: 0, accepted: 0, frames: 0 };
+    let mut index = 0;
+    while index < 500 {
+        random_run(out, lcg, samples, index, &mut tally);
+        index += 1;
+    }
+    out.push_str("peer total packets=");
+    put_u64(out, tally.packets);
+    out.push_str(" accepted=");
+    put_u64(out, tally.accepted);
+    out.push_str(" frames=");
+    put_u64(out, tally.frames);
+    out.push('\n');
+}

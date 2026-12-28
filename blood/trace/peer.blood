@@ -1,0 +1,1842 @@
+namespace quiqed.trace
+
+// The "peer " group: a peer that breaks the rules, speaking with the keys of one honest side.
+// Each table entry carries the error code that RFC 9000, RFC 9001 or the multipath draft
+// (draft-ietf-quic-multipath-21) demands. Line-for-line port of rattle/engine/trace_peer.rt.
+
+// No error.
+const PEER_NONE: u64 = 0xffffffffffffffff
+
+// The moments at which a packet arrives.
+const FRESH: u64 = 0 // the client has sent its first flight, which is still on the way
+const HS: u64 = 1 // the client waits for HANDSHAKE_DONE, the server for Finished
+const OPEN: u64 = 2
+const PATHS: u64 = 3 // two paths
+const LEAVING: u64 = 4 // the client has given up path 1, and the server's answer is on the way
+const CLOSING: u64 = 5 // the receiver has closed
+
+@derive(Copy)
+priv struct PeerSetup {
+    max_paths: u32
+    client_cid_len: u64
+    server_cid_len: u64
+    seed: u64
+}
+
+priv fn peer_setup(max_paths: u32) -> PeerSetup {
+    PeerSetup { max_paths, client_cid_len: 8, server_cid_len: 8, seed: 7 }
+}
+
+priv struct PeerPair {
+    client: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>
+    server: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>
+    now: u64
+    client_gone: bool
+    server_gone: bool
+}
+
+priv fn peer_cid(seed: u64, len: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < len {
+        v.push(((seed * 31 + i + 1) & 0xff).to_u8())
+        i += 1
+    }
+    v
+}
+
+priv fn peer_config(s: PeerSetup) -> quiqed.engine.connection.Config {
+    let c = quiqed.engine.connection.Config.new()
+    c.params.max_idle_timeout = 30_000
+    c.params.initial_max_data = 4096
+    c.params.initial_max_stream_data_bidi_local = 2048
+    c.params.initial_max_stream_data_bidi_remote = 2048
+    c.params.initial_max_stream_data_uni = 2048
+    c.params.initial_max_streams_bidi = 4
+    c.params.initial_max_streams_uni = 4
+    c.params.max_datagram_frame_size = 10
+    c.params.active_connection_id_limit = 4
+    c.send_window = 8192
+    c.initial_rtt = 100_000
+    c.max_paths = s.max_paths
+    c
+}
+
+priv fn peer_client_ids(s: PeerSetup) -> quiqed.engine.connection.Ids {
+    quiqed.engine.connection.Ids { local: peer_cid(1, s.client_cid_len), original: peer_cid(2, 8), peer: .None }
+}
+
+priv fn peer_server_ids(s: PeerSetup) -> quiqed.engine.connection.Ids {
+    quiqed.engine.connection.Ids { local: peer_cid(3, s.server_cid_len), original: peer_cid(2, 8), peer: .Some(peer_cid(1, s.client_cid_len)) }
+}
+
+priv fn peer_honest_client(s: PeerSetup) -> quiqed.engine.params.Params {
+    let ids = peer_client_ids(s)
+    peer_config(s).params_for(.Client, ids)
+}
+
+priv fn peer_honest_server(s: PeerSetup) -> quiqed.engine.params.Params {
+    let ids = peer_server_ids(s)
+    peer_config(s).params_for(.Server, ids)
+}
+
+// A pair with the given transport parameters on the wire.
+priv fn peer_pair_with(s: PeerSetup, move client_params: Vec<u8>, move server_params: Vec<u8>) -> PeerPair {
+    let original = peer_cid(2, 8)
+    let cc = quiqed.engine.fake_crypto.FakeCrypto.new(.Client, move client_params, original.view_of(), s.seed)
+    let sc = quiqed.engine.fake_crypto.FakeCrypto.new(.Server, move server_params, original.view_of(), s.seed)
+    let client = quiqed.engine.connection.Connection.client(peer_config(s), move cc, peer_client_ids(s), 0, 0)
+    let server = quiqed.engine.connection.Connection.server(peer_config(s), move sc, peer_server_ids(s), 0, 0)
+    PeerPair { client: move client, server: move server, now: 0, client_gone: false, server_gone: false }
+}
+
+priv fn peer_pair(s: PeerSetup) -> PeerPair {
+    let cp = quiqed.engine.params.encode(peer_honest_client(s))
+    let sp = quiqed.engine.params.encode(peer_honest_server(s))
+    peer_pair_with(s, move cp, move sp)
+}
+
+priv fn peer_ended(c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> bool {
+    match c.state {
+        .Handshaking | .Connected => false,
+        _ => true,
+    }
+}
+
+// Sends all that one side has, to the other one or into the void.
+priv fn peer_flush(mut p: PeerPair, from_server: bool, deliver: bool) {
+    let buf: Vec<u8> = Vec.new()
+    let guard: u64 = 0
+    while guard < 200 {
+        let now = p.now
+        let sent = if from_server {
+            p.server.transmit(now, mut buf)
+        } else {
+            p.client.transmit(now, mut buf)
+        }
+        match sent {
+            .Some(route) => {
+                if deliver {
+                    if from_server {
+                        p.client.receive(now, route, mut buf)
+                    } else {
+                        p.server.receive(now, route, mut buf)
+                    }
+                }
+            }
+            .None => break,
+        }
+        guard += 1
+    }
+}
+
+priv fn peer_violation(mut t: Trace, what: str, now: u64, is_server: bool) {
+    t.text("peer invariant ")
+    t.text(what)
+    t.text(" t=")
+    t.num(now)
+    t.text(" side=")
+    t.text(conn_side_name(is_server))
+    t.nl()
+}
+
+// A timer that is due is served, after which the next one lies ahead.
+priv fn peer_serve_timer(mut t: Trace, mut p: PeerPair, is_server: bool, deliver: bool) {
+    let due = if is_server { p.server.timeout() } else { p.client.timeout() }
+    let now = p.now
+    match due {
+        .Some(at) => {
+            if at > now {
+                return
+            }
+        }
+        .None => return,
+    }
+    if is_server {
+        p.server.on_timeout(now)
+    } else {
+        p.client.on_timeout(now)
+    }
+    peer_flush(mut p, is_server, deliver)
+    let next = if is_server { p.server.timeout() } else { p.client.timeout() }
+    match next {
+        .Some(at) => {
+            if at <= now {
+                peer_violation(mut t, "timeout", now, is_server)
+            }
+        }
+        .None => {}
+    }
+}
+
+// A connection that is closed stays closed.
+priv fn peer_check_closed(mut t: Trace, mut p: PeerPair) {
+    let client = peer_ended(p.client)
+    let server = peer_ended(p.server)
+    if p.client_gone && !client {
+        peer_violation(mut t, "reopened", p.now, false)
+    }
+    if p.server_gone && !server {
+        peer_violation(mut t, "reopened", p.now, true)
+    }
+    p.client_gone = p.client_gone || client
+    p.server_gone = p.server_gone || server
+}
+
+priv fn peer_step(mut t: Trace, mut p: PeerPair) {
+    peer_flush(mut p, false, true)
+    peer_flush(mut p, true, true)
+    p.now += 10_000
+    peer_serve_timer(mut t, mut p, false, true)
+    peer_serve_timer(mut t, mut p, true, true)
+    peer_check_closed(mut t, mut p)
+}
+
+priv fn peer_steps(mut t: Trace, mut p: PeerPair, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        peer_step(mut t, mut p)
+        i += 1
+    }
+}
+
+priv fn peer_drop_events(mut c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) {
+    loop {
+        match c.event() {
+            .Some(ev) => {}
+            .None => break,
+        }
+    }
+}
+
+priv fn peer_open_path(mut p: PeerPair) {
+    let now = p.now
+    try {
+        let _ = p.client.open_path(now, 1)?
+    } catch {
+        _ => {}
+    }
+}
+
+priv fn peer_abandon_path(mut p: PeerPair) {
+    let now = p.now
+    try {
+        p.client.abandon_path(now, 1, 0)?
+    } catch {
+        _ => {}
+    }
+}
+
+priv fn peer_at_setup(mut t: Trace, moment: u64, s: PeerSetup) -> PeerPair {
+    let p = peer_pair(s)
+    if moment == FRESH {
+        peer_flush(mut p, false, false)
+    } else if moment == HS {
+        peer_flush(mut p, false, true)
+        peer_flush(mut p, true, true)
+    } else {
+        peer_steps(mut t, mut p, 6)
+        if moment == PATHS || moment == LEAVING {
+            peer_open_path(mut p)
+            peer_steps(mut t, mut p, 6)
+        }
+        if moment == LEAVING {
+            peer_abandon_path(mut p)
+            peer_flush(mut p, false, true)
+        }
+    }
+    peer_drop_events(mut p.client)
+    peer_drop_events(mut p.server)
+    p
+}
+
+priv fn peer_at(mut t: Trace, moment: u64) -> PeerPair {
+    let max_paths: u32 = if moment == PATHS || moment == LEAVING { 3 } else { 1 }
+    peer_at_setup(mut t, moment, peer_setup(max_paths))
+}
+
+// A packet to write with the keys of one side. Level 0 is Initial, 1 Handshake, 2 1-RTT.
+priv struct PeerHostile {
+    level: u64
+    path: u32
+    // None takes the next number of the side.
+    pn: Option<u64>
+    // Flipped in the first byte before protection.
+    bits: u8
+    // Instead of the one that the side would use.
+    dcid: Option<Vec<u8>>
+    token: Vec<u8>
+    // An Initial packet of the client is padded to a full datagram.
+    pad: bool
+    payload: Vec<u8>
+}
+
+priv fn peer_hostile(level: u64, move payload: Vec<u8>) -> PeerHostile {
+    PeerHostile { level, path: 0, pn: .None, bits: 0, dcid: .None, token: Vec.new(), pad: true, payload: move payload }
+}
+
+priv fn peer_space_of(level: u64, path: u32) -> quiqed.engine.connection.SpaceId {
+    if level == 0 {
+        .Initial
+    } else if level == 1 {
+        .Handshake
+    } else {
+        .Path(path)
+    }
+}
+
+priv fn peer_level_of(level: u64) -> quiqed.engine.crypto.Level {
+    if level == 0 {
+        .Initial
+    } else if level == 1 {
+        .Handshake
+    } else {
+        .OneRtt
+    }
+}
+
+priv fn peer_next_pn(c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>, id: quiqed.engine.connection.SpaceId) -> u64 {
+    match c.space_next_pn(id) {
+        .Some(n) => n,
+        .None => 0,
+    }
+}
+
+priv fn peer_skip_pn(mut c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>, id: quiqed.engine.connection.SpaceId) {
+    match id {
+        .Initial => {
+            if c.has_initial {
+                c.initial.sent.skip()
+            }
+        }
+        .Handshake => {
+            if c.has_handshake {
+                c.handshake.sent.skip()
+            }
+        }
+        .Path(path) => {
+            match c.path_index(path) {
+                .Some(i) => c.paths[i].space.sent.skip(),
+                .None => {}
+            }
+        }
+    }
+}
+
+priv fn peer_remote_id(c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>, path: u32) -> Option<Vec<u8>> {
+    match c.path_index(path) {
+        .Some(i) => return c.paths[i].remote_ids.current(),
+        .None => {}
+    }
+    match c.pending_position(path) {
+        .Some(k) => c.pending[k].unused.remote_ids.current(),
+        .None => .None,
+    }
+}
+
+// The datagram, or nothing if the side has given up the keys.
+priv fn peer_seal(mut from: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>, h: PeerHostile) -> Vec<u8> {
+    let level = peer_level_of(h.level)
+    if !from.tls.ready(level) {
+        return Vec.new()
+    }
+    let id = peer_space_of(h.level, h.path)
+    let pn: u64 = match h.pn {
+        .Some(n) => n,
+        .None => {
+            let n = peer_next_pn(from, id)
+            peer_skip_pn(mut from, id)
+            n
+        }
+    }
+    let dcid = match h.dcid {
+        .Some(d) => d.clone(),
+        .None => match peer_remote_id(from, h.path) {
+            .Some(d) => d,
+            .None => match peer_remote_id(from, 0) {
+                .Some(d) => d,
+                .None => from.ids.original.clone(),
+            },
+        },
+    }
+    let kind: quiqed.engine.packet.PacketType = if h.level == 0 {
+        .Initial
+    } else if h.level == 1 {
+        .Handshake
+    } else {
+        .Short
+    }
+    let short = h.level == 2
+    let scid: Vec<u8> = Vec.new()
+    if !short {
+        scid = from.ids.local.clone()
+    }
+    let payload = h.payload.clone()
+    if h.level == 0 && h.pad && from.side == quiqed.engine.crypto.Side.Client && payload.len() > 0 {
+        while payload.len() < 1162 {
+            payload.push(0)
+        }
+    }
+    let header = quiqed.engine.packet.HeaderParams {
+        kind,
+        dcid: dcid.view_of(),
+        scid: scid.view_of(),
+        token: h.token.view_of(),
+        spin: false,
+        key_phase: short && from.tls.key_phase(),
+    }
+    let buf = Vec.filled(1500, 0u8)
+    let pn_offset: u64 = 0
+    let end: u64 = 0
+    let written = true
+    try {
+        let writer = quiqed.engine.packet.begin(mut buf, header, pn, 4, payload.len(), 16)?
+        writer.write(payload.view_of())?
+        pn_offset = writer.pn_offset()
+        end = writer.finish()
+    } catch {
+        _ => { written = false }
+    }
+    if !written {
+        return Vec.new()
+    }
+    buf.truncate(end - 16)
+    buf[0] ^= h.bits
+    let crypto_path: Option<u32> = if short && from.multipath { .Some(h.path) } else { .None }
+    if !from.tls.seal(level, crypto_path, pn, pn_offset, mut buf) {
+        return Vec.new()
+    }
+    buf
+}
+
+priv fn peer_send_from(mut p: PeerPair, to_server: bool, h: PeerHostile) -> Vec<u8> {
+    if to_server {
+        peer_seal(mut p.client, h)
+    } else {
+        peer_seal(mut p.server, h)
+    }
+}
+
+priv fn peer_deliver(mut p: PeerPair, to_server: bool, path: u32, mut datagram: Vec<u8>) {
+    let known = if to_server { p.client.route(path) } else { p.server.route(path) }
+    let fallback: u32 = if path == 0 { 0 } else { 1 }
+    let route: u32 = match known {
+        .Some(r) => r,
+        .None => fallback,
+    }
+    let now = p.now
+    if to_server {
+        p.server.receive(now, route, mut datagram)
+    } else {
+        p.client.receive(now, route, mut datagram)
+    }
+}
+
+// Whether every frame that `reader` finds in the datagram is padding or a close.
+priv fn peer_only_close(mut reader: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>, datagram: [u8]) -> bool {
+    let copy = conn_bytes_copy(datagram)
+    let start: u64 = 0
+    while start < copy.len() {
+        let pn_offset: u64 = 0
+        let end: u64 = 0
+        let level: quiqed.engine.crypto.Level = .Initial
+        let path: u32 = 0
+        let parsed = true
+        try {
+            let header = quiqed.engine.packet.parse(copy.view_of(), start, reader.ids.local.len())?
+            pn_offset = header.pn_offset
+            end = header.packet_end
+            match header.kind {
+                .Initial => level = .Initial,
+                .Handshake => level = .Handshake,
+                .Short => level = .OneRtt,
+                _ => { parsed = false }
+            }
+            if header.kind == quiqed.engine.packet.PacketType.Short {
+                match reader.cid_owner(header.dcid) {
+                    .Some(owner) => path = owner,
+                    .None => {}
+                }
+            }
+        } catch {
+            _ => { parsed = false }
+        }
+        if !parsed {
+            return false
+        }
+        let id: quiqed.engine.connection.SpaceId = match level {
+            .Initial => .Initial,
+            .Handshake => .Handshake,
+            .OneRtt => .Path(path),
+        }
+        let largest = reader.space_received_largest(id)
+        let crypto_path: Option<u32> = if level == quiqed.engine.crypto.Level.OneRtt && reader.multipath { .Some(path) } else { .None }
+        // A reader that has given up the keys of a level cannot look.
+        match reader.tls.open(level, crypto_path, largest, pn_offset - start, mut copy[start..end]) {
+            .Some(opened) => {
+                let at = start + opened.start
+                let stop = start + opened.end
+                while at < stop {
+                    let used: u64 = 0
+                    let fine = false
+                    try {
+                        let frame = quiqed.engine.frames.parse(copy[at..stop])?
+                        used = frame.1
+                        match frame.0 {
+                            .Padding => { fine = true }
+                            .ConnectionClose { .. } => { fine = true }
+                            _ => {}
+                        }
+                    } catch {
+                        _ => {}
+                    }
+                    if !fine {
+                        return false
+                    }
+                    at += used
+                }
+            }
+            .None => {}
+        }
+        start = end
+    }
+    true
+}
+
+priv fn peer_put_state(mut t: Trace, p: PeerPair, is_server: bool) {
+    t.text("peer state t=")
+    t.num(p.now)
+    t.text(" side=")
+    t.text(conn_side_name(is_server))
+    if is_server {
+        peer_put_state_of(mut t, p.server)
+    } else {
+        peer_put_state_of(mut t, p.client)
+    }
+}
+
+priv fn peer_put_state_of(mut t: Trace, c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) {
+    match c.state {
+        .Handshaking => t.text(" handshaking"),
+        .Connected => t.text(" connected"),
+        .Closing { close, .. } => {
+            t.text(" closing app=")
+            t.boolean(close.application)
+            t.text(" code=")
+            t.num(close.code)
+            t.text(" frame=")
+            t.opt_u64(close.frame_type)
+        }
+        .Draining { .. } => t.text(" draining"),
+        .Closed => t.text(" closed"),
+    }
+    t.text(" timeout=")
+    t.opt_u64(c.timeout())
+    t.nl()
+}
+
+// Prints the events of one side; returns the code with which it closed the connection itself.
+priv fn peer_put_events(mut t: Trace, mut p: PeerPair, is_server: bool, only_closes: bool) -> u64 {
+    let code = PEER_NONE
+    loop {
+        let next = if is_server { p.server.event() } else { p.client.event() }
+        let ev = match next {
+            .Some(e) => e,
+            .None => break,
+        }
+        let shown = !only_closes
+        match ev {
+            .Closed(reason) => {
+                shown = true
+                match reason {
+                    .Local(c) => code = c.code,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        if shown {
+            t.text("peer ")
+            conn_put_event(mut t, p.now, is_server, ev)
+        }
+    }
+    code
+}
+
+// What one side sends next: length and hash of each datagram.
+priv fn peer_put_sends(mut t: Trace, mut p: PeerPair, is_server: bool, deliver: bool) {
+    let buf: Vec<u8> = Vec.new()
+    let guard: u64 = 0
+    while guard < 40 {
+        let now = p.now
+        let sent = if is_server {
+            p.server.transmit(now, mut buf)
+        } else {
+            p.client.transmit(now, mut buf)
+        }
+        let route = match sent {
+            .Some(r) => r,
+            .None => break,
+        }
+        t.text("peer tx side=")
+        t.text(conn_side_name(is_server))
+        t.text(" route=")
+        t.num(route.to_u64())
+        t.text(" len=")
+        t.num(buf.len())
+        t.text(" hash=")
+        t.num(conn_fnv_update(conn_fnv_init(), buf.view_of()))
+        t.nl()
+        // Nothing but the close follows a close.
+        let closed = if is_server { peer_ended(p.server) } else { peer_ended(p.client) }
+        if closed {
+            let fine = if is_server {
+                peer_only_close(mut p.client, buf.view_of())
+            } else {
+                peer_only_close(mut p.server, buf.view_of())
+            }
+            if !fine {
+                peer_violation(mut t, "sent-after-close", now, is_server)
+            }
+        }
+        if deliver {
+            if is_server {
+                p.client.receive(now, route, mut buf)
+            } else {
+                p.server.receive(now, route, mut buf)
+            }
+        }
+        guard += 1
+    }
+}
+
+// Events, close, stats and what goes out next on the receiving side.
+priv fn peer_report(mut t: Trace, mut p: PeerPair, is_server: bool, deliver: bool) -> u64 {
+    let code = peer_put_events(mut t, mut p, is_server, false)
+    peer_put_state(mut t, p, is_server)
+    let stats = if is_server { p.server.stats() } else { p.client.stats() }
+    t.text("peer ")
+    conn_put_stats(mut t, p.now, is_server, stats)
+    peer_put_sends(mut t, mut p, is_server, deliver)
+    peer_check_closed(mut t, mut p)
+    code
+}
+
+priv fn peer_put_code(mut t: Trace, code: u64) {
+    if code == PEER_NONE {
+        t.text("-")
+    } else {
+        t.num(code)
+    }
+}
+
+priv fn peer_verdict(mut t: Trace, name: str, code: u64, want: u64, alt: u64) {
+    t.text("peer verdict name=")
+    t.text(name)
+    t.text(" code=")
+    peer_put_code(mut t, code)
+    t.text(" want=")
+    peer_put_code(mut t, want)
+    if alt != want {
+        t.text(" or=")
+        peer_put_code(mut t, alt)
+    }
+    t.text(if code == want || code == alt { " ok\n" } else { " WRONG\n" })
+}
+
+priv fn peer_header(mut t: Trace, name: str, to_server: bool, h: PeerHostile) {
+    t.text("peer rule name=")
+    t.text(name)
+    t.text(" to=")
+    t.text(conn_side_name(to_server))
+    t.text(" level=")
+    t.num(h.level)
+    t.text(" path=")
+    t.num(h.path.to_u64())
+    t.text(" bits=")
+    t.num(h.bits.to_u64())
+    t.text(" payload=")
+    t.hex(h.payload.view_of())
+    t.nl()
+}
+
+priv fn peer_received(p: PeerPair, is_server: bool) -> u64 {
+    if is_server {
+        p.server.stats().received_packets
+    } else {
+        p.client.stats().received_packets
+    }
+}
+
+// Sends the packet and returns the code with which the receiver closes.
+priv fn peer_strike(mut t: Trace, mut p: PeerPair, name: str, to_server: bool, h: PeerHostile) -> u64 {
+    peer_header(mut t, name, to_server, h)
+    let datagram = peer_send_from(mut p, to_server, h)
+    if datagram.len() == 0 {
+        t.text("peer unsendable\n")
+        return PEER_NONE - 1
+    }
+    let before = peer_received(p, to_server)
+    peer_deliver(mut p, to_server, h.path, mut datagram)
+    t.text("peer processed=")
+    t.boolean(peer_received(p, to_server) > before)
+    t.nl()
+    let code = peer_report(mut t, mut p, to_server, false)
+    p.now += 1_000_000
+    peer_serve_timer(mut t, mut p, to_server, false)
+    peer_check_closed(mut t, mut p)
+    code
+}
+
+priv fn peer_hit(mut t: Trace, mut p: PeerPair, name: str, to_server: bool, move h: PeerHostile, want: u64, alt: u64) {
+    if p.client_gone || p.server_gone {
+        t.text("peer setup-closed\n")
+    }
+    let code = peer_strike(mut t, mut p, name, to_server, h)
+    peer_verdict(mut t, name, code, want, alt)
+}
+
+priv fn peer_varints(values: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < values.len() {
+        let bytes = [0u8; 8]
+        match quiqed.engine.core.encode(values[i], mut bytes) {
+            .Some(used) => {
+                let k: u64 = 0
+                while k < used {
+                    out.push(bytes[k])
+                    k += 1
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    out
+}
+
+// The usual entry: at a moment, one packet with these frames.
+priv fn peer_either(mut t: Trace, name: str, moment: u64, to_server: bool, level: u64, frames: [u64], want: u64, alt: u64) {
+    let p = peer_at(mut t, moment)
+    if moment == CLOSING {
+        let now = p.now
+        if to_server {
+            p.server.close(now, 7, b"bye")
+        } else {
+            p.client.close(now, 7, b"bye")
+        }
+        peer_flush(mut p, to_server, false)
+        peer_drop_events(mut p.client)
+        peer_drop_events(mut p.server)
+    }
+    peer_hit(mut t, mut p, name, to_server, peer_hostile(level, peer_varints(frames)), want, alt)
+}
+
+priv fn peer_rule(mut t: Trace, name: str, moment: u64, to_server: bool, level: u64, frames: [u64], want: u64) {
+    peer_either(mut t, name, moment, to_server, level, frames, want, want)
+}
+
+// A frame with a connection ID and token made of one repeated byte each.
+priv fn peer_new_cid(head: [u64], cid_len: u64, tag: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.new()
+    for x in head {
+        v.push(x)
+    }
+    v.push(cid_len)
+    let i: u64 = 0
+    while i < cid_len {
+        v.push(tag)
+        i += 1
+    }
+    i = 0
+    while i < 16 {
+        v.push(tag + 1)
+        i += 1
+    }
+    v
+}
+
+priv fn peer_join(a: [u64], b: [u64]) -> Vec<u64> {
+    let v: Vec<u64> = Vec.new()
+    for x in a {
+        v.push(x)
+    }
+    for x in b {
+        v.push(x)
+    }
+    v
+}
+
+// RFC 9000 sections 4, 19.4 to 19.14: flow control, stream limits, stream states.
+priv fn peer_stream_rules(mut t: Trace) {
+    let big: u64 = 1 << 60
+    let top: u64 = (1 << 62) - 1
+    peer_rule(mut t, "stream-over-count", OPEN, true, 2, [0x0a, 16, 1, 7], 0x04)
+    peer_rule(mut t, "uni-stream-over-count", OPEN, true, 2, [0x0a, 18, 1, 7], 0x04)
+    peer_rule(mut t, "stream-over-count-far", OPEN, true, 2, [0x0a, 400, 1, 7], 0x04)
+    peer_rule(mut t, "stream-within-count", OPEN, true, 2, [0x0a, 12, 1, 7, 0x0a, 14, 1, 7], PEER_NONE)
+    peer_rule(mut t, "reset-over-count", OPEN, true, 2, [0x04, 16, 0, 0], 0x04)
+    peer_rule(mut t, "stop-sending-over-count", OPEN, true, 2, [0x05, 16, 0], 0x04)
+    peer_rule(mut t, "max-stream-data-over-count", OPEN, true, 2, [0x11, 16, 100], 0x04)
+    peer_rule(mut t, "stream-data-blocked-over-count", OPEN, true, 2, [0x15, 16, 100], 0x04)
+    peer_rule(mut t, "stream-over-window", OPEN, true, 2, [0x0e, 0, 2048, 1, 7], 0x03)
+    peer_rule(mut t, "stream-at-window", OPEN, true, 2, [0x0e, 0, 2047, 1, 7], PEER_NONE)
+    let full: [u64; 10] = [0x0e, 0, 2047, 1, 7, 0x0e, 4, 2047, 1, 7]
+    peer_rule(mut t, "connection-at-window", OPEN, true, 2, full, PEER_NONE)
+    peer_rule(mut t, "connection-over-window", OPEN, true, 2, peer_join(full, [0x0a, 8, 1, 7]).view_of(), 0x03)
+    peer_rule(mut t, "reset-over-window", OPEN, true, 2, [0x04, 0, 0, 2049], 0x03)
+    let reset_full: [u64; 8] = [0x04, 0, 0, 2048, 0x04, 4, 0, 2048]
+    peer_rule(mut t, "reset-at-connection-window", OPEN, true, 2, reset_full, PEER_NONE)
+    peer_rule(mut t, "reset-over-connection-window", OPEN, true, 2, peer_join(reset_full, [0x04, 8, 0, 1]).view_of(), 0x03)
+    peer_rule(mut t, "data-past-final-size", OPEN, true, 2, [0x0b, 0, 1, 7, 0x0e, 0, 5, 1, 7], 0x06)
+    peer_rule(mut t, "final-size-changed-by-reset", OPEN, true, 2, [0x0b, 0, 1, 7, 0x04, 0, 0, 2], 0x06)
+    peer_rule(mut t, "final-size-changed-by-fin", OPEN, true, 2, [0x0b, 0, 1, 7, 0x0f, 0, 1, 1, 7], 0x06)
+    peer_rule(mut t, "final-size-below-data", OPEN, true, 2, [0x0e, 0, 9, 1, 7, 0x0b, 0, 1, 7], 0x06)
+    peer_rule(mut t, "reset-below-data", OPEN, true, 2, [0x0e, 0, 9, 1, 7, 0x04, 0, 0, 3], 0x06)
+    peer_rule(mut t, "reset-changed", OPEN, true, 2, [0x04, 0, 0, 3, 0x04, 0, 0, 4], 0x06)
+    peer_rule(mut t, "same-stream-frames-twice", OPEN, true, 2, [0x0b, 0, 1, 7, 0x0b, 0, 1, 7, 0x04, 0, 0, 1, 0x04, 0, 0, 1], PEER_NONE)
+    peer_rule(mut t, "stream-past-2-62", OPEN, true, 2, [0x0e, 0, top, 1, 7], 0x07)
+    peer_either(mut t, "stream-ends-at-2-62", OPEN, true, 2, [0x0e, 0, top - 1, 1, 7], 0x07, 0x03)
+    peer_rule(mut t, "max-data-lower", OPEN, true, 2, [0x10, 1], PEER_NONE)
+    peer_rule(mut t, "max-stream-data-lower", OPEN, true, 2, [0x0a, 0, 1, 7, 0x11, 0, 1], PEER_NONE)
+    peer_rule(mut t, "max-streams-lower", OPEN, true, 2, [0x12, 1, 0x13, 1], PEER_NONE)
+    peer_rule(mut t, "max-streams-2-60", OPEN, true, 2, [0x12, big, 0x13, big], PEER_NONE)
+    peer_rule(mut t, "max-streams-over-2-60", OPEN, true, 2, [0x12, big + 1], 0x07)
+    peer_rule(mut t, "max-streams-uni-over-2-60", OPEN, false, 2, [0x13, big + 1], 0x07)
+    peer_either(mut t, "streams-blocked-over-2-60", OPEN, true, 2, [0x16, big + 1], 0x07, 0x04)
+    peer_rule(mut t, "streams-blocked-at-2-60", OPEN, true, 2, [0x17, big], PEER_NONE)
+    peer_rule(mut t, "blocked-frames", OPEN, true, 2, [0x14, 9, 0x15, 0, 9, 0x16, 4, 0x17, 4], PEER_NONE)
+    peer_rule(mut t, "reset-on-send-only", OPEN, true, 2, [0x04, 3, 0, 0], 0x05)
+    peer_rule(mut t, "stream-on-send-only", OPEN, true, 2, [0x0a, 3, 1, 7], 0x05)
+    peer_rule(mut t, "stream-on-uncreated-local", OPEN, true, 2, [0x0a, 1, 1, 7], 0x05)
+    peer_rule(mut t, "stream-on-uncreated-client", OPEN, false, 2, [0x0a, 0, 1, 7], 0x05)
+    peer_rule(mut t, "stop-sending-uncreated-local", OPEN, true, 2, [0x05, 1, 0], 0x05)
+    peer_rule(mut t, "stop-sending-receive-only", OPEN, true, 2, [0x05, 2, 0], 0x05)
+    peer_rule(mut t, "max-stream-data-uncreated-local", OPEN, true, 2, [0x11, 1, 100], 0x05)
+    peer_rule(mut t, "max-stream-data-receive-only", OPEN, true, 2, [0x11, 2, 100], 0x05)
+    peer_rule(mut t, "stream-data-blocked-send-only", OPEN, true, 2, [0x15, 3, 0], 0x05)
+    peer_rule(mut t, "datagram-at-size", OPEN, true, 2, [0x31, 8, 1, 2, 3, 4, 5, 6, 7, 8], PEER_NONE)
+    peer_rule(mut t, "datagram-over-size", OPEN, true, 2, [0x31, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9], 0x0a)
+    peer_rule(mut t, "datagram-without-length-over-size", OPEN, false, 2, [0x30, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 0x0a)
+}
+
+// Reads all that has arrived on a stream of the server.
+priv fn peer_server_reads(mut p: PeerPair, id: u64) {
+    let buf = [0u8; 2048]
+    loop {
+        let more = false
+        try {
+            match p.server.streams.read(id, mut buf)? {
+                .Data(n) => { more = true }
+                _ => {}
+            }
+        } catch {
+            _ => {}
+        }
+        if !more {
+            break
+        }
+    }
+}
+
+// RFC 9000 section 4.1: what counts is the limit that the peer was told, not one that is
+// still waiting to be sent.
+priv fn peer_credit_rules(mut t: Trace) {
+    let p = peer_at(mut t, OPEN)
+    peer_hit(mut t, mut p, "reset-to-free-a-stream", true, peer_hostile(2, peer_varints([0x04, 2, 0, 0])), PEER_NONE, PEER_NONE)
+    peer_server_reads(mut p, 2)
+    peer_hit(mut t, mut p, "stream-count-not-yet-granted", true, peer_hostile(2, peer_varints([0x0a, 18, 1, 7])), 0x04, 0x04)
+    let q = peer_at(mut t, OPEN)
+    let data: Vec<u64> = Vec.new()
+    data.push(0x0a)
+    data.push(0)
+    data.push(1100)
+    let i: u64 = 0
+    while i < 1100 {
+        data.push(3)
+        i += 1
+    }
+    peer_hit(mut t, mut q, "half-a-window-of-data", true, peer_hostile(2, peer_varints(data.view_of())), PEER_NONE, PEER_NONE)
+    peer_server_reads(mut q, 0)
+    peer_hit(mut t, mut q, "stream-window-not-yet-granted", true, peer_hostile(2, peer_varints([0x0e, 0, 2048, 1, 7])), 0x03, 0x03)
+}
+
+// RFC 9000 section 12.4 table 3 and draft-21 section 4: what Initial and Handshake packets
+// must not carry.
+priv fn peer_forbidden(mut t: Trace, name: str, frames: [u64]) {
+    t.text("peer forbidden ")
+    t.text(name)
+    t.nl()
+    peer_rule(mut t, "forbidden-in-handshake-to-server", HS, true, 1, frames, 0x0a)
+    peer_rule(mut t, "forbidden-in-handshake-to-client", HS, false, 1, frames, 0x0a)
+    peer_rule(mut t, "forbidden-in-initial-to-server", FRESH, true, 0, frames, 0x0a)
+    peer_rule(mut t, "forbidden-in-initial-to-client", FRESH, false, 0, frames, 0x0a)
+}
+
+priv fn peer_level_rules(mut t: Trace) {
+    let cid = peer_new_cid([0x18, 1, 0], 8, 9)
+    let path_cid = peer_new_cid([0x3e78, 1, 0, 0], 8, 9)
+    peer_forbidden(mut t, "reset-stream", [0x04, 0, 0, 0])
+    peer_forbidden(mut t, "stop-sending", [0x05, 0, 0])
+    peer_forbidden(mut t, "new-token", [0x07, 1, 7])
+    peer_forbidden(mut t, "stream", [0x0a, 0, 1, 7])
+    peer_forbidden(mut t, "max-data", [0x10, 1])
+    peer_forbidden(mut t, "max-stream-data", [0x11, 0, 1])
+    peer_forbidden(mut t, "max-streams", [0x12, 1])
+    peer_forbidden(mut t, "data-blocked", [0x14, 1])
+    peer_forbidden(mut t, "stream-data-blocked", [0x15, 0, 1])
+    peer_forbidden(mut t, "streams-blocked", [0x16, 1])
+    peer_forbidden(mut t, "new-connection-id", cid.view_of())
+    peer_forbidden(mut t, "retire-connection-id", [0x19, 0])
+    peer_forbidden(mut t, "path-challenge", [0x1a, 1, 2, 3, 4, 5, 6, 7, 8])
+    peer_forbidden(mut t, "path-response", [0x1b, 1, 2, 3, 4, 5, 6, 7, 8])
+    peer_forbidden(mut t, "application-close", [0x1d, 0, 0])
+    peer_forbidden(mut t, "handshake-done", [0x1e])
+    peer_forbidden(mut t, "datagram", [0x31, 1, 7])
+    peer_forbidden(mut t, "path-ack", [0x3e, 0, 0, 0, 0, 0])
+    peer_forbidden(mut t, "path-ack-ecn", [0x3f, 0, 0, 0, 0, 0, 0, 0, 0])
+    peer_forbidden(mut t, "path-abandon", [0x3e75, 0, 0])
+    peer_forbidden(mut t, "path-backup", [0x3e76, 0, 1])
+    peer_forbidden(mut t, "path-available", [0x3e77, 0, 1])
+    peer_forbidden(mut t, "path-new-cid", path_cid.view_of())
+    peer_forbidden(mut t, "path-retire-cid", [0x3e79, 0, 0])
+    peer_forbidden(mut t, "max-path-id", [0x3e7a, 5])
+    peer_forbidden(mut t, "paths-blocked", [0x3e7b, 1])
+    peer_forbidden(mut t, "path-cids-blocked", [0x3e7c, 0, 1])
+    peer_forbidden(mut t, "stream-fin", [0x0b, 0, 1, 7])
+    peer_rule(mut t, "allowed-in-handshake", HS, true, 1, [0x01, 0x00, 0x02, 0, 0, 0, 0], PEER_NONE)
+    peer_rule(mut t, "close-in-handshake", HS, true, 1, [0x1c, 10, 0, 0], PEER_NONE)
+    peer_rule(mut t, "close-in-initial", FRESH, false, 0, [0x1c, 10, 0, 0], PEER_NONE)
+    peer_rule(mut t, "no-frames", OPEN, true, 2, [], 0x0a)
+    peer_rule(mut t, "no-frames-handshake", HS, true, 1, [], 0x0a)
+    peer_rule(mut t, "no-frames-client", HS, false, 2, [], 0x0a)
+    peer_rule(mut t, "unknown-frame-type", OPEN, true, 2, [0x1f], 0x07)
+    peer_rule(mut t, "unknown-frame-type-large", OPEN, false, 2, [0x3e70], 0x07)
+    peer_rule(mut t, "unknown-frame-type-handshake", HS, true, 1, [0x1f], 0x07)
+    peer_rule(mut t, "truncated-frame", OPEN, true, 2, [0x04, 0], 0x07)
+}
+
+// RFC 9000 section 13.1: an ACK for a packet that was never sent. Sections 19.3, 19.6, 19.7,
+// 19.20 and RFC 9001 sections 4 and 6.
+priv fn peer_handshake_rules(mut t: Trace) {
+    let top: u64 = (1 << 62) - 1
+    peer_rule(mut t, "ack-unsent", OPEN, true, 2, [0x02, 1000, 0, 0, 0], 0x0a)
+    peer_rule(mut t, "ack-unsent-client", OPEN, false, 2, [0x02, 1000, 0, 0, 0], 0x0a)
+    peer_rule(mut t, "ack-unsent-range", OPEN, true, 2, [0x02, 1000, 0, 1, 0, 5, 0], 0x0a)
+    peer_rule(mut t, "ack-unsent-ecn", OPEN, true, 2, [0x03, 1000, 0, 0, 0, 0, 0, 0], 0x0a)
+    peer_rule(mut t, "ack-unsent-handshake", HS, true, 1, [0x02, 1000, 0, 0, 0], 0x0a)
+    peer_rule(mut t, "ack-unsent-handshake-client", HS, false, 1, [0x02, 1000, 0, 0, 0], 0x0a)
+    peer_rule(mut t, "ack-unsent-initial", FRESH, true, 0, [0x02, 1000, 0, 0, 0], 0x0a)
+    peer_rule(mut t, "ack-unsent-initial-client", FRESH, false, 0, [0x02, 1000, 0, 0, 0], 0x0a)
+    let moment = OPEN
+    while moment <= PATHS {
+        // The first number that was not sent, and the one before it.
+        let p = peer_at(mut t, moment)
+        let next = peer_next_pn(p.server, .Path(0))
+        peer_hit(mut t, mut p, "ack-next-number", true, peer_hostile(2, peer_varints([0x02, next, 0, 0, 0])), 0x0a, 0x0a)
+        let q = peer_at(mut t, moment)
+        let last = peer_next_pn(q.server, .Path(0)).saturating_sub(1)
+        peer_hit(mut t, mut q, "ack-last-number", true, peer_hostile(2, peer_varints([0x02, last, 0, 0, 0])), PEER_NONE, PEER_NONE)
+        moment += 1
+    }
+    peer_rule(mut t, "ack-range-below-zero", OPEN, true, 2, [0x02, 0, 0, 0, 1], 0x07)
+    peer_rule(mut t, "ack-gap-below-zero", OPEN, true, 2, [0x02, 3, 0, 1, 0, 5, 0], 0x07)
+    peer_rule(mut t, "crypto-buffer-exceeded", OPEN, true, 2, [0x06, 65537, 1, 7], 0x0d)
+    peer_rule(mut t, "crypto-buffer-exceeded-handshake", HS, true, 1, [0x06, 65537, 1, 7], 0x0d)
+    peer_rule(mut t, "crypto-buffer-enough", OPEN, true, 2, [0x06, 4000, 1, 7], PEER_NONE)
+    peer_either(mut t, "crypto-past-2-62", OPEN, true, 2, [0x06, top, 1, 7], 0x07, 0x0d)
+    peer_rule(mut t, "new-token-empty", OPEN, false, 2, [0x07, 0], 0x07)
+    peer_rule(mut t, "new-token-at-server", OPEN, true, 2, [0x07, 1, 7], 0x0a)
+    peer_rule(mut t, "new-token-at-client", OPEN, false, 2, [0x07, 1, 7], PEER_NONE)
+    peer_rule(mut t, "handshake-done-at-server", OPEN, true, 2, [0x1e], 0x0a)
+    peer_rule(mut t, "handshake-done-twice", OPEN, false, 2, [0x1e, 0x1e], PEER_NONE)
+    peer_rule(mut t, "handshake-done-awaited", HS, false, 2, [0x1e], PEER_NONE)
+    // RFC 9001 section 5.7: a server does not process 1-RTT packets before its handshake ends.
+    peer_rule(mut t, "one-rtt-before-handshake", HS, true, 2, [0x1e], PEER_NONE)
+    // RFC 9001 section 4.1.3: no data past what TLS read at a level that it has left.
+    peer_rule(mut t, "crypto-past-earlier-level", HS, false, 0, [0x06, 1000, 1, 7], 0x0a)
+    peer_rule(mut t, "crypto-old-data", HS, false, 0, [0x06, 0, 1, 2], PEER_NONE)
+    // A TLS message that nobody expects is for TLS to report: alert unexpected_message.
+    peer_rule(mut t, "unexpected-tls-message", OPEN, true, 2, [0x06, 0, 4, 9, 0, 0, 0], 0x10a)
+    peer_rule(mut t, "path-response-unasked", OPEN, true, 2, [0x1b, 1, 2, 3, 4, 5, 6, 7, 8], PEER_NONE)
+    peer_rule(mut t, "path-challenge", OPEN, true, 2, [0x1a, 1, 2, 3, 4, 5, 6, 7, 8], PEER_NONE)
+}
+
+priv fn peer_held_ids(c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> Vec<Vec<u8>> {
+    let held: Vec<Vec<u8>> = Vec.new()
+    for own in c.local_cids {
+        held.push(own.id.clone())
+    }
+    held
+}
+
+// The one of `held` that no longer leads to the connection.
+priv fn peer_gone_id(c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>, held: Vec<Vec<u8>>) -> Vec<u8> {
+    let gone: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < held.len() {
+        if c.cid_owner(held[i].view_of()).is_none() {
+            gone = held[i].clone()
+        }
+        i += 1
+    }
+    gone
+}
+
+// RFC 9000 sections 5.1, 19.15 and 19.16.
+priv fn peer_cid_rules(mut t: Trace) {
+    // The peer holds sequence numbers 0 to 3 under a limit of 4.
+    let four = peer_new_cid([0x18, 4, 0], 8, 9)
+    let fourth = peer_new_cid([0x18, 4, 1], 8, 9)
+    peer_rule(mut t, "cid-over-limit", OPEN, true, 2, four.view_of(), 0x09)
+    peer_rule(mut t, "cid-at-limit", OPEN, true, 2, fourth.view_of(), PEER_NONE)
+    peer_rule(mut t, "cid-same-frame-twice", OPEN, true, 2, peer_join(fourth.view_of(), fourth.view_of()).view_of(), PEER_NONE)
+    peer_either(mut t, "cid-same-id-other-number", OPEN, true, 2, peer_join(fourth.view_of(), peer_new_cid([0x18, 5, 2], 8, 9).view_of()).view_of(), 0x0a, PEER_NONE)
+    peer_either(mut t, "cid-same-number-other-id", OPEN, true, 2, peer_join(fourth.view_of(), peer_new_cid([0x18, 4, 1], 8, 11).view_of()).view_of(), 0x0a, PEER_NONE)
+    peer_rule(mut t, "cid-already-retired", OPEN, true, 2, peer_join(peer_new_cid([0x18, 5, 5], 8, 13).view_of(), four.view_of()).view_of(), PEER_NONE)
+    peer_rule(mut t, "cid-length-zero", OPEN, true, 2, peer_new_cid([0x18, 4, 1], 0, 9).view_of(), 0x07)
+    peer_rule(mut t, "cid-length-21", OPEN, true, 2, peer_new_cid([0x18, 4, 1], 21, 9).view_of(), 0x07)
+    peer_rule(mut t, "cid-retire-prior-above-number", OPEN, true, 2, peer_new_cid([0x18, 4, 5], 8, 9).view_of(), 0x07)
+    peer_rule(mut t, "retire-unsent", OPEN, true, 2, [0x19, 100], 0x0a)
+    peer_rule(mut t, "retire-next-number", OPEN, true, 2, [0x19, 4], 0x0a)
+    peer_rule(mut t, "retire-unsent-client", OPEN, false, 2, [0x19, 100], 0x0a)
+    peer_either(mut t, "retire-the-id-in-use", OPEN, true, 2, [0x19, 0], 0x0a, PEER_NONE)
+    peer_rule(mut t, "retire-twice", OPEN, true, 2, [0x19, 1, 0x19, 1], PEER_NONE)
+    // An ID that was retired names no connection any more.
+    let to_server = true
+    loop {
+        let p = peer_at(mut t, OPEN)
+        let held = if to_server { peer_held_ids(p.server) } else { peer_held_ids(p.client) }
+        let code = peer_strike(mut t, mut p, "retire-one", to_server, peer_hostile(2, peer_varints([0x19, 1])))
+        peer_verdict(mut t, "retire-one", code, PEER_NONE, PEER_NONE)
+        let gone = if to_server { peer_gone_id(p.server, held) } else { peer_gone_id(p.client, held) }
+        let frame = if to_server { peer_varints([0x1e]) } else { peer_varints([0x19, 100]) }
+        let h = peer_hostile(2, move frame)
+        h.dcid = .Some(move gone)
+        peer_hit(mut t, mut p, "retired-id-used-again", to_server, move h, PEER_NONE, PEER_NONE)
+        if !to_server {
+            break
+        }
+        to_server = false
+    }
+    // A side whose peer asked for no connection ID may not send it one.
+    let s = peer_setup(1)
+    s.client_cid_len = 0
+    let p = peer_at_setup(mut t, OPEN, s)
+    peer_hit(mut t, mut p, "cid-for-empty-destination", true, peer_hostile(2, peer_varints(fourth.view_of())), 0x0a, 0x0a)
+    let q = peer_at_setup(mut t, OPEN, s)
+    peer_hit(mut t, mut q, "retire-at-empty-id", false, peer_hostile(2, peer_varints([0x19, 0])), 0x0a, 0x0a)
+}
+
+// RFC 9000 sections 10, 12.3, 14.1 and 17, and RFC 9001 section 6.6.
+priv fn peer_packet_rules(mut t: Trace) {
+    let bits: u8 = 0x08
+    while bits <= 0x10 {
+        let p = peer_at(mut t, OPEN)
+        let h = peer_hostile(2, peer_varints([0x01]))
+        h.bits = bits
+        peer_hit(mut t, mut p, "reserved-bits-short", true, move h, 0x0a, 0x0a)
+        bits += 0x08
+    }
+    bits = 0x04
+    while bits <= 0x08 {
+        let p = peer_at(mut t, HS)
+        let h = peer_hostile(1, peer_varints([0x01]))
+        h.bits = bits
+        peer_hit(mut t, mut p, "reserved-bits-handshake", true, move h, 0x0a, 0x0a)
+        let q = peer_at(mut t, FRESH)
+        let initial = peer_hostile(0, peer_varints([0x01]))
+        initial.bits = bits
+        peer_hit(mut t, mut q, "reserved-bits-initial", true, move initial, 0x0a, 0x0a)
+        bits += 0x04
+    }
+    let p = peer_at(mut t, OPEN)
+    let h = peer_hostile(2, peer_varints([0x01]))
+    h.bits = 0x20
+    peer_hit(mut t, mut p, "spin-bit", true, move h, PEER_NONE, PEER_NONE)
+    let small = peer_at(mut t, FRESH)
+    let unpadded = peer_hostile(0, peer_varints([0x1e]))
+    unpadded.pad = false
+    peer_hit(mut t, mut small, "initial-in-small-datagram", true, move unpadded, PEER_NONE, PEER_NONE)
+    let fresh = peer_at(mut t, FRESH)
+    let tokened = peer_hostile(0, peer_varints([0x1e]))
+    tokened.token.push(1)
+    peer_hit(mut t, mut fresh, "server-initial-with-token", false, move tokened, PEER_NONE, 0x0a)
+    // RFC 9000 section 7.2: packets with another source connection ID are not ours.
+    let to_server = true
+    loop {
+        let q = peer_at(mut t, HS)
+        if to_server {
+            q.client.ids.local = peer_cid(5, 8)
+        } else {
+            q.server.ids.local = peer_cid(5, 8)
+        }
+        let level: u64 = if to_server { 1 } else { 0 }
+        peer_hit(mut t, mut q, "other-source-id", to_server, peer_hostile(level, peer_varints([0x1e])), PEER_NONE, PEER_NONE)
+        if !to_server {
+            break
+        }
+        to_server = false
+    }
+    let twice = peer_at(mut t, OPEN)
+    let number = peer_next_pn(twice.client, .Path(0))
+    peer_hit(mut t, mut twice, "first-of-a-number", true, peer_hostile(2, peer_varints([0x01])), PEER_NONE, PEER_NONE)
+    let again = peer_hostile(2, peer_varints([0x1e]))
+    again.pn = .Some(number)
+    peer_hit(mut t, mut twice, "second-of-a-number", true, move again, PEER_NONE, PEER_NONE)
+    let left: u64 = 1
+    loop {
+        let q = peer_at(mut t, OPEN)
+        q.server.forged = quiqed.engine.connection.MAX_FORGED - left
+        let forged = peer_hostile(2, peer_varints([0x01]))
+        forged.pn = .Some(1000)
+        peer_header(mut t, "forged", true, forged)
+        let datagram = peer_send_from(mut q, true, forged)
+        let at_end = datagram.len() - 1
+        datagram[at_end] ^= 1
+        peer_deliver(mut q, true, 0, mut datagram)
+        let code = peer_report(mut t, mut q, true, false)
+        let want: u64 = if left == 0 { 0x0f } else { PEER_NONE }
+        peer_verdict(mut t, "forged-packet", code, want, want)
+        if left == 0 {
+            break
+        }
+        left = 0
+    }
+    // Nothing that arrives after a close makes a second one.
+    peer_rule(mut t, "closing-handshake-done", CLOSING, true, 2, [0x1e], PEER_NONE)
+    peer_rule(mut t, "closing-ack-unsent", CLOSING, false, 2, [0x02, 1000, 0, 0, 0], PEER_NONE)
+    peer_rule(mut t, "closing-stream", CLOSING, true, 2, [0x0a, 16, 1, 7], PEER_NONE)
+    peer_rule(mut t, "closing-close", CLOSING, true, 2, [0x1c, 0, 0, 0], PEER_NONE)
+}
+
+// Draft-21 sections 2 to 4.
+priv fn peer_path_rules(mut t: Trace) {
+    let over: u64 = 1 << 32
+    peer_rule(mut t, "path-frame-without-multipath", OPEN, true, 2, [0x3e7a, 5], 0x0a)
+    // Both sides allow path IDs up to 3.
+    peer_rule(mut t, "path-ack-over-limit", PATHS, true, 2, [0x3e, 4, 0, 0, 0, 0], 0x0a)
+    peer_rule(mut t, "path-abandon-over-limit", PATHS, true, 2, [0x3e75, 4, 0], 0x0a)
+    peer_rule(mut t, "path-backup-over-limit", PATHS, true, 2, [0x3e76, 4, 0], 0x0a)
+    peer_rule(mut t, "path-available-over-limit", PATHS, true, 2, [0x3e77, 4, 0], 0x0a)
+    peer_rule(mut t, "path-new-cid-over-limit-id", PATHS, true, 2, peer_new_cid([0x3e78, 4, 0, 0], 8, 9).view_of(), 0x0a)
+    peer_rule(mut t, "path-retire-over-limit", PATHS, true, 2, [0x3e79, 4, 0], 0x0a)
+    peer_rule(mut t, "path-cids-blocked-over-limit", PATHS, true, 2, [0x3e7c, 4, 0], 0x0a)
+    peer_rule(mut t, "paths-blocked-over-limit", PATHS, true, 2, [0x3e7b, 4], 0x0a)
+    peer_rule(mut t, "paths-blocked-at-limit", PATHS, true, 2, [0x3e7b, 3], PEER_NONE)
+    peer_rule(mut t, "max-path-id-below-initial", PATHS, true, 2, [0x3e7a, 2], 0x0a)
+    peer_rule(mut t, "max-path-id-same", PATHS, true, 2, [0x3e7a, 3], PEER_NONE)
+    peer_rule(mut t, "max-path-id-higher-then-lower", PATHS, true, 2, [0x3e7a, 9, 0x3e7a, 4], PEER_NONE)
+    // docs/design.md: path IDs that do not fit are a FRAME_ENCODING_ERROR here, on purpose.
+    peer_rule(mut t, "max-path-id-over-32-bits-deliberate", PATHS, true, 2, [0x3e7a, over], 0x07)
+    peer_rule(mut t, "path-id-over-32-bits-deliberate", PATHS, true, 2, [0x3e75, over, 0], 0x07)
+    peer_rule(mut t, "path-cids-blocked-next", PATHS, true, 2, [0x3e7c, 0, 4], PEER_NONE)
+    peer_rule(mut t, "path-cids-blocked-too-high", PATHS, true, 2, [0x3e7c, 0, 5], 0x0a)
+    peer_rule(mut t, "path-cids-blocked-unused-too-high", PATHS, true, 2, [0x3e7c, 2, 100], 0x0a)
+    peer_rule(mut t, "path-ack-unsent-open", PATHS, true, 2, [0x3e, 1, 1000, 0, 0, 0], 0x0a)
+    peer_rule(mut t, "path-ack-unsent-first", PATHS, false, 2, [0x3e, 0, 1000, 0, 0, 0], 0x0a)
+    peer_rule(mut t, "path-ack-unsent-unused", PATHS, true, 2, [0x3e, 2, 0, 0, 0, 0], 0x0a)
+    peer_rule(mut t, "path-ack-unsent-last-unused", PATHS, true, 2, [0x3e, 3, 0, 0, 0, 0], 0x0a)
+    peer_rule(mut t, "ack-unsent-multipath", PATHS, true, 2, [0x02, 1000, 0, 0, 0], 0x0a)
+    // The peer holds sequence numbers 0 and 1 of the other paths.
+    let path: u64 = 1
+    while path <= 2 {
+        let two = peer_join(peer_new_cid([0x3e78, path, 2, 0], 8, 9).view_of(), peer_new_cid([0x3e78, path, 3, 0], 8, 11).view_of())
+        peer_rule(mut t, "path-new-cid-at-limit", PATHS, true, 2, two.view_of(), PEER_NONE)
+        let three = peer_join(two.view_of(), peer_new_cid([0x3e78, path, 4, 0], 8, 13).view_of())
+        peer_rule(mut t, "path-new-cid-over-limit", PATHS, true, 2, three.view_of(), 0x09)
+        path += 1
+    }
+    peer_rule(mut t, "path-retire-unsent", PATHS, true, 2, [0x3e79, 1, 100], 0x0a)
+    peer_rule(mut t, "path-retire-unsent-unused", PATHS, true, 2, [0x3e79, 2, 4], 0x0a)
+    peer_rule(mut t, "path-status-older", PATHS, true, 2, [0x3e76, 1, 5, 0x3e77, 1, 3], PEER_NONE)
+    peer_rule(mut t, "path-abandon-unused", PATHS, true, 2, [0x3e75, 2, 0], PEER_NONE)
+    peer_rule(mut t, "path-abandon-twice", PATHS, true, 2, [0x3e75, 1, 0, 0x3e75, 1, 0], PEER_NONE)
+    peer_rule(mut t, "path-abandon-both", PATHS, true, 2, [0x3e75, 1, 0, 0x3e75, 0, 0], 0x00)
+    peer_rule(mut t, "leaving-path-abandon-again", LEAVING, true, 2, [0x3e75, 1, 0], PEER_NONE)
+    peer_rule(mut t, "leaving-path-ack-old", LEAVING, true, 2, [0x3e, 1, 0, 0, 0, 0], PEER_NONE)
+    peer_rule(mut t, "leaving-path-status", LEAVING, true, 2, [0x3e76, 1, 9], PEER_NONE)
+    peer_rule(mut t, "leaving-path-new-cid", LEAVING, true, 2, peer_new_cid([0x3e78, 1, 4, 0], 8, 9).view_of(), PEER_NONE)
+    // Draft-21 section 4 has frames for an abandoned path ignored if they cannot be processed.
+    peer_either(mut t, "leaving-path-retire", LEAVING, true, 2, [0x3e79, 1, 100], PEER_NONE, 0x0a)
+    peer_rule(mut t, "leaving-handshake-done", LEAVING, true, 2, [0x1e], 0x0a)
+    // A packet that was on its way when the path was given up.
+    let p = peer_at(mut t, PATHS)
+    let h = peer_hostile(2, peer_varints([0x0a, 0, 1, 7]))
+    h.path = 1
+    h.dcid = peer_remote_id(p.client, 1)
+    peer_abandon_path(mut p)
+    peer_flush(mut p, false, true)
+    peer_drop_events(mut p.client)
+    peer_drop_events(mut p.server)
+    peer_hit(mut t, mut p, "leaving-stream-on-the-path", true, move h, PEER_NONE, PEER_NONE)
+}
+
+// A transport parameter with these bytes.
+priv fn peer_raw_param(mut wire: Vec<u8>, id: u64, value: [u8]) {
+    let head = peer_varints([id, value.len()])
+    wire.push_bytes(head.view_of())
+    wire.push_bytes(value)
+}
+
+priv fn peer_preferred_address(cid_len: u64, spare: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.filled(24, 10u8)
+    v.push(cid_len.to_u8())
+    let i: u64 = 0
+    while i < cid_len {
+        v.push(11)
+        i += 1
+    }
+    i = 0
+    while i < 16 + spare {
+        v.push(12)
+        i += 1
+    }
+    v
+}
+
+// The handshake with these parameters from one side, seen by the other.
+priv fn peer_tp(mut t: Trace, name: str, to_server: bool, s: PeerSetup, move wire: Vec<u8>, want: u64, alt: u64) {
+    t.text("peer params name=")
+    t.text(name)
+    t.text(" to=")
+    t.text(conn_side_name(to_server))
+    t.text(" wire=")
+    t.hex(wire.view_of())
+    t.nl()
+    let other = if to_server {
+        quiqed.engine.params.encode(peer_honest_server(s))
+    } else {
+        quiqed.engine.params.encode(peer_honest_client(s))
+    }
+    let p = if to_server {
+        peer_pair_with(s, move wire, move other)
+    } else {
+        peer_pair_with(s, move other, move wire)
+    }
+    peer_flush(mut p, false, true)
+    peer_flush(mut p, true, true)
+    if to_server {
+        peer_flush(mut p, false, true)
+    }
+    let code = peer_report(mut t, mut p, to_server, false)
+    peer_verdict(mut t, name, code, want, alt)
+}
+
+priv fn peer_tp_one(mut t: Trace, name: str, to_server: bool, s: PeerSetup, value: quiqed.engine.params.Params, want: u64, alt: u64) {
+    let wire = quiqed.engine.params.encode(value)
+    peer_tp(mut t, name, to_server, s, move wire, want, alt)
+}
+
+priv fn peer_tp_more(mut t: Trace, name: str, to_server: bool, s: PeerSetup, id: u64, value: [u8], want: u64) {
+    let honest = if to_server { peer_honest_client(s) } else { peer_honest_server(s) }
+    let wire = quiqed.engine.params.encode(honest)
+    peer_raw_param(mut wire, id, value)
+    peer_tp(mut t, name, to_server, s, move wire, want, want)
+}
+
+// RFC 9000 sections 7.3, 7.4 and 18.2.
+priv fn peer_param_rules(mut t: Trace) {
+    let s = peer_setup(1)
+    let v = peer_honest_server(s)
+    v.original_dcid = .None
+    peer_tp_one(mut t, "no-original-id", false, s, v, 0x08, 0x08)
+    v = peer_honest_server(s)
+    v.original_dcid = .Some(peer_cid(9, 8))
+    peer_tp_one(mut t, "wrong-original-id", false, s, v, 0x08, 0x0a)
+    v = peer_honest_server(s)
+    v.initial_source_cid = .None
+    peer_tp_one(mut t, "no-source-id-server", false, s, v, 0x08, 0x08)
+    v = peer_honest_server(s)
+    v.initial_source_cid = .Some(peer_cid(9, 8))
+    peer_tp_one(mut t, "wrong-source-id-server", false, s, v, 0x08, 0x0a)
+    v = peer_honest_server(s)
+    v.retry_source_cid = .Some(peer_cid(9, 8))
+    peer_tp_one(mut t, "retry-id-without-retry", false, s, v, 0x08, 0x0a)
+    v = peer_honest_client(s)
+    v.initial_source_cid = .None
+    peer_tp_one(mut t, "no-source-id-client", true, s, v, 0x08, 0x08)
+    v = peer_honest_client(s)
+    v.initial_source_cid = .Some(peer_cid(9, 8))
+    peer_tp_one(mut t, "wrong-source-id-client", true, s, v, 0x08, 0x0a)
+    v = peer_honest_client(s)
+    v.initial_source_cid = .Some(peer_cid(9, 21))
+    peer_tp_one(mut t, "source-id-21-bytes", true, s, v, 0x08, 0x08)
+    v = peer_honest_client(s)
+    v.max_udp_payload_size = 1199
+    peer_tp_one(mut t, "udp-size-1199", true, s, v, 0x08, 0x08)
+    v = peer_honest_client(s)
+    v.ack_delay_exponent = 21
+    peer_tp_one(mut t, "ack-delay-exponent-21", true, s, v, 0x08, 0x08)
+    v = peer_honest_client(s)
+    v.ack_delay_exponent = 20
+    peer_tp_one(mut t, "ack-delay-exponent-20", true, s, v, PEER_NONE, PEER_NONE)
+    v = peer_honest_client(s)
+    v.max_ack_delay = 1 << 14
+    peer_tp_one(mut t, "max-ack-delay-2-14", true, s, v, 0x08, 0x08)
+    v = peer_honest_client(s)
+    v.active_connection_id_limit = 1
+    peer_tp_one(mut t, "id-limit-1", true, s, v, 0x08, 0x08)
+    v = peer_honest_server(s)
+    v.active_connection_id_limit = 0
+    peer_tp_one(mut t, "id-limit-0", false, s, v, 0x08, 0x08)
+    v = peer_honest_client(s)
+    v.initial_max_streams_bidi = (1 << 60) + 1
+    peer_tp_one(mut t, "streams-bidi-over-2-60", true, s, v, 0x08, 0x08)
+    v = peer_honest_server(s)
+    v.initial_max_streams_uni = (1 << 60) + 1
+    peer_tp_one(mut t, "streams-uni-over-2-60", false, s, v, 0x08, 0x08)
+    let reset_token = [5u8; 16]
+    let reset_token_short = [5u8; 15]
+    let cut = [10u8; 30]
+    peer_tp_more(mut t, "client-original-id", true, s, 0x00, [1, 2, 3, 4], 0x08)
+    peer_tp_more(mut t, "client-reset-token", true, s, 0x02, reset_token, 0x08)
+    peer_tp_more(mut t, "client-preferred-address", true, s, 0x0d, peer_preferred_address(8, 0).view_of(), 0x08)
+    peer_tp_more(mut t, "client-retry-id", true, s, 0x10, [1, 2, 3, 4], 0x08)
+    peer_tp_more(mut t, "reset-token-15-bytes", false, s, 0x02, reset_token_short, 0x08)
+    peer_tp_more(mut t, "preferred-address", false, s, 0x0d, peer_preferred_address(8, 0).view_of(), PEER_NONE)
+    peer_tp_more(mut t, "preferred-address-empty-id", false, s, 0x0d, peer_preferred_address(0, 0).view_of(), 0x08)
+    peer_tp_more(mut t, "preferred-address-long-id", false, s, 0x0d, peer_preferred_address(21, 0).view_of(), 0x08)
+    peer_tp_more(mut t, "preferred-address-cut-off", false, s, 0x0d, cut, 0x08)
+    peer_tp_more(mut t, "preferred-address-too-long", false, s, 0x0d, peer_preferred_address(8, 1).view_of(), 0x08)
+    peer_tp_more(mut t, "parameter-twice", true, s, 0x01, [9], 0x08)
+    peer_tp_more(mut t, "unknown-parameter", true, s, 0x3b5, [1, 2, 3], PEER_NONE)
+    peer_tp_more(mut t, "migration-with-value", true, s, 0x0c, [0], 0x08)
+    peer_tp_more(mut t, "integer-with-tail", true, s, 0x0a, [3, 0], 0x08)
+    peer_tp_more(mut t, "integer-empty", true, s, 0x0a, [], 0x08)
+    let wire = quiqed.engine.params.encode(peer_honest_client(s))
+    wire.push(0x0a)
+    wire.push(0x05)
+    wire.push(0x03)
+    peer_tp(mut t, "parameter-cut-off", true, s, move wire, 0x08, 0x08)
+    let m = peer_setup(3)
+    v = peer_honest_client(m)
+    v.initial_max_path_id = .None
+    let long = quiqed.engine.params.encode(v)
+    let too_high = peer_varints([1 << 32])
+    peer_raw_param(mut long, 0x3e, too_high.view_of())
+    peer_tp(mut t, "path-id-parameter-over-32-bits", true, m, move long, 0x08, 0x08)
+    // Zero-length connection IDs.
+    let empty = peer_setup(3)
+    empty.client_cid_len = 0
+    v = peer_honest_client(empty)
+    v.initial_max_path_id = .Some(3)
+    peer_tp_one(mut t, "multipath-with-empty-id-client", true, empty, v, 0x0a, 0x0a)
+    empty = peer_setup(3)
+    empty.server_cid_len = 0
+    v = peer_honest_server(empty)
+    v.initial_max_path_id = .Some(3)
+    peer_tp_one(mut t, "multipath-with-empty-id-server", false, empty, v, 0x0a, 0x0a)
+    empty = peer_setup(1)
+    empty.server_cid_len = 0
+    peer_tp_more(mut t, "preferred-address-from-empty-id", false, empty, 0x0d, peer_preferred_address(8, 0).view_of(), 0x08)
+}
+
+priv fn peer_table(mut t: Trace) {
+    peer_stream_rules(mut t)
+    peer_credit_rules(mut t)
+    peer_level_rules(mut t)
+    peer_handshake_rules(mut t)
+    peer_cid_rules(mut t)
+    peer_packet_rules(mut t)
+    peer_path_rules(mut t)
+    peer_param_rules(mut t)
+}
+
+// ---------------------------------------------------------------------------
+// random payloads in connections that also carry honest traffic
+// ---------------------------------------------------------------------------
+
+priv fn peer_app(mut t: Trace, mut p: PeerPair, is_server: bool) {
+    let op = t.lcg.next(10)
+    let now = p.now
+    if is_server {
+        peer_app_step(mut t, mut p.server, is_server, op, now)
+    } else {
+        peer_app_step(mut t, mut p.client, is_server, op, now)
+    }
+}
+
+priv fn peer_app_step(mut t: Trace, mut c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>, is_server: bool, op: u64, now: u64) {
+    let own: u64 = if is_server { 1 } else { 0 }
+    let ids: [u64; 4] = [own, own + 4, own + 2, 1 - own]
+    let id = ids[t.lcg.next(4)]
+    let data = [3u8; 40]
+    let size = t.lcg.next(41)
+    if op == 0 {
+        match c.streams.open(.Bi) {
+            .Some(opened) => {}
+            .None => {}
+        }
+    } else if op == 1 {
+        match c.streams.open(.Uni) {
+            .Some(opened) => {}
+            .None => {}
+        }
+    } else if op <= 3 {
+        try {
+            let _ = c.streams.write(id, data[..size])?
+        } catch {
+            _ => {}
+        }
+    } else if op == 4 {
+        try {
+            c.streams.finish(id)?
+        } catch {
+            _ => {}
+        }
+    } else if op == 5 {
+        let datagram = peer_cid(4, size % 8)
+        try {
+            c.send_datagram(move datagram, true)?
+        } catch {
+            _ => {}
+        }
+    } else if op == 6 {
+        if size == 0 {
+            try {
+                c.streams.reset(id, 3)?
+            } catch {
+                _ => {}
+            }
+        } else {
+            try {
+                c.streams.stop(id, 3)?
+            } catch {
+                _ => {}
+            }
+        }
+    } else if op == 7 && !is_server {
+        try {
+            let _ = c.open_path(now, 1)?
+        } catch {
+            _ => {}
+        }
+    } else if op == 8 && !is_server && size < 6 {
+        try {
+            c.abandon_path(now, 1, 0)?
+        } catch {
+            _ => {}
+        }
+    }
+    loop {
+        match c.streams.accept(.Bi) {
+            .Some(accepted) => {}
+            .None => break,
+        }
+    }
+    loop {
+        match c.streams.accept(.Uni) {
+            .Some(accepted) => {}
+            .None => break,
+        }
+    }
+    let i: u64 = 0
+    while i < 4 {
+        let buf = [0u8; 64]
+        try {
+            let _ = c.streams.read(ids[i], mut buf)?
+        } catch {
+            _ => {}
+        }
+        i += 1
+    }
+}
+
+priv fn peer_pick(mut t: Trace, values: [u64]) -> u64 {
+    values[t.lcg.next(values.len())]
+}
+
+// A stream the receiver may hear about, now and then any other.
+priv fn peer_some_stream(mut t: Trace, to_server: bool) -> u64 {
+    if t.lcg.next(24) == 0 {
+        t.lcg.next(24)
+    } else if to_server {
+        peer_pick(mut t, [0, 0, 4, 8, 2, 6])
+    } else {
+        peer_pick(mut t, [0, 1, 1, 5, 3, 7])
+    }
+}
+
+priv fn peer_some_offset(mut t: Trace) -> u64 {
+    if t.lcg.next(24) == 0 {
+        2040 + t.lcg.next(10)
+    } else {
+        t.lcg.next(5) * 40
+    }
+}
+
+priv fn peer_some_path(mut t: Trace) -> u64 {
+    if t.lcg.next(16) == 0 {
+        t.lcg.next(6)
+    } else {
+        t.lcg.next(3)
+    }
+}
+
+// A packet number that the receiver has sent on the path, now and then one it has not.
+priv fn peer_some_acked(mut t: Trace, to: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>, id: quiqed.engine.connection.SpaceId) -> u64 {
+    let next = peer_next_pn(to, id)
+    if next == 0 || t.lcg.next(32) == 0 {
+        next + t.lcg.next(3)
+    } else {
+        next - 1 - t.lcg.next(if next < 8 { next } else { 8 })
+    }
+}
+
+priv fn peer_some_ack(mut t: Trace, mut v: Vec<u64>, to: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>, id: quiqed.engine.connection.SpaceId) {
+    let largest = peer_some_acked(mut t, to, id)
+    let first = if t.lcg.next(24) == 0 {
+        largest + 1
+    } else {
+        t.lcg.next((if largest < 6 { largest } else { 6 }) + 1)
+    }
+    v.push(largest)
+    v.push(t.lcg.next(100))
+    let more = largest >= first + 3 && t.lcg.next(4) == 0
+    v.push(if more { 1 } else { 0 })
+    v.push(first)
+    if more {
+        v.push(0)
+        v.push(0)
+    }
+}
+
+// A connection ID frame whose number, bytes and token mostly agree with one another.
+priv fn peer_some_cid(mut t: Trace, head: [u64]) -> Vec<u64> {
+    let sequence = 2 + t.lcg.next(8)
+    let back = t.lcg.next(4)
+    let retire = if t.lcg.next(24) == 0 { sequence + 1 } else { sequence.saturating_sub(back) }
+    let tag = if t.lcg.next(24) == 0 { 20 + t.lcg.next(3) } else { 20 + sequence * 2 }
+    let len = if t.lcg.next(32) == 0 { peer_pick(mut t, [0, 1, 20, 21]) } else { 8 }
+    let v: Vec<u64> = Vec.new()
+    for x in head {
+        v.push(x)
+    }
+    v.push(sequence)
+    v.push(retire)
+    peer_new_cid(v.view_of(), len, tag)
+}
+
+priv fn peer_some_path_frame(mut t: Trace, mut v: Vec<u64>, to: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) {
+    let which = t.lcg.next(10)
+    let path = peer_some_path(mut t)
+    if which <= 2 {
+        v.push(0x3e)
+        v.push(path)
+        peer_some_ack(mut t, mut v, to, .Path(path.to_u32()))
+    } else if which == 3 {
+        let kind: u64 = if t.lcg.next(4) == 0 { 0x3e75 } else { 0x3e76 }
+        v.push(kind)
+        v.push(path)
+        v.push(t.lcg.next(4))
+    } else if which == 4 {
+        v.push(0x3e76 + t.lcg.next(2))
+        v.push(path)
+        v.push(t.lcg.next(8))
+    } else if which == 5 {
+        let head: [u64; 2] = [0x3e78, path]
+        let frame = peer_some_cid(mut t, head)
+        for x in frame {
+            v.push(x)
+        }
+    } else if which == 6 {
+        v.push(0x3e79)
+        v.push(path)
+        v.push(if t.lcg.next(8) == 0 { 4 + t.lcg.next(100) } else { t.lcg.next(4) })
+    } else if which == 7 {
+        v.push(0x3e7a)
+        v.push(if t.lcg.next(12) == 0 { t.lcg.next(3) } else { 3 + t.lcg.next(6) })
+    } else if which == 8 {
+        v.push(0x3e7b)
+        v.push(if t.lcg.next(12) == 0 { 4 + t.lcg.next(3) } else { t.lcg.next(4) })
+    } else {
+        v.push(0x3e7c)
+        v.push(path)
+        v.push(if t.lcg.next(8) == 0 { 5 + t.lcg.next(100) } else { t.lcg.next(5) })
+    }
+}
+
+// One frame as bytes. `to` is the receiver, whose state the fields are taken from.
+priv fn peer_some_frame(mut t: Trace, to: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>, level: u64, path: u32) -> Vec<u8> {
+    let to_server = to.side == quiqed.engine.crypto.Side.Server
+    let kind = t.lcg.next(32)
+    // Initial and Handshake packets mostly hold what they may.
+    if level < 2 && t.lcg.next(16) != 0 {
+        kind = peer_pick(mut t, [0, 1, 2, 3, 21])
+    }
+    let v: Vec<u64> = Vec.new()
+    if kind == 0 {
+        v.push(0x00)
+        v.push(0x00)
+    } else if kind == 1 {
+        v.push(0x01)
+    } else if kind <= 5 {
+        let ecn = t.lcg.next(8) == 0
+        v.push(if ecn { 0x03 } else { 0x02 })
+        let id = peer_space_of(level, if to.multipath { 0 } else { path })
+        peer_some_ack(mut t, mut v, to, id)
+        if ecn {
+            v.push(t.lcg.next(4))
+            v.push(t.lcg.next(4))
+            v.push(t.lcg.next(4))
+        }
+    } else if kind <= 10 {
+        let fin: u64 = if t.lcg.next(12) == 0 { 1 } else { 0 }
+        let id = peer_some_stream(mut t, to_server)
+        let offset = peer_some_offset(mut t)
+        let len = t.lcg.next(5)
+        v.push(0x0e + fin)
+        v.push(id)
+        v.push(offset)
+        v.push(len)
+        let i: u64 = 0
+        while i < len {
+            v.push(3)
+            i += 1
+        }
+    } else if kind == 11 {
+        v.push(0x04)
+        v.push(peer_some_stream(mut t, to_server))
+        v.push(t.lcg.next(4))
+        v.push(if t.lcg.next(16) == 0 { 2048 + t.lcg.next(3) } else { 164 + t.lcg.next(3) })
+    } else if kind == 12 {
+        v.push(0x05)
+        v.push(peer_some_stream(mut t, to_server))
+        v.push(t.lcg.next(4))
+    } else if kind == 13 {
+        v.push(0x10)
+        v.push(if t.lcg.next(2) == 0 { 4096 + t.lcg.next(5000) } else { t.lcg.next(5000) })
+    } else if kind == 14 {
+        v.push(0x11)
+        v.push(peer_some_stream(mut t, to_server))
+        v.push(t.lcg.next(9000))
+    } else if kind == 15 {
+        v.push(0x12 + t.lcg.next(2))
+        v.push(if t.lcg.next(32) == 0 { (1 << 60) + 1 } else { t.lcg.next(20) })
+    } else if kind == 16 {
+        let which = t.lcg.next(3)
+        if which == 0 {
+            v.push(0x14)
+            v.push(t.lcg.next(5000))
+        } else if which == 1 {
+            v.push(0x15)
+            v.push(peer_some_stream(mut t, to_server))
+            v.push(t.lcg.next(3000))
+        } else {
+            v.push(0x16 + t.lcg.next(2))
+            v.push(t.lcg.next(9))
+        }
+    } else if kind <= 18 {
+        v = peer_some_cid(mut t, [0x18])
+    } else if kind == 19 {
+        v.push(0x19)
+        v.push(if t.lcg.next(12) == 0 { 4 + t.lcg.next(100) } else { t.lcg.next(4) })
+    } else if kind == 20 {
+        v.push(0x1a + t.lcg.next(2))
+        let i: u64 = 0
+        while i < 8 {
+            v.push(t.lcg.next(3))
+            i += 1
+        }
+    } else if kind == 21 {
+        // A message that never gets whole, unless it starts at the front.
+        let offset = if t.lcg.next(64) == 0 {
+            0
+        } else if t.lcg.next(64) == 0 {
+            65536 + t.lcg.next(4)
+        } else {
+            5000 + t.lcg.next(100)
+        }
+        v.push(0x06)
+        v.push(offset)
+        v.push(4)
+        v.push(9)
+        v.push(0)
+        v.push(0)
+        v.push(t.lcg.next(2))
+    } else if kind == 22 {
+        let len = if t.lcg.next(24) == 0 { 9 + t.lcg.next(3) } else { t.lcg.next(9) }
+        v.push(0x31)
+        v.push(len)
+        let i: u64 = 0
+        while i < len {
+            v.push(5)
+            i += 1
+        }
+    } else if kind <= 26 {
+        if to.multipath || t.lcg.next(16) == 0 {
+            peer_some_path_frame(mut t, mut v, to)
+        } else {
+            v.push(0x01)
+        }
+    } else if kind == 27 {
+        if !to_server || t.lcg.next(12) == 0 {
+            v.push(if t.lcg.next(2) == 0 { 0x1e } else { 0x07 })
+            if v[0] == 0x07 {
+                v.push(1)
+                v.push(7)
+            }
+        } else {
+            v.push(0x01)
+        }
+    } else if kind == 28 {
+        if t.lcg.next(12) == 0 {
+            v.push(0x1c + t.lcg.next(2))
+            v.push(t.lcg.next(20))
+            if v[0] == 0x1c {
+                v.push(0)
+            }
+            v.push(0)
+        } else {
+            v.push(0x01)
+        }
+    } else if kind == 29 {
+        // Bytes that the encoders of the trace wrote, most of them with extreme values.
+        if t.lcg.next(4) == 0 && t.samples.len() > 0 {
+            let at = t.lcg.next(t.samples.len())
+            if t.samples[at].len() <= 200 {
+                return t.samples[at].clone()
+            }
+        }
+        v.push(0x01)
+    } else if kind == 30 {
+        let bytes: Vec<u8> = Vec.new()
+        if t.lcg.next(6) == 0 {
+            let len = 1 + t.lcg.next(8)
+            let i: u64 = 0
+            while i < len {
+                bytes.push(t.lcg.byte())
+                i += 1
+            }
+            return bytes
+        }
+        v.push(0x01)
+    } else {
+        v.push(0x01)
+    }
+    peer_varints(v.view_of())
+}
+
+priv struct PeerTally {
+    packets: u64
+    accepted: u64
+    frames: u64
+}
+
+priv fn peer_inject(mut t: Trace, mut p: PeerPair, mut tally: PeerTally) {
+    let to_server = t.lcg.next(2) == 0
+    // A side that is gone hears nothing more, so the other one gets the packet.
+    if if to_server { peer_ended(p.server) } else { peer_ended(p.client) } {
+        to_server = !to_server
+    }
+    let h = peer_hostile(2, Vec.new())
+    if to_server {
+        peer_aim(mut t, p.client, mut h)
+    } else {
+        peer_aim(mut t, p.server, mut h)
+    }
+    if t.lcg.next(128) == 0 {
+        h.bits = if h.level == 2 { 0x08 } else { 0x04 }
+    }
+    let count = 1 + t.lcg.next(3)
+    let i: u64 = 0
+    while i < count {
+        let frame = if to_server {
+            peer_some_frame(mut t, p.server, h.level, h.path)
+        } else {
+            peer_some_frame(mut t, p.client, h.level, h.path)
+        }
+        h.payload.push_bytes(frame.view_of())
+        i += 1
+    }
+    let open = if to_server { !peer_ended(p.server) } else { !peer_ended(p.client) }
+    let before = peer_received(p, to_server)
+    let datagram = peer_send_from(mut p, to_server, h)
+    peer_header(mut t, "random", to_server, h)
+    if datagram.len() == 0 {
+        t.text("peer unsendable\n")
+        return
+    }
+    peer_deliver(mut p, to_server, h.path, mut datagram)
+    if open {
+        tally.packets += 1
+        tally.frames += count
+        let still = if to_server { !peer_ended(p.server) } else { !peer_ended(p.client) }
+        if still && peer_received(p, to_server) > before {
+            tally.accepted += 1
+        }
+    }
+    let _ = peer_report(mut t, mut p, to_server, true)
+}
+
+// Level, path and number of a random packet of `from`.
+priv fn peer_aim(mut t: Trace, from: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>, mut h: PeerHostile) {
+    let early = !from.handshake_confirmed && t.lcg.next(2) == 0
+    if early {
+        h.level = t.lcg.next(3)
+    }
+    if !from.tls.ready(peer_level_of(h.level)) {
+        h.level = 1
+    }
+    if !from.tls.ready(peer_level_of(h.level)) {
+        h.level = 0
+    }
+    if h.level == 2 && from.multipath && t.lcg.next(3) == 0 {
+        h.path = t.lcg.next(3).to_u32()
+    }
+    if t.lcg.next(48) == 0 {
+        h.pn = .Some(peer_next_pn(from, peer_space_of(h.level, h.path)).saturating_sub(1))
+    }
+}
+
+priv fn peer_random_run(mut t: Trace, index: u64, mut tally: PeerTally) {
+    let multipath = t.lcg.next(2) == 0
+    let s = peer_setup(if multipath { 3 } else { 1 })
+    s.seed = 100 + index
+    let p = peer_pair(s)
+    // The first moment of a hostile packet, at times within the handshake.
+    let first = t.lcg.next(8)
+    t.text("peer run=")
+    t.num(index)
+    t.text(" multipath=")
+    t.boolean(multipath)
+    t.nl()
+    let round: u64 = 0
+    while round < 24 {
+        if round >= 3 {
+            peer_app(mut t, mut p, false)
+            peer_app(mut t, mut p, true)
+        }
+        peer_step(mut t, mut p)
+        peer_put_events(mut t, mut p, false, true)
+        peer_put_events(mut t, mut p, true, true)
+        if peer_ended(p.client) && peer_ended(p.server) {
+            break
+        }
+        if round >= first && t.lcg.next(2) == 0 {
+            peer_inject(mut t, mut p, mut tally)
+        }
+        round += 1
+    }
+    peer_put_state(mut t, p, false)
+    peer_put_state(mut t, p, true)
+}
+
+pub fn Trace.trace_peer(mut t: Trace) {
+    peer_table(mut t)
+    let tally = PeerTally { packets: 0, accepted: 0, frames: 0 }
+    let index: u64 = 0
+    while index < 500 {
+        peer_random_run(mut t, index, mut tally)
+        index += 1
+    }
+    t.text("peer total packets=")
+    t.num(tally.packets)
+    t.text(" accepted=")
+    t.num(tally.accepted)
+    t.text(" frames=")
+    t.num(tally.frames)
+    t.nl()
+}
