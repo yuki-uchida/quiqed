@@ -1,0 +1,543 @@
+namespace quiqed.tls.protection
+
+// Packet and header protection of QUIC (RFC 9001, sections 5 and 6) with the nonce of
+// draft-ietf-quic-multipath-21, section 2.4. The functions mean what those of the same name
+// in quiqed.engine.crypto.Crypto mean.
+
+const TAG_LEN: u64 = 16
+const SAMPLE_LEN: u64 = 16
+const MAX_PN: u64 = 0x3fff_ffff_ffff_ffff
+// RFC 9001, section 6.6. The limit of ChaCha20-Poly1305 is above the number of packet numbers.
+const AES_LIMIT: u64 = 1 << 23
+
+priv enum Aead {
+    Gcm(quiqed.crypto.gcm.AesGcm)
+    ChaCha(quiqed.crypto.chacha.ChaCha20Poly1305)
+}
+
+priv enum HeaderKey {
+    Aes(quiqed.crypto.aes.Aes)
+    ChaCha([u8; 32])
+}
+
+/// What a key update changes.
+priv struct PacketKey {
+    aead: Aead
+    iv: [u8; 12]
+}
+
+/// The keys of the Initial or the Handshake level.
+priv struct Fixed {
+    send: PacketKey
+    send_hp: HeaderKey
+    recv: PacketKey
+    recv_hp: HeaderKey
+    limit: u64
+}
+
+/// How much of the keys of one level has been used.
+priv struct Used {
+    packets: u64
+    /// Packet numbers below this one are used up.
+    next_pn: u64
+}
+
+priv struct PathSent {
+    path: u32
+    next_pn: u64
+}
+
+/// The packet numbers of one path that the current receive key has opened.
+priv struct PathSeen {
+    path: u32
+    low: u64
+    high: u64
+}
+
+priv struct OneRtt {
+    suite: quiqed.tls.schedule.Suite
+    send: PacketKey
+    send_hp: HeaderKey
+    recv_hp: HeaderKey
+    recv: PacketKey
+    /// Kept until the next update (docs/tls.md).
+    previous: Option<PacketKey>
+    /// Made ahead, so that a forged key phase bit costs no derivation.
+    next: PacketKey
+    send_secret: quiqed.crypto.hash.Digest
+    /// The secret of `next`.
+    next_secret: quiqed.crypto.hash.Digest
+    phase: bool
+    limit: u64
+}
+
+pub struct Protection {
+    side: quiqed.engine.crypto.Side
+    initial: Option<Fixed>
+    handshake: Option<Fixed>
+    one_rtt: Option<OneRtt>
+    /// The levels, in the order of `Level`, whose keys were installed once.
+    installed: [bool; 3]
+    initial_used: Used
+    handshake_used: Used
+    /// Packets sealed with the current 1-RTT keys, of all paths together.
+    one_rtt_packets: u64
+    one_rtt_sent: Vec<PathSent>
+    /// Of the current 1-RTT receive keys.
+    seen: Vec<PathSeen>
+    /// Holds a copy of the header for the AEAD, which cannot share the packet with the payload.
+    header: Vec<u8>
+    /// Holds a ciphertext while two keys are tried on it.
+    scratch: Vec<u8>
+}
+
+/// Has the Initial keys only.
+pub fn Protection.new(side: quiqed.engine.crypto.Side, dcid: [u8]) -> Protection {
+    let p = Protection {
+        side,
+        initial: .None,
+        handshake: .None,
+        one_rtt: .None,
+        installed: [false, false, false],
+        initial_used: Used { packets: 0, next_pn: 0 },
+        handshake_used: Used { packets: 0, next_pn: 0 },
+        one_rtt_packets: 0,
+        one_rtt_sent: Vec.new(),
+        seen: Vec.new(),
+        header: Vec.new(),
+        scratch: Vec.new(),
+    }
+    p.install(.Initial, .Aes128GcmSha256, quiqed.tls.schedule.initial(dcid))
+    p
+}
+
+priv fn packet_key(suite: quiqed.tls.schedule.Suite, keys: quiqed.tls.schedule.Keys) -> PacketKey {
+    let key = keys.key[0..suite.key_len()]
+    // The constructors refuse only a key of another length.
+    let aead: Aead = if suite == .ChaCha20Poly1305Sha256 {
+        let .Some(c) = quiqed.crypto.chacha.ChaCha20Poly1305.new(key) else { assert false }
+        .ChaCha(c)
+    } else {
+        let .Some(g) = quiqed.crypto.gcm.AesGcm.new(key) else { assert false }
+        .Gcm(g)
+    }
+    PacketKey { aead, iv: keys.iv }
+}
+
+priv fn header_key(suite: quiqed.tls.schedule.Suite, keys: quiqed.tls.schedule.Keys) -> HeaderKey {
+    if suite == .ChaCha20Poly1305Sha256 {
+        .ChaCha(keys.hp)
+    } else {
+        let .Some(aes) = quiqed.crypto.aes.Aes.new(keys.hp[0..suite.key_len()]) else { assert false }
+        .Aes(aes)
+    }
+}
+
+priv fn limit_of(suite: quiqed.tls.schedule.Suite) -> u64 {
+    if suite == .ChaCha20Poly1305Sha256 { MAX_PN + 1 } else { AES_LIMIT }
+}
+
+priv fn index_of(level: quiqed.engine.crypto.Level) -> u64 {
+    match level {
+        .Initial => 0,
+        .Handshake => 1,
+        .OneRtt => 2,
+    }
+}
+
+/// Gives a level its keys. A level that has had keys keeps what it has: a second set would
+/// start the packet numbers again, and discarded keys do not come back.
+pub fn Protection.install(
+    mut p: Protection,
+    level: quiqed.engine.crypto.Level,
+    suite: quiqed.tls.schedule.Suite,
+    secrets: quiqed.tls.schedule.Secrets,
+) {
+    if p.installed[index_of(level)] {
+        return
+    }
+    p.installed[index_of(level)] = true
+    let own = if p.side == .Client { secrets.client } else { secrets.server }
+    let theirs = if p.side == .Client { secrets.server } else { secrets.client }
+    let send = quiqed.tls.schedule.keys(suite, own)
+    let recv = quiqed.tls.schedule.keys(suite, theirs)
+    if level == .OneRtt {
+        let next_secret = quiqed.tls.schedule.next(suite.hash(), theirs)
+        p.one_rtt = .Some(OneRtt {
+            suite,
+            send: packet_key(suite, send),
+            send_hp: header_key(suite, send),
+            recv_hp: header_key(suite, recv),
+            recv: packet_key(suite, recv),
+            previous: .None,
+            next: packet_key(suite, quiqed.tls.schedule.keys(suite, next_secret)),
+            send_secret: own,
+            next_secret,
+            phase: false,
+            limit: limit_of(suite),
+        })
+        return
+    }
+    let fixed = Fixed {
+        send: packet_key(suite, send),
+        send_hp: header_key(suite, send),
+        recv: packet_key(suite, recv),
+        recv_hp: header_key(suite, recv),
+        limit: limit_of(suite),
+    }
+    if level == .Initial {
+        p.initial = .Some(fixed)
+    } else {
+        p.handshake = .Some(fixed)
+    }
+}
+
+pub fn Protection.ready(p: Protection, level: quiqed.engine.crypto.Level) -> bool {
+    match level {
+        .Initial => p.initial.is_some(),
+        .Handshake => p.handshake.is_some(),
+        .OneRtt => p.one_rtt.is_some(),
+    }
+}
+
+pub fn Protection.discard(mut p: Protection, level: quiqed.engine.crypto.Level) {
+    p.installed[index_of(level)] = true
+    match level {
+        .Initial => p.initial = .None,
+        .Handshake => p.handshake = .None,
+        .OneRtt => p.one_rtt = .None,
+    }
+}
+
+pub fn Protection.key_phase(p: Protection) -> bool {
+    match p.one_rtt {
+        .Some(o) => o.phase,
+        .None => false,
+    }
+}
+
+/// Moves both directions to the next keys.
+priv fn OneRtt.advance(mut o: OneRtt) {
+    let alg = o.suite.hash()
+    o.send_secret = quiqed.tls.schedule.next(alg, o.send_secret)
+    o.send = packet_key(o.suite, quiqed.tls.schedule.keys(o.suite, o.send_secret))
+    o.next_secret = quiqed.tls.schedule.next(alg, o.next_secret)
+    let after = packet_key(o.suite, quiqed.tls.schedule.keys(o.suite, o.next_secret))
+    let current = std.mem.replace(mut o.next, move after)
+    o.previous = .Some(std.mem.replace(mut o.recv, move current))
+    o.phase = !o.phase
+}
+
+pub fn Protection.update_keys(mut p: Protection) {
+    let .Some(o) = std.mem.take(mut p.one_rtt) else { return }
+    o.advance()
+    p.one_rtt = .Some(move o)
+    p.one_rtt_packets = 0
+    p.seen.clear()
+}
+
+priv fn nonce_of(iv: [u8; 12], path: u32, pn: u64) -> [u8; 12] {
+    let nonce = iv
+    for i in 0..4 {
+        nonce[i] ^= (path >> (24 - 8 * i).to_u32()).to_u8()
+    }
+    for i in 0..8 {
+        nonce[4 + i] ^= (pn >> (56 - 8 * i)).to_u8()
+    }
+    nonce
+}
+
+priv fn mask_of(key: HeaderKey, sample: [u8]) -> [u8; 5] {
+    let mask = [0u8; 5]
+    match key {
+        .Aes(aes) => {
+            let block = [0u8; 16]
+            for i in 0..16 {
+                block[i] = sample[i]
+            }
+            let out = aes.encrypt(block)
+            for i in 0..5 {
+                mask[i] = out[i]
+            }
+        }
+        .ChaCha(own) => {
+            let nonce = [0u8; 12]
+            for i in 0..12 {
+                nonce[i] = sample[4 + i]
+            }
+            let out = quiqed.crypto.chacha.block(own, std.bytes.load_u32_le(sample, 0), nonce)
+            for i in 0..5 {
+                mask[i] = out[i]
+            }
+        }
+    }
+    mask
+}
+
+// The bits of the first byte that header protection hides.
+priv fn hidden_bits(first: u8) -> u8 {
+    if first & 0x80 != 0 { 0x0f } else { 0x1f }
+}
+
+/// Encrypts the payload of a checked packet, appends the tag and protects the header.
+priv fn protect(
+    key: PacketKey,
+    hp: HeaderKey,
+    nonce_path: u32,
+    pn: u64,
+    pn_offset: u64,
+    mut packet: Vec<u8>,
+    mut header: Vec<u8>,
+) {
+    let first = packet[0]
+    let header_end = pn_offset + (first & 3).to_u64() + 1
+    header.clear()
+    header.push_bytes(packet[0..header_end])
+    let payload_end = packet.len()
+    for _ in 0..TAG_LEN {
+        packet.push(0)
+    }
+    let nonce = nonce_of(key.iv, nonce_path, pn)
+    let tag = match key.aead {
+        .Gcm(g) => g.seal(nonce, header, mut packet[header_end..payload_end]),
+        .ChaCha(c) => c.seal(nonce, header, mut packet[header_end..payload_end]),
+    }
+    for i in 0..TAG_LEN {
+        packet[payload_end + i] = tag[i]
+    }
+    let mask = mask_of(hp, packet[pn_offset + 4..pn_offset + 4 + SAMPLE_LEN])
+    packet[0] = first ^ (mask[0] & hidden_bits(first))
+    for i in pn_offset..header_end {
+        packet[i] ^= mask[1 + i - pn_offset]
+    }
+}
+
+/// Whether a packet of this shape can be sealed: the header is there and, with the tag, there
+/// is enough after it to sample.
+priv fn sealable(pn: u64, pn_offset: u64, packet: [u8]) -> bool {
+    let size = packet.len()
+    // pn_offset + 4 is the start of the sample, which ends where a tag of 16 bytes does.
+    pn <= MAX_PN && pn_offset >= 1 && size >= 4 && pn_offset <= size - 4
+        && pn_offset + (packet[0] & 3).to_u64() + 1 <= size
+}
+
+/// Encrypts a plaintext packet in place, appends the tag and protects the header. False, and
+/// the packet as it was, without keys, for a packet of no sealable shape, for a packet number
+/// that was used on this path, and beyond the confidentiality limit.
+pub fn Protection.seal(
+    mut p: Protection,
+    level: quiqed.engine.crypto.Level,
+    path: Option<u32>,
+    pn: u64,
+    pn_offset: u64,
+    mut packet: Vec<u8>,
+) -> bool {
+    if !sealable(pn, pn_offset, packet) {
+        return false
+    }
+    match level {
+        .Initial => match p.initial {
+            .Some(keys) => seal_fixed(keys, mut p.initial_used, pn, pn_offset, mut packet, mut p.header),
+            .None => false,
+        },
+        .Handshake => match p.handshake {
+            .Some(keys) => seal_fixed(keys, mut p.handshake_used, pn, pn_offset, mut packet, mut p.header),
+            .None => false,
+        },
+        .OneRtt => p.seal_one_rtt(path ?? 0, pn, pn_offset, mut packet),
+    }
+}
+
+priv fn seal_fixed(
+    keys: Fixed,
+    mut used: Used,
+    pn: u64,
+    pn_offset: u64,
+    mut packet: Vec<u8>,
+    mut header: Vec<u8>,
+) -> bool {
+    if pn < used.next_pn || used.packets >= keys.limit {
+        return false
+    }
+    used.next_pn = pn + 1
+    used.packets += 1
+    protect(keys.send, keys.send_hp, 0, pn, pn_offset, mut packet, mut header)
+    true
+}
+
+// A packet number is used once on its path, across key updates, and the keys count the
+// packets of all paths.
+priv fn Protection.seal_one_rtt(mut p: Protection, path: u32, pn: u64, pn_offset: u64, mut packet: Vec<u8>) -> bool {
+    let .Some(o) = p.one_rtt else { return false }
+    if p.one_rtt_packets >= o.limit {
+        return false
+    }
+    let at: u64 = 0
+    while at < p.one_rtt_sent.len() && p.one_rtt_sent[at].path != path {
+        at += 1
+    }
+    if at == p.one_rtt_sent.len() {
+        p.one_rtt_sent.push(PathSent { path, next_pn: 0 })
+    }
+    if pn < p.one_rtt_sent[at].next_pn {
+        return false
+    }
+    p.one_rtt_sent[at].next_pn = pn + 1
+    p.one_rtt_packets += 1
+    protect(o.send, o.send_hp, path, pn, pn_offset, mut packet, mut p.header)
+    true
+}
+
+priv struct Unmasked {
+    first: u8
+    pn: u64
+    header_end: u64
+}
+
+/// Takes header protection off a packet that is long enough to sample.
+priv fn unmask(hp: HeaderKey, largest: Option<u64>, pn_offset: u64, mut packet: [u8]) -> Option<Unmasked> {
+    let mask = mask_of(hp, packet[pn_offset + 4..pn_offset + 4 + SAMPLE_LEN])
+    let first = packet[0] ^ (mask[0] & hidden_bits(packet[0]))
+    let pn_len = (first & 3).to_u64() + 1
+    let header_end = pn_offset + pn_len
+    packet[0] = first
+    let truncated: u64 = 0
+    for i in 0..pn_len {
+        packet[pn_offset + i] ^= mask[1 + i]
+        truncated = (truncated << 8) | packet[pn_offset + i].to_u64()
+    }
+    let pn = quiqed.engine.packet.decode_pn(largest, truncated, pn_len)?
+    .Some(Unmasked { first, pn, header_end })
+}
+
+/// Authenticates and decrypts what follows the header, up to the tag.
+priv fn decrypt(key: PacketKey, path: u32, header: Unmasked, aad: [u8], mut packet: [u8]) -> bool {
+    let nonce = nonce_of(key.iv, path, header.pn)
+    let end = packet.len() - TAG_LEN
+    let tag = [0u8; 16]
+    for i in 0..TAG_LEN {
+        tag[i] = packet[end + i]
+    }
+    let at = header.header_end
+    match key.aead {
+        .Gcm(g) => g.open(nonce, aad, mut packet[at..end], tag),
+        .ChaCha(c) => c.open(nonce, aad, mut packet[at..end], tag),
+    }
+}
+
+/// Authenticates and decrypts one packet in place and follows a key update of the peer. Only a
+/// packet that passes changes any state.
+pub fn Protection.open(
+    mut p: Protection,
+    level: quiqed.engine.crypto.Level,
+    path: Option<u32>,
+    largest: Option<u64>,
+    pn_offset: u64,
+    mut packet: [u8],
+) -> Option<quiqed.engine.crypto.Opened> {
+    let size = packet.len()
+    if pn_offset < 1 || pn_offset >= size || size - pn_offset < 4 + SAMPLE_LEN {
+        return .None
+    }
+    let header = match level {
+        .Initial => match p.initial {
+            .Some(f) => f.open(largest, pn_offset, mut packet, mut p.header)?,
+            .None => return .None,
+        },
+        .Handshake => match p.handshake {
+            .Some(f) => f.open(largest, pn_offset, mut packet, mut p.header)?,
+            .None => return .None,
+        },
+        .OneRtt => p.open_one_rtt(path ?? 0, largest, pn_offset, mut packet)?,
+    }
+    .Some(quiqed.engine.crypto.Opened {
+        pn: header.pn,
+        first: header.first,
+        start: header.header_end,
+        end: size - TAG_LEN,
+    })
+}
+
+priv fn Fixed.open(
+    f: Fixed,
+    largest: Option<u64>,
+    pn_offset: u64,
+    mut packet: [u8],
+    mut aad: Vec<u8>,
+) -> Option<Unmasked> {
+    let header = unmask(f.recv_hp, largest, pn_offset, mut packet)?
+    aad.clear()
+    aad.push_bytes(packet[0..header.header_end])
+    if !decrypt(f.recv, 0, header, aad, mut packet) {
+        return .None
+    }
+    .Some(header)
+}
+
+/// Picks the receive keys by the key phase bit and, for the other phase, the packet number
+/// (RFC 9001, section 6.5).
+priv fn Protection.open_one_rtt(
+    mut p: Protection,
+    path: u32,
+    largest: Option<u64>,
+    pn_offset: u64,
+    mut packet: [u8],
+) -> Option<Unmasked> {
+    let .Some(o) = p.one_rtt else { return .None }
+    let header = unmask(o.recv_hp, largest, pn_offset, mut packet)?
+    p.header.clear()
+    p.header.push_bytes(packet[0..header.header_end])
+    let at: u64 = 0
+    while at < p.seen.len() && p.seen[at].path != path {
+        at += 1
+    }
+    let known = at < p.seen.len()
+    if (header.first & 0x04 != 0) == o.phase {
+        if !decrypt(o.recv, path, header, p.header, mut packet) {
+            return .None
+        }
+        p.note(at, path, header.pn)
+        return .Some(header)
+    }
+    // Older than all that the current keys opened on this path: the keys before the update.
+    let older = o.previous.is_some() && (!known || header.pn < p.seen[at].low)
+    // The peer may update again only after it had an ACK for the current keys, so only after
+    // one of its packets with them was opened here, and only with higher numbers.
+    let newer = !p.seen.is_empty() && (!known || header.pn > p.seen[at].high)
+    // A path with no packet of the current keys can be either; a failed try ruins the bytes.
+    if older && newer {
+        p.scratch.clear()
+        p.scratch.push_bytes(packet[header.header_end..])
+    }
+    if older {
+        if o.previous is .Some(key) {
+            if decrypt(key, path, header, p.header, mut packet) {
+                return .Some(header)
+            }
+        }
+    }
+    if !newer {
+        return .None
+    }
+    if older {
+        for i in 0..p.scratch.len() {
+            packet[header.header_end + i] = p.scratch[i]
+        }
+    }
+    if !decrypt(o.next, path, header, p.header, mut packet) {
+        return .None
+    }
+    p.update_keys()
+    p.note(0, path, header.pn)
+    .Some(header)
+}
+
+// `at` is the place of the path, or the length when it has none.
+priv fn Protection.note(mut p: Protection, at: u64, path: u32, pn: u64) {
+    if at == p.seen.len() {
+        p.seen.push(PathSeen { path, low: pn, high: pn })
+        return
+    }
+    p.seen[at].low = std.num.min(p.seen[at].low, pn)
+    p.seen[at].high = std.num.max(p.seen[at].high, pn)
+}

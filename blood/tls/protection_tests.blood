@@ -1,0 +1,503 @@
+namespace quiqed.tls.protection
+
+const CID_END: u64 = 5
+const CHACHA_SECRET: str = "9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b"
+
+priv fn hex(text: str) -> Vec<u8> {
+    quiqed.answer.hex(text)
+}
+
+priv fn secrets() -> quiqed.tls.schedule.Secrets {
+    quiqed.tls.schedule.Secrets {
+        client: quiqed.tls.schedule.digest_of(Vec.filled(48, 0x11u8).view_of()[0..32]),
+        server: quiqed.tls.schedule.digest_of(Vec.filled(48, 0x22u8).view_of()[0..32]),
+    }
+}
+
+priv fn end_of(side: quiqed.engine.crypto.Side, suite: quiqed.tls.schedule.Suite) -> Protection {
+    let p = Protection.new(side, b"12345678")
+    p.install(.OneRtt, suite, secrets())
+    p
+}
+
+/// A short header with a connection ID of 4 bytes and a packet number of 2, then the payload.
+priv fn plain(phase: bool, pn: u64, payload: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push(if phase { 0x45u8 } else { 0x41u8 })
+    out.push_bytes(b"cid!")
+    out.push((pn >> 8).to_u8())
+    out.push(pn.to_u8())
+    for i in 0..payload {
+        out.push((pn + i).to_u8())
+    }
+    out
+}
+
+priv fn wire(mut p: Protection, path: u32, pn: u64) -> Vec<u8> {
+    let packet = plain(p.key_phase(), pn, 20)
+    let done = p.seal(.OneRtt, .Some(path), pn, CID_END, mut packet)
+    assert done
+    packet
+}
+
+/// Whether the packet opens to what was sealed. The argument is not changed.
+priv fn opens(mut p: Protection, path: u32, largest: Option<u64>, packet: Vec<u8>) -> bool {
+    let copy = packet.clone()
+    let .Some(opened) = p.open(.OneRtt, .Some(path), largest, CID_END, mut copy) else { return false }
+    let sent = plain(copy[0] & 0x04 != 0, opened.pn, 20)
+    assert copy[0..opened.end].to_vec() == sent
+    true
+}
+
+test "the nonce of figure 3 of the multipath draft" {
+    let iv: [u8; 12] = [0x6b, 0x26, 0x11, 0x4b, 0x9c, 0xba, 0x2b, 0x63, 0xa9, 0xe8, 0xdd, 0x4f]
+    assert nonce_of(iv, 3, 54321).to_vec() == hex("6b2611489cba2b63a9e8097e")
+}
+
+test "the short header packet of RFC 9001, appendix A.5" {
+    let secret = quiqed.tls.schedule.digest_of(hex(CHACHA_SECRET))
+    let p = Protection.new(.Client, b"")
+    p.install(.OneRtt, .ChaCha20Poly1305Sha256, quiqed.tls.schedule.Secrets { client: secret, server: secret })
+    let packet = hex("4200bff401")
+    assert p.seal(.OneRtt, .None, 654360564, 1, mut packet)
+    assert packet == hex("4cfe4189655e5cd55c41f69080575d7999c25a5bfb")
+    let .Some(opened) = p.open(.OneRtt, .None, .Some(654360563), 1, mut packet) else { assert false }
+    assert opened == quiqed.engine.crypto.Opened { pn: 654360564, first: 0x42, start: 4, end: 5 }
+    assert packet[0..5].to_vec() == hex("4200bff401")
+}
+
+test "every level and suite carries a packet from one side to the other" {
+    let suites: [quiqed.tls.schedule.Suite; 3] = [.Aes128GcmSha256, .Aes256GcmSha384, .ChaCha20Poly1305Sha256]
+    let levels: [quiqed.engine.crypto.Level; 3] = [.Initial, .Handshake, .OneRtt]
+    for suite in suites {
+        for level in levels {
+            let client = end_of(.Client, suite)
+            let server = end_of(.Server, suite)
+            client.install(.Handshake, suite, secrets())
+            server.install(.Handshake, suite, secrets())
+            let packet = plain(false, 7, 20)
+            let path: Option<u32> = if level == .OneRtt { .Some(2) } else { .None }
+            assert client.seal(level, path, 7, CID_END, mut packet)
+            let reflected = packet.clone()
+            assert client.open(level, path, .None, CID_END, mut reflected).is_none()
+            let .Some(opened) = server.open(level, path, .None, CID_END, mut packet) else { assert false }
+            assert packet[0..opened.end].to_vec() == plain(false, 7, 20)
+        }
+    }
+}
+
+test "the path is part of the nonce at one_rtt only, and no path is path 0" {
+    let client = end_of(.Client, .Aes128GcmSha256)
+    let server = end_of(.Server, .Aes128GcmSha256)
+    let packet = wire(mut client, 3, 0)
+    assert !opens(mut server, 2, .None, packet)
+    assert opens(mut server, 3, .None, packet)
+    let zero = plain(false, 0, 20)
+    assert client.seal(.OneRtt, .None, 0, CID_END, mut zero)
+    assert opens(mut server, 0, .None, zero)
+    // Path None and path 0 share their packet numbers.
+    let again = plain(false, 0, 20)
+    assert !client.seal(.OneRtt, .Some(0), 0, CID_END, mut again)
+    let initial = plain(false, 0, 20)
+    assert client.seal(.Initial, .Some(9), 0, CID_END, mut initial)
+    assert server.open(.Initial, .None, .None, CID_END, mut initial).is_some()
+}
+
+test "a packet number is used once per path, also across a key update" {
+    let p = end_of(.Client, .Aes128GcmSha256)
+    let packet = plain(false, 5, 20)
+    assert p.seal(.OneRtt, .Some(1), 5, CID_END, mut packet)
+    for pn in [5u64, 4, 0] {
+        let again = plain(false, pn, 20)
+        assert !p.seal(.OneRtt, .Some(1), pn, CID_END, mut again)
+        assert again == plain(false, pn, 20)
+    }
+    let other = plain(false, 5, 20)
+    assert p.seal(.OneRtt, .Some(2), 5, CID_END, mut other)
+    p.update_keys()
+    let updated = plain(true, 5, 20)
+    assert !p.seal(.OneRtt, .Some(1), 5, CID_END, mut updated)
+    let first = plain(false, 0, 20)
+    assert p.seal(.Initial, .None, 0, CID_END, mut first)
+    let twice = plain(false, 0, 20)
+    assert !p.seal(.Initial, .None, 0, CID_END, mut twice)
+    // Installing again or after a discard gives no second start.
+    p.install(.Initial, .Aes128GcmSha256, quiqed.tls.schedule.initial(b"12345678"))
+    assert !p.seal(.Initial, .None, 0, CID_END, mut twice)
+    p.discard(.Initial)
+    p.install(.Initial, .Aes128GcmSha256, quiqed.tls.schedule.initial(b"12345678"))
+    assert !p.ready(.Initial)
+    assert !p.seal(.Initial, .None, 1, CID_END, mut twice)
+    assert twice == plain(false, 0, 20)
+    p.discard(.Handshake)
+    p.install(.Handshake, .Aes128GcmSha256, secrets())
+    assert !p.ready(.Handshake)
+}
+
+test "AES keys seal 2^23 packets and no more, ChaCha20 keys have no such limit" {
+    let p = end_of(.Client, .Aes256GcmSha384)
+    p.one_rtt_packets = AES_LIMIT - 1
+    let last = plain(false, 0, 20)
+    assert p.seal(.OneRtt, .Some(0), 0, CID_END, mut last)
+    let over = plain(false, 1, 20)
+    assert !p.seal(.OneRtt, .Some(1), 1, CID_END, mut over)
+    assert over == plain(false, 1, 20)
+    p.update_keys()
+    let after = plain(true, 1, 20)
+    assert p.seal(.OneRtt, .Some(0), 1, CID_END, mut after)
+
+    p.initial_used.packets = AES_LIMIT
+    assert !p.seal(.Initial, .None, 0, CID_END, mut over)
+
+    let c = end_of(.Client, .ChaCha20Poly1305Sha256)
+    c.one_rtt_packets = AES_LIMIT
+    assert c.seal(.OneRtt, .Some(0), 0, CID_END, mut over)
+}
+
+test "a packet that cannot be sealed stays as it was" {
+    let p = end_of(.Client, .Aes128GcmSha256)
+    let offsets: [u64; 5] = [0, 4, 25, 1 << 40, std.u64.MAX]
+    for offset in offsets {
+        // 4 bytes after the offset are needed for the sample.
+        let packet = plain(false, 0, if offset == 4 { 0 } else { 20 })
+        if offset == 4 {
+            packet.truncate(7)
+        }
+        let before = packet.clone()
+        assert !p.seal(.OneRtt, .Some(0), 0, offset, mut packet)
+        assert packet == before
+    }
+    let empty: Vec<u8> = Vec.new()
+    assert !p.seal(.OneRtt, .Some(0), 0, 1, mut empty)
+    let packet = plain(false, 0, 20)
+    assert !p.seal(.OneRtt, .Some(0), 1 << 62, CID_END, mut packet)
+    assert !p.seal(.Handshake, .None, 0, CID_END, mut packet)
+    assert packet == plain(false, 0, 20)
+}
+
+test "no packet makes open or seal trap" {
+    verify.property(seed: 9001, trials: 400) { mut t =>
+        let p = end_of(.Server, .ChaCha20Poly1305Sha256)
+        p.install(.Handshake, .Aes128GcmSha256, secrets())
+        p.update_keys()
+        for _ in 0..20 {
+            let packet: Vec<u8> = Vec.new()
+            for _ in 0..t.pick(48) {
+                packet.push(t.pick(256).to_u8())
+            }
+            let level: quiqed.engine.crypto.Level = [
+                quiqed.engine.crypto.Level.Initial,
+                quiqed.engine.crypto.Level.Handshake,
+                quiqed.engine.crypto.Level.OneRtt,
+            ][t.pick(3)]
+            let offset = [t.pick(48), 0, std.u64.MAX, std.u64.MAX - 19][t.pick(4)]
+            let pn = [t.pick(1000), std.u64.MAX, MAX_PN][t.pick(3)]
+            let largest: Option<u64> = if t.pick(2) == 0 { .None } else { .Some(pn) }
+            let copy = packet.clone()
+            p.seal(level, .Some(t.pick(3).to_u32()), pn, offset, mut copy)
+            if p.open(level, .Some(t.pick(3).to_u32()), largest, offset, mut packet).is_some() {
+                return false
+            }
+        }
+        true
+    }
+}
+
+test "after an update the peer follows, and late packets open until the next update" {
+    let a = end_of(.Client, .Aes128GcmSha256)
+    let b = end_of(.Server, .Aes128GcmSha256)
+    let old = wire(mut a, 0, 0)
+    let late = wire(mut a, 0, 1)
+    assert opens(mut b, 0, .None, wire(mut a, 0, 2))
+    a.update_keys()
+    assert a.key_phase()
+    assert opens(mut b, 0, .Some(2), wire(mut a, 0, 3))
+    assert b.key_phase()
+    assert opens(mut b, 0, .Some(3), old)
+    assert opens(mut b, 0, .Some(3), late)
+    // The second update drops the keys of `late`.
+    assert opens(mut a, 0, .None, wire(mut b, 0, 0))
+    a.update_keys()
+    assert opens(mut b, 0, .Some(3), wire(mut a, 0, 4))
+    assert !b.key_phase()
+    assert !opens(mut b, 0, .Some(4), late)
+}
+
+test "both sides update at the same moment" {
+    let a = end_of(.Client, .ChaCha20Poly1305Sha256)
+    let b = end_of(.Server, .ChaCha20Poly1305Sha256)
+    let before = wire(mut b, 0, 0)
+    assert opens(mut a, 0, .None, wire(mut b, 0, 1))
+    assert opens(mut b, 0, .None, wire(mut a, 0, 0))
+    a.update_keys()
+    b.update_keys()
+    let from_a = wire(mut a, 0, 1)
+    let from_b = wire(mut b, 0, 2)
+    assert opens(mut a, 0, .Some(1), from_b)
+    assert opens(mut b, 0, .Some(0), from_a)
+    assert a.key_phase() && b.key_phase()
+    assert opens(mut a, 0, .Some(2), before)
+}
+
+test "a path without a packet of the new keys opens both the old and the next ones" {
+    let a = end_of(.Client, .Aes128GcmSha256)
+    let b = end_of(.Server, .Aes128GcmSha256)
+    let old = wire(mut a, 1, 0)
+    assert opens(mut b, 0, .None, wire(mut a, 0, 0))
+    a.update_keys()
+    assert opens(mut b, 0, .Some(0), wire(mut a, 0, 1))
+    // On path 1, b cannot tell by the number which keys a packet of phase 0 has.
+    assert opens(mut b, 1, .None, old)
+    assert opens(mut a, 0, .None, wire(mut b, 0, 0))
+    a.update_keys()
+    assert opens(mut b, 1, .Some(0), wire(mut a, 1, 1))
+    assert !b.key_phase()
+}
+
+test "a forged key phase bit or payload changes no state" {
+    let a = end_of(.Client, .Aes128GcmSha256)
+    let b = end_of(.Server, .Aes128GcmSha256)
+    let first = wire(mut a, 0, 0)
+    let late = wire(mut a, 0, 1)
+    assert opens(mut b, 0, .None, wire(mut a, 0, 2))
+    let good = wire(mut a, 0, 3)
+    // Under header protection the bit of the key phase flips with the same bit on the wire.
+    let phase = good.clone()
+    phase[0] ^= 0x04
+    let payload = good.clone()
+    payload[good.len() - 1] ^= 1
+    for forged in [phase, payload] {
+        assert !opens(mut b, 0, .Some(2), forged)
+        assert !b.key_phase()
+    }
+    a.update_keys()
+    assert opens(mut b, 0, .Some(2), good)
+    let updated = wire(mut a, 0, 4)
+    updated[updated.len() - 1] ^= 1
+    assert !opens(mut b, 0, .Some(3), updated)
+    assert !b.key_phase()
+    assert opens(mut b, 0, .Some(3), first)
+    assert opens(mut b, 0, .Some(3), late)
+}
+
+test "sealing and opening allocate nothing once the paths are known" {
+    let a = end_of(.Client, .Aes128GcmSha256)
+    let b = end_of(.Server, .Aes128GcmSha256)
+    let template = plain(false, 0, 1150)
+    let packet: Vec<u8> = Vec.with_capacity(1300)
+    let allocations: u64 = 0
+    for pn in 0..6u64 {
+        if pn == 2 {
+            allocations = std.perf.heap_allocs()
+        }
+        packet.clear()
+        packet.push_bytes(template.view_of())
+        packet[6] = pn.to_u8()
+        let sealed = a.seal(.OneRtt, .Some(1), pn, CID_END, mut packet)
+        assert sealed
+        let opened = b.open(.OneRtt, .Some(1), .Some(pn), CID_END, mut packet)
+        assert opened.is_some()
+    }
+    assert std.perf.heap_allocs() == allocations
+}
+
+// ---------------------------------------------------------------------------
+// Two endpoints and a network that delays, drops, duplicates, reorders and forges. Each side
+// may start an update as soon as RFC 9001, section 6.1 allows it.
+
+const PATHS: u64 = 3
+
+priv struct End {
+    keys: Protection
+    /// The number of key updates that this side has made.
+    generation: u64
+    next_pn: [u64; 3]
+    /// The first number sealed with the current keys on each path.
+    first: [Option<u64>; 3]
+    /// The largest number opened from the peer on each path.
+    largest: [Option<u64>; 3]
+    /// A packet of the current keys has been acknowledged.
+    acked: bool
+}
+
+priv struct Flight {
+    to: u64
+    path: u64
+    pn: u64
+    generation: u64
+    /// What the sender had received on each path.
+    acks: [Option<u64>; 3]
+    wire: Vec<u8>
+}
+
+priv struct Seen {
+    updates: u64
+    old_opened: u64
+    lost_to_updates: u64
+    forged: u64
+}
+
+// The order of the flights does not matter.
+priv fn remove(mut flights: Vec<Flight>, at: u64) {
+    let last = flights.len() - 1
+    flights[at] = flights[last].clone()
+    flights.truncate(last)
+}
+
+priv fn End.new(side: quiqed.engine.crypto.Side) -> End {
+    End {
+        keys: end_of(side, .Aes128GcmSha256),
+        generation: 0,
+        next_pn: [0, 0, 0],
+        first: [.None, .None, .None],
+        largest: [.None, .None, .None],
+        acked: false,
+    }
+}
+
+priv fn End.updated(mut e: End) {
+    e.generation += 1
+    e.first = [.None, .None, .None]
+    e.acked = false
+}
+
+priv fn End.send(mut e: End, to: u64, path: u64, skip: u64) -> Flight {
+    let pn = e.next_pn[path] + skip
+    e.next_pn[path] = pn + 1
+    let packet = wire(mut e.keys, path.to_u32(), pn)
+    if e.first[path].is_none() {
+        e.first[path] = .Some(pn)
+    }
+    Flight { to, path, pn, generation: e.generation, acks: e.largest, wire: packet }
+}
+
+/// False when the rules are broken: a packet of this generation, the one before or the one
+/// after must open to what was sent, and no other may.
+priv fn End.receive(mut e: End, f: Flight, mut seen: Seen) -> bool {
+    if f.generation > e.generation + 1 {
+        return false
+    }
+    let allowed = f.generation + 1 >= e.generation
+    if opens(mut e.keys, f.path.to_u32(), e.largest[f.path], f.wire) != allowed {
+        return false
+    }
+    if !allowed {
+        seen.lost_to_updates += 1
+        return true
+    }
+    if f.generation > e.generation {
+        e.updated()
+    } else if f.generation < e.generation {
+        seen.old_opened += 1
+    }
+    if e.keys.key_phase() != (e.generation % 2 == 1) {
+        return false
+    }
+    e.largest[f.path] = .Some(std.num.max(e.largest[f.path] ?? 0, f.pn))
+    for path in 0..PATHS {
+        if e.first[path] is .Some(first) {
+            if f.acks[path] is .Some(acked) {
+                if acked >= first {
+                    e.acked = true
+                }
+            }
+        }
+    }
+    true
+}
+
+/// What a packet that fails must leave alone.
+priv fn state(p: Protection) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    out.push(if p.key_phase() { 1u64 } else { 0u64 })
+    out.push(p.one_rtt_packets)
+    for seen in p.seen {
+        out.push(seen.path.to_u64())
+        out.push(seen.low)
+        out.push(seen.high)
+    }
+    out
+}
+
+priv fn End.refuses(mut e: End, path: u64, packet: Vec<u8>) -> bool {
+    let before = state(e.keys)
+    !opens(mut e.keys, path.to_u32(), e.largest[path], packet) && state(e.keys) == before
+}
+
+priv fn network(mut t: std.Tape, mut seen: Seen) -> bool {
+    let ends: Vec<End> = Vec.new()
+    ends.push(End.new(.Client))
+    ends.push(End.new(.Server))
+    let flights: Vec<Flight> = Vec.new()
+    // Some runs use one path, where the numbers alone tell the old keys from the next.
+    let paths = 1 + t.pick(PATHS)
+    for _ in 0..250 {
+        let choice = t.pick(10)
+        let side = t.pick(2)
+        if choice < 3 {
+            if flights.len() < 24 {
+                flights.push(ends[side].send(1 - side, t.pick(paths), t.pick(3)))
+            }
+        } else if choice < 6 {
+            if !flights.is_empty() {
+                // Now and then the oldest, so that acknowledgments keep arriving.
+                let at = if t.pick(2) == 0 { 0 } else { t.pick(flights.len()) }
+                let to = flights[at].to
+                let held = ends[to].receive(flights[at], mut seen)
+                if !held {
+                    return false
+                }
+                // Or else the network delivers it again.
+                if t.pick(5) != 0 {
+                    remove(mut flights, at)
+                }
+            }
+        } else if choice == 6 {
+            if !flights.is_empty() {
+                remove(mut flights, t.pick(flights.len()))
+            }
+        } else if choice == 7 {
+            if !flights.is_empty() {
+                let at = t.pick(flights.len())
+                let to = flights[at].to
+                let path = flights[at].path
+                let forged = flights[at].wire.clone()
+                let kind = t.pick(4)
+                let held = if kind == 0 {
+                    // The key phase bit.
+                    forged[0] ^= 0x04
+                    ends[to].refuses(path, forged)
+                } else if kind == 1 {
+                    let byte = t.pick(forged.len())
+                    forged[byte] ^= (1u64 << t.pick(8)).to_u8()
+                    ends[to].refuses(path, forged)
+                } else if kind == 2 {
+                    ends[to].refuses((path + 1) % PATHS, forged)
+                } else {
+                    // Sent back to where it came from.
+                    ends[1 - to].refuses(path, forged)
+                }
+                if !held {
+                    return false
+                }
+                seen.forged += 1
+            }
+        } else if ends[side].acked {
+            ends[side].keys.update_keys()
+            ends[side].updated()
+            seen.updates += 1
+        }
+    }
+    true
+}
+
+@timeout(ms: 600000)
+test "key updates over a hostile network lose only what the rules allow" {
+    let seen = Seen { updates: 0, old_opened: 0, lost_to_updates: 0, forged: 0 }
+    verify.property(seed: 6001, trials: 300) { mut t => network(mut t, mut seen) }
+    // The runs reach what they are for.
+    assert seen.updates > 500
+    assert seen.old_opened > 500
+    assert seen.lost_to_updates > 100
+    assert seen.forged > 1000
+}
