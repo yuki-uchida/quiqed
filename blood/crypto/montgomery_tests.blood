@@ -1,0 +1,181 @@
+namespace quiqed.crypto.montgomery
+
+priv fn number(x: [u64]) -> std.bigint.BigInt {
+    let out = std.bigint.BigInt.from_u64(0)
+    for i in 0..x.len() {
+        out = out.shl(64).add(std.bigint.BigInt.from_u64(x[x.len() - 1 - i]))
+    }
+    out
+}
+
+priv fn draw(mut t: std.Tape, len: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for _ in 0..len {
+        out.push(t.draw<u64>())
+    }
+    out
+}
+
+priv fn small(len: u64, value: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(len, 0u64)
+    out[0] = value
+    out
+}
+
+/// The primes of P-256 and P-384, a modulus of all ones, 3 and a random odd one.
+priv fn modulus(mut t: std.Tape) -> Vec<u64> {
+    let kind = t.pick(5)
+    if kind == 0 {
+        [0xffffffffffffffff, 0x00000000ffffffff, 0, 0xffffffff00000001]
+    } else if kind == 1 {
+        [
+            0x00000000ffffffff, 0xffffffff00000000, 0xfffffffffffffffe, 0xffffffffffffffff,
+            0xffffffffffffffff, 0xffffffffffffffff,
+        ]
+    } else if kind == 2 {
+        Vec.filled(4u64, std.u64.MAX)
+    } else if kind == 3 {
+        small(4, 3)
+    } else {
+        let out = draw(mut t, 1 + t.pick(32))
+        out[0] |= 1
+        out[out.len() - 1] |= 1
+        if out.len() == 1 && out[0] == 1 {
+            out[0] = 5
+        }
+        out
+    }
+}
+
+/// 0, 1, m - 1 or anything below m.
+priv fn below(mut t: std.Tape, m: [u64]) -> Vec<u64> fails { std.DivByZero } {
+    let len = m.len()
+    let kind = t.pick(5)
+    if kind == 0 {
+        return small(len, 0)
+    }
+    if kind == 1 {
+        return small(len, 1)
+    }
+    let out: Vec<u64> = Vec.filled(len, 0u64)
+    if kind == 2 {
+        let _ = minus(m, small(len, 1), mut out)
+        return out
+    }
+    let rest = number(draw(mut t, len)).rem(number(m))?
+    let bytes: Vec<u8> = Vec.new()
+    let text = rest.to_str_radix(16)
+    let text = if text.len() % 2 == 1 { "0$text" } else { text }
+    let _ = from_bytes(quiqed.answer.hex(text), mut out)
+    out
+}
+
+priv fn holds(mut t: std.Tape) -> bool fails { std.DivByZero } {
+    let m = modulus(mut t)
+    let len = m.len()
+    let big = number(m)
+    let r = std.bigint.BigInt.from_u64(1).shl(64 * len)
+    let .Some(n) = Modulus.new(m) else { return false }
+    let a = below(mut t, m)?
+    let b = below(mut t, m)?
+    let c = below(mut t, m)?
+    // The second factor of `mul` may be anything below R.
+    let wide = if t.pick(2) == 0 { Vec.filled(len, std.u64.MAX) } else { draw(mut t, len) }
+    let out: Vec<u64> = Vec.filled(len, 0u64)
+
+    n.mul(a, wide, mut out)
+    let product = number(out).mul(r).sub(number(a).mul(number(wide))).rem(big)?
+    let good = number(out) < big && product.is_zero()
+    n.add(a, b, mut out)
+    let good = good && number(out) == number(a).add(number(b)).rem(big)?
+    n.sub(a, b, mut out)
+    let good = good && number(out) == number(a).add(big).sub(number(b)).rem(big)?
+
+    // a (b + c) = a b + a c
+    let sum: Vec<u64> = Vec.filled(len, 0u64)
+    n.add(b, c, mut sum)
+    let left: Vec<u64> = Vec.filled(len, 0u64)
+    n.mul(a, sum, mut left)
+    let first: Vec<u64> = Vec.filled(len, 0u64)
+    n.mul(a, b, mut first)
+    let second: Vec<u64> = Vec.filled(len, 0u64)
+    n.mul(a, c, mut second)
+    n.add(first, second, mut out)
+    let good = good && out == left
+
+    let joined: Vec<u64> = Vec.filled(2 * len, 0u64)
+    multiply_add(a, wide, c, mut joined)
+    good && number(joined) == number(a).mul(number(wide)).add(number(c))
+}
+
+test "arithmetic agrees with big integers" {
+    verify.property(seed: 64, trials: 300) { mut t => holds(mut t) ?? false }
+}
+
+test "a times b times the inverse of b is a, modulo a prime" {
+    verify.property(seed: 384, trials: 20) { mut t =>
+        let m: [u64; 4] = [0xffffffffffffffff, 0x00000000ffffffff, 0, 0xffffffff00000001]
+        let .Some(n) = Modulus.new(m) else { return false }
+        let a: [u64; 4] = [t.draw<u64>(), t.draw<u64>(), t.draw<u64>(), t.draw<u64>() >> 1]
+        let b: [u64; 4] = [t.draw<u64>() | 1, t.draw<u64>(), t.draw<u64>(), t.draw<u64>() >> 1]
+        let x: [u64; 4] = [0; 4]
+        n.enter(a, mut x)
+        let y: [u64; 4] = [0; 4]
+        n.enter(b, mut y)
+        let inverse: [u64; 4] = [0; 4]
+        n.invert(y, mut inverse)
+        let product: [u64; 4] = [0; 4]
+        n.mul(x, y, mut product)
+        let back: [u64; 4] = [0; 4]
+        n.mul(product, inverse, mut back)
+        let plain: [u64; 4] = [0; 4]
+        n.leave(back, mut plain)
+        plain == a
+    }
+}
+
+priv fn power_holds(mut t: std.Tape) -> bool {
+    let m = modulus(mut t)
+    let len = m.len()
+    let .Some(n) = Modulus.new(m) else { return false }
+    let base: Vec<u64> = Vec.filled(len, 0u64)
+    n.enter(small(len, t.draw<u64>()), mut base)
+    let exponent = draw(mut t, len)
+    let want = n.one.clone()
+    let next: Vec<u64> = Vec.filled(len, 0u64)
+    for k in 0..64 * len {
+        let i = 64 * len - 1 - k
+        n.mul(want, want, mut next)
+        want = next.clone()
+        if exponent[i / 64] >> (i % 64) & 1 == 1 {
+            n.mul(want, base, mut next)
+            want = next.clone()
+        }
+    }
+    let got: Vec<u64> = Vec.filled(len, 0u64)
+    n.power(base, exponent, mut got)
+    got == want
+}
+
+test "power is repeated multiplication" {
+    verify.property(seed: 16, trials: 20) { mut t => power_holds(mut t) }
+}
+
+test "bytes and limbs are the same number" {
+    let out: [u64; 2] = [0; 2]
+    let bytes = quiqed.answer.hex("000102030405060708090a0b0c0d0e0f10")
+    assert from_bytes(bytes, mut out)
+    let want: [u64; 2] = [0x090a0b0c0d0e0f10, 0x0102030405060708]
+    assert out == want
+    assert to_bytes(out, 16).view_of() == bytes[1..]
+    assert !from_bytes(quiqed.answer.hex("0100000000000000000000000000000000"), mut out)
+}
+
+test "even moduli, 1 and none are refused" {
+    let empty: Vec<u64> = Vec.new()
+    assert Modulus.new(empty).is_none()
+    assert Modulus.new(small(4, 0)).is_none()
+    assert Modulus.new(small(4, 1)).is_none()
+    assert Modulus.new(small(4, 8)).is_none()
+    assert Modulus.new(small(4, 3)).is_some()
+}

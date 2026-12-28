@@ -1,0 +1,284 @@
+// Arithmetic modulo an odd number, in limbs of 64 bits, lowest first. All numbers of one modulus
+// have as many limbs as it has.
+//
+// The number of limbs and the length of the modulus in bits are public. No time depends on any
+// other number.
+namespace quiqed.crypto.montgomery
+
+/// All bits set for 1, none for 0. `black_box` keeps the compiler from turning a mask back into a
+/// branch.
+@inline(always)
+pub fn mask(bit: u64) -> u64 {
+    0u64.wrapping_sub(bit.black_box()).black_box()
+}
+
+/// All bits set when `a` is zero, none otherwise.
+@inline(always)
+pub fn is_zero(a: u64) -> u64 {
+    mask(((a ^ std.u64.MAX) & a.wrapping_sub(1)) >> 63)
+}
+
+/// `a` for a mask with all bits set, `b` for one with none. The mask comes from this file.
+@inline(always)
+pub fn select(mask: u64, a: u64, b: u64) -> u64 {
+    b ^ (mask & (a ^ b))
+}
+
+/// `a b + c + d`, which always fits.
+@inline(always)
+pub fn mac(a: u64, b: u64, c: u64, d: u64) -> std.u64.Wide {
+    let product = a.mul_wide(b)
+    let (low, first) = std.u64.add_carry(product.lo, c, 0)
+    let (lo, second) = std.u64.add_carry(low, d, 0)
+    std.u64.Wide { hi: product.hi.wrapping_add(first).wrapping_add(second), lo }
+}
+
+/// `a - b` in `out`, and 1 if that is negative.
+pub fn minus(a: [u64], b: [u64], mut out: [u64]) -> u64 {
+    let borrow: u64 = 0
+    for i in 0..out.len() {
+        let (difference, next) = std.u64.sub_borrow(a[i], b[i], borrow)
+        out[i] = difference
+        borrow = next
+    }
+    borrow
+}
+
+/// Takes m from `carry R + a` unless that would make it negative.
+priv fn once(carry: u64, m: [u64], mut a: [u64]) {
+    let borrow: u64 = 0
+    for i in 0..a.len() {
+        let (_, next) = std.u64.sub_borrow(a[i], m[i], borrow)
+        borrow = next
+    }
+    let take = mask(borrow & (carry ^ 1)) ^ std.u64.MAX
+    borrow = 0
+    for i in 0..a.len() {
+        let (difference, next) = std.u64.sub_borrow(a[i], m[i] & take, borrow)
+        a[i] = difference
+        borrow = next
+    }
+}
+
+/// `a b / R` below m, with R = 2^(64 limbs), for one factor below m and the other below R.
+@inline(always)
+priv fn multiply(a: [u64], b: [u64], m: [u64], inverse: u64, mut out: [u64]) {
+    // Each step adds a[i] b and the multiple of m that makes the lowest limb 0, then drops that
+    // limb. The sum stays below 2 m if b is below m, below m + b otherwise.
+    let n = m.len()
+    for j in 0..n {
+        out[j] = 0
+    }
+    let high: u64 = 0
+    for i in 0..n {
+        let product = mac(a[i], b[0], out[0], 0)
+        let times = product.lo.wrapping_mul(inverse)
+        let sum = mac(times, m[0], product.lo, 0)
+        let from_product = product.hi
+        let from_sum = sum.hi
+        for j in 1..n {
+            let product = mac(a[i], b[j], out[j], from_product)
+            let sum = mac(times, m[j], product.lo, from_sum)
+            out[j - 1] = sum.lo
+            from_product = product.hi
+            from_sum = sum.hi
+        }
+        let (low, first) = std.u64.add_carry(high, from_product, 0)
+        let (last, second) = std.u64.add_carry(low, from_sum, 0)
+        out[n - 1] = last
+        high = first + second
+    }
+    once(high, m, mut out)
+}
+
+/// `a b + c` in `out`, which has twice as many limbs.
+pub fn multiply_add(a: [u64], b: [u64], c: [u64], mut out: [u64]) {
+    let n = a.len()
+    for i in 0..n {
+        out[i] = c[i]
+        out[i + n] = 0
+    }
+    for i in 0..n {
+        let carry: u64 = 0
+        for j in 0..n {
+            let sum = mac(a[i], b[j], out[i + j], carry)
+            out[i + j] = sum.lo
+            carry = sum.hi
+        }
+        out[i + n] = carry
+    }
+}
+
+/// From big-endian bytes. False when the number does not fit.
+pub fn from_bytes(bytes: [u8], mut out: [u64]) -> bool {
+    for i in 0..out.len() {
+        out[i] = 0
+    }
+    let above: u8 = 0
+    for i in 0..bytes.len() {
+        let byte = bytes[bytes.len() - 1 - i]
+        if i < 8 * out.len() {
+            out[i / 8] |= byte.to_u64() << (8 * (i % 8))
+        } else {
+            above |= byte
+        }
+    }
+    above == 0
+}
+
+/// The lowest `len` bytes, big-endian.
+pub fn to_bytes(x: [u64], len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for k in 0..len {
+        let i = len - 1 - k
+        out.push((x[i / 8] >> (8 * (i % 8))).to_u8())
+    }
+    out
+}
+
+pub struct Modulus {
+    pub m: Vec<u64>
+    pub bits: u64
+    /// -1 / m modulo 2^64.
+    inverse: u64
+    /// R, which stands for 1: `mul` divides by R, so factors are kept times R.
+    pub one: Vec<u64>
+    /// R^2.
+    square: Vec<u64>
+}
+
+/// `.None` when `m` is even or 1.
+pub fn Modulus.new(m: [u64]) -> Option<Modulus> {
+    let n = m.len()
+    if n == 0 {
+        return .None
+    }
+    let bits = 64 * n
+    while bits > 1 && m[(bits - 1) / 64] >> ((bits - 1) % 64) == 0 {
+        bits -= 1
+    }
+    if m[0] & 1 == 0 || bits == 1 {
+        return .None
+    }
+    // Right for 3 bits, and every step doubles their number.
+    let inverse = m[0]
+    for _ in 0..5 {
+        inverse = inverse.wrapping_mul(2u64.wrapping_sub(m[0].wrapping_mul(inverse)))
+    }
+    let out = Modulus {
+        m: m.to_vec(),
+        bits,
+        inverse: 0u64.wrapping_sub(inverse),
+        one: Vec.filled(n, 0u64),
+        square: Vec.filled(n, 0u64),
+    }
+    // The highest power of 2 below m, doubled up to R.
+    let power: Vec<u64> = Vec.filled(n, 0u64)
+    let next: Vec<u64> = Vec.filled(n, 0u64)
+    power[(bits - 1) / 64] = 1u64 << ((bits - 1) % 64)
+    for _ in bits - 1..64 * n {
+        out.add(power, power, mut next)
+        copy(next, mut power)
+    }
+    out.one = power.clone()
+    // 2^limbs R, and 6 times the square of it: 2^(64 limbs) R.
+    for _ in 0..n {
+        out.add(power, power, mut next)
+        copy(next, mut power)
+    }
+    for _ in 0..3 {
+        out.mul(power, power, mut next)
+        out.mul(next, next, mut power)
+    }
+    out.square = power
+    .Some(out)
+}
+
+priv fn copy(from: [u64], mut to: [u64]) {
+    for i in 0..to.len() {
+        to[i] = from[i]
+    }
+}
+
+/// `a + b` below m in `out`, when it is below 2 m.
+pub fn Modulus.add(n: Modulus, a: [u64], b: [u64], mut out: [u64]) {
+    let carry: u64 = 0
+    for i in 0..out.len() {
+        let (sum, next) = std.u64.add_carry(a[i], b[i], carry)
+        out[i] = sum
+        carry = next
+    }
+    once(carry, n.m, mut out)
+}
+
+pub fn Modulus.sub(n: Modulus, a: [u64], b: [u64], mut out: [u64]) {
+    let negative = mask(minus(a, b, mut out))
+    let carry: u64 = 0
+    for i in 0..out.len() {
+        let (sum, next) = std.u64.add_carry(out[i], n.m[i] & negative, carry)
+        out[i] = sum
+        carry = next
+    }
+}
+
+/// `a b / R` below m, for one factor below m and the other below R.
+pub fn Modulus.mul(n: Modulus, a: [u64], b: [u64], mut out: [u64]) {
+    multiply(a, b, n.m, n.inverse, mut out)
+}
+
+/// `a R`, the form that `mul` keeps.
+pub fn Modulus.enter(n: Modulus, a: [u64], mut out: [u64]) {
+    n.mul(a, n.square, mut out)
+}
+
+/// `a / R`.
+pub fn Modulus.leave(n: Modulus, a: [u64], mut out: [u64]) {
+    let one: Vec<u64> = Vec.filled(n.m.len(), 0u64)
+    one[0] = 1
+    n.mul(a, one, mut out)
+}
+
+/// `a` times R to the power of `exponent`, for `a` times R.
+pub fn Modulus.power(n: Modulus, a: [u64], exponent: [u64], mut out: [u64]) {
+    let len = n.m.len()
+    let next: Vec<u64> = Vec.filled(len, 0u64)
+    let table: Vec<u64> = Vec.with_capacity(16 * len)
+    let multiple = n.one.clone()
+    for _ in 0..16 {
+        table.append_copy(multiple)
+        n.mul(multiple, a, mut next)
+        copy(next, mut multiple)
+    }
+    copy(n.one, mut out)
+    let chosen: Vec<u64> = Vec.filled(len, 0u64)
+    for k in 0..16 * len {
+        let i = 16 * len - 1 - k
+        for _ in 0..2 {
+            n.mul(out, out, mut next)
+            n.mul(next, next, mut out)
+        }
+        let digit = exponent[i / 16] >> (4 * (i % 16)) & 15
+        // Reads the whole table, since the place that is read could be seen in the cache.
+        for j in 0..len {
+            chosen[j] = 0
+        }
+        for entry in 0..16u64 {
+            let this = is_zero(digit ^ entry)
+            for j in 0..len {
+                chosen[j] |= this & table[entry * len + j]
+            }
+        }
+        n.mul(out, chosen, mut next)
+        copy(next, mut out)
+    }
+}
+
+/// 1 / a modulo a prime, both times R. Zero for zero.
+pub fn Modulus.invert(n: Modulus, a: [u64], mut out: [u64]) {
+    let len = n.m.len()
+    let two: Vec<u64> = Vec.filled(len, 0u64)
+    two[0] = 2
+    let exponent: Vec<u64> = Vec.filled(len, 0u64)
+    let _ = minus(n.m, two, mut exponent)
+    n.power(a, exponent, mut out)
+}
