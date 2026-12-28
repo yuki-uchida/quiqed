@@ -1,0 +1,274 @@
+//! DER, the encoding of certificates and keys (ITU-T X.690).
+//!
+//! Strict, so that nothing has two encodings: lengths are definite and as short as possible, and so
+//! are integers, and a value that is its default is left out. All that comes out is a
+//! slice of the input. Nothing here goes down into a value by itself, so no input decides how deep
+//! the calls go.
+
+pub const BOOLEAN: u8 = 0x01;
+pub const INTEGER: u8 = 0x02;
+pub const BIT_STRING: u8 = 0x03;
+pub const OCTET_STRING: u8 = 0x04;
+pub const NULL: u8 = 0x05;
+pub const OID: u8 = 0x06;
+pub const UTC_TIME: u8 = 0x17;
+pub const GENERALIZED_TIME: u8 = 0x18;
+pub const SEQUENCE: u8 = 0x30;
+pub const SET: u8 = 0x31;
+
+/// What is left to read of the content of a value.
+#[derive(Clone, Copy)]
+pub struct Reader<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    #[total]
+    pub fn new(data: &'a [u8]) -> Reader<'a>
+        ensures {
+            result.rest.now ≡ data.now
+        }
+    {
+        Reader { rest: data }
+    }
+
+    #[total]
+    pub fn is_empty(&self) -> bool {
+        self.rest.is_empty()
+    }
+
+    /// The tag and the content of the next value, and all of its bytes. Tags of more than one byte
+    /// appear in nothing that is read here.
+    #[total]
+    pub fn element(&mut self) -> Option<(u8, &'a [u8], &'a [u8])>
+        ensures within {
+            length self.new.rest.now ≤ length self.old.rest.now
+        }
+        ensures element {
+            (tag : ℕ) → (content all : _) → result ≡ Some (tag, content, all)
+            → specs.Element self.old.rest.now content.now all.now self.new.rest.now
+        }
+        ensures broken {
+            result ≡ None → self.new.rest.now ≡ self.old.rest.now
+        }
+    {
+        let data = self.rest;
+        // Tag 0 is the end of an indefinite length, which DER does not have.
+        if data.len() < 2 || data[0] == 0 || data[0] & 0x1f == 0x1f {
+            return None;
+        }
+        let mut len = data[1] as usize;
+        let mut start = 2;
+        if len >= 0x80 {
+            let count = len - 0x80;
+            // 0x80 alone would mean an indefinite length.
+            if count == 0 || count > 4 || data.len() - start < count || data[start] == 0 {
+                return None;
+            }
+            len = 0;
+            for i in 0..count {
+                len = len << 8 | data[start + i] as usize;
+            }
+            start += count;
+            if len < 0x80 {
+                return None;
+            }
+        }
+        if data.len() - start < len {
+            return None;
+        }
+        self.rest = &data[start + len..];
+        Some((data[0], &data[start..start + len], &data[..start + len]))
+    }
+
+    /// The content of the next value, which must have this tag.
+    #[total]
+    pub fn read(&mut self, tag: u8) -> Option<&'a [u8]>
+        ensures within {
+            length self.new.rest.now ≤ length self.old.rest.now
+        }
+        ensures shorter {
+            (content : _) → result ≡ Some content
+            → length content.now + length self.new.rest.now < length self.old.rest.now
+        }
+    {
+        let (found, content, _) = self.element()?;
+        if found != tag {
+            return None;
+        }
+        Some(content)
+    }
+
+    /// `Some(None)` if the next value has another tag or there is none, `None` if it is broken.
+    #[total]
+    pub fn optional(&mut self, tag: u8) -> Option<Option<&'a [u8]>>
+        ensures within {
+            length self.new.rest.now ≤ length self.old.rest.now
+        }
+        ensures shorter {
+            (content : _) → result ≡ Some (Some content)
+            → length self.new.rest.now < length self.old.rest.now
+        }
+    {
+        if self.rest.first() != Some(&tag) {
+            return Some(None);
+        }
+        Some(Some(self.read(tag)?))
+    }
+
+    #[total]
+    pub fn sequence(&mut self) -> Option<Reader<'a>>
+        ensures within {
+            length self.new.rest.now ≤ length self.old.rest.now
+        }
+        ensures shorter {
+            (inner : _) → result ≡ Some inner
+            → (length self.new.rest.now < length self.old.rest.now) × (length inner.rest.now < length self.old.rest.now)
+        }
+    {
+        Some(Reader::new(self.read(SEQUENCE)?))
+    }
+
+    /// The content of an object identifier: numbers in base 128, none with a zero in front, the last
+    /// one complete.
+    #[total]
+    pub fn oid(&mut self) -> Option<&'a [u8]>
+        ensures within {
+            length self.new.rest.now ≤ length self.old.rest.now
+        }
+        ensures shorter {
+            (value : _) → result ≡ Some value
+            → length self.new.rest.now < length self.old.rest.now
+        }
+        ensures some {
+            (value : _) → result ≡ Some value → 1 ≤ length value.now
+        }
+    {
+        let value = self.read(OID)?;
+        if value.is_empty() || value[value.len() - 1] >= 0x80 {
+            return None;
+        }
+        for i in 0..value.len() {
+            if value[i] == 0x80 && (i == 0 || value[i - 1] < 0x80) {
+                return None;
+            }
+        }
+        Some(value)
+    }
+
+    /// An integer in two's complement.
+    #[total]
+    pub fn integer(&mut self) -> Option<&'a [u8]>
+        ensures within {
+            length self.new.rest.now ≤ length self.old.rest.now
+        }
+        ensures shorter {
+            (value : _) → result ≡ Some value
+            → length self.new.rest.now < length self.old.rest.now
+        }
+        ensures some {
+            (value : _) → result ≡ Some value → 1 ≤ length value.now
+        }
+    {
+        let value = self.read(INTEGER)?;
+        // A first byte that only repeats the sign of the second one is one too many.
+        if value.is_empty() || (value.len() > 1 && (value[0] == 0 && value[1] < 0x80 || value[0] == 0xff && value[1] >= 0x80))
+        {
+            return None;
+        }
+        Some(value)
+    }
+
+    /// An integer that is not negative, without zeros in front. Zero is empty.
+    #[total]
+    pub fn unsigned(&mut self) -> Option<&'a [u8]>
+        ensures within {
+            length self.new.rest.now ≤ length self.old.rest.now
+        }
+        ensures shorter {
+            (value : _) → result ≡ Some value
+            → length self.new.rest.now < length self.old.rest.now
+        }
+    {
+        let value = self.integer()?;
+        if value[0] >= 0x80 {
+            return None;
+        }
+        Some(if value[0] == 0 { &value[1..] } else { value })
+    }
+
+    /// A boolean that is false when it is left out, as all of certificates are. A false that is written
+    /// is not DER (X.690, 11.5).
+    #[total]
+    pub fn flag(&mut self) -> Option<bool>
+        ensures within {
+            length self.new.rest.now ≤ length self.old.rest.now
+        }
+    {
+        match self.optional(BOOLEAN)? {
+            None => Some(false),
+            Some([0xff]) => Some(true),
+            Some(_) => None,
+        }
+    }
+
+    /// The bytes of a bit string and how many bits of the last one do not count. Those are zero.
+    #[total]
+    pub fn bit_string(&mut self) -> Option<(u8, &'a [u8])>
+        ensures within {
+            length self.new.rest.now ≤ length self.old.rest.now
+        }
+        ensures shorter {
+            (unused : ℕ) → (bytes : _) → result ≡ Some (unused, bytes)
+            → (unused ≤ 7) × (length self.new.rest.now < length self.old.rest.now)
+        }
+    {
+        let value = self.read(BIT_STRING)?;
+        let (&unused, bytes) = value.split_first()?;
+        let last = match bytes.last() {
+            Some(&byte) => byte,
+            None if unused == 0 => 0,
+            None => return None,
+        };
+        if unused > 7 || last & ((1u8 << unused) - 1) != 0 {
+            return None;
+        }
+        Some((unused, bytes))
+    }
+
+    /// A bit string of whole bytes, such as a key or a signature.
+    #[total]
+    pub fn bytes(&mut self) -> Option<&'a [u8]>
+        ensures within {
+            length self.new.rest.now ≤ length self.old.rest.now
+        }
+        ensures shorter {
+            (value : _) → result ≡ Some value
+            → length self.new.rest.now < length self.old.rest.now
+        }
+    {
+        match self.bit_string()? {
+            (0, bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    /// Nothing may be left over.
+    #[total]
+    pub fn end(&self) -> Option<()> {
+        if self.rest.is_empty() {
+            Some(())
+        } else {
+            None
+        }
+    }
+}
+
+/// The content of the one value with this tag that `data` consists of.
+#[total]
+pub fn single(data: &[u8], tag: u8) -> Option<&[u8]> {
+    let mut reader = Reader::new(data);
+    let content = reader.read(tag)?;
+    reader.end()?;
+    Some(content)
+}

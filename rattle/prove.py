@@ -23,7 +23,7 @@ DERIVED = {"src/core.rt": "engine/core.rt", "src/packet.rt": "engine/packet.rt",
            "src/ranges.rt": "engine/ranges.rt",
            "src/frames.rt": "engine/frames.rt", "src/path_frames.rt": "engine/path_frames.rt",
            "src/stream.rt": "engine/stream.rt",
-           "src/params.rt": "engine/params.rt",
+           "src/params.rt": "engine/params.rt", "src/der.rt": "tls/der.rt",
            "src/field25519.rt": "crypto/field25519.rt"}
 DISTRIBUTION = "quiqed"
 RATTLE = "/opt/rattle/rattle-x86_64-linux"
@@ -63,6 +63,12 @@ MUTATIONS = [
     ("src/params.rt", "if end - start > 20 {", "if end - start > 21 {"),
     ("src/params.rt", "|| id == 0x0d || id == 0x10) {", "|| id == 0x0d) {"),
     ("src/params.rt", "if len > (input.len() - at) as u64 {", "if len > input.len() as u64 {"),
+    ("src/der.rt", "if data.len() < 2 || data[0] == 0", "if data.len() < 1 || data[0] == 0"),
+    ("src/der.rt", "data.len() - start < count ||", "data.len() - start + 1 < count ||"),
+    ("src/der.rt", "if data.len() - start < len {", "if data.len() < len {"),
+    ("src/der.rt", "self.rest = &data[start + len..];", "self.rest = &data[start..];"),
+    ("src/der.rt", "(value.len() > 1 &&", "(value.len() > 0 &&"),
+    ("src/der.rt", "if unused > 7 ||", "if unused > 8 ||"),
     ("src/ranges.rt", "if self.ranges[mid].1 < n {", "if self.ranges[mid].1 <= n {"),
     ("src/ranges.rt", "if n < end => start <= n,", "if n <= end => start <= n,"),
     ("src/ranges.rt", "self.ranges[drop - 1].1;", "self.ranges[drop - 1].0;"),
