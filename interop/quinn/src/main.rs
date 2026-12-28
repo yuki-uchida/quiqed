@@ -11,6 +11,7 @@ use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::crypto::CryptoProvider;
 use rustls::quic::Suite;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{CipherSuite, CipherSuiteCommon, SupportedCipherSuite, Tls13CipherSuite};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -89,7 +90,21 @@ async fn server(mut provider: Arc<CryptoProvider>, listen: SocketAddr, certifica
     std::process::exit(0)
 }
 
-async fn client(provider: Arc<CryptoProvider>, server: SocketAddr, name: &str, root: &str, streams: usize, size: usize) -> Result<()> {
+/// rustls makes no QUIC client without AES-128. When the options leave it out, this is listed behind the
+/// others: the number of AES-128 on the cipher of AES-256, so that a server which takes it fails.
+fn stand_in() -> Result<SupportedCipherSuite> {
+    let other = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384;
+    let other = other.tls13().ok_or("no TLS 1.3 in rustls")?;
+    Ok(SupportedCipherSuite::Tls13(Box::leak(Box::new(Tls13CipherSuite {
+        common: CipherSuiteCommon { suite: CipherSuite::TLS13_AES_128_GCM_SHA256, ..other.common },
+        ..*other
+    }))))
+}
+
+async fn client(mut provider: Arc<CryptoProvider>, server: SocketAddr, name: &str, root: &str, streams: usize, size: usize) -> Result<()> {
+    if !provider.cipher_suites.iter().any(|s| s.suite() == CipherSuite::TLS13_AES_128_GCM_SHA256) {
+        Arc::make_mut(&mut provider).cipher_suites.push(stand_in()?);
+    }
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(std::fs::read(root)?))?;
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
