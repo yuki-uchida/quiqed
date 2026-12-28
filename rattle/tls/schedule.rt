@@ -1,1 +1,183 @@
 //! The key schedule (RFC 8446, section 7).
+use crate::crypto::hash::{digest, Alg, Digest};
+use crate::crypto::hkdf;
+use crate::crypto::hmac::Hmac;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Suite {
+    Aes128GcmSha256,
+    Aes256GcmSha384,
+    ChaCha20Poly1305Sha256,
+}
+
+impl Suite {
+    pub fn code(self) -> u16 {
+        match self {
+            Suite::Aes128GcmSha256 => 0x1301,
+            Suite::Aes256GcmSha384 => 0x1302,
+            Suite::ChaCha20Poly1305Sha256 => 0x1303,
+        }
+    }
+
+    pub fn from_code(code: u16) -> Option<Suite> {
+        match code {
+            0x1301 => Some(Suite::Aes128GcmSha256),
+            0x1302 => Some(Suite::Aes256GcmSha384),
+            0x1303 => Some(Suite::ChaCha20Poly1305Sha256),
+            _ => None,
+        }
+    }
+
+    pub fn hash(self) -> Alg {
+        match self {
+            Suite::Aes256GcmSha384 => Alg::Sha384,
+            _ => Alg::Sha256,
+        }
+    }
+
+    /// Bytes of the packet protection key and of the header protection key.
+    pub fn key_len(self) -> usize {
+        match self {
+            Suite::Aes128GcmSha256 => 16,
+            _ => 32,
+        }
+    }
+}
+
+/// The traffic secrets of both directions.
+#[derive(Debug, Clone, Copy)]
+pub struct Secrets {
+    pub client: Digest,
+    pub server: Digest,
+}
+
+/// HKDF-Expand-Label. False, and `out` as it was, when the label, the context or the length
+/// does not fit its field, or HKDF cannot give that many bytes.
+pub fn expand_label(alg: Alg, secret: &[u8], label: &[u8], context: &[u8], out: &mut [u8]) -> bool {
+    let mut info = [0u8; 514];
+    match hkdf_label(&mut info, label, context, out.len()) {
+        Some(len) => hkdf::expand(alg, secret, &info[..len], out),
+        None => false,
+    }
+}
+
+fn hkdf_label(info: &mut [u8; 514], label: &[u8], context: &[u8], out_len: usize) -> Option<usize> {
+    if label.is_empty() || label.len() > 249 || context.len() > 255 || out_len > 0xffff {
+        return None;
+    }
+    info[..2].copy_from_slice(&(out_len as u16).to_be_bytes());
+    info[2] = (6 + label.len()) as u8;
+    info[3..9].copy_from_slice(b"tls13 ");
+    let mut at = 9 + label.len();
+    info[9..at].copy_from_slice(label);
+    info[at] = context.len() as u8;
+    at += 1;
+    info[at..at + context.len()].copy_from_slice(context);
+    Some(at + context.len())
+}
+
+/// HKDF-Expand-Label to the length of the hash, which is the first block of HKDF. The labels and
+/// contexts are those of this library, which always fit.
+pub fn derive(alg: Alg, secret: &[u8], label: &[u8], context: &[u8]) -> Digest {
+    let mut info = [0u8; 514];
+    let len = hkdf_label(&mut info, label, context, alg.len()).unwrap_or(0);
+    let mut mac = Hmac::new(alg, secret);
+    mac.update(&info[..len]);
+    mac.update(&[1]);
+    mac.finish()
+}
+
+fn pair(alg: Alg, secret: &[u8], client: &[u8], server: &[u8], context: &[u8]) -> Secrets {
+    Secrets {
+        client: derive(alg, secret, client, context),
+        server: derive(alg, secret, server, context),
+    }
+}
+
+/// The secrets of the Initial level (RFC 9001, section 5.2).
+pub fn initial(dcid: &[u8]) -> Secrets {
+    let salt = [
+        0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb,
+        0x7f, 0x0a,
+    ];
+    let secret = hkdf::extract(Alg::Sha256, &salt, dcid);
+    pair(Alg::Sha256, secret.as_slice(), b"client in", b"server in", &[])
+}
+
+/// What protects the packets of one direction. An AES-128 key fills the first 16 bytes.
+pub struct Material {
+    pub key: [u8; 32],
+    pub iv: [u8; 12],
+    pub hp: [u8; 32],
+}
+
+/// The keys of a traffic secret (RFC 9001, section 5.1).
+pub fn material(suite: Suite, alg: Alg, secret: &[u8]) -> Material {
+    let mut out = Material { key: [0; 32], iv: [0; 12], hp: [0; 32] };
+    let len = suite.key_len();
+    expand_label(alg, secret, b"quic key", &[], &mut out.key[..len]);
+    expand_label(alg, secret, b"quic iv", &[], &mut out.iv);
+    expand_label(alg, secret, b"quic hp", &[], &mut out.hp[..len]);
+    out
+}
+
+/// The secrets of a handshake without a PSK, from one stage to the next.
+pub struct Schedule {
+    alg: Alg,
+    /// The Early, the Handshake or the Master Secret.
+    secret: Digest,
+}
+
+impl Schedule {
+    pub fn new(alg: Alg) -> Schedule {
+        let zeros = [0u8; 64];
+        Schedule { alg, secret: hkdf::extract(alg, &zeros[..alg.len()], &zeros[..alg.len()]) }
+    }
+
+    fn advance(&mut self, input: &[u8]) {
+        let empty = digest(self.alg, &[]);
+        let salt = derive(self.alg, self.secret.as_slice(), b"derived", empty.as_slice());
+        self.secret = hkdf::extract(self.alg, salt.as_slice(), input);
+    }
+
+    /// `transcript` is the hash up to ServerHello.
+    pub fn handshake(&mut self, shared: &[u8], transcript: &Digest) -> Secrets {
+        self.handshake_hashed(shared, transcript.as_slice())
+    }
+
+    /// `handshake` for a hash that comes as bytes.
+    pub fn handshake_hashed(&mut self, shared: &[u8], transcript: &[u8]) -> Secrets {
+        self.advance(shared);
+        pair(self.alg, self.secret.as_slice(), b"c hs traffic", b"s hs traffic", transcript)
+    }
+
+    /// `transcript` is the hash up to the server's Finished.
+    pub fn application(&mut self, transcript: &Digest) -> Secrets {
+        self.application_hashed(transcript.as_slice())
+    }
+
+    /// `application` for a hash that comes as bytes.
+    pub fn application_hashed(&mut self, transcript: &[u8]) -> Secrets {
+        let zeros = [0u8; 64];
+        self.advance(&zeros[..self.alg.len()]);
+        pair(self.alg, self.secret.as_slice(), b"c ap traffic", b"s ap traffic", transcript)
+    }
+}
+
+/// The verify_data of Finished, from the handshake secret of the sender.
+pub fn finished(alg: Alg, secret: &Digest, transcript: &Digest) -> Digest {
+    verify_data(alg, secret.as_slice(), transcript.as_slice())
+}
+
+/// `finished` for a secret and a hash that come as bytes.
+pub fn verify_data(alg: Alg, secret: &[u8], transcript: &[u8]) -> Digest {
+    let key = derive(alg, secret, b"finished", &[]);
+    let mut mac = Hmac::new(alg, key.as_slice());
+    mac.update(transcript);
+    mac.finish()
+}
+
+/// The secret after a key update (RFC 9001, section 6.1).
+pub fn next(alg: Alg, secret: &Digest) -> Digest {
+    derive(alg, secret.as_slice(), b"quic ku", &[])
+}

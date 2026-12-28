@@ -1,0 +1,106 @@
+#![dialect(Rust)]
+// The key schedule against the values of RFC 8448 (section 3) and RFC 9001 (appendix A), and the
+// limits of HKDF-Expand-Label.
+mod crypto;
+mod engine;
+mod tls;
+
+use crate::crypto::hash::{digest, Alg};
+use crate::tls::schedule::{self, Schedule, Suite};
+
+fn hex(text: &str) -> Vec<u8> {
+    let digit = |c: u8| if c <= b'9' { c - b'0' } else { c - b'a' + 10 };
+    text.as_bytes().chunks(2).map(|pair| digit(pair[0]) << 4 | digit(pair[1])).collect()
+}
+
+fn suites() {
+    for (suite, code, hash, len) in [
+        (Suite::Aes128GcmSha256, 0x1301, Alg::Sha256, 16),
+        (Suite::Aes256GcmSha384, 0x1302, Alg::Sha384, 32),
+        (Suite::ChaCha20Poly1305Sha256, 0x1303, Alg::Sha256, 32),
+    ] {
+        assert!(suite.code() == code && Suite::from_code(code) == Some(suite));
+        assert!(suite.hash() == hash && suite.key_len() == len);
+    }
+    assert!(Suite::from_code(0x1304).is_none() && Suite::from_code(0).is_none());
+}
+
+fn labels() {
+    let secret = [7u8; 32];
+    let long = [b'a'; 250];
+    let context = [1u8; 256];
+    let mut out = [9u8; 16];
+    assert!(!schedule::expand_label(Alg::Sha256, &secret, b"", &[], &mut out));
+    assert!(!schedule::expand_label(Alg::Sha256, &secret, &long, &[], &mut out));
+    assert!(!schedule::expand_label(Alg::Sha256, &secret, b"a", &context, &mut out));
+    assert!(out == [9u8; 16]);
+    assert!(schedule::expand_label(Alg::Sha256, &secret, &long[..249], &context[..255], &mut out));
+    assert!(out != [9u8; 16]);
+    let mut most = vec![0u8; 255 * 32];
+    assert!(schedule::expand_label(Alg::Sha256, &secret, b"a", &[], &mut most));
+    most.push(0);
+    assert!(!schedule::expand_label(Alg::Sha256, &secret, b"a", &[], &mut most));
+    // One block of HKDF is what `derive` computes.
+    for alg in [Alg::Sha256, Alg::Sha384] {
+        let mut whole = vec![0u8; alg.len()];
+        assert!(schedule::expand_label(alg, &secret, b"quic ku", &[], &mut whole));
+        assert!(schedule::derive(alg, &secret, b"quic ku", &[]).as_slice() == &whole[..]);
+    }
+}
+
+fn handshake() {
+    let shared = hex("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d");
+    let hello = hex("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8");
+    let done = hex("9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13");
+    let mut keys = Schedule::new(Alg::Sha256);
+    let secrets = keys.handshake_hashed(&shared, &hello);
+    assert!(secrets.client.as_slice() == &hex("b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21")[..]);
+    assert!(secrets.server.as_slice() == &hex("b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38")[..]);
+    let secrets = keys.application_hashed(&done);
+    assert!(secrets.client.as_slice() == &hex("9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5")[..]);
+    assert!(secrets.server.as_slice() == &hex("a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643")[..]);
+
+    // The functions that take a Digest do the same with its bytes.
+    for alg in [Alg::Sha256, Alg::Sha384] {
+        let first = digest(alg, b"first");
+        let second = digest(alg, b"second");
+        let mut by_digest = Schedule::new(alg);
+        let mut by_bytes = Schedule::new(alg);
+        let a = by_digest.handshake(&shared, &first);
+        let b = by_bytes.handshake_hashed(&shared, first.as_slice());
+        assert!(a.client.as_slice() == b.client.as_slice() && a.server.as_slice() == b.server.as_slice());
+        assert!(a.client.as_slice().len() == alg.len());
+        let c = by_digest.application(&second);
+        let d = by_bytes.application_hashed(second.as_slice());
+        assert!(c.client.as_slice() == d.client.as_slice() && c.server.as_slice() == d.server.as_slice());
+        let finished = schedule::finished(alg, &a.server, &second);
+        let data = schedule::verify_data(alg, a.server.as_slice(), second.as_slice());
+        assert!(finished.as_slice() == data.as_slice());
+        let ku = schedule::derive(alg, c.client.as_slice(), b"quic ku", &[]);
+        assert!(schedule::next(alg, &c.client).as_slice() == ku.as_slice());
+    }
+}
+
+fn quic() {
+    let initial = schedule::initial(&hex("8394c8f03e515708"));
+    assert!(initial.client.as_slice() == &hex("c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea")[..]);
+    assert!(initial.server.as_slice() == &hex("3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b")[..]);
+    let client = schedule::material(Suite::Aes128GcmSha256, Alg::Sha256, initial.client.as_slice());
+    assert!(client.key[..16] == hex("1f369613dd76d5467730efcbe3b1a22d")[..]);
+    assert!(client.iv[..] == hex("fa044b2f42a3fd3b46fb255c")[..]);
+    assert!(client.hp[..16] == hex("9f50449e04a0e810283a1e9933adedd2")[..]);
+    let secret = hex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b");
+    let chacha = schedule::material(Suite::ChaCha20Poly1305Sha256, Alg::Sha256, &secret);
+    assert!(chacha.key[..] == hex("c6d98ff3441c3fe1b2182094f69caa2ed4b716b65488960a7a984979fb23e1c8")[..]);
+    assert!(chacha.hp[..] == hex("25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4")[..]);
+    let ku = schedule::derive(Alg::Sha256, &secret, b"quic ku", &[]);
+    assert!(ku.as_slice() == &hex("1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9")[..]);
+}
+
+fn main() {
+    suites();
+    labels();
+    handshake();
+    quic();
+    println!("tls_schedule ok");
+}
