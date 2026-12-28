@@ -200,6 +200,9 @@ def decided():
         ("an unreadable name under a constraint", "no", constrained_to([made.dns("example.com")], made.dns("a_b.example.com"))),
         # RFC 1034, 3.5 and RFC 1123, 2.1, the syntax of RFC 5280, 4.2.1.6: no hyphen first or last in a label.
         ("a label that ends with a hyphen", "no", named("a-.example.com")),
+        # docs/tls.md: one dot at the end of the wanted name is passed over (RFC 6066, 3 sends none).
+        ("the wanted name with a dot", "ok", named("a.example.com", "a.example.com.")),
+        ("the wanted name with two dots", "no", named("a.example.com", "a.example.com..")),
     ]
     for name, answer, change in cases:
         yield f"decided, {name}", small(change), answer
