@@ -18,6 +18,8 @@ namespace quiqed.model.paths
 //   cutting and restoring a line. `good` names the lines that stay up from some moment on; only
 //   the fairness of the liveness check reads it, so one set of states serves every choice.
 // - Suspect and backup paths: they only choose among the open paths, and here the choice is free.
+// - Giving an attempt up asks only for another path in use, not for one that answers. The engine
+//   does it less often than the model.
 // - Connection IDs: one bit per path ID, "the peer gave me one". No rotation or retirement.
 // - `frames` frames in flight, one in the everyday tests: a second frame triples the states or
 //   more. Loss and sending again still let an older frame be overtaken, but not two different
@@ -78,6 +80,8 @@ pub enum Mistake {
     NoLimit
     // open_path counts closed paths that are still being put away.
     CountAbandoned
+    // The server gives paths up as well.
+    BothGiveUp
 }
 
 @derive(Copy)
@@ -530,8 +534,10 @@ impl verify.Model<State, Act> for Paths {
             for p: u8 in 0..IDS {
                 if !s.holds(side, p) { continue }
                 out.push(Act.Close { side, p })
-                out.push(Act.Silent { side, p })
-                out.push(Act.GiveUp { side, p })
+                if side == C || m.mistake == .BothGiveUp {
+                    out.push(Act.Silent { side, p })
+                    out.push(Act.GiveUp { side, p })
+                }
                 out.push(Act.Drop { side, p })
             }
         }
@@ -587,14 +593,8 @@ impl verify.Model<State, Act> for Paths {
                 m.abandon(mut t, side, p, false)
             }
             .GiveUp { side, p } => {
-                if s.status(side, p) != VALIDATING { return .None }
-                if any_live(s, side, p) {
-                    m.abandon(mut t, side, p, false)
-                } else if p != 0u8 {
-                    close_connection(mut t)
-                } else {
-                    return .None
-                }
+                if s.status(side, p) != VALIDATING || !any_live(s, side, p) { return .None }
+                m.abandon(mut t, side, p, false)
             }
             .Drop { side, p } => {
                 if s.status(side, p) != DRAINING { return .None }
@@ -686,13 +686,17 @@ pub enum Goal {
     Replenished
 }
 
-// Strong for `Arrives`, `Sends` and `Opens`: a good line lets a frame through if it is offered
+// Strong for `Arrives`, `Answers`, `Confirms`, `Sends` and `Opens`: a good line lets a frame through if it is offered
 // again and again, and the client tries again (as an application would every few seconds). These only mark steps
 // that move the connection on. Weak for the rest: a frame in flight arrives or is found lost in
 // the end, and a running timer fires.
 @derive(Copy, Eq)
 pub enum Law {
     Arrives
+    // The same for the second and the third frame of a validation. The frame before brings each
+    // of them again and again, and its own arrivals must not count for them.
+    Answers
+    Confirms
     Sends
     Opens
     Leaves
@@ -787,7 +791,15 @@ impl verify.Temporal<State, Act, Goal, Law> for Paths {
 
     fn law(_m: Self, a: Act) -> Option<Law> {
         match a {
-            .Deliver { fair, .. } => if fair { .Some(Law.Arrives) } else { .Some(Law.Leaves) },
+            .Deliver { msg, fair } => if !fair {
+                .Some(Law.Leaves)
+            } else {
+                match msg_of(msg).kind {
+                    REPLY => .Some(Law.Answers),
+                    CONFIRM => .Some(Law.Confirms),
+                    _ => .Some(Law.Arrives),
+                }
+            },
             .Lose { .. } => .Some(Law.Leaves),
             .Send { fair, .. } => if fair { .Some(Law.Sends) } else { .None },
             .Open { fair, .. } => if fair { .Some(Law.Opens) } else { .None },
@@ -805,6 +817,8 @@ impl verify.Temporal<State, Act, Goal, Law> for Paths {
             .Leaves => 3
             .GivesUp => 4
             .Drops => 5
+            .Confirms => 6
+            .Answers => 7
         }
     }
 }
@@ -846,6 +860,8 @@ fn liveness(m: Paths, g: verify.Space<State, Act, verify.Exact<Paths, State>>, g
     for goal in goals { props.push(verify.Property.AlwaysEventually { pred: goal }) }
     let fair: Vec<verify.Fairness<Law>> = [
         verify.Fairness.Strong { law: Law.Arrives },
+        verify.Fairness.Strong { law: Law.Answers },
+        verify.Fairness.Strong { law: Law.Confirms },
         verify.Fairness.Strong { law: Law.Sends },
         verify.Fairness.Strong { law: Law.Opens },
         verify.Fairness.Weak { law: Law.Leaves },
@@ -928,6 +944,43 @@ test "one closed path never leaves the client without a way to the line that is 
         show(model(.Correct, good), proof)
         proof.assert_proved()
     }
+}
+
+// The same model without an application that closes paths, asked for a closed connection.
+@derive(Copy)
+struct Untouched { m: Paths }
+
+impl verify.Model<State, Act> for Untouched {
+    fn init(u: Self, mut out: Vec<State>) { verify.Model.init(u.m, mut out) }
+    fn actions(u: Self, s: State, mut out: Vec<Act>) {
+        let all: Vec<Act> = Vec.new()
+        verify.Model.actions(u.m, s, mut all)
+        for a in all {
+            match a { .Close { .. } => {}, _ => out.push(a) }
+        }
+    }
+    fn step(u: Self, s: State, a: Act) -> Option<State> { verify.Model.step(u.m, s, a) }
+    fn check(_u: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if s.dead { broken.push(verify.FailureId.invariant("the connection closes by itself", .Custom("closed"))) }
+    }
+}
+
+fn untouched(m: Paths) -> verify.Proof<Act> {
+    verify.spec<Untouched, State, Act>(Untouched { m }).try_explore(.{ name: "paths" }).verdict
+}
+
+// Only the idle timeout, which is not in the model, may end a connection that nobody closes.
+@timeout(ms: 110_000)
+test "no order of losses and timeouts closes the connection" {
+    let m = any_application(.Correct, 1)
+    let proof = untouched(m)
+    show(m, proof)
+    proof.assert_proved()
+}
+
+@timeout(ms: 110_000)
+test "if both sides gave paths up, the connection could close by itself" {
+    verify.breaks("cross", untouched(any_application(.BothGiveUp, 1)), .{ op: .Some("the connection closes by itself") }).assert_caught()
 }
 
 @timeout(ms: 110_000)

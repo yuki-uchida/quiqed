@@ -1342,7 +1342,7 @@ pub fn Connection.timeout<C: quiqed.engine.crypto.Crypto>(c: Connection<C>) -> O
         let open = c.paths[j].abandon_code.is_none() && c.paths[j].remote_ids.current().is_some()
         if open || (c.paths[j].abandon_code.is_some() && carried) {
             best = include_min(best, c.space_deadline(SpaceId.Path(c.paths[j].id)))
-            best = include_min(best, c.paths[j].challenge_deadline)
+            best = include_min(best, c.paths[j].challenge_at)
         }
         best = include_min(best, c.paths[j].abandon_deadline)
         j += 1
@@ -1409,9 +1409,6 @@ priv fn Connection.expire_pto<C: quiqed.engine.crypto.Crypto>(mut c: Connection<
                     c.paths[pi].suspect_since = now
                 }
                 c.paths[pi].suspect = suspect
-                if c.paths[pi].challenge.is_some() && !c.paths[pi].validated {
-                    c.paths[pi].challenge_due = true
-                }
             }
             .None => {}
         }
@@ -1493,24 +1490,28 @@ pub fn Connection.on_timeout<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C
     for path in due_paths {
         c.finalize_path(path)
     }
-    let failed: Vec<u32> = Vec.new()
+    let unanswered: Vec<u32> = Vec.new()
     i = 0
     while i < c.paths.len() {
-        if c.paths[i].challenge_deadline is .Some(d) {
+        if c.paths[i].challenge_at is .Some(d) {
             if now >= d {
-                failed.push(c.paths[i].id)
+                unanswered.push(c.paths[i].id)
             }
         }
         i += 1
     }
-    for path in failed {
-        c.path_validation_failed(path, now)
+    for path in unanswered {
+        c.challenge_again(path, now)
     }
-    if c.idle_timeout > 0 {
+    // Only the client gives paths up. If both did, each could give up the one that the other
+    // still uses, and nothing would be left.
+    if c.idle_timeout > 0 && c.side == .Client {
         let silent: Vec<u32> = Vec.new()
         i = 0
         while i < c.paths.len() {
-            if c.paths[i].suspect && now >= c.paths[i].last_received.saturating_add(c.idle_timeout) {
+            // An idle path has no answers to show before something is asked of it.
+            let since = hi(c.paths[i].last_received, c.paths[i].suspect_since)
+            if c.paths[i].suspect && now >= since.saturating_add(c.idle_timeout) {
                 silent.push(c.paths[i].id)
             }
             i += 1
@@ -1568,44 +1569,47 @@ pub fn Connection.migrate<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, 
     }
 }
 
+// Repeats a PATH_CHALLENGE that got no answer for a PTO, or gives the validation up.
+priv fn Connection.challenge_again<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, path: u32, now: u64) {
+    // While no other path answers either, this one may be the first to work again, and there
+    // may be no path ID left for another. The idle timeout ends it if none does. The server
+    // leaves it to the client to give up, see on_timeout.
+    let needed = true
+    for i in 0..c.paths.len() {
+        if c.side == .Client && c.paths[i].id != path && c.paths[i].usable() && c.paths[i].space.pto_count == 0 {
+            needed = false
+        }
+    }
+    let pi = match c.path_index(path) {
+        .Some(v) => v,
+        .None => return,
+    }
+    if c.paths[pi].challenge_left > 0 || (needed && c.paths[pi].prev_route.is_none()) {
+        c.paths[pi].challenge_left = c.paths[pi].challenge_left.saturating_sub(1)
+        c.paths[pi].challenge_due = true
+        c.paths[pi].challenge_at = .Some(now.saturating_add(c.paths[pi].challenge_period))
+    } else {
+        c.path_validation_failed(path, now)
+    }
+}
+
 priv fn Connection.path_validation_failed<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, path: u32, now: u64) {
     let initial_rtt = c.config.initial_rtt
     let mtu = c.config.mtu
-    let others = false
-    let i: u64 = 0
-    while i < c.paths.len() {
-        if c.paths[i].id != path && c.paths[i].abandon_code.is_none() {
-            others = true
-            break
-        }
-        i += 1
-    }
     let pi = match c.path_index(path) {
         .Some(v) => v,
         .None => return,
     }
     c.paths[pi].challenge = .None
     c.paths[pi].challenge_due = false
-    c.paths[pi].challenge_deadline = .None
+    c.paths[pi].challenge_at = .None
     match c.paths[pi].prev_route {
         .Some(prev) => {
             c.paths[pi].reset_route(prev, initial_rtt, mtu)
             c.paths[pi].validated = true
             c.paths[pi].prev_route = .None
         }
-        .None => {
-            if others {
-                c.start_abandon(now, path, PATH_UNSTABLE_OR_POOR, false)
-            } else if path != 0 {
-                // The others were closed while this one was being validated.
-                c.begin_close(now, Close {
-                    application: false,
-                    code: NO_VIABLE_PATH,
-                    frame_type: .None,
-                    reason: Vec.new(),
-                })
-            }
-        }
+        .None => c.start_abandon(now, path, PATH_UNSTABLE_OR_POOR, false),
     }
 }
 
@@ -2050,7 +2054,7 @@ pub fn Connection.start_abandon<C: quiqed.engine.crypto.Crypto>(mut c: Connectio
                 c.paths[pi].response = .None
                 c.paths[pi].challenge = .None
                 c.paths[pi].challenge_due = false
-                c.paths[pi].challenge_deadline = .None
+                c.paths[pi].challenge_at = .None
                 c.paths[pi].status_due = false
             }
         }
@@ -2374,6 +2378,10 @@ priv fn write_crypto_frame(
     buf.copy_to(chunk.offset, mut out[data_at..data_at + chunk.len])
     records.push(Record.Crypto { level, chunk })
     true
+}
+
+priv fn hi(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
 }
 
 priv fn lo(a: u64, b: u64) -> u64 {

@@ -925,7 +925,7 @@ impl<C: Crypto> Connection<C> {
             let open = p.abandon_code.is_none() && p.remote_ids.current().is_some();
             if open || (p.abandon_code.is_some() && carried) {
                 best = include_min(best, self.space_deadline(SpaceId::Path(*path)));
-                best = include_min(best, p.challenge_deadline);
+                best = include_min(best, p.challenge_at);
             }
             best = include_min(best, p.abandon_deadline);
         }
@@ -972,9 +972,6 @@ impl<C: Crypto> Connection<C> {
                     p.suspect_since = now;
                 }
                 p.suspect = suspect;
-                if p.challenge.is_some() && !p.validated {
-                    p.challenge_due = true;
-                }
             }
         }
     }
@@ -1047,21 +1044,25 @@ impl<C: Crypto> Connection<C> {
         for path in due_paths {
             self.finalize_path(path);
         }
-        let failed: Vec<u32> = self
+        let unanswered: Vec<u32> = self
             .paths
             .iter()
-            .filter(|(_, p)| p.challenge_deadline.map_or(false, |d| now >= d))
+            .filter(|(_, p)| p.challenge_at.map_or(false, |d| now >= d))
             .map(|(id, _)| *id)
             .collect();
-        for path in failed {
-            self.path_validation_failed(path, now);
+        for path in unanswered {
+            self.challenge_again(path, now);
         }
-        if self.idle_timeout > 0 {
+        // Only the client gives paths up. If both did, each could give up the one that the other
+        // still uses, and nothing would be left.
+        if self.idle_timeout > 0 && self.side == Side::Client {
             let silent: Vec<u32> = self
                 .paths
                 .iter()
                 .filter(|(_, p)| {
-                    p.suspect && now >= p.last_received.saturating_add(self.idle_timeout)
+                    // An idle path has no answers to show before something is asked of it.
+                    let since = p.last_received.max(p.suspect_since);
+                    p.suspect && now >= since.saturating_add(self.idle_timeout)
                 })
                 .map(|(id, _)| *id)
                 .collect();
@@ -1109,37 +1110,40 @@ impl<C: Crypto> Connection<C> {
         }
     }
 
+    // Repeats a PATH_CHALLENGE that got no answer for a PTO, or gives the validation up.
+    fn challenge_again(&mut self, path: u32, now: u64) {
+        // While no other path answers either, this one may be the first to work again, and there
+        // may be no path ID left for another. The idle timeout ends it if none does. The server
+        // leaves it to the client to give up, see on_timeout.
+        let answers = |p: &Path| p.usable() && p.space.pto_count == 0;
+        let needed = self.side == Side::Server || !self.paths.iter().any(|(id, p)| *id != path && answers(p));
+        if let Some(p) = self.paths.get_mut(&path) {
+            if p.challenge_left > 0 || (needed && p.prev_route.is_none()) {
+                p.challenge_left = p.challenge_left.saturating_sub(1);
+                p.challenge_due = true;
+                p.challenge_at = Some(now.saturating_add(p.challenge_period));
+            } else {
+                self.path_validation_failed(path, now);
+            }
+        }
+    }
+
     fn path_validation_failed(&mut self, path: u32, now: u64) {
         let initial_rtt = self.config.initial_rtt;
         let mtu = self.config.mtu as u64;
-        let others = self
-            .paths
-            .iter()
-            .any(|(id, p)| *id != path && p.abandon_code.is_none());
         let p = match self.paths.get_mut(&path) {
             Some(p) => p,
             None => return,
         };
         p.challenge = None;
         p.challenge_due = false;
-        p.challenge_deadline = None;
+        p.challenge_at = None;
         if let Some(prev) = p.prev_route {
             reset_route(p, prev, initial_rtt, mtu);
             p.validated = true;
             p.prev_route = None;
-        } else if others {
+        } else {
             self.start_abandon(now, path, PATH_UNSTABLE_OR_POOR, false);
-        } else if path != 0 {
-            // The others were closed while this one was being validated.
-            self.begin_close(
-                now,
-                Close {
-                    application: false,
-                    code: NO_VIABLE_PATH,
-                    frame_type: None,
-                    reason: Vec::new(),
-                },
-            );
         }
     }
 
@@ -1528,7 +1532,7 @@ impl<C: Crypto> Connection<C> {
                 p.response = None;
                 p.challenge = None;
                 p.challenge_due = false;
-                p.challenge_deadline = None;
+                p.challenge_at = None;
                 p.status_due = false;
             }
         }

@@ -2408,6 +2408,30 @@ fn a_level_that_was_left_has_no_more_bytes() {
     }
 }
 
+// RFC 9002 section 6.2.2: with the Initial keys goes the backoff. What the server lost of its
+// handshake in an outage must not wait for a probe that is many seconds off; the simulation of
+// the Blood engine shows the whole case.
+fn discarding_keys_ends_the_backoff() {
+    let mut p = pair(528);
+    let mut buf: Vec<u8> = Vec::new();
+    assert!(p.client.transmit(0, &mut buf).is_some());
+    p.server.receive(0, 0, &mut buf);
+    while p.server.transmit(0, &mut buf).is_some() {}
+    let first = p.server.timeout().unwrap();
+    for _ in 0..8 {
+        let now = p.server.timeout().unwrap();
+        p.server.on_timeout(now);
+        while p.server.transmit(now, &mut buf).is_some() {}
+        // The client is heard, so that the server may send.
+        p.server.paths.get_mut(&0).unwrap().bytes_received += 5_000;
+    }
+    let sent = p.server.handshake.as_ref().unwrap().sent.last_eliciting().unwrap();
+    let left = p.server.timeout().unwrap() - sent;
+    assert!(left > 4 * first, "{} us after {}", left, first);
+    p.server.discard(crypto::Level::Initial);
+    assert!(p.server.timeout().unwrap() - sent <= first);
+}
+
 fn tokens_from_a_server_are_ignored() {
     let mut p = pair(524);
     let mut buf: Vec<u8> = Vec::new();
@@ -2575,6 +2599,7 @@ fn main() {
     ack_only_packets_are_not_kept();
     far_crypto_data_is_refused();
     a_level_that_was_left_has_no_more_bytes();
+    discarding_keys_ends_the_backoff();
     tokens_from_a_server_are_ignored();
     largest_datagram_frame();
     datagram_that_no_longer_fits();

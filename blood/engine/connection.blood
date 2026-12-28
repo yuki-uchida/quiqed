@@ -11,7 +11,6 @@ pub const FRAME_ENCODING_ERROR: u64 = 0x7
 pub const TRANSPORT_PARAMETER_ERROR: u64 = 0x8
 pub const PROTOCOL_VIOLATION: u64 = 0xa
 pub const AEAD_LIMIT_REACHED: u64 = 0xf
-pub const NO_VIABLE_PATH: u64 = 0x10
 pub const PATH_UNSTABLE_OR_POOR: u64 = 0x3e76
 
 // Handshake bytes buffered ahead of the read offset. RFC 9000 section 7.5 asks for at least 4096.
@@ -302,7 +301,10 @@ pub struct Path {
     pub last_rtt_sample: u64
     pub challenge: Option<[u8; 8]>
     pub challenge_due: bool
-    pub challenge_deadline: Option<u64>
+    // When it is sent again, or given up if none are left.
+    pub challenge_at: Option<u64>
+    pub challenge_left: u32
+    pub challenge_period: u64
     pub response: Option<Response>
     // Silent for a PTO while another path works: only PING and ACK until one is answered.
     pub suspect: bool
@@ -354,7 +356,9 @@ pub fn Path.new(
         last_rtt_sample: now,
         challenge: .None,
         challenge_due: false,
-        challenge_deadline: .None,
+        challenge_at: .None,
+        challenge_left: 0,
+        challenge_period: 0,
         response: .None,
         suspect: false,
         suspect_since: 0,
@@ -382,8 +386,10 @@ pub fn Path.new(
 pub fn Path.challenge(mut p: Path, now: u64, token: [u8; 8], max_ack_delay: u64) {
     p.challenge = .Some(token)
     p.challenge_due = true
-    let period = p.rtt.pto(max_ack_delay).saturating_mul(3)
-    p.challenge_deadline = .Some(now.saturating_add(period))
+    // RFC 9000 section 13.3: sent until it is answered, for three PTOs (section 8.2.4).
+    p.challenge_period = p.rtt.pto(max_ack_delay)
+    p.challenge_at = .Some(now.saturating_add(p.challenge_period))
+    p.challenge_left = 2
 }
 
 // Whether the connection can go on with this path alone.
@@ -858,6 +864,13 @@ pub fn Connection.discard<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, 
         for packet in packets {
             c.paths[pi].congestion.forget(packet.bytes)
         }
+    }
+    // RFC 9002 section 6.2.2: the handshake goes on, and no space waits out its backoff.
+    if c.has_handshake {
+        c.handshake.pto_count = 0
+    }
+    for i in 0..c.paths.len() {
+        c.paths[i].space.pto_count = 0
     }
     c.tls.discard(level)
     let idx = level_index(level)

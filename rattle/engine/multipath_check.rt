@@ -1337,6 +1337,149 @@ fn dead_path_is_closed_in_the_end() {
     assert!(app.client_log.closed == 0 && app.server_log.closed == 0);
 }
 
+fn short_idle() -> Config {
+    let mut config = data_config(2);
+    config.params.max_idle_timeout = 3_000;
+    config
+}
+
+/// Two paths, of which only path 1 is used: a write to `up` every 500 ms for `time`.
+fn use_path_one(p: &mut Pair, net: &mut Net, now: &mut u64, up: u64, log: &mut EvLog, time: u64) {
+    for _ in 0..time / 500_000 {
+        assert!(p.client.streams().write(up, &[1; 100]) == Ok(100));
+        wake(net, false, *now);
+        settle(p, net, now, 500_000);
+        collect(&mut p.client, log);
+    }
+}
+
+// Silence counts from when something was asked. A path that had nothing to answer for longer
+// than the idle timeout is not given up for one lost packet.
+fn an_idle_path_is_not_a_silent_one() {
+    let mut p = pair_with(short_idle(), short_idle(), 331);
+    let mut net = links2(10_000, 1_000_000, 5_000, 1_000_000);
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    assert!(p.client.open_path(now, 1) == Ok(1));
+    assert!(p.client.set_path_status(0, true).is_ok());
+    let mut log = EvLog::new();
+    let up = p.client.streams().open(Dir::Uni).unwrap();
+    use_path_one(&mut p, &mut net, &mut now, up, &mut log, 5_000_000);
+    assert!(now - p.client.paths.get(&0).unwrap().last_received > 4_000_000);
+    net.links.get_mut(&0).unwrap().on(false);
+    p.client.paths.get_mut(&0).unwrap().ping_due = true;
+    use_path_one(&mut p, &mut net, &mut now, up, &mut log, 1_000_000);
+    assert!(p.client.paths.get(&0).unwrap().suspect, "the PING is not answered");
+    net.links.get_mut(&0).unwrap().on(true);
+    use_path_one(&mut p, &mut net, &mut now, up, &mut log, 5_000_000);
+    assert!(log.paths_closed.is_empty() && stat(&p.client, 0).validated);
+    // Silent for as long as that it is given up.
+    net.links.get_mut(&0).unwrap().on(false);
+    p.client.paths.get_mut(&0).unwrap().ping_due = true;
+    use_path_one(&mut p, &mut net, &mut now, up, &mut log, 6_000_000);
+    assert!(log.paths_closed == vec![(0, PATH_UNSTABLE_OR_POOR)] && log.closed == 0);
+}
+
+// If both sides gave silent paths up, each could give up the one the other still uses. Here
+// the line of path 0 works towards the server only, whose ACKs for it come on path 1.
+fn only_the_client_gives_a_silent_path_up() {
+    let mut p = pair_with(short_idle(), short_idle(), 341);
+    let mut net = links2(10_000, 1_000_000, 5_000, 1_000_000);
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    assert!(p.client.open_path(now, 1) == Ok(1));
+    let mut log = EvLog::new();
+    let up = p.client.streams().open(Dir::Uni).unwrap();
+    use_path_one(&mut p, &mut net, &mut now, up, &mut log, 1_000_000);
+    net.links.get_mut(&0).unwrap().to_client = false;
+    p.server.paths.get_mut(&0).unwrap().ping_due = true;
+    wake(&mut net, true, now);
+    use_path_one(&mut p, &mut net, &mut now, up, &mut log, 8_000_000);
+    assert!(p.server.paths.get(&0).unwrap().suspect);
+    assert!(log.paths_closed.is_empty() && p.server.paths().len() == 2);
+}
+
+// RFC 9000 section 13.3: PATH_CHALLENGE is sent until it is answered. An ACK for its packet
+// is no answer.
+fn lost_answers_to_the_challenge() {
+    let (mut client, mut server) = (EvLog::new(), EvLog::new());
+    let mut p = pair_with(mp_config(2), mp_config(2), 351);
+    let mut net = links2(5_000, 1_000_000, 5_000, 1_000_000);
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    assert!(p.client.open_path(now, 1) == Ok(1));
+    let mut lost = 0;
+    let start = now;
+    while client.paths_opened.is_empty() {
+        settle(&mut p, &mut net, &mut now, 1_000);
+        collect(&mut p.client, &mut client);
+        collect(&mut p.server, &mut server);
+        assert!(client.paths_closed.is_empty(), "given up after {} us", now - start);
+        // The answers are the full datagrams; the ACKs arrive.
+        let answers = net.flights.iter().filter(|f| !f.to_server && f.route == 1 && f.data.len() >= 1200).count();
+        if answers > 0 && lost < 2 {
+            lost += 1;
+            net.flights.retain(|f| f.to_server || f.route != 1 || f.data.len() < 1200);
+            // What the server says next brings the ACK.
+            p.server.paths.get_mut(&1).unwrap().ping_due = true;
+        }
+    }
+    assert!(lost == 2);
+}
+
+// While no path answers, a new one is not given up: its line may be the first to come back.
+fn an_attempt_goes_on_while_nothing_answers() {
+    let mut p = pair_with(mp_config(2), mp_config(2), 361);
+    let mut net = links2(5_000, 1_000_000, 5_000, 1_000_000);
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    for link in net.links.values_mut() {
+        link.on(false);
+    }
+    let id = p.client.streams().open(Dir::Uni).unwrap();
+    assert!(p.client.streams().write(id, &[1; 100]) == Ok(100));
+    assert!(p.client.open_path(now, 1) == Ok(1));
+    settle(&mut p, &mut net, &mut now, 20_000_000);
+    let (client, _) = logs(&mut p);
+    assert!(client.paths_closed.is_empty() && client.closed == 0);
+    net.links.get_mut(&1).unwrap().on(true);
+    settle(&mut p, &mut net, &mut now, 1_500_000);
+    let (client, server) = logs(&mut p);
+    assert!(client.paths_opened == vec![1] && server.paths_opened == vec![1]);
+    assert!(p.server.streams().accept(Dir::Uni) == Some(id), "the data moved to the new path");
+    // Path 0 is still dead, and an attempt that fails now is given up as another path answers.
+    assert!(p.client.abandon_path(now, 0, 0) == Ok(()));
+    assert!(p.client.open_path(now, 0) == Ok(2));
+    settle(&mut p, &mut net, &mut now, 12_000_000);
+    let (client, _) = logs(&mut p);
+    assert!(client.paths_closed.contains(&(2, PATH_UNSTABLE_OR_POOR)) && client.closed == 0);
+}
+
+// The peer closes the only other path while a new one is not validated yet: the connection
+// goes on with it as soon as its line works.
+fn the_last_attempt_goes_on() {
+    let mut p = pair_with(mp_config(2), mp_config(2), 371);
+    let mut net = links2(5_000, 1_000_000, 5_000, 1_000_000);
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    assert!(p.client.open_path(now, 1) == Ok(1));
+    settle(&mut p, &mut net, &mut now, 30_000);
+    // The server is done with it. Take the client back to where it still waits.
+    assert!(stat(&p.client, 1).validated);
+    net.links.get_mut(&1).unwrap().on(false);
+    let path = p.client.paths.get_mut(&1).unwrap();
+    path.validated = false;
+    path.challenge(now, [7; 8], 25_000);
+    settle(&mut p, &mut net, &mut now, 1_000_000);
+    assert!(p.server.abandon_path(now, 0, 0) == Ok(()));
+    settle(&mut p, &mut net, &mut now, 10_000_000);
+    let (client, _) = logs(&mut p);
+    assert!(client.closed == 0, "{:?}", client.reason);
+    net.links.get_mut(&1).unwrap().on(true);
+    settle(&mut p, &mut net, &mut now, 2_000_000);
+    assert!(stat(&p.client, 1).validated);
+}
+
 // draft-21 section 5.9: a path without data is kept alive like the one that has it, and
 // its death shows before it is needed. Without the setting nothing is sent on it.
 fn idle_paths_are_kept_alive() {
@@ -1768,6 +1911,11 @@ fn main() {
     one_link_returns(550, 560);
     silent_paths_are_probed_often();
     dead_path_is_closed_in_the_end();
+    an_idle_path_is_not_a_silent_one();
+    only_the_client_gives_a_silent_path_up();
+    lost_answers_to_the_challenge();
+    an_attempt_goes_on_while_nothing_answers();
+    the_last_attempt_goes_on();
     late_frames_change_nothing();
     idle_paths_are_kept_alive();
     a_cut_is_noticed_under_steady_traffic();
