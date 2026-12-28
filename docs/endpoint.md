@@ -20,7 +20,7 @@ pub struct Handle(pub u64);                                      // 接続の番
 impl<C: Crypto> Endpoint<C> {
     pub fn new(server: Option<Config>) -> Endpoint<C>;           // Noneなら接続を受け付けない
 
-    // クライアント。TLSを作る前に、TLSに渡すものを決める。random は8バイト以上の新しい乱数2つ
+    // クライアント。TLSを作る前に、TLSに渡すものを決める。どちらも新しい乱数
     pub fn prepare(config: &Config, local: Vec<u8>, original: Vec<u8>) -> Start;
     pub fn connect(&mut self, config: Config, start: Start, crypto: C, socket: u32, peer: Address, now: u64) -> Handle;
 
@@ -44,7 +44,7 @@ pub struct Attempt { pub params: Vec<u8>, pub original: Vec<u8>, pub peer: Addre
 
 - `params`は、TLSに渡す自分のトランスポートパラメーター。`original`は、Initialの鍵の元になる接続ID。
 - 振り分けは宛先の接続IDだけで行い、送信元アドレスでは行わない。接続ごとに、最初の`local`と、サーバーではクライアントが選んだ`original`も宛先になる。クライアントは返事を聞くまで`original`に送り続けるため。その後の接続IDは`Event::CidIssued`と`CidRetired`で増減する。この2つは`event`から外に出さない。
-- 短いヘッダーには接続IDの長さが書いてないので、`local`の長さは1つのエンドポイントの中でそろえる。
+- 短いヘッダーには接続IDの長さが書いてないので、`local`の長さは1つのエンドポイントの中でそろえる。`local`は1〜20バイト、`original`は8〜20バイト（RFC 9000 7.2）。空の`local`では接続を見分けられないので断る。
 - 経路の番号`Route`は、（ソケット、相手のアドレス）の組に`endpoint`が割り当てる。使われていない番号は`uses_route`で確かめてから使い回す。
 - 知らない接続IDのデータグラムは、サーバーの設定があり、1200バイト以上で、正しい形のv1のInitialなら申し込みになる。サーバーの設定があり、版がv1でも0でもないロングヘッダーで1200バイト以上なら、バージョンネゴシエーションを返す（RFC 9000 6、RFC 8999）。版が0のものはバージョンネゴシエーションそのもので、これに返すと2つのサーバーが返し合い続ける。それ以外は捨てる。
 - 取り出したまま受けも断りもしない申し込みは、サーバーの`max_idle_timeout`（0なら30秒）で忘れる。
@@ -80,6 +80,7 @@ impl<C: Crypto> Driver<C> {
 ```
 
 - 複数のソケットを1つのスレッドで待つ。待っている間はCPUを使わない。
+- Windowsでは、待ちが時計の刻み（15.6 ms）でしか終わらず、`until`や期限より平均12 ms遅れる（両言語で同じ。実測）。送る間隔はそれを見込んで10 ms分ずつまとめて送るようにしてあり、短い眠りを挟んで時間どおりに起きる書き方と比べても、100 Mbps・往復20 msの回線での速さに差はなかった。手間が増えるだけなので、このままにする。
 - 相手がいないポートへの送信の後にWindowsが返す`WSAECONNRESET`は、エラーとして扱わない。送れなかったデータグラムは、失われたものとして扱う。
 
 ## 相互接続の試験に使うプログラム
