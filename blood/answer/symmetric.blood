@@ -1,5 +1,110 @@
 namespace quiqed.answer.symmetric
 
 pub fn answer(words: Vec<str>) -> quiqed.answer.Answer {
-    .Unknown
+    let kind = words[0]
+    if kind == "hash" {
+        let .Some(alg) = hash_alg(words[1]) else { return .Unknown }
+        let out = quiqed.crypto.hash.digest(alg, quiqed.answer.hex(words[2])).as_slice().to_vec()
+        .Bytes(out)
+    } else if kind == "hmac" {
+        let .Some(alg) = hash_alg(words[1]) else { return .Unknown }
+        let mac = quiqed.crypto.hmac.Hmac.new(alg, quiqed.answer.hex(words[2]))
+        mac.update(quiqed.answer.hex(words[3]))
+        let out = mac.finish().as_slice().to_vec()
+        .Bytes(out)
+    } else if kind == "hkdf" {
+        let .Some(alg) = hash_alg(words[1]) else { return .Unknown }
+        let key = quiqed.crypto.hkdf.extract(alg, quiqed.answer.hex(words[3]), quiqed.answer.hex(words[2]))
+        let out = Vec.filled(std.num.parse_u64(words[5]) catch { _ => return .Unknown }, 0u8)
+        if quiqed.crypto.hkdf.expand(alg, key.as_slice(), quiqed.answer.hex(words[4]), mut out) {
+            .Bytes(out)
+        } else {
+            .No
+        }
+    } else if kind == "seal" || kind == "open" {
+        quiqed.answer.value(aead(kind == "seal", words[1], quiqed.answer.hex(words[2]), quiqed.answer.hex(words[3]),
+            quiqed.answer.hex(words[4]), quiqed.answer.hex(words[5])))
+    } else if kind == "mask" {
+        quiqed.answer.value(mask(words[1], quiqed.answer.hex(words[2]), quiqed.answer.hex(words[3])))
+    } else {
+        .Unknown
+    }
+}
+
+priv fn hash_alg(name: str) -> Option<quiqed.crypto.hash.Alg> {
+    if name == "sha256" {
+        .Some(.Sha256)
+    } else if name == "sha384" {
+        .Some(.Sha384)
+    } else if name == "sha512" {
+        .Some(.Sha512)
+    } else {
+        .None
+    }
+}
+
+/// Sealing gives the ciphertext and the tag, opening takes them.
+priv fn aead(seal: bool, name: str, key: Vec<u8>, iv: Vec<u8>, aad: Vec<u8>, move data: Vec<u8>) -> Option<Vec<u8>> {
+    if iv.len() != 12 || !seal && data.len() < 16 {
+        return .None
+    }
+    let nonce = [0u8; 12]
+    for i in 0..12 {
+        nonce[i] = iv[i]
+    }
+    let size = if seal { data.len() } else { data.len() - 16 }
+    let tag = if seal { Vec.new() } else { data[size..data.len()].to_vec() }
+    data.truncate(size)
+    if name == "chacha20poly1305" {
+        let .Some(c) = quiqed.crypto.chacha.ChaCha20Poly1305.new(key) else { return .None }
+        if seal {
+            let tag = c.seal(nonce, aad, mut data)
+            for byte in tag {
+                data.push(byte)
+            }
+        } else if !c.open(nonce, aad, mut data, tag) {
+            return .None
+        }
+    } else {
+        let .Some(g) = quiqed.crypto.gcm.AesGcm.new(key) else { return .None }
+        if seal {
+            let tag = g.seal(nonce, aad, mut data)
+            for byte in tag {
+                data.push(byte)
+            }
+        } else if !g.open(nonce, aad, mut data, tag) {
+            return .None
+        }
+    }
+    .Some(data)
+}
+
+/// The five bytes that protect a QUIC header (RFC 9001, section 5.4).
+priv fn mask(name: str, key: Vec<u8>, sample: Vec<u8>) -> Option<Vec<u8>> {
+    if sample.len() != 16 {
+        return .None
+    }
+    if name == "chacha20" {
+        if key.len() != 32 {
+            return .None
+        }
+        let own = [0u8; 32]
+        for i in 0..32 {
+            own[i] = key[i]
+        }
+        let nonce = [0u8; 12]
+        for i in 0..12 {
+            nonce[i] = sample[4 + i]
+        }
+        let stream = quiqed.crypto.chacha.block(own, std.bytes.load_u32_le(sample, 0), nonce)
+        .Some(stream[0..5].to_vec())
+    } else {
+        let .Some(aes) = quiqed.crypto.aes.Aes.new(key) else { return .None }
+        let block = [0u8; 16]
+        for i in 0..16 {
+            block[i] = sample[i]
+        }
+        let out = aes.encrypt(block)
+        .Some(out[0..5].to_vec())
+    }
 }
