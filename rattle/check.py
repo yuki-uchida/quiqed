@@ -42,7 +42,7 @@ def check(module, compiler, mutation=None):
                 if mutation and name == mutation[0]:
                     text = text.replace(mutation[1], mutation[2])
                 copy = (Path(td) / name).with_suffix(".rs")
-                copy.parent.mkdir(exist_ok=True)
+                copy.parent.mkdir(parents=True, exist_ok=True)
                 copy.write_text(text, encoding="utf-8")
             built = run(["rustc", "--edition=2021", "-Adead_code", "-Copt-level=1", "-Coverflow-checks=on",
                          Path(CHECKS[module]).with_suffix(".rs"), "-o", exe], cwd=td)

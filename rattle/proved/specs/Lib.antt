@@ -1,0 +1,63 @@
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌
+from native.Bool use ltb
+from native.List use length, take, drop
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use refl, ◌≡◌
+
+-- RFC 9000, section 16. A variable-length integer is 1, 2, 4 or 8 bytes long. The two top bits
+-- of the first byte say which (the tag 0 to 3), and the other bits hold the value, most
+-- significant byte first.
+
+-- The number that `bytes` hold in network order, after the higher digits `high`.
+abbrev pub number : (high : ℕ) → (bytes : List ℕ) → ℕ
+number high [] = high
+number high (byte ∷ rest) = number (high * 256 + byte) rest
+
+-- The value and the length that `input` starts with, if it holds them whole.
+abbrev pub decoded : (input : List ℕ) → Option (ℕ × ℕ)
+decoded [] = none
+decoded (first ∷ rest) =
+  cond (ltb (length rest + 1) (2 ^ (first / 64))) none
+    (some (number (first % 64) (take (2 ^ (first / 64) - 1) rest), 2 ^ (first / 64)))
+
+-- The tag of the shortest length that holds `n`.
+abbrev pub shortest_tag : (n : ℕ) → ℕ
+shortest_tag n = cond (ltb n 64) 0 (cond (ltb n 16384) 1 (cond (ltb n 1073741824) 2 3))
+
+-- The lowest `count` bytes of `n` in network order.
+abbrev pub low_bytes : (count n : ℕ) → List ℕ
+low_bytes zero _ = []
+low_bytes (suc count) n = (n / 256 ^ count) % 256 ∷ low_bytes count n
+
+-- `n` written with `tag`: 2 ^ tag bytes, the tag in the two top bits.
+abbrev pub form : (tag n : ℕ) → List ℕ
+form tag n = low_bytes (2 ^ tag) (n + tag * 2 ^ (8 * 2 ^ tag - 2))
+
+-- Whether `n` can be written into `room` bytes: it is below 2^62 and its shortest form fits.
+abbrev pub fits : (n room : ℕ) → Bool
+fits n room = cond (ltb n 4611686018427387904) (cond (ltb room (2 ^ shortest_tag n)) false true) false
+
+-- What `encode` returns: the shortest length, or nothing.
+abbrev pub encoded_length : (n room : ℕ) → Option ℕ
+encoded_length n room = cond (fits n room) (some (2 ^ shortest_tag n)) none
+
+-- What `encode` leaves in the buffer: the shortest form over the start of it, or all as it was.
+abbrev pub encoded : (n : ℕ) → (old : List ℕ) → List ℕ
+encoded n old =
+  cond (fits n (length old)) (form (shortest_tag n) n ++ drop (2 ^ shortest_tag n) old) old
+
+-- The examples of RFC 9000, appendix A.1, so that a mistake in the definitions above shows.
+eight_bytes : decoded [ 194, 25, 124, 94, 255, 20, 232, 140 ] ≡ some (151288809941952652, 8)
+eight_bytes = refl
+four_bytes : decoded [ 157, 127, 62, 125 ] ≡ some (494878333, 4)
+four_bytes = refl
+two_bytes : decoded [ 123, 189 ] ≡ some (15293, 2)
+two_bytes = refl
+one_byte : decoded [ 37 ] ≡ some (37, 1)
+one_byte = refl
+longer_form : decoded [ 64, 37 ] ≡ some (37, 2)
+longer_form = refl
+written_shortest : form (shortest_tag 15293) 15293 ≡ [ 123, 189 ]
+written_shortest = refl

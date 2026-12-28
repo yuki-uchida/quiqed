@@ -1,0 +1,281 @@
+-- The goals of `src/core.rt` that are about values: the bytes `encode` leaves and what
+-- `decode` reads. The default tactic proves the rest.
+from RattleGenerated.Prelude use ThisTarget
+mod Varint ⦃this_target : ThisTarget⦄ where
+
+use Rattle.proved.crate.needs as needs
+from Rattle.proved.specs use decoded, encoded, fits, form, low_bytes, number, shortest_tag
+from Prim.Native.Nat use ℕ, bit_and, bit_or, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bits use
+    bit_and-two-pow-sub-one, bit_or-div-two-pow, bit_or-mod-two-pow, bit_or-zero, bit_or_comm,
+    zero-bit_or
+from native.List use drop, get_elem?, length, set, take, take-append-drop, take_of_length-le
+from native.Nat use mod-eq_of_lt, pow-le-pow_right, pow-suc
+from RattleStatements.ThisTarget use usize_bits_cases
+from RattleGenerated.Prelude use cond, false, ltb, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Bits that lie apart add up
+
+or_byte : (a b : ℕ) → b < 256 → bit_or (a * 256) b ≡ a * 256 + b
+or_byte a b small =
+  let whole : (a * 256) / 256 ≡ a = omega in
+  let gone : b / 256 ≡ 0 = omega only small in
+  let high : bit_or (a * 256) b / 256 ≡ a =
+    bit_or-div-two-pow 8 (a * 256) b ∙ ap (λ x. bit_or x (b / 256)) whole
+      ∙ ap (bit_or a) gone ∙ bit_or-zero a in
+  let none_below : (a * 256) % 256 ≡ 0 = omega in
+  let kept : b % 256 ≡ b = omega only small in
+  let low : bit_or (a * 256) b % 256 ≡ b =
+    bit_or-mod-two-pow 8 (a * 256) b ∙ ap (λ x. bit_or x (b % 256)) none_below
+      ∙ ap (bit_or 0) kept ∙ zero-bit_or b in
+  omega (high, low)
+
+or_six : (a b : ℕ) → a < 64 → bit_or a (b * 64) ≡ a + b * 64
+or_six a b small =
+  let whole : (b * 64) / 64 ≡ b = omega in
+  let gone : a / 64 ≡ 0 = omega only small in
+  let high : bit_or (b * 64) a / 64 ≡ b =
+    bit_or-div-two-pow 6 (b * 64) a ∙ ap (λ x. bit_or x (a / 64)) whole
+      ∙ ap (bit_or b) gone ∙ bit_or-zero b in
+  let none_below : (b * 64) % 64 ≡ 0 = omega in
+  let kept : a % 64 ≡ a = omega only small in
+  let low : bit_or (b * 64) a % 64 ≡ a =
+    bit_or-mod-two-pow 6 (b * 64) a ∙ ap (λ x. bit_or x (a % 64)) none_below
+      ∙ ap (bit_or 0) kept ∙ zero-bit_or a in
+  bit_or_comm a (b * 64) ∙ omega (high, low)
+
+-- ---- decode
+
+next_byte : (bytes : List ℕ) (i k byte : ℕ) → get_elem? bytes i ≡ some byte
+    → take (suc k) (drop i bytes) ≡ byte ∷ take k (drop (suc i) bytes)
+next_byte [] _ _ _ found = absurd (grind only found)
+next_byte (first ∷ rest) zero k byte found =
+  let same : first ≡ byte = grind only found in ap (λ x. x ∷ take k rest) same
+next_byte (_ ∷ rest) (suc i) k byte found = next_byte rest i k byte found
+
+pub core-decode-loop-i-preserved {𝓁} : needs.core-decode-loop-i-preserved-goal {𝓁}
+core-decode-loop-i-preserved known =
+  let n = known.loop-i.n in
+  let i = known.loop-i.i in
+  let width = known.width.result in
+  let byte = known.element-input-2.value in
+  let input = known.args.input.now in
+  let inv = known.loop-i.invariant in
+  let positive : 1 ≤ i = inv.0 in
+  let inside : i < width = known.loop-i-test.is in
+  let held : width ≤ length input = inv.2 in
+  let short : width ≤ 8 = inv.3 in
+  let small : n < 64 * 256 ^ (i - 1) = inv.4 in
+  let octet : byte < 256 = known.ranges-input-2.value in
+  let room : 256 ^ (i - 1) ≤ 256 ^ 6 = pow-le-pow_right omega {i = i - 1} {j = 6} (omega only (inside, short)) in
+  let kept : (n * 2 ^ 8) % 2 ^ 64 ≡ n * 256 = omega (small, room) in
+  let next : bit_or ((n * 2 ^ 8) % 2 ^ 64) byte ≡ n * 256 + byte =
+    ap (λ x. bit_or x byte) kept ∙ or_byte n byte octet in
+  let step : known.i.result ≡ i + 1 = known.i.is in
+  let power : 256 ^ suc (i - 1) ≡ 256 ^ (i - 1) * 256 = pow-suc 256 (i - 1) in
+  let exponent : suc (i - 1) ≡ (i + 1) - 1 = omega only positive in
+  let grown : 256 ^ ((i + 1) - 1) ≡ 256 ^ (i - 1) * 256 = ap (λ e. 256 ^ e) (sym exponent) ∙ power in
+  let bound : n * 256 + byte < 64 * 256 ^ ((i + 1) - 1) = omega (small, octet, grown) in
+  let after : suc i ≡ i + 1 = omega in
+  let left : width - i ≡ suc (width - (i + 1)) = omega only inside in
+  let read : take (width - i) (drop i input) ≡ byte ∷ take (width - (i + 1)) (drop (i + 1) input) =
+    ap (λ k. take k (drop i input)) left
+      ∙ next_byte input i (width - (i + 1)) byte known.element-input-2.is
+      ∙ ap (λ j. byte ∷ take (width - (i + 1)) (drop j input)) after in
+  let value : number (n * 256 + byte) (take (width - (i + 1)) (drop (i + 1) input))
+      ≡ number known.n.result (take (width - 1) (drop 1 input)) =
+    sym (ap (number n) read) ∙ inv.5 in
+  let now : number (bit_or ((n * 2 ^ 8) % 2 ^ 64) byte) (take (width - (i + 1)) (drop (i + 1) input))
+      ≡ number known.n.result (take (width - 1) (drop 1 input)) =
+    ap (λ x. number x (take (width - (i + 1)) (drop (i + 1) input))) next ∙ value in
+  let Holds = λ (j : ℕ). (1 ≤ j) × (j ≤ width) × (width ≤ length input) × (width ≤ 8)
+      × (bit_or ((n * 2 ^ 8) % 2 ^ 64) byte < 64 * 256 ^ (j - 1))
+      × (number (bit_or ((n * 2 ^ 8) % 2 ^ 64) byte) (take (width - j) (drop j input))
+          ≡ number known.n.result (take (width - 1) (drop 1 input))) in
+  let goal : Holds (i + 1) = (
+    omega only positive,
+    omega only inside,
+    held,
+    short,
+    (subst (λ x. x < 64 * 256 ^ ((i + 1) - 1)) (sym next) bound),
+    now) in
+  subst Holds (sym step) goal
+
+uncut : (k space bits : ℕ) → k ≤ 3 → space ≡ 2 ^ bits → (bits ≡ 32) ⊎ (bits ≡ 64)
+    → (1 * 2 ^ k) % space ≡ 2 ^ k
+uncut k space bits small size widths =
+  let few : 2 ^ k ≤ 2 ^ 3 = pow-le-pow_right omega small in
+  let wide : 2 ^ 32 ≤ 2 ^ bits = elim widths
+    [ inl is ↦ pow-le-pow_right omega {i = 32} {j = bits} (omega only is)
+    | inr is ↦ pow-le-pow_right omega {i = 32} {j = bits} (omega only is) ] in
+  mod-eq_of_lt (omega (few, wide, size)) ∙ omega
+
+whole : (input : List ℕ) (first n width : ℕ)
+    → get_elem? input 0 ≡ some first
+    → first < 256
+    → (first / 64 ≤ 3 → width ≡ 2 ^ (first / 64))
+    → width ≤ length input
+    → n ≡ number (bit_and first 63) (take (width - 1) (drop 1 input))
+    → some (n, width) ≡ decoded input
+whole [] _ _ _ found _ _ _ _ = absurd (grind only found)
+whole (head ∷ rest) first n width found octet announced held read =
+  let same : head ≡ first = grind only found in
+  let tag : first / 64 ≤ 3 = omega only octet in
+  let exact : width ≡ 2 ^ (first / 64) = announced tag in
+  let masked : bit_and first 63 ≡ first % 64 = bit_and-two-pow-sub-one 6 first in
+  let value : n ≡ number (first % 64) (take (2 ^ (first / 64) - 1) rest) =
+    read ∙ ap (λ x. number x (take (width - 1) rest)) masked
+      ∙ ap (λ w. number (first % 64) (take (w - 1) rest)) exact in
+  let enough : ltb (length rest + 1) (2 ^ (first / 64)) ≡ false = grind only (held, exact) in
+  let spec : decoded (first ∷ rest)
+      ≡ some (number (first % 64) (take (2 ^ (first / 64) - 1) rest), 2 ^ (first / 64)) =
+    ap (λ c. cond c none
+      (some (number (first % 64) (take (2 ^ (first / 64) - 1) rest), 2 ^ (first / 64)))) enough in
+  (λ i. some (value i, exact i)) ∙ sym spec ∙ ap (λ x. decoded (x ∷ rest)) (sym same)
+
+pub core-decode-returns {𝓁} : needs.core-decode-returns-goal {𝓁}
+core-decode-returns known =
+  let width = known.width.result in
+  let inv = known.loop-i.invariant in
+  let done : width - known.loop-i.i ≡ 0 = omega only known.loop-i-test.is in
+  let read : known.loop-i.n ≡ number known.n.result (take (width - 1) (drop 1 known.args.input.now)) =
+    sym (ap (λ k. number known.loop-i.n (take k (drop known.loop-i.i known.args.input.now))) done)
+      ∙ inv.5 in
+  whole known.args.input.now known.element-input.value known.loop-i.n width
+    known.element-input.is known.ranges-input.value
+    (λ tag. known.width.is ∙ uncut _ _ _ tag known.target-width usize_bits_cases)
+    inv.2 (read ∙ ap (λ x. number x (take (width - 1) (drop 1 known.args.input.now))) known.n.is)
+
+-- ---- encode
+
+-- With the tag put into its first byte, the big-endian value is the tagged form.
+tagged : (n tag e : ℕ) (tail : List ℕ) → tag < 4 → n < 2 ^ (8 * 2 ^ tag - 2)
+    → get_elem? (low_bytes (2 ^ tag) n ++ tail) 0 ≡ some e
+    → set (low_bytes (2 ^ tag) n ++ tail) 0 (bit_or e (tag * 64)) ≡ form tag n ++ tail
+tagged n zero e tail _ small found =
+  let head : e ≡ n % 256 = grind (found) in
+  let first : bit_or e 0 ≡ ((n + 0 * 2 ^ 6) / 1) % 256 = bit_or-zero e ∙ omega (head) in
+  ap (λ x. x ∷ tail) first
+tagged n (suc zero) e tail _ small found =
+  let head : e ≡ (n / 256) % 256 = grind (found) in
+  let below : e < 64 = omega (head, small) in
+  let first : bit_or e (1 * 64) ≡ ((n + 1 * 2 ^ 14) / 256) % 256 =
+    or_six e 1 below ∙ omega (head, small) in
+  let second : (n / 1) % 256 ≡ ((n + 1 * 2 ^ 14) / 1) % 256 = omega in
+  λ i. first i ∷ second i ∷ tail
+tagged n (suc (suc zero)) e tail _ small found =
+  let head : e ≡ (n / 16777216) % 256 = grind (found) in
+  let below : e < 64 = omega (head, small) in
+  let b0 : bit_or e (2 * 64) ≡ ((n + 2 * 2 ^ 30) / 16777216) % 256 =
+    or_six e 2 below ∙ omega (head, small) in
+  let b1 : (n / 65536) % 256 ≡ ((n + 2 * 2 ^ 30) / 65536) % 256 = omega in
+  let b2 : (n / 256) % 256 ≡ ((n + 2 * 2 ^ 30) / 256) % 256 = omega in
+  let b3 : (n / 1) % 256 ≡ ((n + 2 * 2 ^ 30) / 1) % 256 = omega in
+  λ i. b0 i ∷ b1 i ∷ b2 i ∷ b3 i ∷ tail
+tagged n (suc (suc (suc zero))) e tail _ small found =
+  let head : e ≡ (n / 72057594037927936) % 256 = grind (found) in
+  let below : e < 64 = omega (head, small) in
+  let b0 : bit_or e (3 * 64) ≡ ((n + 3 * 2 ^ 62) / 72057594037927936) % 256 =
+    or_six e 3 below ∙ omega (head, small) in
+  let b1 : (n / 281474976710656) % 256 ≡ ((n + 3 * 2 ^ 62) / 281474976710656) % 256 = omega in
+  let b2 : (n / 1099511627776) % 256 ≡ ((n + 3 * 2 ^ 62) / 1099511627776) % 256 = omega in
+  let b3 : (n / 4294967296) % 256 ≡ ((n + 3 * 2 ^ 62) / 4294967296) % 256 = omega in
+  let b4 : (n / 16777216) % 256 ≡ ((n + 3 * 2 ^ 62) / 16777216) % 256 = omega in
+  let b5 : (n / 65536) % 256 ≡ ((n + 3 * 2 ^ 62) / 65536) % 256 = omega in
+  let b6 : (n / 256) % 256 ≡ ((n + 3 * 2 ^ 62) / 256) % 256 = omega in
+  let b7 : (n / 1) % 256 ≡ ((n + 3 * 2 ^ 62) / 1) % 256 = omega in
+  λ i. b0 i ∷ b1 i ∷ b2 i ∷ b3 i ∷ b4 i ∷ b5 i ∷ b6 i ∷ b7 i ∷ tail
+tagged _ (suc (suc (suc (suc _)))) _ _ known _ _ = absurd (omega only known)
+
+-- A list whose first `width` items and the rest are known.
+rebuilt : (out front old : List ℕ) (width : ℕ)
+    → take width out ≡ front → drop width out ≡ drop width old → out ≡ front ++ drop width old
+rebuilt out _ _ width first rest =
+  sym (take-append-drop width out) ∙ λ i. first i ++ rest i
+
+low_bytes_length : (count n : ℕ) → length (low_bytes count n) ≡ count
+low_bytes_length zero _ = refl
+low_bytes_length (suc count) n = grind only (low_bytes_length count n)
+
+written : (n tag width e : ℕ) (old out : List ℕ)
+    → tag ≡ shortest_tag n → n < 4611686018427387904 → tag < 4 → n < 2 ^ (8 * 2 ^ tag - 2)
+    → (tag < 4 → width ≡ 2 ^ tag) → width ≤ length old
+    → take width out ≡ take width (low_bytes width n) → drop width out ≡ drop width old
+    → get_elem? out 0 ≡ some e
+    → set out 0 (bit_or e ((tag % 256 * 2 ^ 6) % 256)) ≡ encoded n old
+written n tag width e old out shortest small known high sized room first rest found =
+  let exact : width ≡ 2 ^ tag = sized known in
+  let all : take width (low_bytes width n) ≡ low_bytes width n =
+    take_of_length-le (low_bytes width n) {i = width} (omega only (low_bytes_length width n)) in
+  let shape : out ≡ low_bytes (2 ^ tag) n ++ drop (2 ^ tag) old =
+    rebuilt out (low_bytes width n) old width (first ∙ all) rest
+      ∙ ap (λ w. low_bytes w n ++ drop w old) exact in
+  let head : get_elem? (low_bytes (2 ^ tag) n ++ drop (2 ^ tag) old) 0 ≡ some e =
+    sym (ap (λ l. get_elem? l 0) shape) ∙ found in
+  let shifted : (tag % 256 * 2 ^ 6) % 256 ≡ tag * 64 = omega only known in
+  let put : set out 0 (bit_or e ((tag % 256 * 2 ^ 6) % 256))
+      ≡ set (low_bytes (2 ^ tag) n ++ drop (2 ^ tag) old) 0 (bit_or e (tag * 64)) =
+    λ i. set (shape i) 0 (bit_or e (shifted i)) in
+  let room2 : 2 ^ shortest_tag n ≤ length old =
+    subst (λ t. 2 ^ t ≤ length old) shortest (subst (λ w. w ≤ length old) exact room) in
+  let fitting : fits n (length old) ≡ true = grind only (small, room2, fits) in
+  let spec : encoded n old
+      ≡ form (shortest_tag n) n ++ drop (2 ^ shortest_tag n) old =
+    ap (λ c. cond c (form (shortest_tag n) n ++ drop (2 ^ shortest_tag n) old) old) fitting in
+  put ∙ tagged n tag e (drop (2 ^ tag) old) known high head
+    ∙ ap (λ t. form t n ++ drop (2 ^ t) old) shortest ∙ sym spec
+
+-- What the branches that choose the tag have shown.
+abbrev Chosen : (n tag : ℕ) → Type 0
+Chosen n tag = (tag ≡ shortest_tag n) × (n < 4611686018427387904) × (tag < 4) × (n < 2 ^ (8 * 2 ^ tag - 2))
+
+pub core-encode-returns-clause-bytes {𝓁} : needs.core-encode-returns-clause-bytes-goal {𝓁}
+core-encode-returns-clause-bytes known =
+  let n = known.args.n in
+  let tag = known.if-n-lt64.tag in
+  let width = known.width.result in
+  let old = known.args.out.old in
+  let out = known.loop-i.out in
+  let inv = known.loop-i.invariant in
+  let chosen : Chosen n tag = elim known.if-n-lt64.branch
+    [ inl way ↦
+        let small : n < 64 = way.if-n-lt64.is in
+        let is : shortest_tag n ≡ 0 = grind only (small, shortest_tag) in
+        subst (Chosen n) (sym way.tag-is) (sym is, omega only small, omega, omega only small)
+    | inr way ↦
+        let at6 : 64 ≤ n = way.if-n-lt64.is in
+        elim way.if-n-lt16384.branch
+          [ inl way2 ↦
+              let small : n < 16384 = way2.if-n-lt16384.is in
+              let is : shortest_tag n ≡ 1 = grind only (at6, small, shortest_tag) in
+              subst (Chosen n) (sym (way.tag-is ∙ way2.tag-is))
+                (sym is, omega only small, omega, omega only small)
+          | inr way2 ↦
+              let at14 : 16384 ≤ n = way2.if-n-lt16384.is in
+              elim way2.if-n-shl.branch
+                [ inl way3 ↦
+                    let small : n < 1073741824 = omega only way3.if-n-shl.is in
+                    let is : shortest_tag n ≡ 2 = grind only (at6, at14, small, shortest_tag) in
+                    subst (Chosen n) (sym (way.tag-is ∙ way2.tag-is ∙ way3.tag-is))
+                      (sym is, omega only small, omega, omega only small)
+                | inr way3 ↦
+                    let at30 : 1073741824 ≤ n = omega only way3.if-n-shl.is in
+                    let small : n ≤ 4611686018427387903 = way3.if-n-le4611686018427387903.is in
+                    let is : shortest_tag n ≡ 3 = grind only (at6, at14, at30, shortest_tag) in
+                    subst (Chosen n) (sym (way.tag-is ∙ way2.tag-is ∙ way3.tag-is))
+                      (sym is, omega only small, omega, omega only small) ] ] ] in
+  let done : known.loop-i.i ≡ width = omega only (inv.0, known.loop-i-test.is) in
+  let first : take width out ≡ take width (low_bytes width n) =
+    subst (λ i. take i out ≡ take i (low_bytes width n)) done inv.3 in
+  let rest : drop width out ≡ drop width old =
+    subst (λ i. drop i out ≡ drop i old) done inv.4 in
+  let room : width ≤ length old =
+    subst (λ l. width ≤ l) known.len.ensures.value known.if-len-width.is in
+  known.end-out ∙ written n tag width known.element-out.value old out
+    chosen.0 chosen.1 chosen.2 chosen.3
+    (λ small. known.width.is ∙ uncut tag _ _ (omega only small) known.target-width usize_bits_cases)
+    room first rest known.element-out.is
