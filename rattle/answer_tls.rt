@@ -1,8 +1,78 @@
 // The group `tls` of spec/README.md.
-use crate::Answer;
+use crate::tls::protection::Keys;
+use crate::tls::schedule::{self, Secrets, Schedule, Suite};
+use crate::{alg, hex, value, Answer};
+
+fn suite(name: &str) -> Option<Suite> {
+    match name {
+        "aes128gcm" => Some(Suite::Aes128GcmSha256),
+        "aes256gcm" => Some(Suite::Aes256GcmSha384),
+        "chacha20poly1305" => Some(Suite::ChaCha20Poly1305Sha256),
+        _ => None,
+    }
+}
+
+fn join(secrets: &[Secrets]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for pair in secrets {
+        out.extend_from_slice(pair.client.as_slice());
+        out.extend_from_slice(pair.server.as_slice());
+    }
+    out
+}
 
 pub fn answer(words: &[&str]) -> Option<Answer> {
+    let word = |i: usize| words.get(i).copied();
+    let bytes = |i: usize| hex(word(i)?);
     match words[0] {
+        "tls-expand" => {
+            let mut out = vec![0; word(5)?.parse::<usize>().ok()?];
+            let good = schedule::expand_label(alg(word(1)?)?, &bytes(2)?, &bytes(3)?, &bytes(4)?, &mut out);
+            value(if good { Some(out) } else { None })
+        }
+        "tls-secrets" => {
+            let mut keys = Schedule::new(alg(word(1)?)?);
+            let handshake = keys.handshake_hashed(&bytes(2)?, &bytes(3)?);
+            let application = keys.application_hashed(&bytes(4)?);
+            value(Some(join(&[handshake, application])))
+        }
+        "tls-finished" => {
+            let data = schedule::verify_data(alg(word(1)?)?, &bytes(2)?, &bytes(3)?);
+            value(Some(data.as_slice().to_vec()))
+        }
+        "quic-initial" => value(Some(join(&[schedule::initial(&bytes(1)?)]))),
+        "quic-keys" => {
+            let suite = suite(word(1)?)?;
+            let material = schedule::material(suite, alg(word(2)?)?, &bytes(3)?);
+            let len = suite.key_len();
+            let mut out = material.key[..len].to_vec();
+            out.extend_from_slice(&material.iv);
+            out.extend_from_slice(&material.hp[..len]);
+            value(Some(out))
+        }
+        "quic-next" => {
+            let secret = schedule::derive(alg(word(1)?)?, &bytes(2)?, b"quic ku", &[]);
+            value(Some(secret.as_slice().to_vec()))
+        }
+        "quic-seal" | "quic-open" => {
+            let keys = Keys::new(suite(word(1)?)?, alg(word(2)?)?, &bytes(3)?)?;
+            let path = match word(4)? {
+                "-" => 0,
+                number => number.parse::<u32>().ok()?,
+            };
+            if words[0] == "quic-seal" {
+                let mut packet = bytes(7)?;
+                let good = keys.seal(path, word(5)?.parse().ok()?, word(6)?.parse().ok()?, &mut packet);
+                return value(if good { Some(packet) } else { None });
+            }
+            let largest = match word(5)? {
+                "-" => None,
+                number => Some(number.parse::<u64>().ok()?),
+            };
+            let mut packet = bytes(7)?;
+            let opened = keys.open(path, largest, word(6)?.parse().ok()?, &mut packet);
+            value(opened.map(|opened| packet[..opened.end].to_vec()))
+        }
         _ => None,
     }
 }

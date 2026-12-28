@@ -1,0 +1,547 @@
+#![dialect(Rust)]
+// Packet protection: the packets of RFC 9001 (appendix A), packet numbers, truncation, refusals and
+// every order of a key update.
+mod crypto;
+mod engine;
+mod tls;
+
+use crate::crypto::hash::{digest, Alg};
+use crate::engine::crypto::{Level, Opened, Side};
+use crate::tls::protection::{Keys, Protection, AES_GCM_LIMIT};
+use crate::tls::schedule::{Secrets, Suite};
+
+const SERVER_FRAMES: &str = concat!(
+    "02000000000600405a020000560303eefce7f7b37ba1d1632e96677825ddf73988cfc79825df566dc5430b9a045a1200",
+    "130100002e00330024001d00209d3c940d89690b84d08a60993c144eca684d1081287c834d5311bcf32bb9da1a002b00",
+    "020304",
+);
+const SERVER_PACKET: &str = concat!(
+    "cf000000010008f067a5502a4262b5004075c0d95a482cd0991cd25b0aac406a5816b6394100f37a1c69797554780bb3",
+    "8cc5a99f5ede4cf73c3ec2493a1839b3dbcba3f6ea46c5b7684df3548e7ddeb9c3bf9c73cc3f3bded74b562bfb19fb84",
+    "022f8ef4cdd93795d77d06edbb7aaf2f58891850abbdca3d20398c276456cbc42158407dd074ee",
+);
+
+const SUITES: [Suite; 3] = [Suite::Aes128GcmSha256, Suite::Aes256GcmSha384, Suite::ChaCha20Poly1305Sha256];
+const DCID: [u8; 8] = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+/// Where the packet number of `short` and of `long` packets starts.
+const SHORT: usize = 9;
+const LONG: usize = 12;
+
+fn hex(text: &str) -> Vec<u8> {
+    let digit = |c: u8| if c <= b'9' { c - b'0' } else { c - b'a' + 10 };
+    text.as_bytes().chunks(2).map(|pair| digit(pair[0]) << 4 | digit(pair[1])).collect()
+}
+
+fn secrets(suite: Suite) -> Secrets {
+    Secrets { client: digest(suite.hash(), b"client"), server: digest(suite.hash(), b"server") }
+}
+
+/// A client and a server with 1-RTT keys.
+fn pair(suite: Suite) -> (Protection, Protection) {
+    let mut client = Protection::new(Side::Client, &DCID);
+    let mut server = Protection::new(Side::Server, &DCID);
+    client.install(Level::OneRtt, suite, &secrets(suite));
+    server.install(Level::OneRtt, suite, &secrets(suite));
+    (client, server)
+}
+
+fn number(out: &mut Vec<u8>, pn: u64, pn_len: usize) {
+    out.extend_from_slice(&pn.to_be_bytes()[8 - pn_len..]);
+}
+
+fn short(phase: bool, pn: u64, pn_len: usize, payload: usize) -> Vec<u8> {
+    let mut out = vec![0x40 | (pn_len - 1) as u8 | if phase { 4 } else { 0 }];
+    out.extend_from_slice(&DCID);
+    number(&mut out, pn, pn_len);
+    for i in 0..payload {
+        out.push(i as u8);
+    }
+    out
+}
+
+fn long(pn: u64, pn_len: usize, payload: usize) -> Vec<u8> {
+    let mut out = vec![0xe0 | (pn_len - 1) as u8, 0, 0, 0, 1, 3, 1, 2, 3, 0, 0x40, 0];
+    number(&mut out, pn, pn_len);
+    for i in 0..payload {
+        out.push(i as u8);
+    }
+    out
+}
+
+/// A 1-RTT packet with a number of 2 bytes, in the phase of the sender.
+fn send(from: &mut Protection, path: Option<u32>, pn: u64) -> Vec<u8> {
+    let mut packet = short(from.key_phase(), pn, 2, 20);
+    assert!(from.seal(Level::OneRtt, path, pn, SHORT, &mut packet));
+    packet
+}
+
+fn receive(to: &mut Protection, path: Option<u32>, largest: Option<u64>, packet: &[u8]) -> Option<Opened> {
+    let mut copy = packet.to_vec();
+    let opened = to.open(Level::OneRtt, path, largest, SHORT, &mut copy)?;
+    assert!(copy[opened.start..opened.end] == short(false, 0, 2, 20)[SHORT + 2..]);
+    assert!((opened.first & 4 != 0) == (copy[0] & 4 != 0) && opened.first == copy[0]);
+    Some(opened)
+}
+
+fn takes(to: &mut Protection, path: Option<u32>, largest: Option<u64>, packet: &[u8], pn: u64) {
+    assert!(receive(to, path, largest, packet).map(|opened| opened.pn) == Some(pn));
+}
+
+fn refuses(to: &mut Protection, path: Option<u32>, largest: Option<u64>, packet: &[u8]) {
+    let phase = to.key_phase();
+    assert!(receive(to, path, largest, packet).is_none());
+    assert!(to.key_phase() == phase);
+}
+
+/// The packet with its hidden key phase bit changed: header protection is an xor.
+fn flipped(packet: &[u8]) -> Vec<u8> {
+    let mut out = packet.to_vec();
+    out[0] ^= 4;
+    out
+}
+
+fn damaged(packet: &[u8]) -> Vec<u8> {
+    let mut out = packet.to_vec();
+    let last = out.len() - 1;
+    out[last] ^= 1;
+    out
+}
+
+fn published() {
+    let mut server = Protection::new(Side::Server, &DCID);
+    let mut client = Protection::new(Side::Client, &DCID);
+    // A.3.
+    let mut packet = hex("c1000000010008f067a5502a4262b50040750001");
+    packet.extend_from_slice(&hex(SERVER_FRAMES));
+    let plain = packet.clone();
+    assert!(server.seal(Level::Initial, None, 1, 18, &mut packet));
+    assert!(packet == hex(SERVER_PACKET));
+    let opened = client.open(Level::Initial, None, None, 18, &mut packet).unwrap();
+    assert!(opened == Opened { pn: 1, first: 0xc1, start: 20, end: plain.len() });
+    assert!(packet[..opened.end] == plain[..]);
+
+    // A.5, with a short header and ChaCha20.
+    let secret = hex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b");
+    let keys = Keys::new(Suite::ChaCha20Poly1305Sha256, Alg::Sha256, &secret).unwrap();
+    let mut packet = hex("4200bff401");
+    assert!(keys.seal(0, 654360564, 1, &mut packet));
+    assert!(packet == hex("4cfe4189655e5cd55c41f69080575d7999c25a5bfb"));
+    let opened = keys.open(0, Some(654360563), 1, &mut packet).unwrap();
+    assert!(opened == Opened { pn: 654360564, first: 0x42, start: 4, end: 5 });
+}
+
+fn levels() {
+    for suite in SUITES {
+        let mut client = Protection::new(Side::Client, &DCID);
+        let mut server = Protection::new(Side::Server, &DCID);
+        assert!(client.ready(Level::Initial) && !client.ready(Level::Handshake) && !client.ready(Level::OneRtt));
+        let mut early = long(0, 1, 20);
+        assert!(!client.seal(Level::Handshake, None, 0, LONG, &mut early));
+        assert!(client.open(Level::Handshake, None, None, LONG, &mut early).is_none());
+        client.update_keys();
+        assert!(!client.key_phase());
+        for level in [Level::Handshake, Level::OneRtt] {
+            client.install(level, suite, &secrets(suite));
+            server.install(level, suite, &secrets(suite));
+        }
+        for level in [Level::Initial, Level::Handshake, Level::OneRtt] {
+            for from_client in [true, false] {
+                let (from, to) = if from_client { (&mut client, &mut server) } else { (&mut server, &mut client) };
+                let plain = if level == Level::OneRtt { short(false, 0, 1, 20) } else { long(0, 1, 20) };
+                let at = if level == Level::OneRtt { SHORT } else { LONG };
+                let mut packet = plain.clone();
+                assert!(from.seal(level, None, 0, at, &mut packet));
+                assert!(packet.len() == plain.len() + 16);
+                assert!(packet[1..at] == plain[1..at] && packet[at + 1..plain.len()] != plain[at + 1..]);
+                // Keys of one direction do not open the other one.
+                let mut back = packet.clone();
+                assert!(from.open(level, None, None, at, &mut back).is_none());
+                let opened = to.open(level, None, None, at, &mut packet).unwrap();
+                assert!(opened.pn == 0 && opened.start == at + 1 && opened.end == plain.len());
+                assert!(packet[..opened.end] == plain[..]);
+            }
+        }
+        for level in [Level::Initial, Level::Handshake, Level::OneRtt] {
+            client.discard(level);
+            assert!(!client.ready(level));
+            let mut packet = if level == Level::OneRtt { short(false, 9, 1, 20) } else { long(9, 1, 20) };
+            assert!(!client.seal(level, None, 9, if level == Level::OneRtt { SHORT } else { LONG }, &mut packet));
+            assert!(client.open(level, None, None, SHORT, &mut packet).is_none());
+        }
+        client.update_keys();
+        assert!(!client.key_phase());
+    }
+}
+
+fn numbers() {
+    for suite in SUITES {
+        let (mut client, mut server) = pair(suite);
+        client.install(Level::Handshake, suite, &secrets(suite));
+        server.install(Level::Handshake, suite, &secrets(suite));
+        // For each length, a number that the largest one received lets the receiver rebuild.
+        for (pn_len, largest, pn) in [
+            (1usize, 0x17fu64, 0x200u64),
+            (2, 0x1_0005, 0x1_8000),
+            (3, 0x1234_5678, 0x12b4_0000),
+            (4, 0xab_cdef_0123, 0xab_cdef_0200),
+        ] {
+            let mut packet = short(false, pn, pn_len, 20);
+            assert!(client.seal(Level::OneRtt, None, pn, SHORT, &mut packet));
+            let opened = server.open(Level::OneRtt, None, Some(largest), SHORT, &mut packet).unwrap();
+            assert!(opened.pn == pn && opened.start == SHORT + pn_len);
+            assert!(packet[..opened.end] == short(false, pn, pn_len, 20)[..]);
+            let mut packet = long(pn, pn_len, 20);
+            assert!(client.seal(Level::Handshake, None, pn, LONG, &mut packet));
+            let opened = server.open(Level::Handshake, None, Some(largest), LONG, &mut packet).unwrap();
+            assert!(opened.pn == pn && packet[..opened.end] == long(pn, pn_len, 20)[..]);
+        }
+    }
+}
+
+/// Header protection hides 4 bits of a long header and 5 of a short one.
+fn masked_bits() {
+    let (mut client, _) = pair(Suite::Aes128GcmSha256);
+    client.install(Level::Handshake, Suite::Aes128GcmSha256, &secrets(Suite::Aes128GcmSha256));
+    let (mut short_changed, mut long_changed) = (0u8, 0u8);
+    for pn in 0..64 {
+        let mut packet = short(false, pn, 1, 20);
+        let first = packet[0];
+        assert!(client.seal(Level::OneRtt, None, pn, SHORT, &mut packet));
+        short_changed |= first ^ packet[0];
+        let mut packet = long(pn, 1, 20);
+        let first = packet[0];
+        assert!(client.seal(Level::Handshake, None, pn, LONG, &mut packet));
+        long_changed |= first ^ packet[0];
+    }
+    assert!(short_changed == 0x1f && long_changed == 0x0f);
+}
+
+fn truncation() {
+    for suite in SUITES {
+        // Too short for the sample: refused and left as it was, from nothing up to the shortest packet.
+        let (mut client, mut server) = pair(suite);
+        for pn_len in 1..=4 {
+            let whole = short(false, 5, pn_len, 4 - pn_len);
+            for len in 0..whole.len() {
+                let mut packet = whole[..len].to_vec();
+                assert!(!client.seal(Level::OneRtt, Some(pn_len as u32), 5, SHORT, &mut packet));
+                assert!(packet == whole[..len]);
+            }
+            let mut packet = whole.clone();
+            assert!(client.seal(Level::OneRtt, Some(pn_len as u32), 5, SHORT, &mut packet));
+            assert!(packet.len() == SHORT + 4 + 16);
+            assert!(server.open(Level::OneRtt, Some(pn_len as u32), None, SHORT, &mut packet).is_some());
+        }
+        let packet = send(&mut client, None, 7);
+        for len in 0..packet.len() {
+            refuses(&mut server, None, None, &packet[..len]);
+        }
+        for at in 0..packet.len() {
+            let mut other = packet.clone();
+            other[at] ^= 0x40;
+            refuses(&mut server, None, None, &other);
+        }
+        takes(&mut server, None, None, &packet, 7);
+        // Offsets that are not inside the packet.
+        for offset in [0, packet.len() - 19, packet.len(), packet.len() + 1, usize::MAX] {
+            let mut copy = packet.clone();
+            assert!(server.open(Level::OneRtt, None, None, offset, &mut copy).is_none());
+        }
+        for offset in [0, packet.len() - 3, packet.len(), usize::MAX] {
+            let mut copy = packet.clone();
+            assert!(!client.seal(Level::OneRtt, None, 100, offset, &mut copy));
+            assert!(copy == packet);
+        }
+    }
+}
+
+fn once() {
+    let (mut client, mut server) = pair(Suite::Aes128GcmSha256);
+    client.install(Level::Handshake, Suite::Aes128GcmSha256, &secrets(Suite::Aes128GcmSha256));
+    send(&mut client, None, 5);
+    for (path, pn) in [(None, 5), (None, 4), (Some(0), 5), (None, u64::MAX), (None, 1 << 62)] {
+        let mut packet = short(false, pn, 2, 20);
+        let plain = packet.clone();
+        assert!(!client.seal(Level::OneRtt, path, pn, SHORT, &mut packet));
+        assert!(packet == plain);
+    }
+    // Each path and each level counts for itself.
+    send(&mut client, Some(1), 5);
+    send(&mut client, Some(2), 0);
+    let mut packet = long(5, 1, 20);
+    assert!(client.seal(Level::Handshake, None, 5, LONG, &mut packet));
+    // Only 1-RTT has paths.
+    let mut packet = long(6, 1, 20);
+    assert!(!client.seal(Level::Handshake, Some(0), 6, LONG, &mut packet));
+    assert!(client.seal(Level::Handshake, None, 6, LONG, &mut packet));
+    assert!(server.open(Level::Initial, Some(0), None, LONG, &mut packet).is_none());
+    // An update is no way to use a number again.
+    client.update_keys();
+    let mut packet = short(true, 5, 2, 20);
+    assert!(!client.seal(Level::OneRtt, None, 5, SHORT, &mut packet));
+    send(&mut client, None, 6);
+
+    // The path ID is part of the nonce. Without multipath it is the same as path 0.
+    let first = send(&mut client, Some(7), 9);
+    refuses(&mut server, Some(8), None, &first);
+    refuses(&mut server, None, None, &first);
+    takes(&mut server, Some(7), None, &first, 9);
+    let other = send(&mut client, Some(8), 9);
+    assert!(first[SHORT + 2..] != other[SHORT + 2..]);
+    let zero = send(&mut client, Some(0), 10);
+    takes(&mut server, None, None, &zero, 10);
+}
+
+fn limit() {
+    for suite in SUITES {
+        let (mut client, mut server) = pair(suite);
+        let limited = suite != Suite::ChaCha20Poly1305Sha256;
+        client.set_sealed(Level::OneRtt, AES_GCM_LIMIT - 1);
+        let last = send(&mut client, None, 0);
+        takes(&mut server, None, None, &last, 0);
+        for path in [0, 1] {
+            let mut packet = short(false, 1, 2, 20);
+            let plain = packet.clone();
+            assert!(client.seal(Level::OneRtt, Some(path), 1, SHORT, &mut packet) != limited);
+            assert!((packet == plain) == limited);
+        }
+        // New keys may be used again.
+        client.update_keys();
+        send(&mut client, None, 2);
+    }
+}
+
+/// One side starts, the other follows, and then the other way round.
+fn update_in_turn() {
+    for suite in SUITES {
+        let (mut client, mut server) = pair(suite);
+        let mut pn = 0;
+        for round in 0..4 {
+            let (from, to) = if round % 2 == 0 { (&mut client, &mut server) } else { (&mut server, &mut client) };
+            from.update_keys();
+            assert!(from.key_phase() != to.key_phase());
+            let packet = send(from, None, pn + 1);
+            takes(to, None, Some(pn), &packet, pn + 1);
+            assert!(from.key_phase() == to.key_phase() && to.key_phase() == (round % 2 == 0));
+            let reply = send(to, None, pn + 1);
+            takes(from, None, Some(pn), &reply, pn + 1);
+            pn += 1;
+        }
+    }
+}
+
+fn update_at_once() {
+    let (mut client, mut server) = pair(Suite::Aes128GcmSha256);
+    let old = send(&mut client, None, 0);
+    takes(&mut server, None, None, &old, 0);
+    client.update_keys();
+    server.update_keys();
+    let up = send(&mut client, None, 1);
+    let down = send(&mut server, None, 0);
+    takes(&mut server, None, Some(0), &up, 1);
+    takes(&mut client, None, None, &down, 0);
+    assert!(client.key_phase() && server.key_phase());
+    let up = send(&mut client, None, 2);
+    takes(&mut server, None, Some(1), &up, 2);
+}
+
+/// Loss and reordering around an update, at the side that follows it.
+fn late_at_the_follower() {
+    for suite in SUITES {
+        let (mut client, mut server) = pair(suite);
+        let old: Vec<Vec<u8>> = (0..4).map(|pn| send(&mut client, None, pn)).collect();
+        takes(&mut server, None, None, &old[1], 1);
+        client.update_keys();
+        let new: Vec<Vec<u8>> = (4..8).map(|pn| send(&mut client, None, pn)).collect();
+        // The first of the new packets is lost, a later one brings the update.
+        takes(&mut server, None, Some(1), &new[2], 6);
+        assert!(server.key_phase());
+        takes(&mut server, None, Some(6), &old[0], 0);
+        takes(&mut server, None, Some(6), &new[1], 5);
+        takes(&mut server, None, Some(6), &old[3], 3);
+        takes(&mut server, None, Some(6), &new[3], 7);
+        takes(&mut server, None, Some(7), &old[2], 2);
+        assert!(server.key_phase());
+        // Lost altogether, new[0] arrives after everything else.
+        takes(&mut server, None, Some(7), &new[0], 4);
+    }
+}
+
+/// The side that starts an update still reads what was sent before the other one knew.
+fn late_at_the_starter() {
+    let (mut client, mut server) = pair(Suite::Aes128GcmSha256);
+    let old: Vec<Vec<u8>> = (0..3).map(|pn| send(&mut server, None, pn)).collect();
+    takes(&mut client, None, None, &old[0], 0);
+    client.update_keys();
+    takes(&mut client, None, Some(0), &old[2], 2);
+    assert!(client.key_phase());
+    let up = send(&mut client, None, 0);
+    takes(&mut server, None, None, &up, 0);
+    let new = send(&mut server, None, 3);
+    takes(&mut client, None, Some(2), &new, 3);
+    takes(&mut client, None, Some(3), &old[1], 1);
+    assert!(client.key_phase());
+}
+
+/// The previous keys stay until the next update, and no longer.
+fn previous_keys() {
+    let (mut client, mut server) = pair(Suite::Aes128GcmSha256);
+    let zero = send(&mut client, None, 0);
+    let held = send(&mut client, None, 1);
+    takes(&mut server, None, None, &zero, 0);
+    client.update_keys();
+    let one = send(&mut client, None, 2);
+    let kept = send(&mut client, None, 3);
+    takes(&mut server, None, Some(0), &one, 2);
+    takes(&mut server, None, Some(2), &held, 1);
+    let reply = send(&mut server, None, 0);
+    takes(&mut client, None, None, &reply, 0);
+    client.update_keys();
+    let two = send(&mut client, None, 4);
+    takes(&mut server, None, Some(2), &two, 4);
+    takes(&mut server, None, Some(4), &kept, 3);
+    refuses(&mut server, None, Some(4), &held);
+}
+
+fn forged_phase() {
+    for suite in SUITES {
+        // Before any update.
+        let (mut client, mut server) = pair(suite);
+        let zero = send(&mut client, None, 0);
+        let next = send(&mut client, None, 1);
+        refuses(&mut server, None, None, &flipped(&zero));
+        takes(&mut server, None, None, &zero, 0);
+        refuses(&mut server, None, Some(0), &flipped(&next));
+        refuses(&mut server, None, Some(0), &damaged(&next));
+        takes(&mut server, None, Some(0), &next, 1);
+        // After one, with previous keys that a late packet and a forged one both look for.
+        let late = send(&mut client, None, 2);
+        client.update_keys();
+        let new = send(&mut client, None, 3);
+        let ahead = send(&mut client, None, 4);
+        takes(&mut server, None, Some(1), &new, 3);
+        refuses(&mut server, None, Some(3), &flipped(&ahead));
+        refuses(&mut server, None, Some(3), &flipped(&late));
+        takes(&mut server, None, Some(3), &late, 2);
+        takes(&mut server, None, Some(3), &ahead, 4);
+        // The next update goes as if nothing had happened.
+        let reply = send(&mut server, None, 0);
+        takes(&mut client, None, None, &reply, 0);
+        client.update_keys();
+        let after = send(&mut client, None, 5);
+        takes(&mut server, None, Some(4), &after, 5);
+    }
+}
+
+/// A packet that fails must not count as the first one of the new keys.
+fn forged_number() {
+    let (mut client, mut server) = pair(Suite::Aes128GcmSha256);
+    let zero = send(&mut client, None, 0);
+    let late = send(&mut client, None, 2);
+    takes(&mut server, None, None, &zero, 0);
+    server.update_keys();
+    let reply = send(&mut server, None, 0);
+    takes(&mut client, None, None, &reply, 0);
+    let mut other = pair(Suite::Aes128GcmSha256).0;
+    other.update_keys();
+    let low = send(&mut other, None, 1);
+    refuses(&mut server, None, Some(0), &damaged(&low));
+    takes(&mut server, None, Some(0), &late, 2);
+}
+
+/// What an honest peer cannot send.
+fn refused_updates() {
+    // New keys with a number below one that the old keys carried.
+    let (mut client, mut server) = pair(Suite::Aes128GcmSha256);
+    let mut other = pair(Suite::Aes128GcmSha256).0;
+    let high = send(&mut client, None, 10);
+    takes(&mut server, None, None, &high, 10);
+    other.update_keys();
+    let low = send(&mut other, None, 3);
+    refuses(&mut server, None, Some(10), &low);
+
+    // Old keys with a number above one that the new keys carried.
+    let mut third = pair(Suite::Aes128GcmSha256).0;
+    let (mut client, mut server) = pair(Suite::Aes128GcmSha256);
+    client.update_keys();
+    let new = send(&mut client, None, 1);
+    takes(&mut server, None, None, &new, 1);
+    let old = send(&mut third, None, 2);
+    refuses(&mut server, None, Some(1), &old);
+
+    // Two updates of the peer while it has not sent anything of the first.
+    let (mut client, mut server) = pair(Suite::Aes128GcmSha256);
+    let zero = send(&mut client, None, 0);
+    takes(&mut server, None, None, &zero, 0);
+    server.update_keys();
+    client.update_keys();
+    client.update_keys();
+    let twice = send(&mut client, None, 1);
+    refuses(&mut server, None, Some(0), &twice);
+}
+
+/// Packet numbers of different paths say nothing about each other.
+fn update_over_paths() {
+    let (mut client, mut server) = pair(Suite::Aes128GcmSha256);
+    let a = send(&mut client, Some(0), 0);
+    let b = send(&mut client, Some(1), 100);
+    let late = send(&mut client, Some(1), 101);
+    takes(&mut server, Some(0), None, &a, 0);
+    takes(&mut server, Some(1), None, &b, 100);
+    client.update_keys();
+    let new = send(&mut client, Some(0), 1);
+    takes(&mut server, Some(0), Some(0), &new, 1);
+    // Path 1 has seen nothing of the new keys: the number is above that of path 0.
+    takes(&mut server, Some(1), Some(100), &late, 101);
+    let reply = send(&mut server, Some(0), 0);
+    takes(&mut client, Some(0), None, &reply, 0);
+
+    // The next update comes first on the path that saw nothing of this one. Its key phase bit is
+    // that of the previous keys, so both keys are tried.
+    client.update_keys();
+    let first = send(&mut client, Some(1), 102);
+    let second = send(&mut client, Some(2), 0);
+    refuses(&mut server, Some(1), Some(101), &damaged(&first));
+    takes(&mut server, Some(1), Some(101), &first, 102);
+    assert!(!server.key_phase());
+    takes(&mut server, Some(2), None, &second, 0);
+}
+
+fn garbage() {
+    let mut server = Protection::new(Side::Server, &DCID);
+    server.install(Level::OneRtt, Suite::ChaCha20Poly1305Sha256, &secrets(Suite::ChaCha20Poly1305Sha256));
+    let mut state = 1u64;
+    for len in 0..80 {
+        for offset in 0..len + 2 {
+            let mut packet = Vec::new();
+            for _ in 0..len {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                packet.push((state >> 33) as u8);
+            }
+            assert!(server.open(Level::OneRtt, None, Some(state >> 3), offset, &mut packet).is_none());
+            assert!(server.open(Level::Initial, None, None, offset, &mut packet).is_none());
+        }
+    }
+    assert!(!server.key_phase());
+}
+
+fn main() {
+    published();
+    levels();
+    numbers();
+    masked_bits();
+    truncation();
+    once();
+    limit();
+    update_in_turn();
+    update_at_once();
+    late_at_the_follower();
+    late_at_the_starter();
+    previous_keys();
+    forged_phase();
+    forged_number();
+    refused_updates();
+    update_over_paths();
+    garbage();
+    println!("tls_protection ok");
+}

@@ -1,1 +1,437 @@
 //! Packet protection (RFC 9001, sections 5 and 6; draft-ietf-quic-multipath-21, section 2.4).
+use super::schedule::{initial, material, next, Material, Secrets, Suite};
+use crate::crypto::aes::Aes;
+use crate::crypto::chacha::{block, ChaCha20Poly1305};
+use crate::crypto::gcm::AesGcm;
+use crate::crypto::hash::{Alg, Digest};
+use crate::engine::crypto::{Level, Opened, Side};
+use crate::engine::packet::{decode_pn, read_truncated_pn, MAX_PACKET_NUMBER};
+
+const TAG_LEN: usize = 16;
+const SAMPLE_LEN: usize = 16;
+/// Packets that one AES-GCM key may protect (RFC 9001, section 6.6). ChaCha20 has no limit
+/// that packet numbers can reach.
+pub const AES_GCM_LIMIT: u64 = 1 << 23;
+
+enum Aead {
+    Gcm(AesGcm),
+    ChaCha(ChaCha20Poly1305),
+}
+
+/// The AEAD key and IV: what a key update replaces.
+struct PacketKey {
+    aead: Aead,
+    iv: [u8; 12],
+}
+
+impl PacketKey {
+    fn new(suite: Suite, material: &Material) -> Option<PacketKey> {
+        let key = &material.key[..suite.key_len()];
+        let aead = match suite {
+            Suite::ChaCha20Poly1305Sha256 => Aead::ChaCha(ChaCha20Poly1305::new(key)?),
+            _ => Aead::Gcm(AesGcm::new(key)?),
+        };
+        Some(PacketKey { aead, iv: material.iv })
+    }
+
+    /// The IV xor the 32 bits of the path ID and the 64 bits of the packet number. Without
+    /// multipath the path ID is 0, which leaves the nonce of RFC 9001.
+    fn nonce(&self, path: u32, pn: u64) -> [u8; 12] {
+        let mut nonce = self.iv;
+        let path = path.to_be_bytes();
+        let pn = pn.to_be_bytes();
+        for i in 0..4 {
+            nonce[i] ^= path[i];
+        }
+        for i in 0..8 {
+            nonce[4 + i] ^= pn[i];
+        }
+        nonce
+    }
+
+    fn seal(&self, path: u32, pn: u64, header: &[u8], data: &mut [u8]) -> [u8; 16] {
+        match &self.aead {
+            Aead::Gcm(key) => key.seal(&self.nonce(path, pn), header, data),
+            Aead::ChaCha(key) => key.seal(&self.nonce(path, pn), header, data),
+        }
+    }
+
+    /// Decrypts what follows the header. The packet holds at least the header and a tag.
+    fn open(&self, path: u32, pn: u64, header_end: usize, packet: &mut [u8]) -> bool {
+        let end = packet.len() - TAG_LEN;
+        let (front, tag) = packet.split_at_mut(end);
+        let (header, data) = front.split_at_mut(header_end);
+        match &self.aead {
+            Aead::Gcm(key) => key.open(&self.nonce(path, pn), header, data, tag),
+            Aead::ChaCha(key) => key.open(&self.nonce(path, pn), header, data, tag),
+        }
+    }
+}
+
+enum HeaderKey {
+    Aes(Aes),
+    ChaCha([u8; 32]),
+}
+
+impl HeaderKey {
+    fn new(suite: Suite, material: &Material) -> Option<HeaderKey> {
+        Some(match suite {
+            Suite::ChaCha20Poly1305Sha256 => HeaderKey::ChaCha(material.hp),
+            _ => HeaderKey::Aes(Aes::new(&material.hp[..suite.key_len()])?),
+        })
+    }
+
+    /// The mask of the 16 bytes that start 4 bytes after the packet number does.
+    fn mask(&self, pn_offset: usize, packet: &[u8]) -> [u8; 5] {
+        let mut sample = [0u8; SAMPLE_LEN];
+        sample.copy_from_slice(&packet[pn_offset + 4..pn_offset + 4 + SAMPLE_LEN]);
+        let mut out = [0u8; 5];
+        match self {
+            HeaderKey::Aes(key) => {
+                key.encrypt(&mut sample);
+                out.copy_from_slice(&sample[..5]);
+            }
+            HeaderKey::ChaCha(key) => {
+                let counter = u32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
+                let mut nonce = [0u8; 12];
+                nonce.copy_from_slice(&sample[4..]);
+                out.copy_from_slice(&block(key, counter, &nonce)[..5]);
+            }
+        }
+        out
+    }
+}
+
+/// The bits of the first byte that header protection hides: 4 of a long header, 5 of a short one.
+fn first_bits(first: u8) -> u8 {
+    if first & 0x80 != 0 {
+        0x0f
+    } else {
+        0x1f
+    }
+}
+
+/// Encrypts the packet, appends the tag and protects the header. False, and the packet as it was,
+/// when it is too short for the sample or its header does not fit.
+fn seal_packet(key: &PacketKey, hp: &HeaderKey, path: u32, pn: u64, pn_offset: usize, packet: &mut Vec<u8>) -> bool {
+    let len = packet.len();
+    if pn > MAX_PACKET_NUMBER || pn_offset == 0 || pn_offset >= len {
+        return false;
+    }
+    let pn_len = (packet[0] & 3) as usize + 1;
+    // With the tag, the sample needs 4 bytes from the packet number on.
+    if len - pn_offset < 4 {
+        return false;
+    }
+    let header_end = pn_offset + pn_len;
+    let (header, data) = packet.split_at_mut(header_end);
+    let tag = key.seal(path, pn, header, data);
+    packet.extend_from_slice(&tag);
+    let mask = hp.mask(pn_offset, packet);
+    packet[0] ^= mask[0] & first_bits(packet[0]);
+    for i in 0..pn_len {
+        packet[pn_offset + i] ^= mask[1 + i];
+    }
+    true
+}
+
+/// Removes header protection. Gives the first byte, the packet number and where the payload
+/// starts, or None for a packet that is too short for the sample.
+fn unprotect(hp: &HeaderKey, largest: Option<u64>, pn_offset: usize, packet: &mut [u8]) -> Option<(u8, u64, usize)> {
+    let len = packet.len();
+    if pn_offset == 0 || pn_offset > len || len - pn_offset < 4 + SAMPLE_LEN {
+        return None;
+    }
+    let mask = hp.mask(pn_offset, packet);
+    let first = packet[0] ^ (mask[0] & first_bits(packet[0]));
+    packet[0] = first;
+    let pn_len = (first & 3) as usize + 1;
+    let end = pn_offset + pn_len;
+    for i in 0..pn_len {
+        packet[pn_offset + i] ^= mask[1 + i];
+    }
+    let truncated = read_truncated_pn(&packet[pn_offset..end])?;
+    Some((first, decode_pn(largest, truncated, pn_len)?, end))
+}
+
+/// The keys of one direction.
+pub struct Keys {
+    packet: PacketKey,
+    header: HeaderKey,
+}
+
+impl Keys {
+    /// None when the CPU cannot run the cipher.
+    pub fn new(suite: Suite, alg: Alg, secret: &[u8]) -> Option<Keys> {
+        let material = material(suite, alg, secret);
+        Some(Keys { packet: PacketKey::new(suite, &material)?, header: HeaderKey::new(suite, &material)? })
+    }
+
+    /// Protects a packet with no regard to what was sealed before.
+    pub fn seal(&self, path: u32, pn: u64, pn_offset: usize, packet: &mut Vec<u8>) -> bool {
+        seal_packet(&self.packet, &self.header, path, pn, pn_offset, packet)
+    }
+
+    pub fn open(&self, path: u32, largest: Option<u64>, pn_offset: usize, packet: &mut [u8]) -> Option<Opened> {
+        let (first, pn, start) = unprotect(&self.header, largest, pn_offset, packet)?;
+        if !self.packet.open(path, pn, start, packet) {
+            return None;
+        }
+        Some(Opened { pn, first, start, end: packet.len() - TAG_LEN })
+    }
+}
+
+/// The keys of a level.
+struct LevelKeys {
+    suite: Suite,
+    send: Keys,
+    receive: Keys,
+    send_secret: Digest,
+    receive_secret: Digest,
+    /// Packets protected with `send`.
+    sealed: u64,
+}
+
+impl LevelKeys {
+    fn new(side: Side, suite: Suite, secrets: &Secrets) -> Option<LevelKeys> {
+        let (send_secret, receive_secret) = match side {
+            Side::Client => (secrets.client, secrets.server),
+            Side::Server => (secrets.server, secrets.client),
+        };
+        let alg = suite.hash();
+        Some(LevelKeys {
+            suite,
+            send: Keys::new(suite, alg, send_secret.as_slice())?,
+            receive: Keys::new(suite, alg, receive_secret.as_slice())?,
+            send_secret,
+            receive_secret,
+            sealed: 0,
+        })
+    }
+}
+
+/// The keys of the next generation, made ahead so that no packet has to wait for them.
+struct NextKey {
+    secret: Digest,
+    key: PacketKey,
+}
+
+impl NextKey {
+    fn after(suite: Suite, secret: &Digest) -> Option<NextKey> {
+        let alg = suite.hash();
+        let secret = next(alg, secret);
+        let key = PacketKey::new(suite, &material(suite, alg, secret.as_slice()))?;
+        Some(NextKey { secret, key })
+    }
+}
+
+/// What 1-RTT has on top of the other levels (RFC 9001, section 6).
+struct Update {
+    send: NextKey,
+    receive: NextKey,
+    /// The receive key of the generation before, kept until the next update.
+    previous: Option<PacketKey>,
+    /// For each path, the lowest packet number that the current receive key opened.
+    lowest: Vec<(u32, u64)>,
+}
+
+impl Update {
+    fn lowest(&self, path: u32) -> Option<u64> {
+        self.lowest.iter().find(|entry| entry.0 == path).map(|entry| entry.1)
+    }
+
+    fn opened(&mut self, path: u32, pn: u64) {
+        match self.lowest.iter_mut().find(|entry| entry.0 == path) {
+            Some(entry) => entry.1 = entry.1.min(pn),
+            None => self.lowest.push((path, pn)),
+        }
+    }
+}
+
+fn slot(level: Level) -> usize {
+    match level {
+        Level::Initial => 0,
+        Level::Handshake => 1,
+        Level::OneRtt => 2,
+    }
+}
+
+/// The keys of both directions of every level.
+pub struct Protection {
+    side: Side,
+    levels: [Option<LevelKeys>; 3],
+    update: Option<Update>,
+    phase: bool,
+    /// For each level and path, the lowest packet number that may still be sealed.
+    unused: Vec<(Level, u32, u64)>,
+    /// A copy of a packet that two keys may have to try.
+    copy: Vec<u8>,
+}
+
+impl Protection {
+    /// With the Initial keys only.
+    pub fn new(side: Side, dcid: &[u8]) -> Protection {
+        let mut out = Protection {
+            side,
+            levels: [None, None, None],
+            update: None,
+            phase: false,
+            unused: Vec::new(),
+            copy: Vec::new(),
+        };
+        out.install(Level::Initial, Suite::Aes128GcmSha256, &initial(dcid));
+        out
+    }
+
+    /// Without keys afterwards when the CPU cannot run the cipher.
+    pub fn install(&mut self, level: Level, suite: Suite, secrets: &Secrets) {
+        let keys = LevelKeys::new(self.side, suite, secrets);
+        if level == Level::OneRtt {
+            self.phase = false;
+            self.update = match &keys {
+                Some(keys) => {
+                    match (NextKey::after(suite, &keys.send_secret), NextKey::after(suite, &keys.receive_secret)) {
+                        (Some(send), Some(receive)) => {
+                            Some(Update { send, receive, previous: None, lowest: Vec::new() })
+                        }
+                        _ => None,
+                    }
+                }
+                None => None,
+            };
+        }
+        self.levels[slot(level)] = keys;
+    }
+
+    pub fn ready(&self, level: Level) -> bool {
+        self.levels[slot(level)].is_some()
+    }
+
+    pub fn discard(&mut self, level: Level) {
+        self.levels[slot(level)] = None;
+        if level == Level::OneRtt {
+            self.update = None;
+        }
+    }
+
+    pub fn key_phase(&self) -> bool {
+        self.phase
+    }
+
+    /// Moves both directions to the next generation. Nothing happens without 1-RTT keys.
+    pub fn update_keys(&mut self) {
+        let Some(keys) = &mut self.levels[slot(Level::OneRtt)] else {
+            return;
+        };
+        let Some(update) = self.update.take() else {
+            return;
+        };
+        let suite = keys.suite;
+        let (Some(send), Some(receive)) =
+            (NextKey::after(suite, &update.send.secret), NextKey::after(suite, &update.receive.secret))
+        else {
+            return;
+        };
+        keys.send_secret = update.send.secret;
+        keys.send.packet = update.send.key;
+        keys.receive_secret = update.receive.secret;
+        let previous = std::mem::replace(&mut keys.receive.packet, update.receive.key);
+        keys.sealed = 0;
+        self.phase = !self.phase;
+        self.update = Some(Update { send, receive, previous: Some(previous), lowest: Vec::new() });
+    }
+
+    /// False, and the packet as it was, without keys, for a packet number that the path used
+    /// already, past the limit of the key, and for a packet too short for the sample.
+    pub fn seal(&mut self, level: Level, path: Option<u32>, pn: u64, pn_offset: usize, packet: &mut Vec<u8>) -> bool {
+        if path.is_some() && level != Level::OneRtt {
+            return false;
+        }
+        let path = path.unwrap_or(0);
+        let Some(keys) = &mut self.levels[slot(level)] else {
+            return false;
+        };
+        if keys.suite != Suite::ChaCha20Poly1305Sha256 && keys.sealed >= AES_GCM_LIMIT {
+            return false;
+        }
+        let used = self.unused.iter().position(|entry| entry.0 == level && entry.1 == path);
+        if let Some(at) = used {
+            if pn < self.unused[at].2 {
+                return false;
+            }
+        }
+        if !keys.send.seal(path, pn, pn_offset, packet) {
+            return false;
+        }
+        keys.sealed += 1;
+        match used {
+            Some(at) => self.unused[at].2 = pn + 1,
+            None => self.unused.push((level, path, pn + 1)),
+        }
+        true
+    }
+
+    /// For a test of the limit, which would take millions of packets to reach.
+    pub fn set_sealed(&mut self, level: Level, packets: u64) {
+        if let Some(keys) = &mut self.levels[slot(level)] {
+            keys.sealed = packets;
+        }
+    }
+
+    pub fn open(
+        &mut self,
+        level: Level,
+        path: Option<u32>,
+        largest: Option<u64>,
+        pn_offset: usize,
+        packet: &mut [u8],
+    ) -> Option<Opened> {
+        if path.is_some() && level != Level::OneRtt {
+            return None;
+        }
+        let path = path.unwrap_or(0);
+        if level != Level::OneRtt {
+            return self.levels[slot(level)].as_ref()?.receive.open(path, largest, pn_offset, packet);
+        }
+        let keys = self.levels[slot(level)].as_ref()?;
+        let update = self.update.as_mut()?;
+        let (first, pn, start) = unprotect(&keys.receive.header, largest, pn_offset, packet)?;
+        let opened = Some(Opened { pn, first, start, end: packet.len() - TAG_LEN });
+        if (first & 0x04 != 0) == self.phase {
+            if !keys.receive.packet.open(path, pn, start, packet) {
+                return None;
+            }
+            update.opened(path, pn);
+            return opened;
+        }
+        // The other bit is either a late packet of the generation before or the peer's update.
+        // Packet numbers tell them apart, except on a path that has seen nothing of the current
+        // generation, where both are tried.
+        let late = update.previous.is_some() && update.lowest(path).map_or(true, |lowest| pn < lowest);
+        // The peer may not update again before it has sent with the current generation.
+        let newer = (update.previous.is_none() || !update.lowest.is_empty()) && largest.map_or(true, |l| pn > l);
+        if late {
+            if newer {
+                self.copy.clear();
+                self.copy.extend_from_slice(packet);
+            }
+            if let Some(previous) = &update.previous {
+                if previous.open(path, pn, start, packet) {
+                    return opened;
+                }
+            }
+            if !newer {
+                return None;
+            }
+            packet.copy_from_slice(&self.copy);
+        }
+        // A packet that no key may take is decrypted all the same, so that the time does not
+        // tell what the hidden key phase bit was.
+        if !update.receive.key.open(path, pn, start, packet) || !newer {
+            return None;
+        }
+        self.update_keys();
+        self.update.as_mut()?.opened(path, pn);
+        opened
+    }
+}
