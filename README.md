@@ -87,7 +87,7 @@ Windows x86-64、Python 3.10以上、Rust（MSVC）を使う。
 ```powershell
 .\setup.ps1                                       # Rattle、AnTT、Bloodを.toolsに置く。PATHは変えない
 .\setup_prover.ps1                                # 契約の証明に使うLinux。なくてもほかの検査は動く
-python verify.py                                  # すべての検査。約1分
+python verify.py                                  # すべての検査。ほかの作業と同時で約3分
 python rattle/check.py connection                 # Rattleの1モジュールだけ
 python rattle/prove.py                            # Rattleの契約の証明
 python spec/check.py rattle                       # 仕様の問題
