@@ -300,18 +300,21 @@ priv fn multiply_add(a: [u64; 4], b: [u64; 4], c: [u64; 4]) -> [u64; 4] {
     reduce(wide)
 }
 
-priv fn sha512(data: [u8]) -> Vec<u8> {
-    quiqed.crypto.hash.digest(.Sha512, data).as_slice().to_vec()
+/// Not a list: what it gives is secret for a seed and for a nonce, and stays on the stack.
+priv fn sha512(data: [u8]) -> quiqed.crypto.hash.Digest {
+    quiqed.crypto.hash.digest(.Sha512, data)
 }
 
 /// The hash of the parts one after the other, as a number modulo ORDER.
 priv fn challenge(first: [u8], second: [u8], third: [u8]) -> [u64; 4] {
-    let data = std.bytes.Bytes.new()
+    // `first` is secret in a signature. A list that grew would leave a copy of it behind.
+    let data = std.bytes.Bytes.with_capacity(first.len() + second.len() + third.len())
     data.push_bytes(first)
     data.push_bytes(second)
     data.push_bytes(third)
     let wide: [u64; 8] = [0; 8]
-    words(sha512(data.view_of()), mut wide)
+    words(sha512(data.view_of()).as_slice(), mut wide)
+    data.zeroize()
     reduce(wide)
 }
 
@@ -320,7 +323,7 @@ pub fn ed25519_public(seed: [u8]) -> Option<Vec<u8>> {
     if seed.len() != 32 {
         return .None
     }
-    .Some(encode(times(clamp(words4(sha512(seed))), BASE)))
+    .Some(encode(times(clamp(words4(sha512(seed).as_slice())), BASE)))
 }
 
 /// Computes the public key again: signing with a wrong one would give away the private key.
@@ -329,9 +332,9 @@ pub fn ed25519_sign(seed: [u8], message: [u8]) -> Option<Vec<u8>> {
         return .None
     }
     let secret = sha512(seed)
-    let scalar = clamp(words4(secret))
+    let scalar = clamp(words4(secret.as_slice()))
     let public = encode(times(scalar, BASE))
-    let nonce = challenge(secret[32..], message, b"")
+    let nonce = challenge(secret.as_slice()[32..], message, b"")
     let out = encode(times(nonce, BASE))
     let k = challenge(out, public, message)
     for byte in bytes(multiply_add(k, scalar, nonce)) {

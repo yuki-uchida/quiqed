@@ -11,6 +11,7 @@ pub struct PublicKey {
     bits: u64
 }
 
+/// Who drops one calls `wipe`.
 pub struct PrivateKey {
     public: PublicKey
     p: Vec<u8>
@@ -19,6 +20,15 @@ pub struct PrivateKey {
     dq: Vec<u8>
     /// 1 / q modulo p.
     coefficient: Vec<u8>
+}
+
+/// Overwrites what is not public.
+pub fn PrivateKey.wipe(mut key: PrivateKey) {
+    std.mem.volatile_zero(mut key.p)
+    std.mem.volatile_zero(mut key.q)
+    std.mem.volatile_zero(mut key.dp)
+    std.mem.volatile_zero(mut key.dq)
+    std.mem.volatile_zero(mut key.coefficient)
 }
 
 /// Before a hash value, its ASN.1 header. Zeros and ones fill the front.
@@ -181,6 +191,7 @@ pub fn PrivateKey.new(n: [u8], e: [u8], p: [u8], q: [u8], dp: [u8], dq: [u8], co
 priv fn number(bytes: [u8], limbs: u64) -> Option<Vec<u64>> {
     let out: Vec<u64> = Vec.filled(limbs, 0u64)
     if !quiqed.crypto.montgomery.from_bytes(bytes, mut out) {
+        std.mem.volatile_zero_slice(mut out)
         return .None
     }
     .Some(out)
@@ -193,6 +204,11 @@ priv fn residue(prime: quiqed.crypto.montgomery.Modulus, high: [u64], low: [u64]
     let twice: Vec<u64> = Vec.filled(len, 0u64)
     let entered: Vec<u64> = Vec.filled(len, 0u64)
     let message: Vec<u64> = Vec.filled(len, 0u64)
+    // The message modulo a prime gives the prime away.
+    defer std.mem.volatile_zero_slice(mut once)
+    defer std.mem.volatile_zero_slice(mut twice)
+    defer std.mem.volatile_zero_slice(mut entered)
+    defer std.mem.volatile_zero_slice(mut message)
     // The high half counts R times.
     prime.enter(high, mut once)
     prime.enter(once, mut twice)
@@ -213,21 +229,41 @@ priv fn PrivateKey.join(key: PrivateKey, message: [u8]) -> Option<Vec<u8>> {
     } else {
         32
     }
-    let p = quiqed.crypto.montgomery.Modulus.new(number(key.p, limbs)?)?
-    let q = quiqed.crypto.montgomery.Modulus.new(number(key.q, limbs)?)?
+    let prime = number(key.p, limbs)?
+    defer std.mem.volatile_zero_slice(mut prime)
+    let p = quiqed.crypto.montgomery.Modulus.new(prime)?
+    defer p.wipe()
+    let prime = number(key.q, limbs)?
+    defer std.mem.volatile_zero_slice(mut prime)
+    let q = quiqed.crypto.montgomery.Modulus.new(prime)?
+    defer q.wipe()
+    let dp = number(key.dp, limbs)?
+    defer std.mem.volatile_zero_slice(mut dp)
+    let dq = number(key.dq, limbs)?
+    defer std.mem.volatile_zero_slice(mut dq)
+    let coefficient = number(key.coefficient, limbs)?
+    defer std.mem.volatile_zero_slice(mut coefficient)
     let at = message.len() - 8 * limbs
     let high = number(message[..at], limbs)?
     let low = number(message[at..], limbs)?
-    let of_p = residue(p, high, low, number(key.dp, limbs)?)
-    let power = residue(q, high, low, number(key.dq, limbs)?)
+    let of_p = residue(p, high, low, dp)
+    defer std.mem.volatile_zero_slice(mut of_p)
+    let power = residue(q, high, low, dq)
+    defer std.mem.volatile_zero_slice(mut power)
     let of_q: Vec<u64> = Vec.filled(limbs, 0u64)
+    defer std.mem.volatile_zero_slice(mut of_q)
     q.leave(power, mut of_q)
     let entered: Vec<u64> = Vec.filled(limbs, 0u64)
+    defer std.mem.volatile_zero_slice(mut entered)
     p.enter(of_q, mut entered)
     let difference: Vec<u64> = Vec.filled(limbs, 0u64)
+    defer std.mem.volatile_zero_slice(mut difference)
     p.sub(of_p, entered, mut difference)
-    let times = product(p, difference, number(key.coefficient, limbs)?)
+    let times = product(p, difference, coefficient)
+    defer std.mem.volatile_zero_slice(mut times)
     let out: Vec<u64> = Vec.filled(2 * limbs, 0u64)
+    // It may be wrong, and a wrong one gives the key away.
+    defer std.mem.volatile_zero_slice(mut out)
     quiqed.crypto.montgomery.multiply_add(times, q.m, of_q, mut out)
     .Some(quiqed.crypto.montgomery.to_bytes(out, key.public.n.len()))
 }
@@ -238,6 +274,8 @@ priv fn PrivateKey.power(key: PrivateKey, message: [u8]) -> Option<Vec<u8>> {
     let signature = key.join(message)?
     let back = key.public.power(signature)?
     if back.view_of() != message {
+        std.mem.volatile_zero(mut signature)
+        std.mem.volatile_zero(mut back)
         return .None
     }
     .Some(signature)

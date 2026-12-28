@@ -59,9 +59,31 @@ priv enum Secret {
     Edwards(Vec<u8>)
 }
 
+/// A private key. Who drops one calls `wipe`.
 pub struct SigningKey {
     priv secret: Secret
     priv public: PublicKey
+}
+
+/// Overwrites what is not public.
+pub fn SigningKey.wipe(mut k: SigningKey) {
+    match move k.secret {
+        .Rsa(key) => {
+            let key = move key
+            key.wipe()
+            k.secret = .Rsa(move key)
+        }
+        .Ec(curve, secret) => {
+            let secret = move secret
+            std.mem.volatile_zero(mut secret)
+            k.secret = .Ec(curve, move secret)
+        }
+        .Edwards(seed) => {
+            let seed = move seed
+            std.mem.volatile_zero(mut seed)
+            k.secret = .Edwards(move seed)
+        }
+    }
 }
 
 /// The curve that these parameters of a key name.
@@ -272,7 +294,10 @@ priv fn rsa_private_key(der: [u8]) -> Option<SigningKey> {
     let secret = quiqed.crypto.rsa.PrivateKey.new(n, e, numbers[4], numbers[5], numbers[6], numbers[7], numbers[8])?
     // Signing checks its result, so this finds numbers that do not belong to the public ones.
     let probe: [u8; 32] = [0; 32]
-    let _ = secret.sign_pss(.Sha256, probe[..], probe[..])?
+    if secret.sign_pss(.Sha256, probe[..], probe[..]).is_none() {
+        secret.wipe()
+        return .None
+    }
     let public = quiqed.crypto.rsa.PublicKey.new(n, e)?
     let modulus = quiqed.tls.der.element(quiqed.tls.der.INTEGER, positive(n))
     for byte in quiqed.tls.der.element(quiqed.tls.der.INTEGER, positive(e)) {
@@ -320,20 +345,28 @@ pub fn SigningKey.from_pkcs8(der: [u8]) -> Option<SigningKey> {
     } else {
         return .None
     }
-    let rest = secret.rest
-    // Attributes say nothing about the key.
-    if quiqed.tls.der.take(rest, 0xa0) is .Some(attributes) {
-        rest = attributes.rest
-    }
-    if rest.len() != 0 {
-        // Version 1 may repeat the public key.
-        let public = quiqed.tls.der.octets(quiqed.tls.der.only(rest, 0x81)?)?
-        let spki = key.public.spki()
-        if number != 1 || public.len() > spki.len() || public != spki[spki.len() - public.len()..] {
-            return .None
-        }
+    if !key.public.ends(secret.rest, number) {
+        key.wipe()
+        return .None
     }
     .Some(key)
+}
+
+/// Whether what follows a private key in PKCS #8 goes with this public key.
+priv fn PublicKey.ends(k: PublicKey, rest: [u8], version: u64) -> bool {
+    let after = rest
+    // Attributes say nothing about the key.
+    if quiqed.tls.der.take(after, 0xa0) is .Some(attributes) {
+        after = attributes.rest
+    }
+    if after.len() == 0 {
+        return true
+    }
+    // Version 1 may repeat the public key.
+    let .Some(bits) = quiqed.tls.der.only(after, 0x81) else { return false }
+    let .Some(public) = quiqed.tls.der.octets(bits) else { return false }
+    let spki = k.spki()
+    version == 1 && public.len() <= spki.len() && public == spki[spki.len() - public.len()..]
 }
 
 /// The schemes the key can sign with, the preferred first.
@@ -368,11 +401,11 @@ priv fn reduce(mut a: Vec<u8>, b: [u8]) {
     }
 }
 
-priv fn mac(alg: quiqed.crypto.hash.Alg, key: [u8], value: [u8], tail: [u8]) -> Vec<u8> {
+priv fn mac(alg: quiqed.crypto.hash.Alg, key: [u8], value: [u8], tail: [u8]) -> quiqed.crypto.hash.Digest {
     let m = quiqed.crypto.hmac.Hmac.new(alg, key)
     m.update(value)
     m.update(tail)
-    m.finish().as_slice().to_vec()
+    m.finish()
 }
 
 /// r || s of an ECDSA signature with the nonce of RFC 6979. `extra` bytes are mixed in as in its
@@ -389,23 +422,33 @@ priv fn ecdsa(curve: quiqed.crypto.nist_curves.Curve, secret: [u8], alg: quiqed.
         .P256 => reduce(mut number, P256_ORDER[..]),
         .P384 => reduce(mut number, P384_ORDER[..]),
     }
+    // K and V are written where they lie, so that there is one of each to overwrite, and every
+    // list is made at its full length: one that grew would leave a copy behind.
     let v: Vec<u8> = Vec.filled(alg.len(), 1u8)
+    defer std.mem.volatile_zero(mut v)
     let k: Vec<u8> = Vec.filled(alg.len(), 0u8)
+    defer std.mem.volatile_zero(mut k)
     for round in 0..2u8 {
-        let seed: Vec<u8> = [round]
+        let seed: Vec<u8> = Vec.with_capacity(1 + secret.len() + number.len() + extra.len())
+        defer std.mem.volatile_zero(mut seed)
+        seed.push(round)
         for part in [secret, number.view_of(), extra] {
             for byte in part {
                 seed.push(byte)
             }
         }
-        k = mac(alg, k, v, seed)
-        v = mac(alg, k, v, b"")
+        let next = mac(alg, k, v, seed)
+        let _ = std.slice.copy_from(mut k, next.as_slice())
+        let next = mac(alg, k, v, b"")
+        let _ = std.slice.copy_from(mut v, next.as_slice())
     }
     // A candidate is out of range with a probability below 2^-31.
     for _ in 0..8 {
-        let candidate: Vec<u8> = []
+        let candidate: Vec<u8> = Vec.with_capacity(len + alg.len())
+        defer std.mem.volatile_zero(mut candidate)
         while candidate.len() < len {
-            v = mac(alg, k, v, b"")
+            let next = mac(alg, k, v, b"")
+            let _ = std.slice.copy_from(mut v, next.as_slice())
             for byte in v {
                 candidate.push(byte)
             }
@@ -413,8 +456,10 @@ priv fn ecdsa(curve: quiqed.crypto.nist_curves.Curve, secret: [u8], alg: quiqed.
         if quiqed.crypto.nist_curves.ecdsa_sign(curve, secret, hashed, candidate.view_of()[..len]) is .Some(signature) {
             return .Some(signature)
         }
-        k = mac(alg, k, v, b"\x00")
-        v = mac(alg, k, v, b"")
+        let next = mac(alg, k, v, b"\x00")
+        let _ = std.slice.copy_from(mut k, next.as_slice())
+        let next = mac(alg, k, v, b"")
+        let _ = std.slice.copy_from(mut v, next.as_slice())
     }
     .None
 }
@@ -439,9 +484,9 @@ pub fn SigningKey.sign<R: Random>(k: SigningKey, scheme: u16, message: [u8], mut
             key.sign_pss(alg, quiqed.crypto.hash.digest(alg, message).as_slice(), salt)
         }
         .Ec(curve, secret) => {
-            let extra: Vec<u8> = Vec.filled(32, 0u8)
+            let extra = [0u8; 32]
             random.fill(mut extra)
-            let signature = ecdsa(curve, secret, hash_of(curve).1, message, extra)?
+            let signature = ecdsa(curve, secret, hash_of(curve).1, message, extra[..])?
             let len = curve.len()
             let numbers = quiqed.tls.der.element(quiqed.tls.der.INTEGER, positive(signature[..len]))
             for byte in quiqed.tls.der.element(quiqed.tls.der.INTEGER, positive(signature[len..])) {

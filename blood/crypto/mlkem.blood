@@ -138,6 +138,7 @@ priv fn dot(a: [[u16; 256]], step: u64, b: [[u16; 256]]) -> [u16; 256] {
     for i in 0u64..256 {
         out[i] = divide(sums[i]).1.to_u16()
     }
+    std.mem.volatile_zero_slice(mut sums)
     out
 }
 
@@ -196,6 +197,8 @@ priv fn noise(seed: [u8], nonce: u64) -> [u16; 256] {
         let minus = (bits >> 2 & 1) + (bits >> 3 & 1)
         p[i] = once(Q + plus - minus).to_u16()
     }
+    std.mem.volatile_zero(mut bytes)
+    shake.wipe()
     p
 }
 
@@ -271,8 +274,11 @@ priv fn EncapsKey.parse(bytes: [u8]) -> Option<EncapsKey> {
 
 /// The secret and the ciphertext for a message.
 priv fn EncapsKey.encaps(key: EncapsKey, message: [u8; 32]) -> ([u8; 32], Vec<u8>) {
-    let (secret, seed) = halves(quiqed.crypto.keccak.sha3_512([message[0..], key.hash[0..]]))
-    let y: Vec<[u16; 256]> = Vec.new()
+    let both = quiqed.crypto.keccak.sha3_512([message[0..], key.hash[0..]])
+    let (secret, seed) = halves(both)
+    std.mem.volatile_zero(mut both)
+    // A list that grew would leave copies behind, here and below.
+    let y: Vec<[u16; 256]> = Vec.with_capacity(RANK)
     for i in 0..RANK {
         y.push(ntt(noise(seed, i)))
     }
@@ -283,6 +289,7 @@ priv fn EncapsKey.encaps(key: EncapsKey, message: [u8; 32]) -> ([u8; 32], Vec<u8
         for j in 0u64..256 {
             u[j] = compress(once(u[j].to_u32() + error[j].to_u32()), FIRST)
         }
+        std.mem.volatile_zero_slice(mut error)
         encode(u, FIRST, mut out)
     }
     let v = inverse_ntt(dot(key.vector, 1, y))
@@ -292,22 +299,38 @@ priv fn EncapsKey.encaps(key: EncapsKey, message: [u8; 32]) -> ([u8; 32], Vec<u8
         let sum = once(v[j].to_u32() + error[j].to_u32())
         v[j] = compress(once(sum + added[j].to_u32()), SECOND)
     }
+    for i in 0..y.len() {
+        std.mem.volatile_zero_slice(mut y[i])
+    }
+    std.mem.volatile_zero_slice(mut error)
+    std.mem.volatile_zero_slice(mut added)
+    std.mem.volatile_zero(mut seed)
     encode(v, SECOND, mut out)
     (secret, out)
 }
 
-/// The private key. Who drops one wipes `secret` and `z`.
+/// The private key. Who drops one calls `wipe`.
 pub struct DecapsKey {
     priv public: EncapsKey
     pub secret: Vec<[u16; 256]>
     /// Makes the secret for a forged ciphertext.
-    pub z: [u8; 32]
+    pub z: Vec<u8>
+}
+
+/// Overwrites what is not public.
+pub fn DecapsKey.wipe(mut key: DecapsKey) {
+    for i in 0..key.secret.len() {
+        std.mem.volatile_zero_slice(mut key.secret[i])
+    }
+    std.mem.volatile_zero(mut key.z)
 }
 
 pub fn DecapsKey.from_seed(d: [u8; 32], z: [u8; 32]) -> DecapsKey {
     let rank: [u8; 1] = [RANK.to_u8()]
-    let (rho, sigma) = halves(quiqed.crypto.keccak.sha3_512([d[0..], rank[0..]]))
-    let secret: Vec<[u16; 256]> = Vec.new()
+    let both = quiqed.crypto.keccak.sha3_512([d[0..], rank[0..]])
+    let (rho, sigma) = halves(both)
+    std.mem.volatile_zero(mut both)
+    let secret: Vec<[u16; 256]> = Vec.with_capacity(RANK)
     for i in 0..RANK {
         secret.push(ntt(noise(sigma, i)))
     }
@@ -320,14 +343,16 @@ pub fn DecapsKey.from_seed(d: [u8; 32], z: [u8; 32]) -> DecapsKey {
         for j in 0u64..256 {
             t[j] = once(t[j].to_u32() + error[j].to_u32()).to_u16()
         }
+        std.mem.volatile_zero_slice(mut error)
         encode(t, 12, mut bytes)
         vector.push(t)
     }
+    std.mem.volatile_zero(mut sigma)
     for byte in rho {
         bytes.push(byte)
     }
     let hash = quiqed.crypto.keccak.sha3_256([bytes[0..]])
-    DecapsKey { public: EncapsKey { bytes, hash, matrix, vector }, secret, z }
+    DecapsKey { public: EncapsKey { bytes, hash, matrix, vector }, secret, z: z[..].to_vec() }
 }
 
 pub fn DecapsKey.encaps_key(key: DecapsKey) -> Vec<u8> {
@@ -354,11 +379,15 @@ pub fn DecapsKey.decaps(key: DecapsKey, ciphertext: [u8]) -> Option<[u8; 32]> {
     for i in 0u64..32 {
         message[i] = bits[i]
     }
+    std.mem.volatile_zero_slice(mut p)
+    std.mem.volatile_zero(mut bits)
 
     let (secret, expected) = key.public.encaps(message)
+    std.mem.volatile_zero(mut message)
     let out: [u8; 32] = [0; 32]
-    let shake = quiqed.crypto.keccak.Shake.new256([key.z[0..], ciphertext])
+    let shake = quiqed.crypto.keccak.Shake.new256([key.z.view_of(), ciphertext])
     shake.squeeze(mut out)
+    shake.wipe()
     let different: u8 = 0
     for i in 0..expected.len() {
         different |= expected[i] ^ ciphertext[i]
@@ -367,6 +396,9 @@ pub fn DecapsKey.decaps(key: DecapsKey, ciphertext: [u8]) -> Option<[u8; 32]> {
     for i in 0u64..32 {
         out[i] = quiqed.crypto.constant_time.select(genuine, secret[i].to_u64(), out[i].to_u64()).to_u8()
     }
+    std.mem.volatile_zero(mut secret)
+    // For a forged ciphertext, the one it should have been is as secret as the message.
+    std.mem.volatile_zero(mut expected)
     .Some(out)
 }
 
