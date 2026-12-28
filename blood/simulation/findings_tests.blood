@@ -1,0 +1,104 @@
+namespace quiqed.simulation.findings
+
+// Mistakes of the engine that the property found, each as the shortest script that shows it.
+// The script runs on the clean network of `calm` with only the faults that are named.
+
+priv fn calm() -> quiqed.simulation.scenario.Scenario {
+    let line = quiqed.simulation.scenario.LineSpec { delay: 10_000, jitter: 0, loss: 0, dup: 0, rate: 0 }
+    quiqed.simulation.scenario.Scenario {
+        seed: 0,
+        max_paths: 2,
+        stream_window: 65_536,
+        conn_window: 1_048_576,
+        send_window: 1_048_576,
+        streams: 16,
+        idle_ms: 30_000,
+        keep_alive: .None,
+        initial_rtt: 100_000,
+        key_update_after: 8_388_608,
+        datagram_buffer: 65_536,
+        auto_paths: 1,
+        lines: [line, line, line, line],
+        steps: Vec.new(),
+        faults: 4_000_000,
+        blackout: false,
+        stay_cut: 0,
+        second_way: 0,
+        second_line: 0,
+        closer_server: false,
+    }
+}
+
+priv fn step(mut s: quiqed.simulation.scenario.Scenario, gap: u64, action: quiqed.simulation.scenario.Action) {
+    s.steps.push(quiqed.simulation.scenario.Step { gap, action })
+}
+
+priv fn run(move s: quiqed.simulation.scenario.Scenario) -> quiqed.simulation.world.World {
+    let w = quiqed.simulation.world.World.new(move s)
+    w.run()
+    w
+}
+
+// design.md closes a path that has had no response for the idle timeout. The engine counts from
+// the last ACK, so a path with nothing to answer is "silent" the moment it becomes suspect.
+@skip("engine bug: one lost packet on an idle path closes the path for good")
+test "a lost packet does not close an idle path" {
+    let s = calm()
+    s.idle_ms = 1_000
+    for i in 0..10 {
+        step(mut s, 300_000, .Write { server: false, pick: 0, len: 100 })
+        if i == 4 {
+            step(mut s, 0, .Lose { line: 1, way: 0, count: 1 })
+        }
+    }
+    let w = run(move s)
+    assert w.client.paths_closed.len() == 0 && w.server.paths_closed.len() == 0
+}
+
+// The same cause on both paths at once: each end abandons the other's last path.
+@skip("engine bug: a 300 ms outage of both lines closes a connection with a 1 s idle timeout")
+test "a short outage of every line does not close the connection" {
+    let s = calm()
+    s.seed = 1_411_970_204
+    s.send_window = 1_500
+    s.idle_ms = 1_000
+    s.keep_alive = .Some(500_000)
+    s.lines[0].jitter = 10_000
+    s.lines[0].loss = 50
+    s.faults = 1_255_000
+    step(mut s, 700_000, .Cut { line: 0, way: 0, length: 300_000 })
+    step(mut s, 0, .Write { server: false, pick: 0, len: 100 })
+    step(mut s, 0, .Cut { line: 1, way: 0, length: 300_000 })
+    let w = run(move s)
+    assert w.failure.is_none()
+}
+
+// Path 0 moves to an address with no anti-amplification budget left, and the ACK owed for the
+// abandoned path 1 can only go there. timeout() keeps returning that ACK's deadline.
+@skip("engine bug: the server's timer stays due, so the caller spins without sending anything")
+test "a timer does not stay due while nothing can be sent" {
+    let s = calm()
+    s.lines[0].delay = 30_000
+    s.lines[1].jitter = 50_000
+    s.faults = 235_000
+    step(mut s, 50_000, .Open { server: false, uni: false })
+    step(mut s, 50_000, .Open { server: false, uni: false })
+    step(mut s, 50_000, .Open { server: false, uni: false })
+    step(mut s, 50_000, .Rebind { line: 0 })
+    step(mut s, 0, .AbandonPath { server: false, pick: 1 })
+    let w = run(move s)
+    assert w.failure.is_none()
+}
+
+// The server sends PATH_CHALLENGE again only on a probe timeout. Once an ACK covers the packet
+// that carried it, nothing is in flight and validation just runs out (RFC 9000 section 13.3).
+@skip("engine bug: two lost PATH_RESPONSE datagrams close a healthy new path")
+test "path validation survives lost responses" {
+    let s = calm()
+    s.lines[0].delay = 30_000
+    step(mut s, 135_000, .Lose { line: 1, way: 0, count: 1 })
+    step(mut s, 0, .Write { server: false, pick: 0, len: 20_000 })
+    step(mut s, 325_000, .Lose { line: 1, way: 0, count: 1 })
+    let w = run(move s)
+    assert w.client.paths_closed.len() == 0
+}
