@@ -85,6 +85,7 @@ def hash():
 
 @group
 def aead():
+    real = {}  # A vector that opens, for each cipher.
     for file in ["aes_gcm", "chacha20_poly1305"]:
         for tests, test, name in vectors(file):
             alg = "chacha20poly1305" if file[0] == "c" else f"aes{tests['keySize']}gcm"
@@ -94,15 +95,17 @@ def aead():
             yield f"{name} open", ("open", *common, test["ct"] + test["tag"]), answer(test["msg"], valid)
             if valid:
                 yield f"{name} seal", ("seal", *common, test["msg"]), test["ct"] + test["tag"]
+                if test["msg"]:
+                    real.setdefault(alg, ([test["key"]], [test["iv"]], test["aad"], test["ct"] + test["tag"]))
     # RFC 9001, A.2, A.3 and A.5.
     yield "client Initial", ("mask", "aes128", "9f50449e04a0e810283a1e9933adedd2", "d1b1c98dd7689fb8ec11d242b123dc9b"), "437b9aec36"
     yield "server Initial", ("mask", "aes128", "c206b8d9b9f0f37644430b490eeaa314", "2cd0991cd25b0aac406a5816b6394100"), "2ec0d8356a"
     yield "ChaCha20", ("mask", "chacha20", "25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4", "5e5cd55c41f69080575d7999c25a5bfb"), "aefefe7d03"
     # FIPS 197, C.3.
     yield "AES-256", ("mask", "aes256", "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "00112233445566778899aabbccddeeff"), "8ea2b7ca51"
-    for kind in ["seal", "open"]:
-        for cipher, size in [("aes128gcm", 16), ("aes256gcm", 32), ("chacha20poly1305", 32)]:
-            yield from wrong_lengths(kind, cipher, ["11" * size], ["22" * 12], "33", "44" * 20)
+    for cipher in ["aes128gcm", "aes256gcm", "chacha20poly1305"]:
+        for kind in ["seal", "open"]:
+            yield from wrong_lengths(kind, cipher, *real[cipher])
     for cipher, size in [("aes128", 16), ("aes256", 32), ("chacha20", 32)]:
         yield from wrong_lengths("mask", cipher, ["11" * size], ["22" * 16])
 

@@ -411,6 +411,31 @@ def multipath():
     yield "multipath nonce, no path", ("quic-open", *common, "-", "-", 1, packet), "no"
 
 
+def key_phase():
+    """A packet with the key phase bit belongs to the next keys (RFC 9001, 6), so neither these nor those of the
+    next secret open it, which are asked for by themselves."""
+    header, payload = "4600bff4", "010000"
+    packet = chacha_packet(bytes.fromhex(CHACHA_NONCE), bytes.fromhex(header), 1, bytes.fromhex(payload))
+    common = ("chacha20poly1305", "sha256", CHACHA_SECRET, "-")
+    yield "key phase, seal", ("quic-seal", *common, 654360564, 1, header + payload), packet
+    yield "key phase, open", ("quic-open", *common, 654360563, 1, packet), "no"
+
+
+def lengths():
+    """A secret and a hash of the transcript are as long as the hash."""
+    for wrong in [CHACHA_SECRET[2:], CHACHA_SECRET + "00", ""]:
+        name = f"{len(wrong) // 2} bytes instead of 32"
+        yield f"secret of {name}", ("tls-expand", "sha256", wrong, "6b6579", "-", 16), "no"
+        yield f"transcript of {name}", ("tls-secrets", "sha256", CHACHA_SECRET, wrong, CHACHA_SECRET), "no"
+        yield f"second transcript of {name}", ("tls-secrets", "sha256", CHACHA_SECRET, CHACHA_SECRET, wrong), "no"
+        yield f"secret for Finished of {name}", ("tls-finished", "sha256", wrong, CHACHA_SECRET), "no"
+        yield f"transcript for Finished of {name}", ("tls-finished", "sha256", CHACHA_SECRET, wrong), "no"
+        yield f"secret for keys of {name}", ("quic-keys", "chacha20poly1305", "sha256", wrong), "no"
+        yield f"secret to update of {name}", ("quic-next", "sha256", wrong), "no"
+        yield f"secret to seal of {name}", ("quic-seal", "chacha20poly1305", "sha256", wrong, "-", 1, 1, "4200bff401"), "no"
+        yield f"secret to open of {name}", ("quic-open", "chacha20poly1305", "sha256", wrong, "-", "-", 1, CHACHA_PACKET), "no"
+
+
 def questions():
     for number, label, secret, context, expanded in EXPANDS:
         yield f"RFC 8448 section {number}, {label}", (
@@ -440,3 +465,5 @@ def questions():
         yield f"{name} open", ("quic-open", *common, largest, offset, packet), plain
         yield f"{name} open, a byte short", ("quic-open", *common, largest, offset, packet[:-2]), "no"
     yield from multipath()
+    yield from key_phase()
+    yield from lengths()
