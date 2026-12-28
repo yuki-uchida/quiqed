@@ -1,7 +1,8 @@
 //! Public and private keys of certificates, and the signatures of TLS.
 use super::der::{single, Reader, INTEGER, OCTET_STRING, OID, SEQUENCE};
+use crate::crypto::constant_time::wipe;
 use crate::crypto::curve25519::{ed25519_public, ed25519_sign, ed25519_verify};
-use crate::crypto::hash::{digest, Alg};
+use crate::crypto::hash::{digest, Alg, Digest};
 use crate::crypto::hmac::Hmac;
 use crate::crypto::montgomery::{from_bytes, minus, multiply_add, to_bytes};
 use crate::crypto::nist_curves::{ecdsa_sign, ecdsa_verify, is_point, public, Curve};
@@ -213,22 +214,13 @@ pub struct SigningKey {
     public: PublicKey,
 }
 
-fn wipe(secret: &mut [u8]) {
-    for byte in secret {
-        *byte = 0;
-    }
-}
-
 impl Drop for SigningKey {
     fn drop(&mut self) {
         match &mut self.secret {
             Secret::Ecdsa(_, d) => wipe(d),
             Secret::Ed25519(seed) => wipe(seed),
-            Secret::Rsa(key) => {
-                for number in [&mut key.p, &mut key.q, &mut key.dp, &mut key.dq, &mut key.coefficient] {
-                    wipe(number);
-                }
-            }
+            // Wipes itself.
+            Secret::Rsa(_) => {}
         }
     }
 }
@@ -311,12 +303,12 @@ const P384_ORDER: [u64; 6] = [
     0xecec196accc52973, 0x581a0db248b0a77a, 0xc7634d81f4372ddf, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff,
 ];
 
-fn hmac(key: &[u8], alg: Alg, parts: &[&[u8]]) -> Vec<u8> {
+fn hmac(key: &[u8], alg: Alg, parts: &[&[u8]]) -> Digest {
     let mut mac = Hmac::new(alg, key);
     for part in parts {
         mac.update(part);
     }
-    mac.finish().as_slice().to_vec()
+    mac.finish()
 }
 
 /// ECDSA with the nonce of RFC 6979 (3.2) and `extra` as the additional data of its section 3.6;
@@ -342,16 +334,20 @@ pub fn sign_ecdsa(curve: Curve, alg: Alg, private: &[u8], message: &[u8], extra:
 
     let mut v = vec![1; alg.len()];
     let mut k = vec![0; alg.len()];
+    // K and V are written where they lie, so that there is one of each to overwrite.
     for separator in [0u8, 1] {
-        k = hmac(&k, alg, &[&v, &[separator], private, &reduced, extra]);
-        v = hmac(&k, alg, &[&v]);
+        let next = hmac(&k, alg, &[&v, &[separator], private, &reduced, extra]);
+        k.copy_from_slice(next.as_slice());
+        let next = hmac(&k, alg, &[&v]);
+        v.copy_from_slice(next.as_slice());
     }
     let mut signature = None;
     // A nonce is out of range once in 2^32 times or less.
     for _ in 0..8 {
-        let mut nonce = Vec::new();
+        let mut nonce = Vec::with_capacity(len + alg.len());
         while nonce.len() < len {
-            v = hmac(&k, alg, &[&v]);
+            let next = hmac(&k, alg, &[&v]);
+            v.copy_from_slice(next.as_slice());
             nonce.extend_from_slice(&v);
         }
         signature = ecdsa_sign(curve, private, hash.as_slice(), &nonce[..len]);
@@ -359,8 +355,10 @@ pub fn sign_ecdsa(curve: Curve, alg: Alg, private: &[u8], message: &[u8], extra:
         if signature.is_some() {
             break;
         }
-        k = hmac(&k, alg, &[&v, &[0]]);
-        v = hmac(&k, alg, &[&v]);
+        let next = hmac(&k, alg, &[&v, &[0]]);
+        k.copy_from_slice(next.as_slice());
+        let next = hmac(&k, alg, &[&v]);
+        v.copy_from_slice(next.as_slice());
     }
     wipe(&mut k);
     wipe(&mut v);

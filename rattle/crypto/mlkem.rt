@@ -3,7 +3,7 @@
 //! The seeds, the message, the private key and all that is computed from them are secret, and
 //! the time does not depend on them. The matrix comes from the public key, so sampling it may
 //! branch.
-use super::constant_time::{is_zero, select};
+use super::constant_time::{is_zero, select, wipe};
 use super::keccak::{sha3_256, sha3_512, Shake};
 
 const Q: u32 = 3329;
@@ -127,6 +127,7 @@ fn dot(a: &[Poly], step: usize, b: &[Poly]) -> Poly {
     for i in 0..256 {
         out[i] = divide(sums[i]).1 as u16;
     }
+    wipe(&mut sums);
     out
 }
 
@@ -183,6 +184,7 @@ fn noise(seed: &[u8], nonce: usize) -> Poly {
         let minus = (bits >> 2 & 1) + (bits >> 3 & 1);
         p[i] = once(Q + plus - minus) as u16;
     }
+    wipe(&mut bytes);
     p
 }
 
@@ -287,36 +289,45 @@ impl EncapsKey {
 
     /// The secret and the ciphertext for a message.
     fn encaps(&self, message: &[u8; 32]) -> ([u8; 32], Vec<u8>) {
-        let (secret, seed) = halves(&sha3_512(&[message, &self.hash]));
+        let mut both = sha3_512(&[message, &self.hash]);
+        let (secret, mut seed) = halves(&both);
+        wipe(&mut both);
         let rank = self.size.rank();
         let (first, second) = self.size.bits();
-        let mut y = Vec::new();
+        // A list that grew would leave copies behind, here and below.
+        let mut y = Vec::with_capacity(rank);
         for i in 0..rank {
             y.push(ntt(noise(&seed, i)));
         }
         let mut out = Vec::new();
         for i in 0..rank {
             let mut u = inverse_ntt(dot(&self.matrix[i..], rank, &y));
-            let error = noise(&seed, rank + i);
+            let mut error = noise(&seed, rank + i);
             for j in 0..256 {
                 u[j] = compress(once(u[j] as u32 + error[j] as u32), first);
             }
+            wipe(&mut error);
             encode(&u, first, &mut out);
         }
         let mut v = inverse_ntt(dot(&self.vector, 1, &y));
-        let error = noise(&seed, 2 * rank);
-        let message = expand(message, 1);
+        let mut error = noise(&seed, 2 * rank);
+        let mut message = expand(message, 1);
         for j in 0..256 {
             let sum = once(v[j] as u32 + error[j] as u32);
             v[j] = compress(once(sum + message[j] as u32), second);
         }
+        for poly in y.iter_mut() {
+            wipe(poly);
+        }
+        wipe(&mut error);
+        wipe(&mut message);
+        wipe(&mut seed);
         encode(&v, second, &mut out);
         (secret, out)
     }
 }
 
-/// The private key. Who drops one wipes what is not public.
-#[derive(Clone)]
+/// The private key. What is not public is overwritten when it is dropped.
 pub struct DecapsKey {
     public: EncapsKey,
     pub secret: Vec<Poly>,
@@ -324,11 +335,26 @@ pub struct DecapsKey {
     pub z: [u8; 32],
 }
 
+impl Drop for DecapsKey {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
 impl DecapsKey {
+    pub(crate) fn wipe(&mut self) {
+        for poly in self.secret.iter_mut() {
+            wipe(poly);
+        }
+        wipe(&mut self.z);
+    }
+
     pub fn from_seed(size: Size, d: &[u8; 32], z: &[u8; 32]) -> DecapsKey {
         let rank = size.rank();
-        let (rho, sigma) = halves(&sha3_512(&[d, &[rank as u8]]));
-        let mut secret = Vec::new();
+        let mut both = sha3_512(&[d, &[rank as u8]]);
+        let (rho, mut sigma) = halves(&both);
+        wipe(&mut both);
+        let mut secret = Vec::with_capacity(rank);
         for i in 0..rank {
             secret.push(ntt(noise(&sigma, i)));
         }
@@ -337,13 +363,15 @@ impl DecapsKey {
         let mut bytes = Vec::new();
         for i in 0..rank {
             let mut t = dot(&matrix[rank * i..], 1, &secret);
-            let error = ntt(noise(&sigma, rank + i));
+            let mut error = ntt(noise(&sigma, rank + i));
             for j in 0..256 {
                 t[j] = once(t[j] as u32 + error[j] as u32) as u16;
             }
+            wipe(&mut error);
             encode(&t, 12, &mut bytes);
             vector.push(t);
         }
+        wipe(&mut sigma);
         bytes.extend_from_slice(&rho);
         let hash = sha3_256(&[&bytes]);
         DecapsKey { public: EncapsKey { size, bytes, hash, matrix, vector }, secret, z: *z }
@@ -370,12 +398,15 @@ impl DecapsKey {
         for i in 0..256 {
             p[i] = compress(once(v[i] as u32 + Q - p[i] as u32), 1);
         }
-        let mut bits = Vec::new();
+        let mut bits = Vec::with_capacity(32);
         encode(&p, 1, &mut bits);
         let mut message = [0; 32];
         message.copy_from_slice(&bits);
+        wipe(&mut p);
+        wipe(&mut bits);
 
-        let (secret, expected) = self.public.encaps(&message);
+        let (mut secret, mut expected) = self.public.encaps(&message);
+        wipe(&mut message);
         let mut out = [0; 32];
         Shake::new256(&[&self.z, ciphertext]).squeeze(&mut out);
         let mut different = 0;
@@ -386,6 +417,9 @@ impl DecapsKey {
         for i in 0..32 {
             out[i] = select(genuine, secret[i] as u64, out[i] as u64) as u8;
         }
+        wipe(&mut secret);
+        // For a forged ciphertext, the one it should have been is as secret as the message.
+        wipe(&mut expected);
         Some(out)
     }
 }

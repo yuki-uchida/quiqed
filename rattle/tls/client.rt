@@ -11,7 +11,6 @@ use crate::crypto::hash::{Alg, Hasher};
 use crate::crypto::mlkem::{encaps, DecapsKey, Size};
 use crate::crypto::nist_curves::{ecdh, public, Curve};
 use crate::engine::crypto::Level;
-use core::hint::black_box;
 
 pub const X25519MLKEM768: u16 = 0x11ec;
 pub const X25519: u16 = 0x001d;
@@ -76,16 +75,8 @@ impl Drop for KeyShare {
         match &mut self.private {
             Private::X25519(key) => wipe(key),
             Private::Nist(_, key) => wipe(key),
-            Private::Hybrid(key, classic) => {
-                wipe(classic);
-                wipe(&mut key.z);
-                for poly in key.secret.iter_mut() {
-                    for coefficient in poly.iter_mut() {
-                        *coefficient = 0;
-                    }
-                }
-                black_box(&key.secret);
-            }
+            // The ML-KEM key wipes itself.
+            Private::Hybrid(_, classic) => wipe(classic),
         }
     }
 }
@@ -152,12 +143,15 @@ impl KeyShare {
                     return Err(ILLEGAL_PARAMETER);
                 }
                 let mut first = key.decaps(&peer[..MLKEM_CIPHERTEXT]).ok_or(INTERNAL_ERROR)?;
-                let mut second = x25519(classic, &array_32(&peer[MLKEM_CIPHERTEXT..])).ok_or(ILLEGAL_PARAMETER)?;
-                let mut out = first.to_vec();
-                out.extend_from_slice(&second);
+                let second = x25519(classic, &array_32(&peer[MLKEM_CIPHERTEXT..])).ok_or(ILLEGAL_PARAMETER);
+                let out = second.map(|mut second| {
+                    // Made at its full length: a list that grew would leave the first half behind.
+                    let out = [first, second].concat();
+                    wipe(&mut second);
+                    out
+                });
                 wipe(&mut first);
-                wipe(&mut second);
-                Ok(out)
+                out
             }
         }
     }
@@ -177,14 +171,17 @@ pub fn respond<R: Random>(group: u16, peer: &[u8], random: &mut R) -> Result<(Ve
     // None is the encapsulation key check of FIPS 203, section 7.2.
     let (mut ciphertext, mut first) = encaps(Size::K768, &peer[..MLKEM_KEY], &message).ok_or(ILLEGAL_PARAMETER)?;
     wipe(&mut message);
-    let own = KeyShare::generate(X25519, random).ok_or(INTERNAL_ERROR)?;
-    let mut second = own.shared(&peer[MLKEM_KEY..])?;
-    let mut shared = first.to_vec();
-    shared.extend_from_slice(&second);
+    let agreed = KeyShare::generate(X25519, random)
+        .ok_or(INTERNAL_ERROR)
+        .and_then(|own| Ok((own.shared(&peer[MLKEM_KEY..])?, own)));
+    let out = agreed.map(|(mut second, own)| {
+        let shared = [&first[..], &second[..]].concat();
+        wipe(&mut second);
+        ciphertext.extend_from_slice(&own.public);
+        (ciphertext, shared)
+    });
     wipe(&mut first);
-    wipe(&mut second);
-    ciphertext.extend_from_slice(&own.public);
-    Ok((ciphertext, shared))
+    out
 }
 
 /// What the client waits for.

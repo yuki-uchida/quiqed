@@ -2,6 +2,7 @@
 //! long as the hash value. Numbers are big-endian, without zeros in front.
 //!
 //! Of a private key, only the lengths and the public key are not secret.
+use super::constant_time::wipe;
 use super::hash::{Alg, Digest, Hasher};
 use super::montgomery::{from_bytes, minus, multiply_add, to_bytes, Modulus};
 
@@ -12,7 +13,7 @@ pub struct PublicKey {
     bits: usize,
 }
 
-/// Who drops one wipes what is not public.
+/// What is not public is overwritten when it is dropped.
 #[derive(Clone)]
 pub struct PrivateKey {
     public: PublicKey,
@@ -141,7 +142,19 @@ impl PublicKey {
     }
 }
 
+impl Drop for PrivateKey {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
 impl PrivateKey {
+    pub(crate) fn wipe(&mut self) {
+        for number in [&mut self.p, &mut self.q, &mut self.dp, &mut self.dq, &mut self.coefficient] {
+            wipe(number);
+        }
+    }
+
     /// Numbers that do not belong together are only found by signing.
     pub fn new(n: &[u8], e: &[u8], p: &[u8], q: &[u8], dp: &[u8], dq: &[u8], coefficient: &[u8]) -> Option<PrivateKey> {
         let public = PublicKey::new(n, e)?;
@@ -168,13 +181,14 @@ impl PrivateKey {
 
     /// `None` if the result is wrong. Two results that differ modulo one prime only would reveal the key.
     fn power(&self, message: &[u8]) -> Option<Vec<u8>> {
-        let signature = match self.public.bits {
+        let mut signature = match self.public.bits {
             0..=2048 => self.power_with::<16>(message),
             2049..=3072 => self.power_with::<24>(message),
             3073..=4096 => self.power_with::<32>(message),
             _ => self.power_with::<64>(message),
         }?;
         if self.public.power(&signature)? != message {
+            wipe(&mut signature);
             return None;
         }
         Some(signature)
