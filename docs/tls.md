@@ -95,6 +95,7 @@ impl<R: Random> Tls<R> {                                        // Cryptoを実�
 - こちらは事前共有鍵（PSK）を使わないが、出してきたものの形は確かめる。`psk_key_exchange_modes`のない`pre_shared_key`は`missing_extension`（RFC 8446 4.2.9。アラートの種類はRFCが決めていない）。`legacy_version`が0x0300以下のhelloは`protocol_version`（同 D.5）。
 - 失敗した後は、ハンドシェイク中として扱う（`handshaking()`が真）。ALPN、相手のパラメーター、名前も返さない。失敗した相手について何も成り立っていないため。
 - ALPNは必ず使う。合うものがなければ`no_application_protocol`（RFC 9001 8.1）。
+- クライアントのALPNかパラメーターが`ClientHello`に書けないもの（空の一覧、空の名前、255バイトを超える名前、一覧かパラメーターが16 KiBを超える）なら、何も送らず`internal_error`にする。黙って落とすことはしない。
 - メッセージは64 KiBまで。長さはヘッダーで分かるので、超えるものは貯める前に断る。普通の証明書の列は16 KiBに収まる。
 - `HelloRetryRequest`のcookieは、それを返す2つ目の`ClientHello`が64 KiBに収まるものはすべて返し、収まらないものは`illegal_parameter`で断る。
 - 暗号スイートは、クライアントが並べた順で、サーバーも使えるものを選ぶ。どれが速いかは、AESの命令を持たないかもしれないクライアントのほうが知っている。rustlsとOpenSSLの既定も同じ。

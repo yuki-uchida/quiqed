@@ -802,9 +802,31 @@ fn refusals() {
     // The key does not belong to the certificate.
     assert!(refusal(Kind::P384, |_, s| s.key = key_of(Kind::P256)) == (client, DECRYPT_ERROR));
     assert!(refusal(Kind::P256, |c, _| c.alpn = vec![b"smtp".to_vec()]) == (server, NO_APPLICATION_PROTOCOL));
-    assert!(refusal(Kind::P256, |c, _| c.alpn = Vec::new()) == (server, NO_APPLICATION_PROTOCOL));
     assert!(refusal(Kind::P256, |_, s| s.alpn = Vec::new()) == (server, NO_APPLICATION_PROTOCOL));
     assert!(refusal(Kind::P256, |_, s| s.chain = Vec::new()) == (server, INTERNAL_ERROR));
+}
+
+/// A configuration that no ClientHello can hold stops the client before it sends.
+fn unsendable() {
+    let full = vec![vec![7; 255]; 64];
+    let mut over = full.clone();
+    over.push(vec![7]);
+    for (alpn, params, sendable) in [
+        (full, vec![1; 0x4000], true),
+        (over, Vec::new(), false),
+        (Vec::new(), Vec::new(), false),
+        (vec![b"h3".to_vec(), Vec::new()], Vec::new(), false),
+        (vec![b"h3".to_vec(), vec![7; 256]], Vec::new(), false),
+        (vec![b"h3".to_vec()], vec![1; 0x4001], false),
+    ] {
+        let mut config = client_config(Kind::P256);
+        config.alpn = alpn;
+        let mut client = Tls::client(&config, params, &DCID, Rng::new(1));
+        assert!(client.write().is_some() == sendable);
+        if !sendable {
+            assert!(client.handshaking() && client.read(Level::Initial, &[2, 0, 0, 0]) == Err(INTERNAL_ERROR));
+        }
+    }
 }
 
 // -- a server made of parts
@@ -1666,6 +1688,7 @@ fn main() {
     headers();
     after_the_handshake();
     refusals();
+    unsendable();
     client_rules_of_server_hello();
     client_rules_of_the_flight();
     client_rules_of_the_proof();
