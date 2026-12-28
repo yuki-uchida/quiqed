@@ -1,0 +1,393 @@
+namespace quiqed.crypto.mlkem
+
+// ML-KEM (FIPS 203) with the parameter set 768.
+//
+// The seeds, the message, the private key and all that is computed from them are secret, and
+// the time does not depend on them. The matrix comes from the public key, so sampling it may
+// branch.
+
+/// Polynomials in a vector.
+priv const RANK: u64 = 3
+/// Bits per coefficient in the two parts of a ciphertext.
+priv const FIRST: u32 = 10
+priv const SECOND: u32 = 4
+/// Bytes of one polynomial of the first part.
+priv const PART: u64 = 320
+
+pub const ENCAPS_KEY_LEN: u64 = 1184
+pub const CIPHERTEXT_LEN: u64 = 1088
+
+priv const Q: u32 = 3329
+/// 2^32 / Q, rounded down.
+priv const RECIPROCAL: u64 = 1290167
+/// 1 / 128 mod Q.
+priv const HALVES: u32 = 3303
+
+/// 17^r mod Q, where r is the index with its 7 bits in reverse order.
+priv const ZETAS: [u16; 128] = [
+    1, 1729, 2580, 3289, 2642, 630, 1897, 848, 1062, 1919, 193, 797, 2786, 3260, 569, 1746, 296,
+    2447, 1339, 1476, 3046, 56, 2240, 1333, 1426, 2094, 535, 2882, 2393, 2879, 1974, 821, 289, 331,
+    3253, 1756, 1197, 2304, 2277, 2055, 650, 1977, 2513, 632, 2865, 33, 1320, 1915, 2319, 1435,
+    807, 452, 1438, 2868, 1534, 2402, 2647, 2617, 1481, 648, 2474, 3110, 1227, 910, 17, 2761, 583,
+    2649, 1637, 723, 2288, 1100, 1409, 2662, 3281, 233, 756, 2156, 3015, 3050, 1703, 1651, 2789,
+    1789, 1847, 952, 1461, 2687, 939, 2308, 2437, 2388, 733, 2337, 268, 641, 1584, 2298, 2037,
+    3220, 375, 2549, 2090, 1645, 1063, 319, 2773, 757, 2099, 561, 2466, 2594, 2804, 1092, 403,
+    1026, 1143, 2150, 2775, 886, 1722, 1212, 1874, 1029, 2110, 2935, 885, 2154,
+]
+
+
+// A polynomial is `[u16; 256]`, each coefficient below Q.
+
+/// All bits set for 1, none for 0. `black_box` keeps the compiler from turning it into a branch.
+priv fn mask(bit: u64) -> u64 {
+    bit.black_box().wrapping_neg()
+}
+
+/// All bits set when `a` is zero, none otherwise.
+priv fn is_zero(a: u64) -> u64 {
+    mask((~a & a.wrapping_sub(1)) >> 63)
+}
+
+/// `a` for a mask with all bits set, `b` for one with none. The mask comes from `mask`.
+priv fn select(mask: u64, a: u64, b: u64) -> u64 {
+    b ^ (mask & (a ^ b))
+}
+
+/// The quotient and the remainder of `x / Q`, for every `x`.
+@inline(always)
+pub fn divide(x: u32) -> (u32, u32) {
+    // RECIPROCAL is less than 1 below 2^32 / Q, so the product is less than 1 below x / Q. The
+    // guess is right or one too small.
+    let guess = ((x.to_u64() * RECIPROCAL) >> 32).to_u32()
+    let rest = x - guess * Q
+    let below = rest.wrapping_sub(Q) >> 31
+    (guess + 1 - below, rest - (Q & below.wrapping_sub(1)))
+}
+
+/// `x mod Q` for `x` below 2 Q.
+@inline(always)
+priv fn once(x: u32) -> u32 {
+    let less = x.wrapping_sub(Q)
+    less.wrapping_add(Q & (less >> 31).wrapping_neg())
+}
+
+@inline(always)
+priv fn times(a: u32, b: u32) -> u32 {
+    divide(a * b).1
+}
+
+/// `x` in steps of Q / 2^bits, rounded to the nearest.
+@inline(always)
+pub fn compress(x: u32, bits: u32) -> u16 {
+    (divide((x << bits) + Q / 2).0 & ((1u32 << bits) - 1)).to_u16()
+}
+
+/// Q / 2^bits times `y`, rounded to the nearest.
+@inline(always)
+pub fn decompress(y: u16, bits: u32) -> u16 {
+    ((y.to_u32() * Q + (1u32 << (bits - 1))) >> bits).to_u16()
+}
+
+priv fn ntt(move p: [u16; 256]) -> [u16; 256] {
+    let block: u64 = 1
+    let len: u64 = 128
+    while len >= 2 {
+        let start: u64 = 0
+        while start < 256 {
+            let zeta = ZETAS[block].to_u32()
+            for i in start..start + len {
+                let a = p[i].to_u32()
+                let b = times(zeta, p[i + len].to_u32())
+                p[i] = once(a + b).to_u16()
+                p[i + len] = once(a + Q - b).to_u16()
+            }
+            block += 1
+            start += 2 * len
+        }
+        len /= 2
+    }
+    p
+}
+
+priv fn inverse_ntt(move p: [u16; 256]) -> [u16; 256] {
+    let block: u64 = 128
+    let len: u64 = 2
+    while len <= 128 {
+        let start: u64 = 0
+        while start < 256 {
+            block -= 1
+            let zeta = ZETAS[block].to_u32()
+            for i in start..start + len {
+                let a = p[i].to_u32()
+                let b = p[i + len].to_u32()
+                p[i] = once(a + b).to_u16()
+                p[i + len] = times(zeta, b + Q - a).to_u16()
+            }
+            start += 2 * len
+        }
+        len *= 2
+    }
+    for i in 0u64..256 {
+        p[i] = times(p[i].to_u32(), HALVES).to_u16()
+    }
+    p
+}
+
+/// The sum of `a[step * i] * b[i]`. All of them are the results of `ntt`.
+priv fn dot(a: [[u16; 256]], step: u64, b: [[u16; 256]]) -> [u16; 256] {
+    let sums: [u32; 256] = [0; 256]
+    for n in 0..b.len() {
+        for i in 0u64..128 {
+            let zeta = ZETAS[64 + i / 2].to_u32()
+            let gamma = if i % 2 == 0 { zeta } else { Q - zeta }
+            let a0 = a[step * n][2 * i].to_u32()
+            let a1 = a[step * n][2 * i + 1].to_u32()
+            let b0 = b[n][2 * i].to_u32()
+            let b1 = b[n][2 * i + 1].to_u32()
+            // Two products below Q^2 each time, so four times stay below 2^27.
+            sums[2 * i] += a0 * b0 + times(a1, b1) * gamma
+            sums[2 * i + 1] += a0 * b1 + a1 * b0
+        }
+    }
+    let out: [u16; 256] = [0; 256]
+    for i in 0u64..256 {
+        out[i] = divide(sums[i]).1.to_u16()
+    }
+    out
+}
+
+/// Appends the coefficients with `bits` bits each.
+priv fn encode(p: [u16; 256], bits: u32, mut out: Vec<u8>) {
+    let buffer: u32 = 0
+    let held: u32 = 0
+    for x in p {
+        buffer |= x.to_u32() << held
+        held += bits
+        while held >= 8 {
+            out.push(buffer.to_u8())
+            buffer >>= 8
+            held -= 8
+        }
+    }
+}
+
+priv fn decode(bytes: [u8], bits: u32) -> [u16; 256] {
+    let buffer: u32 = 0
+    let held: u32 = 0
+    let at: u64 = 0
+    let out: [u16; 256] = [0; 256]
+    for i in 0u64..256 {
+        while held < bits {
+            buffer |= bytes[at].to_u32() << held
+            at += 1
+            held += 8
+        }
+        out[i] = (buffer & ((1u32 << bits) - 1)).to_u16()
+        buffer >>= bits
+        held -= bits
+    }
+    out
+}
+
+/// `decode`, then `decompress`.
+priv fn expand(bytes: [u8], bits: u32) -> [u16; 256] {
+    let p = decode(bytes, bits)
+    for i in 0u64..256 {
+        p[i] = decompress(p[i], bits)
+    }
+    p
+}
+
+/// Small coefficients: the difference of two sums of two bits.
+priv fn noise(seed: [u8], nonce: u64) -> [u16; 256] {
+    let bytes: [u8; 128] = [0; 128]
+    let counter: [u8; 1] = [nonce.to_u8()]
+    let shake = quiqed.crypto.keccak.Shake.new256([seed, counter[0..]])
+    shake.squeeze(mut bytes)
+    let p: [u16; 256] = [0; 256]
+    for i in 0u64..256 {
+        let bits = (bytes[i / 2] >> (4 * (i % 2).to_u8())).to_u32()
+        let plus = (bits & 1) + (bits >> 1 & 1)
+        let minus = (bits >> 2 & 1) + (bits >> 3 & 1)
+        p[i] = once(Q + plus - minus).to_u16()
+    }
+    p
+}
+
+/// The entry of the matrix in `row` and `column`, uniform below Q.
+priv fn uniform(rho: [u8], row: u64, column: u64) -> [u16; 256] {
+    let position: [u8; 2] = [column.to_u8(), row.to_u8()]
+    let shake = quiqed.crypto.keccak.Shake.new128([rho, position[0..]])
+    let p: [u16; 256] = [0; 256]
+    let len: u64 = 0
+    while len < 256 {
+        let bytes: [u8; 3] = [0; 3]
+        shake.squeeze(mut bytes)
+        let a = bytes[0].to_u16()
+        let b = bytes[1].to_u16()
+        let c = bytes[2].to_u16()
+        let pair: [u16; 2] = [a | (b & 15) << 8, b >> 4 | c << 4]
+        for x in pair {
+            if x.to_u32() < Q && len < 256 {
+                p[len] = x
+                len += 1
+            }
+        }
+    }
+    p
+}
+
+priv fn halves(bytes: [u8; 64]) -> ([u8; 32], [u8; 32]) {
+    let first: [u8; 32] = [0; 32]
+    let second: [u8; 32] = [0; 32]
+    for i in 0u64..32 {
+        first[i] = bytes[i]
+        second[i] = bytes[32 + i]
+    }
+    (first, second)
+}
+
+/// The public key, ready for use.
+pub struct EncapsKey {
+    priv bytes: Vec<u8>
+    priv hash: [u8; 32]
+    priv matrix: Vec<[u16; 256]>
+    priv vector: Vec<[u16; 256]>
+}
+
+priv fn matrix(rho: [u8]) -> Vec<[u16; 256]> {
+    let out: Vec<[u16; 256]> = Vec.new()
+    for row in 0..RANK {
+        for column in 0..RANK {
+            out.push(uniform(rho, row, column))
+        }
+    }
+    out
+}
+
+priv fn EncapsKey.parse(bytes: [u8]) -> Option<EncapsKey> {
+    if bytes.len() != ENCAPS_KEY_LEN {
+        return .None
+    }
+    let vector: Vec<[u16; 256]> = Vec.new()
+    for i in 0..RANK {
+        let p = decode(bytes[384 * i..], 12)
+        for x in p {
+            if x.to_u32() >= Q {
+                return .None
+            }
+        }
+        vector.push(p)
+    }
+    let matrix = matrix(bytes[384 * RANK..])
+    let hash = quiqed.crypto.keccak.sha3_256([bytes[0..]])
+    .Some(EncapsKey { bytes: bytes.to_vec(), hash, matrix, vector })
+}
+
+/// The secret and the ciphertext for a message.
+priv fn EncapsKey.encaps(key: EncapsKey, message: [u8; 32]) -> ([u8; 32], Vec<u8>) {
+    let (secret, seed) = halves(quiqed.crypto.keccak.sha3_512([message[0..], key.hash[0..]]))
+    let y: Vec<[u16; 256]> = Vec.new()
+    for i in 0..RANK {
+        y.push(ntt(noise(seed, i)))
+    }
+    let out: Vec<u8> = Vec.with_capacity(CIPHERTEXT_LEN)
+    for i in 0..RANK {
+        let u = inverse_ntt(dot(key.matrix[i..], RANK, y))
+        let error = noise(seed, RANK + i)
+        for j in 0u64..256 {
+            u[j] = compress(once(u[j].to_u32() + error[j].to_u32()), FIRST)
+        }
+        encode(u, FIRST, mut out)
+    }
+    let v = inverse_ntt(dot(key.vector, 1, y))
+    let error = noise(seed, 2 * RANK)
+    let added = expand(message, 1)
+    for j in 0u64..256 {
+        let sum = once(v[j].to_u32() + error[j].to_u32())
+        v[j] = compress(once(sum + added[j].to_u32()), SECOND)
+    }
+    encode(v, SECOND, mut out)
+    (secret, out)
+}
+
+/// The private key. Who drops one wipes `secret` and `z`.
+pub struct DecapsKey {
+    priv public: EncapsKey
+    pub secret: Vec<[u16; 256]>
+    /// Makes the secret for a forged ciphertext.
+    pub z: [u8; 32]
+}
+
+pub fn DecapsKey.from_seed(d: [u8; 32], z: [u8; 32]) -> DecapsKey {
+    let rank: [u8; 1] = [RANK.to_u8()]
+    let (rho, sigma) = halves(quiqed.crypto.keccak.sha3_512([d[0..], rank[0..]]))
+    let secret: Vec<[u16; 256]> = Vec.new()
+    for i in 0..RANK {
+        secret.push(ntt(noise(sigma, i)))
+    }
+    let matrix = matrix(rho)
+    let vector: Vec<[u16; 256]> = Vec.new()
+    let bytes: Vec<u8> = Vec.with_capacity(ENCAPS_KEY_LEN)
+    for i in 0..RANK {
+        let t = dot(matrix[RANK * i..], 1, secret)
+        let error = ntt(noise(sigma, RANK + i))
+        for j in 0u64..256 {
+            t[j] = once(t[j].to_u32() + error[j].to_u32()).to_u16()
+        }
+        encode(t, 12, mut bytes)
+        vector.push(t)
+    }
+    for byte in rho {
+        bytes.push(byte)
+    }
+    let hash = quiqed.crypto.keccak.sha3_256([bytes[0..]])
+    DecapsKey { public: EncapsKey { bytes, hash, matrix, vector }, secret, z }
+}
+
+pub fn DecapsKey.encaps_key(key: DecapsKey) -> Vec<u8> {
+    key.public.bytes.clone()
+}
+
+/// `.None` when the length is wrong. A forged ciphertext gives a secret that nobody knows.
+pub fn DecapsKey.decaps(key: DecapsKey, ciphertext: [u8]) -> Option<[u8; 32]> {
+    if ciphertext.len() != CIPHERTEXT_LEN {
+        return .None
+    }
+    let u: Vec<[u16; 256]> = Vec.new()
+    for i in 0..RANK {
+        u.push(ntt(expand(ciphertext[PART * i..], FIRST)))
+    }
+    let v = expand(ciphertext[PART * RANK..], SECOND)
+    let p = inverse_ntt(dot(key.secret, 1, u))
+    for i in 0u64..256 {
+        p[i] = compress(once(v[i].to_u32() + Q - p[i].to_u32()), 1)
+    }
+    let bits: Vec<u8> = Vec.with_capacity(32)
+    encode(p, 1, mut bits)
+    let message: [u8; 32] = [0; 32]
+    for i in 0u64..32 {
+        message[i] = bits[i]
+    }
+
+    let (secret, expected) = key.public.encaps(message)
+    let out: [u8; 32] = [0; 32]
+    let shake = quiqed.crypto.keccak.Shake.new256([key.z[0..], ciphertext])
+    shake.squeeze(mut out)
+    let different: u8 = 0
+    for i in 0..expected.len() {
+        different |= expected[i] ^ ciphertext[i]
+    }
+    let genuine = is_zero(different.to_u64())
+    for i in 0u64..32 {
+        out[i] = select(genuine, secret[i].to_u64(), out[i].to_u64()).to_u8()
+    }
+    .Some(out)
+}
+
+/// The ciphertext and the secret in it, for 32 random bytes. `.None` when the key is not valid.
+pub fn encaps(key: [u8], message: [u8; 32]) -> Option<(Vec<u8>, [u8; 32])> {
+    let .Some(public) = EncapsKey.parse(key) else { return .None }
+    let (secret, ciphertext) = public.encaps(message)
+    .Some((ciphertext, secret))
+}

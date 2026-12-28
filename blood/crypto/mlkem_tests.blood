@@ -1,0 +1,161 @@
+namespace quiqed.crypto.mlkem
+
+// What the definitions of FIPS 203 give, and properties. The published vectors are in spec/check.py.
+
+priv fn poly(mut t: std.Tape) -> [u16; 256] {
+    let p: [u16; 256] = [0; 256]
+    for i in 0u64..256 {
+        p[i] = t.pick(3329).to_u16()
+    }
+    p
+}
+
+priv fn bytes32(mut t: std.Tape) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0u64..32 {
+        out[i] = t.pick(256).to_u8()
+    }
+    out
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn same_poly(a: [u16; 256], b: [u16; 256]) -> bool {
+    for i in 0u64..256 {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "compress and decompress round to the nearest" {
+    let widths: [u32; 5] = [1, 4, 5, 10, 11]
+    for bits in widths {
+        for x in 0u32..3329 {
+            let nearest = ((x << (bits + 1)) + 3329) / (2 * 3329)
+            assert compress(x, bits).to_u32() == nearest % (1u32 << bits)
+        }
+        for y in 0u32..(1u32 << bits) {
+            let nearest = (2 * 3329 * y + (1u32 << bits)) >> (bits + 1)
+            assert decompress(y.to_u16(), bits).to_u32() == nearest
+        }
+    }
+}
+
+test "divide next to the multiples of q" {
+    let x: u32 = 0
+    while x < 4000000000 {
+        let below = x / 3329 * 3329
+        let near: [u32; 3] = [x, below, below + 3328]
+        for n in near {
+            let (quotient, rest) = divide(n)
+            assert quotient == n / 3329
+            assert rest == n % 3329
+        }
+        x += 99991
+    }
+}
+
+test "the inverse ntt undoes the ntt" {
+    verify.property(seed: 203, trials: 200) { mut t =>
+        let p = poly(mut t)
+        same_poly(inverse_ntt(ntt(p)), p)
+    }
+}
+
+/// The product modulo X^256 + 1, term by term.
+priv fn schoolbook(a: [u16; 256], b: [u16; 256]) -> [u16; 256] {
+    let out: [u16; 256] = [0; 256]
+    for i in 0u64..256 {
+        for j in 0u64..256 {
+            let product = a[i].to_u32() * b[j].to_u32() % 3329
+            let term = if i + j < 256 { product } else { 3329 - product }
+            let k = (i + j) % 256
+            out[k] = ((out[k].to_u32() + term) % 3329).to_u16()
+        }
+    }
+    out
+}
+
+test "multiplication through the ntt equals the schoolbook product" {
+    verify.property(seed: 204, trials: 50) { mut t =>
+        let a: Vec<[u16; 256]> = Vec.new()
+        let b: Vec<[u16; 256]> = Vec.new()
+        let want: [u16; 256] = [0; 256]
+        for n in 0u64..3 {
+            let x = poly(mut t)
+            let y = poly(mut t)
+            let product = schoolbook(x, y)
+            for i in 0u64..256 {
+                want[i] = ((want[i].to_u32() + product[i].to_u32()) % 3329).to_u16()
+            }
+            a.push(ntt(x))
+            b.push(ntt(y))
+        }
+        same_poly(inverse_ntt(dot(a, 1, b)), want)
+    }
+}
+
+test "encaps and decaps agree" {
+    verify.property(seed: 205, trials: 50) { mut t =>
+        let key = DecapsKey.from_seed(bytes32(mut t), bytes32(mut t))
+        let .Some((ciphertext, secret)) = encaps(key.encaps_key(), bytes32(mut t)) else { return false }
+        let .Some(got) = key.decaps(ciphertext) else { return false }
+        same(got[0..], secret[0..])
+    }
+}
+
+// The secret for a forged ciphertext is J(z || c), which is SHAKE256.
+test "one flipped bit gives the other secret" {
+    verify.property(seed: 206, trials: 200) { mut t =>
+        let z = bytes32(mut t)
+        let key = DecapsKey.from_seed(bytes32(mut t), z)
+        let .Some((ciphertext, secret)) = encaps(key.encaps_key(), bytes32(mut t)) else { return false }
+        let at = t.pick(CIPHERTEXT_LEN)
+        ciphertext[at] ^= 1u8 << t.pick(8).to_u8()
+        let .Some(got) = key.decaps(ciphertext) else { return false }
+        let other: [u8; 32] = [0; 32]
+        let shake = quiqed.crypto.keccak.Shake.new256([z[0..], ciphertext[0..]])
+        shake.squeeze(mut other)
+        !same(got[0..], secret[0..]) && same(got[0..], other[0..])
+    }
+}
+
+test "wrong lengths and coefficients out of range give none" {
+    let seed: [u8; 32] = [7; 32]
+    let key = DecapsKey.from_seed(seed, seed)
+    let public = key.encaps_key()
+    assert encaps(public, seed) is .Some(_)
+    assert encaps(public[1..], seed) is .None
+    let long = public.clone()
+    long.push(0)
+    assert encaps(long, seed) is .None
+    // The first and the last coefficient, set to q = 0xd01.
+    let first = public.clone()
+    first[0] = 0x01
+    first[1] = (first[1] & 0xf0) | 0x0d
+    assert encaps(first, seed) is .None
+    let last = public.clone()
+    last[1150] = (last[1150] & 0x0f) | 0x10
+    last[1151] = 0xd0
+    assert encaps(last, seed) is .None
+    // One less is q - 1, which is in range.
+    last[1150] &= 0x0f
+    assert encaps(last, seed) is .Some(_)
+
+    let .Some((ciphertext, _)) = encaps(public, seed) else { return assert false }
+    assert key.decaps(ciphertext[1..]) is .None
+    ciphertext.push(0)
+    assert key.decaps(ciphertext) is .None
+}
