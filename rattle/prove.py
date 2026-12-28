@@ -28,7 +28,7 @@ DERIVED = {"src/core.rt": "engine/core.rt", "src/packet.rt": "engine/packet.rt",
            "src/messages.rt": "tls/messages.rt",
            "src/field25519.rt": "crypto/field25519.rt"}
 # A file the package needs as it is -> where it is below rattle/.
-USED = {"src/crypto/hash.rt": "crypto/hash.rt"}
+USED = {"src/crypto/hash.rt": "crypto/hash.rt", "src/crypto/constant_time.rt": "crypto/constant_time.rt"}
 DISTRIBUTION = "quiqed"
 RATTLE = "/opt/rattle/rattle-x86_64-linux"
 NOT_CHECKED = 3
