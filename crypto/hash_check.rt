@@ -1,0 +1,61 @@
+#![dialect(Rust)]
+mod hash;
+mod hmac;
+mod keccak;
+
+use crate::hash::{digest, Alg};
+use crate::hmac::Hmac;
+use crate::keccak::{sha3_256, sha3_512, Shake};
+
+fn hex(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    for byte in bytes {
+        text.push_str(&format!("{byte:02x}"));
+    }
+    text
+}
+
+fn main() {
+    // The examples of FIPS 180-4 and FIPS 202, by their first bytes.
+    for (alg, empty, abc) in [
+        (Alg::Sha256, "e3b0c44298fc1c149afbf4c8996fb924", "ba7816bf8f01cfea414140de5dae2223"),
+        (Alg::Sha384, "38b060a751ac96384cd9327eb1b1e36a", "cb00753f45a35e8bb5a03d699ac65007"),
+        (Alg::Sha512, "cf83e1357eefb8bdf1542850d66d8007", "ddaf35a193617abacc417349ae204131"),
+    ] {
+        assert!(hex(digest(alg, b"").as_slice()).starts_with(empty));
+        assert!(hex(digest(alg, b"abc").as_slice()).starts_with(abc));
+        assert!(digest(alg, b"").as_slice().len() == alg.len());
+    }
+    assert!(hex(&sha3_256(&[b"a", b"", b"bc"])).starts_with("3a985da74fe225b2045c172d6bd390bd"));
+    assert!(hex(&sha3_512(&[b"abc"])).starts_with("b751850b1a57168a5693cd924b6b096e"));
+    let mut out = [0u8; 200];
+    Shake::new128(&[b""]).squeeze(&mut out);
+    assert!(hex(&out).starts_with("7f9c2ba4e88f827d616045507605853e"));
+    Shake::new256(&[b""]).squeeze(&mut out);
+    assert!(hex(&out).starts_with("46b9dd2b0ba88d13233b3feb743eeb24"));
+
+    // A million bytes in pieces of all sizes: FIPS 180-4, "one million a".
+    let mut hasher = hash::Hasher::new(Alg::Sha256);
+    let mut left = 1_000_000;
+    let mut size = 0;
+    while left > 0 {
+        size = (size + 1) % 300;
+        let take = size.min(left);
+        hasher.update(&[b'a'; 300][..take]);
+        left -= take;
+    }
+    assert!(hex(hasher.finish().as_slice()).starts_with("cdc76e5c9914fb9281a1c7e284d73e67"));
+
+    // RFC 4231, cases 2 and 6 (a key longer than a block).
+    let mut hmac = Hmac::new(Alg::Sha256, b"Jefe");
+    hmac.update(b"what do ya want ");
+    let mut copy = hmac.clone();
+    hmac.update(b"for nothing?");
+    copy.update(b"for nothing?");
+    assert!(hex(hmac.finish().as_slice()).starts_with("5bdcc146bf60754e6a042426089575c7"));
+    assert!(hex(copy.finish().as_slice()).starts_with("5bdcc146bf60754e6a042426089575c7"));
+    let mut hmac = Hmac::new(Alg::Sha512, &[0xaa; 131]);
+    hmac.update(b"Test Using Larger Than Block-Size Key - Hash Key First");
+    assert!(hex(hmac.finish().as_slice()).starts_with("80b24263c7c1a3ebb71493c1dd7be8b4"));
+    println!("hash ok");
+}
