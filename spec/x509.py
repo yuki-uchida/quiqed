@@ -1,5 +1,110 @@
-"""The questions of the group `x509`: whether to trust a certificate."""
+"""The questions of the group `x509`: whether to trust a certificate.
+
+They are the server cases of x509-limbo (spec/limbo.py).
+"""
+import base64
+import calendar
+import ipaddress
+import json
+import sys
+import time
+from collections import Counter
+
+from limbo import load
+
+# Cases that cannot be asked or answered here, by what they are about.
+LEFT_OUT = [
+    ("revocation, which the library does not check", lambda case: case["crls"] or "has-crl" in case["features"]),
+    ("ML-DSA, which is no signature of docs/tls.md", lambda case: "has-mldsa" in case["features"]),
+    ("policy constraints, as policies are not processed", lambda case: "has-policy-constraints" in case["features"]),
+    ("constraints on directory names, which the library does not compare",
+     lambda case: "name-constraint-dn" in case["features"]),
+    ("a greatest depth that the caller sets, for which there is no setting", lambda case: case["max_chain_depth"] is not None),
+]
+
+# Where the library decides otherwise than the corpus, and why. All other cases must agree.
+def cases(reason, *names):
+    return dict.fromkeys(names, reason)
+
+
+STRICTER = cases(
+    "a certificate of a CA is not one of a server, as CABF 7.1.2.7 and rustls-webpki have it; the corpus refuses it too in "
+    "webpki::ca-as-leaf",
+    "rfc5280::ca-as-leaf", "pathlen::validation-ignores-pathlen-in-leaf")
+
+LAXER = {
+    **cases("authorityKeyIdentifier and subjectKeyIdentifier only help to find an issuer and are not read; that they are "
+            "there and well formed is a duty of the CA (RFC 5280, 4.2.1.1 and 4.2.1.2), not a step of section 6",
+            "rfc5280::aki::leaf-missing-aki", "rfc5280::aki::intermediate-missing-aki",
+            "rfc5280::aki::cross-signed-root-missing-aki", "rfc5280::ski::root-missing-ski",
+            "rfc5280::ski::intermediate-missing-ski", "webpki::aki::root-with-aki-missing-keyidentifier",
+            "webpki::aki::root-with-aki-authoritycertissuer", "webpki::aki::root-with-aki-authoritycertserialnumber",
+            "webpki::aki::root-with-aki-all-fields", "webpki::aki::root-with-aki-ski-mismatch"),
+    **cases("the common name is never read (RFC 6125, names from subjectAltName only), so what it says cannot matter",
+            *(f"webpki::cn::{name}" for name in [
+                "ipv4-hex-mismatch", "ipv4-leading-zeros-mismatch", "ipv6-uppercase-mismatch", "ipv6-uncompressed-mismatch",
+                "ipv6-non-rfc5952-mismatch", "punycode-not-in-san", "utf8-vs-punycode-mismatch", "not-in-san",
+                "case-mismatch"])),
+    **cases("name constraints are applied whether they are critical or not, so the mark changes nothing; the corpus wants "
+            "this accepted in webpki::nc::permitted-dns-match-noncritical",
+            "rfc5280::nc::permitted-dns-match-noncritical"),
+    **cases("basicConstraints of a CA is required, but not that it is marked critical",
+            "rfc5280::root-non-critical-basic-constraints"),
+    **cases("a serial number identifies a certificate to revocation, which is not checked",
+            "rfc5280::serial::too-long", "rfc5280::serial::zero"),
+    **cases("serverAuth is among the uses, or no use is named (RFC 5280, 4.2.1.12); the further rules of CABF about "
+            "extendedKeyUsage are for who issues",
+            "webpki::eku::ee-anyeku", "webpki::eku::ee-critical-eku", "webpki::eku::ee-without-eku",
+            "webpki::eku::root-has-eku"),
+    **cases("there is no list of public suffixes; a wildcard needs two labels after it, which refuses *.com but not *.co.uk",
+            "webpki::san::public-suffix-multi-label-wildcard-san"),
+    **cases("a critical subjectAltName beside a subject is only a SHOULD NOT of RFC 5280, 4.2.1.6",
+            "webpki::san::san-critical-with-nonempty-subject"),
+    **cases("authorityInfoAccess is not read, as nothing is fetched", "webpki::malformed-aia"),
+    **cases("RSA of 2052 bits is as strong as of 2048; the multiple of 8 is a rule for who issues",
+            "webpki::forbidden-rsa-not-divisible-by-8-in-root", "webpki::forbidden-rsa-key-not-divisible-by-8-in-leaf"),
+}
+
+# For the cases without a time: inside the validity of their certificates, which were made to hold now.
+NOW = "2027-01-01T00:00:00+00:00"
+
+
+def seconds(text):
+    """Seconds since 1970 of a time in RFC 3339, the fraction cut off."""
+    assert text.endswith("+00:00") or text.endswith("Z"), text
+    return calendar.timegm(time.strptime(text[:19], "%Y-%m-%dT%H:%M:%S"))
+
+
+def der(pem):
+    return base64.b64decode("".join(line for line in pem.split("\n") if not line.startswith("-"))).hex()
+
+
+def question(case):
+    peer = case["expected_peer_name"] or {"kind": "DNS", "value": "example.com"}
+    name = peer["value"].encode() if peer["kind"] == "DNS" else ipaddress.ip_address(peer["value"]).packed
+    certificates = lambda pems: ",".join(der(pem) for pem in pems)
+    return ("x509", seconds(case["validation_time"] or NOW), {"DNS": "dns", "IP": "ip"}[peer["kind"]], name.hex(),
+            certificates(case["trusted_certs"]), certificates([case["peer_certificate"], *case["untrusted_intermediates"]]))
 
 
 def questions():
-    yield from ()
+    cases = [case for case in json.loads(load())["testcases"] if case["validation_kind"] == "SERVER"]
+    expected = {case["id"]: "ok" if case["expected_result"] == "SUCCESS" else "no" for case in cases}
+    for table, ours in [(STRICTER, "no"), (LAXER, "ok")]:
+        for name in table:
+            assert expected.get(name, ours) != ours, f"{name} is not a difference from the corpus"
+            expected[name] = ours
+    left_out = Counter()
+    asked = []
+    for case in cases:
+        rule = next((rule for rule, applies in LEFT_OUT if applies(case)), None)
+        if rule:
+            left_out[rule] += 1
+        else:
+            asked.append(case)
+    print(f"x509: {len(asked)} of {len(cases)} server cases of x509-limbo asked, {len(STRICTER)} decided more strictly and "
+          f"{len(LAXER)} more laxly than there; left out:", file=sys.stderr)
+    for rule, count in left_out.items():
+        print(f"  {count:4} {rule}", file=sys.stderr)
+    for case in asked:
+        yield case["id"], question(case), expected[case["id"]]

@@ -1,0 +1,750 @@
+#![dialect(Rust)]
+// Real chains, whole and damaged, and chains made here that break one rule each. spec/x509.py asks
+// the cases of x509-limbo.
+mod crypto;
+mod engine;
+mod tls;
+
+use crate::crypto::hash::{digest, Alg};
+use crate::tls::signature::{PublicKey, Random, SigningKey, ED25519, RSA_PSS_RSAE_SHA256, RSA_PSS_RSAE_SHA384, RSA_PSS_RSAE_SHA512};
+use crate::tls::x509::*;
+
+// -- vectors
+// x509-limbo, online::storage.googleapis.com and webpki::cryptographydotio-chain: chains of the web.
+const ECDSA_LEAF: &str = "3082038b30820330a003020102021100fbda050e918ecd6609b1e55fd212d26d300a06082a8648ce3d040302303b310b3009060355040613\
+    025553311e301c060355040a1315476f6f676c65205472757374205365727669636573310c300a06035504031303574532301e170d323631\
+    3130333038333231315a170d3237303132363038333231305a3021311f301d0603550403131673746f726167652e676f6f676c6561706973\
+    2e636f6d3059301306072a8648ce3d020106082a8648ce3d03010703420004133fdc6de3e4f0d884a40099d95760a25eb0260b6962721b78\
+    cf39cae45a430a9fcd5bb35e94ffcae17d823f655ece44f77523bf1bf66b0bd86d53a3a636c2fea382022d30820229300e0603551d0f0101\
+    ff04040302078030130603551d25040c300a06082b06010505070301300c0603551d130101ff04023000301d0603551d0e04160414ae7e2a\
+    851bdfadbda2bbca833026dc4be6c297fc301f0603551d2304183016801475bec477ae89f644377dcfb1681f1d1aebdc3459303506082b06\
+    01050507010104293027302506082b060105050730028619687474703a2f2f692e706b692e676f6f672f7765322e63727430210603551d11\
+    041a3018821673746f726167652e676f6f676c65617069732e636f6d30130603551d20040c300a3008060667810c01020130360603551d1f\
+    042f302d302ba029a0278625687474703a2f2f632e706b692e676f6f672f7765322f36344f5549567a705a56342e63726c3082010b060a2b\
+    06010401d6790204020481fc0481f900f70075001c9f682ce9faf0456950f81b968a87dddb3210d84ce6c8b2e382524ac4cf599f000001a1\
+    a0c07f1d0000040300463044022072b170d06d7f21c20f5324f2211c21b8c3b58c8840fcc6e6fc7fa982753c5d14022078eda279f62da329\
+    9eb4b042a9e4917153aab503d6b1601282224e3497e698fe007e00a2810018734e176e1d47e09540f381ba546697cd63a84350716eb8094e\
+    daf10d000001a1a0c0804e000800000500364ba5c9040300473045022100e46994b7428711648ccf44134c5226df491059256069ad21af90\
+    d7cf9b751d620220772bc0c5449ef96204f94249026058444cfb43fd95afa196fd208134bc4307ff300a06082a8648ce3d04030203490030\
+    46022100de4e8328022903bb35daa79301771fb5b5fb9a9050723f0d09d92911c538f97a022100bdf7ff9f0492ba5adceec6f6036b0bf8a6\
+    d3751c0337e7c504faf8a6f17eeb37";
+const ECDSA_INTERMEDIATE: &str = "3082029e30820225a00302010202107ff32d6b409d15d5965b05873a7c72e0300a06082a8648ce3d0403033047310b300906035504061302\
+    555331223020060355040a1319476f6f676c65205472757374205365727669636573204c4c43311430120603550403130b47545320526f6f\
+    74205234301e170d3233313231333039303030305a170d3239303232303134303030305a303b310b3009060355040613025553311e301c06\
+    0355040a1315476f6f676c65205472757374205365727669636573310c300a060355040313035745323059301306072a8648ce3d02010608\
+    2a8648ce3d03010703420004357e1ff214ed907de19e2a344386c1d596e82770df9e04cba9ca86790b084d468ac274a4bbd9bfeefd23d738\
+    f34bef5417e1bee7ca5525a80c30ac2d5d4ea151a381fe3081fb300e0603551d0f0101ff040403020186301d0603551d250416301406082b\
+    0601050507030106082b0601050507030230120603551d130101ff040830060101ff020100301d0603551d0e0416041475bec477ae89f644\
+    377dcfb1681f1d1aebdc3459301f0603551d23041830168014804cd6eb74ff4936a3d5d8fcb53ec56af0941d8c303406082b060105050701\
+    0104283026302406082b060105050730028618687474703a2f2f692e706b692e676f6f672f72342e637274302b0603551d1f042430223020\
+    a01ea01c861a687474703a2f2f632e706b692e676f6f672f722f72342e63726c30130603551d20040c300a3008060667810c010201300a06\
+    082a8648ce3d040303036700306402300bbdb83655c835a3d2d97d3973d3f7f782b809d1816fe56445dbdeaac00e45128fac93e81f60ec2e\
+    7e442c229491ecac02302fdf0c90764c2d6961d54ffd98981884db34ea98ec9bcd8862ffd265e5336a9a0ced2349382f51bf91d012a2c938\
+    38da";
+const ECDSA_ROOT: &str = "308202093082018ea003020102020d0203e5c068ef631a9c72905052300a06082a8648ce3d0403033047310b300906035504061302555331\
+    223020060355040a1319476f6f676c65205472757374205365727669636573204c4c43311430120603550403130b47545320526f6f742052\
+    34301e170d3136303632323030303030305a170d3336303632323030303030305a3047310b30090603550406130255533122302006035504\
+    0a1319476f6f676c65205472757374205365727669636573204c4c43311430120603550403130b47545320526f6f74205234307630100607\
+    2a8648ce3d020106052b8104002203620004f37473a7688b60ae43b835c581307b4b499dfbc161cee6de46bd6bd5611835ae40dd73f78991\
+    305aeb3cee857ca240763ba9c6b847d82ae792916a73e9b172399f299fa298d35f5e5886650fa1846506d1dc8bc9c773c88c6a2fe5c4abd1\
+    1d8aa3423040300e0603551d0f0101ff040403020186300f0603551d130101ff040530030101ff301d0603551d0e04160414804cd6eb74ff\
+    4936a3d5d8fcb53ec56af0941d8c300a06082a8648ce3d0403030369003066023100e840ff83de03f49fae1d7aa72eb9af4ff6831d0e2d85\
+    011dd1d96aec0fc2afc75e565e5cd51c5822280bf730b62fb17c023100f0613ca7f4a082e321d5841d73869c2dafca349bf19fb92336e2bc\
+    60039d80b39a56c8e1e2bb1479cacd21d494b54943";
+const ECDSA_TIME: u64 = 1793694732;
+const ECDSA_NAME: &str = "storage.googleapis.com";
+const RSA_LEAF: &str = "308205243082040ca00302010202120428eb811d53107202925369403ce3d4fa8f300d06092a864886f70d01010b05003032310b30090603\
+    5504061302555331163014060355040a130d4c6574277320456e6372797074310b3009060355040313025233301e170d3233303532393138\
+    343430305a170d3233303832373138343335395a301a311830160603550403130f63727970746f6772617068792e696f30820122300d0609\
+    2a864886f70d01010105000382010f003082010a0282010100e6e8d0645e4a21452f878c9451eeb5c57e2e92c3a2b3e9cf3171c49b1786b9\
+    b5f46c9660776be2697b1880048ea23b419a74698c35966b47c20367691c9253e6968fa2cc588feb20fe6b5d960864bc9749f2db1cfd3195\
+    f604bdcadca6b3a602ed18b90832dd304ed2acfa14ac793ed7db0dcee9fcb603e6d9c6e4d91b438a3eecaa37eb5c3bf3b5926fc395e4d15d\
+    9cfa927888f0c6a4b2eb61baa0e1cbe304450d308e74d8c77982673c2d0bdcff6a906782eb38eab7687c43e184f733507a7a9a10e781219a\
+    38ea6b62e93bf3cdcedda882f0d404ea21725d8f0001cee4fc39bdf8fcbb0fa2b2d0a113f5f981c5fbe0f6272caf60a33f685a5023e1c77c\
+    650203010001a382024a30820246300e0603551d0f0101ff0404030205a0301d0603551d250416301406082b0601050507030106082b0601\
+    0505070302300c0603551d130101ff04023000301d0603551d0e041604143ad1971ece9f2e83101308e5c12bbcf2be2a2dfd301f0603551d\
+    23041830168014142eb317b75856cbae500940e61faf9d8b14c2c6305506082b0601050507010104493047302106082b0601050507300186\
+    15687474703a2f2f72332e6f2e6c656e63722e6f7267302206082b060105050730028616687474703a2f2f72332e692e6c656e63722e6f72\
+    672f301a0603551d1104133011820f63727970746f6772617068792e696f304c0603551d20044530433008060667810c0102013037060b2b\
+    0601040182df130101013028302606082b06010505070201161a687474703a2f2f6370732e6c657473656e63727970742e6f726730820104\
+    060a2b06010401d6790204020481f50481f200f0007700b73efb24df9c4dba75f239c5ba58f46c5dfc42cf7a9f35c49e1d098125edb49900\
+    0001886909f7d30000040300483046022100825ad0263f066bbff5ba9999d88b3a02a3d3f694294adcb4b07e0f827ab24312022100c4a4a9\
+    e4e91b7a2b3bc4a4820812d5e0ad8c7e72b7ab971e1241541b9f07f3d20075007a328c54d8b72db620ea38e0521ee98416703213854d3bd2\
+    2bc13a57a352eb52000001886909f7eb0000040300463044022068bc0513809f855d3dc2ae48479ce6a3ff74cb93902763275b9829459661\
+    b386022021001b150dfdff79c459b13827ea5efdd2128cf092b307037dda6d58c2422686300d06092a864886f70d01010b05000382010100\
+    524cde54ff7ca9e9c18c057952e5672b07f5ce63a4edc4f99e4af2ccdefa8d6e9446bb524e145b67df57b07873938fae865a8c12cbdfae02\
+    1a7557d51fd21a0931afdbf829027a5c8937841909c31f84aacf003e29adb1da19815a2e8e5242a90ad61607a3d2c7faa85a381c7d845e5a\
+    2eb19b105597404f7f5bb292782cf3e8b04bc3dc55ac1daf3532e55d7b79b5489ccce23381ee4a19a490af9c20735be275d711b18b998ed8\
+    1696a27913941c6710fcc4b4df05ee56f6f97f935081e02675206f126bdfa7f752b19b71d32cbe9372b10ebad0a1c0c7d97eb2c7fe9896a1\
+    14317b30a99fcd8d45a79e1ddd41bf7a07dd27952541cbc60cd4bff761e864a2";
+const RSA_INTERMEDIATE: &str = "30820516308202fea003020102021100912b084acf0c18a753f6d62e25a75f5a300d06092a864886f70d01010b0500304f310b3009060355\
+    04061302555331293027060355040a1320496e7465726e65742053656375726974792052657365617263682047726f757031153013060355\
+    0403130c4953524720526f6f74205831301e170d3230303930343030303030305a170d3235303931353136303030305a3032310b30090603\
+    5504061302555331163014060355040a130d4c6574277320456e6372797074310b300906035504031302523330820122300d06092a864886\
+    f70d01010105000382010f003082010a0282010100bb021528ccf6a094d30f12ec8d5592c3f882f199a67a4288a75d26aab52bb9c54cb1af\
+    8e6bf975c8a3d70f4794145535578c9ea8a23919f5823c42a94e6ef53bc32edb8dc0b05cf35938e7edcf69f05a0b1bbec094242587fa3771\
+    b313e71cace19befdbe43b45524596a9c153ce34c852eeb5aeed8fde6070e2a554abb66d0e97a540346b2bd3bc66eb66347cfa6b8b8f5729\
+    99f830175dba726ffb81c5add286583d17c7e709bbf12bf786dcc1da715dd446e3ccad25c188bc60677566b3f118f7a25ce653ff3a88b647\
+    a5ff1318ea9809773f9d53f9cf01e5f5a6701714af63a4ff99b3939ddc53a706fe48851da169ae2575bb13cc5203f5ed51a18bdb15020301\
+    0001a382010830820104300e0603551d0f0101ff040403020186301d0603551d250416301406082b0601050507030206082b060105050703\
+    0130120603551d130101ff040830060101ff020100301d0603551d0e04160414142eb317b75856cbae500940e61faf9d8b14c2c6301f0603\
+    551d2304183016801479b459e67bb6e5e40173800888c81a58f6e99b6e303206082b0601050507010104263024302206082b060105050730\
+    028616687474703a2f2f78312e692e6c656e63722e6f72672f30270603551d1f0420301e301ca01aa0188616687474703a2f2f78312e632e\
+    6c656e63722e6f72672f30220603551d20041b30193008060667810c010201300d060b2b0601040182df13010101300d06092a864886f70d\
+    01010b0500038202010085ca4e473ea3f7854485bcd56778b29863ad754d1e963d336572542d81a0eac3edf820bf5fccb77000b76e3bf65e\
+    94dee4209fa6ef8bb203e7a2b5163c91ceb4ed3902e77c258a47e6656e3f46f4d9f0ce942bee54ce12bc8c274bb8c1982fa2afcd71914a08\
+    b7c8b8237b042d08f908573e83d904330a472178098227c32ac89bb9ce5cf264c8c0be79c04f8e6d440c5e92bb2ef78b10e1e81d4429db59\
+    20ed63b921f81226949357a01d6504c10a22ae100d4397a1181f7ee0e08637b55ab1bd30bf876e2b2aff214e1b05c3f51897f05eacc3a5b8\
+    6af02ebc3b33b9ee4bdeccfce4af840b863fc0554336f668e136176a8e99d1ffa540a734b7c0d063393539756ef2ba76c89302e9a94b6c17\
+    ce0c02d9bd81fb9fb768d40665b3823d7753f88e7903ad0a3107752a43d8559772c4290ef7c45d4ec8ae468430d7f2855f18a179bbe75e70\
+    8b07e18693c3b98fdc6171252aafdfed255052688b92dce5d6b5e3da7dd0876c842131ae82f5fbb9abc889173de14ce5380ef6bd2bbd9681\
+    14ebd5db3d20a77e59d3e2f858f95bb848cdfe5c4f1629fe1e5523afc811b08dea7c9390172ffdaca20947463ff0e9b0b7ff284d6832d667\
+    5e1e69a393b8f59d8b2f0bd25243a66f3257654d3281df3853855d7e5d6629eab8dde495b5cdb5561242cdc44ec6253844506decce005518\
+    fee94964d44eca979cb45bc073a8abb847c2";
+const RSA_ROOT: &str = "3082056b30820353a0030201020211008210cfb0d240e3594463e0bb63828b00300d06092a864886f70d01010b0500304f310b3009060355\
+    04061302555331293027060355040a1320496e7465726e65742053656375726974792052657365617263682047726f757031153013060355\
+    0403130c4953524720526f6f74205831301e170d3135303630343131303433385a170d3335303630343131303433385a304f310b30090603\
+    5504061302555331293027060355040a1320496e7465726e65742053656375726974792052657365617263682047726f7570311530130603\
+    550403130c4953524720526f6f7420583130820222300d06092a864886f70d01010105000382020f003082020a0282020100ade82473f414\
+    37f39b9e2b57281c87bedcb7df38908c6e3ce657a078f775c2a2fef56a6ef6004f28dbde68866c4493b6b163fd14126bbf1fd2ea319b217e\
+    d1333cba48f5dd79dfb3b8ff12f1219a4bc18a8671694a66666c8f7e3c70bfad292206f3e4c0e680aee24b8fb7997e94039fd347977c9948\
+    2353e838ae4f0a6f832ed149578c8074b6da2fd0388d7b0370211b75f2303cfa8faeddda63abeb164fc28e114b7ecf0be8ffb5772ef4b27b\
+    4ae04c12250c708d0329a0e15324ec13d9ee19bf10b34a8c3f89a36151deac870794f46371ec2ee26f5b9881e1895c34796c76ef3b906279\
+    e6dba49a2f26c5d010e10eded9108e16fbb7f7a8f7c7e50207988f360895e7e237960d36759efb0e72b11d9bbc03f94905d881dd05b42ad6\
+    41e9ac0176950a0fd8dfd5bd121f352f28176cd298c1a80964776e4737baceac595e689d7f72d689c50641293e593edd26f524c911a75aa3\
+    4c401f46a199b5a73a516e863b9e7d72a712057859ed3e5178150b038f8dd02f05b23e7b4a1c4b730512fcc6eae050137c439374b3ca74e7\
+    8e1f0108d030d45b7136b407bac130305c48b7823b98a67d608aa2a32982ccbabd83041ba2830341a1d605f11bc2b6f0a87c863b46a8482a\
+    88dc769a76bf1f6aa53d198feb38f364dec82b0d0a28fff7dbe21542d422d0275de179fe18e77088ad4ee6d98b3ac6dd27516effbc64f533\
+    434f0203010001a3423040300e0603551d0f0101ff040403020106300f0603551d130101ff040530030101ff301d0603551d0e0416041479\
+    b459e67bb6e5e40173800888c81a58f6e99b6e300d06092a864886f70d01010b05000382020100551f58a9bcb2a850d00cb1d81a69202729\
+    08ac61755c8a6ef882e5692fd5f6564bb9b8731059d321977ee74c71fbb2d260ad39a80bea17215685f1500e59ebcee059e9bac915ef869d\
+    8f8480f6e4e99190dc179b621b45f06695d27c6fc2ea3bef1fcfcbd6ae27f1a9b0c8aefd7d7e9afa2204ebffd97fea912b22b1170e8ff28a\
+    345b58d8fc01c954b9b826cc8a8833894c2d843c82dfee965705ba2cbbf7c4b7c74e3b82be31c822737392d1c280a43939103323824c3c9f\
+    86b255981dbe29868c229b9ee26b3b573a82704ddc09c789cb0a074d6ce85d8ec9efceabc7bbb52b4e45d64ad026cce572ca086aa595e315\
+    a1f7a4edc92c5fa5fbffac28022ebed77bbbe3717b9016d3075e46537c3707428cd3c4969cd599b52ae0951a8048ae4c3907cecc47a45295\
+    2bbab8fbadd233537de51d4d6dd5a1b1c7426fe64027355ca328b7078de78d3390e7239ffb509c796c46d5b415b3966e7e9b0c963ab8522d\
+    3fd65be1fb08c284fe24a8a389daac6ae1182ab1a843615bd31fdc3b8d76f22de88d75df17336c3d53fb7bcb415fffdca2d06138e196b8ac\
+    5d8b37d775d533c09911ae9d41c1727584be0241425f67244894d19b27be073fb9b84f817451e17ab7ed9d23e2bee0d52804133c31039edd\
+    7a6c8fc60718c67fde478e3f289e0406cfa5543477bdec899be91743df5bdb5ffe8e1e57a2cd409d7e6222dade1827";
+const RSA_TIME: u64 = 1688947200;
+const RSA_NAME: &str = "cryptography.io";
+// The same key as RFC_8410 and Wycheproof give it, to sign certificates that the check makes.
+const RSA_PKCS8: &str = "308204bd020100300d06092a864886f70d0101010500048204a7308204a30201000282010100a2b451a07d0aa5f96e455671513550514a8a\
+    5b462ebef717094fa1fee82224e637f9746d3f7cafd31878d80325b6ef5a1700f65903b469429e89d6eac8845097b5ab393189db92512ed8\
+    a7711a1253facd20f79c15e8247f3d3e42e46e48c98e254a2fe9765313a03eff8f17e1a029397a1fa26a8dce26f490ed81299615d9814c22\
+    da610428e09c7d9658594266f5c021d0fceca08d945a12be82de4d1ece6b4c03145b5d3495d4ed5411eb878daf05fd7afc3e09ada0f11264\
+    22f590975a1969816f48698bcbba1b4d9cae79d460d8f9f85e7975005d9bc22c4e5ac0f7c1a45d12569a62807d3b9a02e5a530e773066f45\
+    3d1f5b4c2e9cf7820283f742b9d50203010001028201007627eef3567b2a27268e52053ecd31c3a7172ccb9ddcee819b306a5b3c66b7573c\
+    a4fa88efc6f3c4a00bfa0ae7139f64543a4dac3d05823f6ff477cfcec84fe2ac7a68b17204b390232e110310c4e899c4e7c10967db4acde0\
+    42dbbf19dbe00b4b4741de1020aaaaffb5054c797c9f136f7d93ac3fc8caff6654242d7821ebee517bf537f44366a0fdd45ae05b9909c2e6\
+    cc1ed9281eff4399f76c96b96233ec29ae0bbf0d752b234fc197389f51050aa1acd01c074c3ac8fbdb9ea8b651a95995e8db4ad5c43b6c86\
+    73e5a126e7ee94b8dff4c5afc01259bc8da76950bae6f8bae715f50985b0d6f66d04c6fef3b700720eecdcdf171bb7b1ecbe7289c467c102\
+    818100dc431050f782e894fb5248247d98cb7d58b8d1e24f3b55d041c56e4de086b0d5bb028bda42eeb5d234d5681e5809d415e6a289ad4c\
+    fbf78f978f6c35814f50eebff1c5b80a69f788e81e6bab5ddaa78369d659d143ec6f17e79813a575cfad9c569156b90113e2e9110ad9e7b4\
+    8a1c9348a6e653321191290ea36cfb3a5b18f102818100bd1a81e7977f9898122273ae3222b598ea5fb19eb4eabc38308a5e32196603b2e5\
+    00ffb79f5b886816611debc472fac45544070beb057c941378a6868af3b7a03d3f9880ec47d5e089b94fbde542aba9ae8d72c57088d7abf5\
+    b131f39098f7bc160f90536abc9492fd4e06f3ed7299d4b97bb03677207d95669f140cfbc20f2502818100a94b528b28f291599121d91952\
+    ffd1c7f21d7c1479d99d478885fb161870ee1218bf08472612dbe5497e8d9c650688e09c786961ae3e2c354dc48ae34514759c4c23c45884\
+    88961dc06b414e61c0e1e7fbbd2923d31532fe289f96da220711e58c14019808e00414276933bb07e4efb9b4a9b37656917205209f33f095\
+    15d7c10281803af0e72a933aef09ff2503df78bafed531c02ff1a2bc437c540cdcbd4ad35435cf511763596543480629b114ca7f780ff7ef\
+    a32ea0cb6e000d6d9ea1f2ef71fd9cf9948422a165557e37e755edfe70d90b920502eb478bc98a63f788ce3a0f856d6ede7251a383bfa8fa\
+    480a81a925af7b3cc538c4bab8c9f7597ffb68011d8d0281802640fbfbcfefb163ee7a87b6483a66ee41f956d90fa8a7939bfc042ee0924b\
+    1b7993d0445f758d51933e85179c0320b0c968b48a91c38b5be923e1097c0c562f88d42294b6a2759bafa5428a74f1270874e45f6fcc60f2\
+    1602de5eccd143cf31241f5921b5ad3983fb54ef17be3b285367e50c999c67247b552fe4bfce945f7b";
+const RSA_SPKI: &str = "30820122300d06092a864886f70d01010105000382010f003082010a0282010100a2b451a07d0aa5f96e455671513550514a8a5b462ebef7\
+    17094fa1fee82224e637f9746d3f7cafd31878d80325b6ef5a1700f65903b469429e89d6eac8845097b5ab393189db92512ed8a7711a1253\
+    facd20f79c15e8247f3d3e42e46e48c98e254a2fe9765313a03eff8f17e1a029397a1fa26a8dce26f490ed81299615d9814c22da610428e0\
+    9c7d9658594266f5c021d0fceca08d945a12be82de4d1ece6b4c03145b5d3495d4ed5411eb878daf05fd7afc3e09ada0f1126422f590975a\
+    1969816f48698bcbba1b4d9cae79d460d8f9f85e7975005d9bc22c4e5ac0f7c1a45d12569a62807d3b9a02e5a530e773066f453d1f5b4c2e\
+    9cf7820283f742b9d50203010001";
+// -- end of vectors
+
+fn hex(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..text.len() / 2 {
+        out.push(u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap());
+    }
+    out
+}
+
+fn dns(name: &str) -> Name {
+    Name::Dns(name.as_bytes().to_vec())
+}
+
+// --- Real chains ---
+
+fn accepted(root: &[u8], name: &Name, now: u64, chain: &[Vec<u8>]) -> bool {
+    verify_server(&Trust::Roots(vec![root.to_vec()]), name, now, chain).is_ok()
+}
+
+/// Every cut and many changed bytes of each certificate. Only a change of the root may pass.
+fn damaged(leaf: &str, intermediate: &str, root: &str, name: &str, now: u64) {
+    let (chain, root, name) = (vec![hex(leaf), hex(intermediate)], hex(root), dns(name));
+    assert!(accepted(&root, &name, now, &chain));
+    for i in 0..2 {
+        for end in 0..chain[i].len() {
+            let mut cut = chain.clone();
+            cut[i].truncate(end);
+            assert!(!accepted(&root, &name, now, &cut), "certificate {i} cut to {end}");
+        }
+        for at in 0..chain[i].len() {
+            let mut changed = chain.clone();
+            // One bit, the highest bit, or all of them, by turns, so that each byte meets one of them.
+            for flip in [[0x01, 0x80, 0xff][at % 3], [0x80, 0xff, 0x01][at % 3]] {
+                changed[i][at] = chain[i][at] ^ flip;
+                assert!(!accepted(&root, &name, now, &changed), "certificate {i}, byte {at} ^ {flip}");
+            }
+        }
+    }
+    for end in 0..root.len() {
+        assert!(!accepted(&root[..end], &name, now, &chain), "root cut to {end}");
+    }
+    // A root is trusted as it is, so some changes of it pass; none may panic.
+    for at in 0..root.len() {
+        let mut changed = root.clone();
+        changed[at] ^= [0x01, 0x80, 0xff][at % 3];
+        accepted(&changed, &name, now, &chain);
+    }
+}
+
+// --- Chains made here ---
+
+fn tlv(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
+    let len: usize = parts.iter().map(|part| part.len()).sum();
+    let mut out = vec![tag];
+    if len >= 256 {
+        out.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]);
+    } else {
+        if len >= 128 {
+            out.push(0x81);
+        }
+        out.push(len as u8);
+    }
+    for part in parts {
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+fn seq(parts: &[&[u8]]) -> Vec<u8> {
+    tlv(0x30, parts)
+}
+
+fn joined(parts: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for part in parts {
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+/// A name of one common name, or the empty one.
+fn name_of(common: &str) -> Vec<u8> {
+    if common.is_empty() {
+        return seq(&[]);
+    }
+    seq(&[&tlv(0x31, &[&seq(&[&[6, 3, 0x55, 4, 3], &tlv(0x0c, &[common.as_bytes()])])])])
+}
+
+fn extension(id: &[u8], critical: bool, value: &[u8]) -> Vec<u8> {
+    let flag: &[u8] = if critical { &[1, 1, 0xff] } else { &[] };
+    seq(&[&tlv(6, &[id]), flag, &tlv(4, &[value])])
+}
+
+/// basicConstraints of a CA, with a path length unless it is negative.
+fn authority(path_len: i8) -> Vec<u8> {
+    let limit: &[u8] = &if path_len < 0 { vec![] } else { vec![2, 1, path_len as u8] };
+    extension(&[0x55, 0x1d, 0x13], true, &seq(&[&[1, 1, 0xff], limit]))
+}
+
+fn not_authority() -> Vec<u8> {
+    extension(&[0x55, 0x1d, 0x13], true, &seq(&[]))
+}
+
+fn key_usage(bits: u8) -> Vec<u8> {
+    extension(&[0x55, 0x1d, 0x0f], true, &[3, 2, 0, bits])
+}
+
+/// extendedKeyUsage with the purpose 1.3.6.1.5.5.7.3.`purpose`: 1 is a server, 2 a client.
+fn purpose(purpose: u8) -> Vec<u8> {
+    extension(&[0x55, 0x1d, 0x25], false, &seq(&[&[6, 8, 0x2b, 6, 1, 5, 5, 7, 3, purpose]]))
+}
+
+fn dns_name(name: &str) -> Vec<u8> {
+    tlv(0x82, &[name.as_bytes()])
+}
+
+fn ip_name(address: &[u8]) -> Vec<u8> {
+    tlv(0x87, &[address])
+}
+
+fn names(list: &[Vec<u8>]) -> Vec<u8> {
+    extension(&[0x55, 0x1d, 0x11], false, &seq(&[&joined(list)]))
+}
+
+/// nameConstraints; each list holds `GeneralName`s.
+fn constraints(permitted: &[Vec<u8>], excluded: &[Vec<u8>]) -> Vec<u8> {
+    let mut fields = Vec::new();
+    for (tag, list) in [(0xa0, permitted), (0xa1, excluded)] {
+        if !list.is_empty() {
+            let trees: Vec<Vec<u8>> = list.iter().map(|base| seq(&[base])).collect();
+            fields.extend_from_slice(&tlv(tag, &[&joined(&trees)]));
+        }
+    }
+    extension(&[0x55, 0x1d, 0x1e], true, &seq(&[&fields]))
+}
+
+fn unknown(critical: bool) -> Vec<u8> {
+    extension(&[0x2b, 6, 1, 4, 1, 1], critical, &[5, 0])
+}
+
+/// An Ed25519 key that `seed` stands for (RFC 8410).
+fn key(seed: u8) -> SigningKey {
+    let algorithm = seq(&[&[6, 3, 0x2b, 0x65, 0x70]]);
+    SigningKey::from_pkcs8(&seq(&[&[2, 1, 0], &algorithm, &tlv(4, &[&tlv(4, &[&[seed; 32]])])])).unwrap()
+}
+
+/// The SubjectPublicKeyInfo of `key(seed)`.
+fn ed25519_info(seed: u8) -> Vec<u8> {
+    let point = crate::crypto::curve25519::ed25519_public(&[seed; 32]);
+    seq(&[&seq(&[&[6, 3, 0x2b, 0x65, 0x70]]), &tlv(3, &[&[0], &point])])
+}
+
+struct Same;
+
+impl Random for Same {
+    fn fill(&mut self, out: &mut [u8]) {
+        out.fill(7);
+    }
+}
+
+/// What a certificate is made of. `key` and `signer` are seeds.
+#[derive(Clone)]
+struct Make {
+    subject: &'static str,
+    issuer: &'static str,
+    key: u8,
+    signer: u8,
+    not_before: &'static str,
+    not_after: &'static str,
+    extensions: Vec<Vec<u8>>,
+}
+
+/// UTCTime with 13 bytes, GeneralizedTime with 15.
+fn time(text: &str) -> Vec<u8> {
+    tlv(if text.len() == 13 { 0x17 } else { 0x18 }, &[text.as_bytes()])
+}
+
+const ED25519_ALGORITHM: [u8; 7] = [0x30, 5, 6, 3, 0x2b, 0x65, 0x70];
+
+/// The certificate with the algorithm `inner` in the signed part, `outer` beside the signature, and
+/// the signature that `sign` makes.
+fn assemble(make: &Make, spki: &[u8], inner: &[u8], outer: &[u8], sign: &dyn Fn(&[u8]) -> Vec<u8>) -> Vec<u8> {
+    let extensions = if make.extensions.is_empty() {
+        Vec::new()
+    } else {
+        tlv(0xa3, &[&seq(&[&joined(&make.extensions)])])
+    };
+    let body = seq(&[
+        &[0xa0, 3, 2, 1, 2],
+        &[2, 1, 1],
+        inner,
+        &name_of(make.issuer),
+        &seq(&[&time(make.not_before), &time(make.not_after)]),
+        &name_of(make.subject),
+        spki,
+        &extensions,
+    ]);
+    let signature = sign(&body);
+    seq(&[&body, outer, &tlv(3, &[&[0], &signature])])
+}
+
+/// The keys and their SubjectPublicKeyInfo, computed once.
+struct Keys {
+    keys: Vec<(SigningKey, Vec<u8>)>,
+}
+
+impl Keys {
+    fn new() -> Keys {
+        let keys = (0..12).map(|seed| (key(seed), ed25519_info(seed))).collect();
+        Keys { keys }
+    }
+
+    fn cert(&self, make: &Make) -> Vec<u8> {
+        let signer = &self.keys[make.signer as usize].0;
+        assemble(make, &self.keys[make.key as usize].1, &ED25519_ALGORITHM, &ED25519_ALGORITHM, &|body| {
+            signer.sign(ED25519, body, &mut Same).unwrap()
+        })
+    }
+}
+
+// 2026-01-01T00:00:00Z, computed with the calendar of Python as all seconds here.
+const NOW: u64 = 1767225600;
+
+fn root() -> Make {
+    Make {
+        subject: "root",
+        issuer: "root",
+        key: 0,
+        signer: 0,
+        not_before: "200101000000Z",
+        not_after: "350101000000Z",
+        extensions: vec![authority(-1), key_usage(0x06)],
+    }
+}
+
+fn middle() -> Make {
+    Make { subject: "middle", key: 1, ..root() }
+}
+
+fn leaf() -> Make {
+    Make {
+        subject: "leaf",
+        issuer: "middle",
+        key: 2,
+        signer: 1,
+        extensions: vec![names(&[dns_name("a.example.com")]), purpose(1), key_usage(0x80)],
+        ..root()
+    }
+}
+
+/// The leaf with these names instead.
+fn named(list: &[Vec<u8>]) -> Make {
+    Make { extensions: vec![names(list)], ..leaf() }
+}
+
+/// `make` with one more extension.
+fn with(make: Make, more: Vec<u8>) -> Make {
+    let mut extensions = make.extensions.clone();
+    extensions.push(more);
+    Make { extensions, ..make }
+}
+
+/// The verdict on root, one intermediate and a leaf.
+fn judge(keys: &Keys, root: &Make, middle: &Make, leaf: &Make, name: &Name) -> Result<(), u8> {
+    let trust = Trust::Roots(vec![keys.cert(root)]);
+    let chain = [keys.cert(leaf), keys.cert(middle)];
+    verify_server(&trust, name, NOW, &chain).map(|key| assert!(PublicKey::from_spki(&keys.keys[leaf.key as usize].1) == Some(key)))
+}
+
+fn good(keys: &Keys, root: &Make, middle: &Make, leaf: &Make) -> bool {
+    judge(keys, root, middle, leaf, &dns("a.example.com")).is_ok()
+}
+
+fn good_leaf(keys: &Keys, leaf: &Make) -> bool {
+    good(keys, &root(), &middle(), leaf)
+}
+
+fn names_of_servers(keys: &Keys) {
+    let is_for = |list: &[Vec<u8>], name: &Name| judge(keys, &root(), &middle(), &named(list), name);
+    let matches = |pattern: &str, name: &str| is_for(&[dns_name(pattern)], &dns(name)).is_ok();
+    assert!(matches("a.example.com", "a.example.com"));
+    assert!(matches("a.example.com", "A.Example.COM") && matches("A.example.com", "a.example.com"));
+    assert!(matches("a.example.com", "a.example.com."));
+    assert!(matches("localhost", "localhost"));
+    assert!(!matches("a.example.com", "b.example.com"));
+    assert!(!matches("a.example.com", "example.com") && !matches("example.com", "a.example.com"));
+    assert!(!matches("a.example.com", "xa.example.com"));
+    // A wildcard is one whole label.
+    assert!(matches("*.example.com", "a.example.com"));
+    assert!(!matches("*.example.com", "a.b.example.com"), "a wildcard covered two labels");
+    assert!(!matches("*.example.com", "example.com"));
+    assert!(!matches("*.example.com", "aexample.com"));
+    assert!(!matches("a*.example.com", "ab.example.com"));
+    assert!(!matches("a.*.com", "a.example.com"));
+    assert!(!matches("*.com", "example.com"));
+    assert!(!matches("*.example.com", "*.example.com"));
+    // One bad name spoils the certificate.
+    for bad in ["b_c.example.com", "b..com", ".example.com", "example.com.", "192.0.2.1", "", "a b"] {
+        assert!(is_for(&[dns_name("a.example.com"), dns_name(bad)], &dns("a.example.com")).is_err(), "{bad}");
+    }
+    // The common name is not looked at, and a certificate without names is for nothing.
+    let unnamed = Make { subject: "a.example.com", extensions: vec![purpose(1)], ..leaf() };
+    assert!(!good_leaf(keys, &unnamed));
+
+    let v4 = [192, 0, 2, 1];
+    let mut v6 = [0; 16];
+    v6[15] = 1;
+    assert!(is_for(&[ip_name(&v4)], &Name::Ip(v4.to_vec())) == Ok(()));
+    assert!(is_for(&[ip_name(&v6)], &Name::Ip(v6.to_vec())) == Ok(()));
+    assert!(is_for(&[ip_name(&v4)], &Name::Ip(vec![192, 0, 2, 2])) == Err(BAD_CERTIFICATE));
+    assert!(is_for(&[ip_name(&v4)], &dns("192.0.2.1")).is_err());
+    assert!(is_for(&[dns_name("a.example.com")], &Name::Ip(v4.to_vec())).is_err());
+    assert!(is_for(&[ip_name(&v4[..3])], &Name::Ip(v4[..3].to_vec())).is_err());
+}
+
+fn validity(keys: &Keys) {
+    // CAs that hold through the whole century, so that only the leaf decides.
+    let at = |not_before, not_after, now: u64| {
+        let wide = |make: Make| Make { not_before: "500101000000Z", not_after: "21000101000000Z", ..make };
+        let leaf = Make { not_before, not_after, ..leaf() };
+        let trust = Trust::Roots(vec![keys.cert(&wide(root()))]);
+        verify_server(&trust, &dns("a.example.com"), now, &[keys.cert(&leaf), keys.cert(&wide(middle()))]).err()
+    };
+    // Both ends count.
+    assert!(at("260101000000Z", "270101000000Z", NOW) == None);
+    assert!(at("260101000000Z", "270101000000Z", NOW - 1) == Some(CERTIFICATE_EXPIRED));
+    assert!(at("250101000000Z", "260101000000Z", NOW) == None);
+    assert!(at("250101000000Z", "260101000000Z", NOW + 1) == Some(CERTIFICATE_EXPIRED), "expired");
+    // A leap day, the two centuries of UTCTime, and GeneralizedTime.
+    assert!(at("280229120000Z", "280229120000Z", 1835438400) == None);
+    assert!(at("270229120000Z", "290101000000Z", NOW) == Some(BAD_CERTIFICATE));
+    assert!(at("500101000000Z", "491231235959Z", 2524607999) == None);
+    assert!(at("500101000000Z", "491231235959Z", 0) == None);
+    assert!(at("200101000000Z", "20500101000000Z", 2524608000) == None);
+    assert!(at("20500101000000Z", "20600101000000Z", NOW) == Some(CERTIFICATE_EXPIRED));
+    for bad in ["250101000000+", "2501010000Z", "251301000000Z", "250100000000Z", "250101240000Z", "25010100000aZ"] {
+        assert!(at(bad, "300101000000Z", NOW) == Some(BAD_CERTIFICATE), "{bad}");
+    }
+    // The CAs above must be valid, too, the root as well.
+    let early = Make { not_after: "251231235959Z", ..middle() };
+    assert!(judge(keys, &root(), &early, &leaf(), &dns("a.example.com")) == Err(CERTIFICATE_EXPIRED), "expired CA");
+    let early = Make { not_after: "251231235959Z", ..root() };
+    assert!(judge(keys, &early, &middle(), &leaf(), &dns("a.example.com")) == Err(CERTIFICATE_EXPIRED), "expired root");
+    let late = Make { not_before: "270101000000Z", ..middle() };
+    assert!(judge(keys, &root(), &late, &leaf(), &dns("a.example.com")) == Err(CERTIFICATE_EXPIRED));
+}
+
+fn authorities(keys: &Keys) {
+    assert!(good_leaf(keys, &leaf()));
+    // Whoever issues must be a CA that may sign certificates.
+    for extensions in [vec![], vec![not_authority()], vec![key_usage(0x06)]] {
+        let not_ca = Make { extensions, ..middle() };
+        assert!(!good(keys, &root(), &not_ca, &leaf()), "an issuer that is no CA");
+        let not_ca = Make { subject: "root", key: 0, ..not_ca };
+        assert!(!good(keys, &not_ca, &middle(), &leaf()));
+    }
+    let no_signing = Make { extensions: vec![authority(-1), key_usage(0x02)], ..middle() };
+    assert!(!good(keys, &root(), &no_signing, &leaf()), "a CA without keyCertSign");
+    let unstated = Make { extensions: vec![authority(-1)], ..middle() };
+    assert!(good(keys, &root(), &unstated, &leaf()));
+    // The signature must be of the issuer's key.
+    assert!(!good(keys, &root(), &middle(), &Make { signer: 3, ..leaf() }));
+    assert!(!good(keys, &root(), &Make { signer: 3, ..middle() }, &leaf()));
+    assert!(judge(keys, &root(), &middle(), &Make { issuer: "other", ..leaf() }, &dns("a.example.com")) == Err(UNKNOWN_CA));
+
+    // The leaf: not a CA, for servers, and for signing.
+    assert!(!good_leaf(keys, &with(leaf(), authority(-1))));
+    assert!(good_leaf(keys, &with(leaf(), not_authority())));
+    let plain = named(&[dns_name("a.example.com")]);
+    assert!(good_leaf(keys, &plain));
+    assert!(!good_leaf(keys, &with(plain.clone(), purpose(2))), "a client certificate");
+    assert!(!good_leaf(keys, &with(plain.clone(), key_usage(0x20))), "a key that may not sign");
+    assert!(!good_leaf(keys, &with(plain.clone(), key_usage(0x84))), "keyCertSign without being a CA");
+    assert!(!good_leaf(keys, &with(plain.clone(), constraints(&[dns_name("example.com")], &[]))));
+    // extendedKeyUsage of an intermediate limits what is below it.
+    assert!(good(keys, &root(), &with(middle(), purpose(1)), &leaf()));
+    assert!(!good(keys, &root(), &with(middle(), purpose(2)), &leaf()), "a CA for clients only");
+
+    // Unknown extensions: critical ones refuse, on the path only.
+    assert!(good_leaf(keys, &with(leaf(), unknown(false))));
+    assert!(!good_leaf(keys, &with(leaf(), unknown(true))), "an unknown critical extension");
+    assert!(!good(keys, &root(), &with(middle(), unknown(true)), &leaf()));
+    assert!(!good(keys, &with(root(), unknown(true)), &middle(), &leaf()));
+    assert!(!good_leaf(keys, &with(leaf(), purpose(1))), "an extension twice");
+    let nameless = Make { subject: "", ..leaf() };
+    assert!(!good_leaf(keys, &nameless));
+    let critical = extension(&[0x55, 0x1d, 0x11], true, &seq(&[&dns_name("a.example.com")]));
+    assert!(good_leaf(keys, &Make { extensions: vec![critical], ..nameless }));
+
+    // The algorithm in the signed part must be the one beside the signature.
+    let signer = key(1);
+    let twice = [0x30, 7, 6, 3, 0x2b, 0x65, 0x70, 5, 0];
+    for (inner, outer) in [(&twice[..], &ED25519_ALGORITHM[..]), (&ED25519_ALGORITHM, &twice)] {
+        let odd = assemble(&leaf(), &keys.keys[2].1, inner, outer, &|body| signer.sign(ED25519, body, &mut Same).unwrap());
+        let trust = Trust::Roots(vec![keys.cert(&root())]);
+        let verdict = verify_server(&trust, &dns("a.example.com"), NOW, &[odd, keys.cert(&middle())]);
+        assert!(verdict.err() == Some(BAD_CERTIFICATE), "two different algorithms");
+    }
+}
+
+fn path_lengths(keys: &Keys) {
+    let limited = |limit| Make { extensions: vec![authority(limit), key_usage(0x06)], ..middle() };
+    let limited_root = |limit| Make { extensions: vec![authority(limit), key_usage(0x06)], ..root() };
+    assert!(good(keys, &root(), &limited(0), &leaf()));
+    assert!(good(keys, &limited_root(1), &middle(), &leaf()));
+    assert!(!good(keys, &limited_root(0), &middle(), &leaf()), "pathLen of the root");
+
+    // root - upper - middle - leaf
+    let upper = Make { subject: "upper", key: 3, ..root() };
+    let middle = Make { issuer: "upper", signer: 3, ..middle() };
+    let through = |upper: &Make| {
+        let trust = Trust::Roots(vec![keys.cert(&root())]);
+        verify_server(&trust, &dns("a.example.com"), NOW, &[keys.cert(&leaf()), keys.cert(&middle), keys.cert(upper)]).is_ok()
+    };
+    assert!(through(&upper));
+    assert!(through(&Make { extensions: vec![authority(1), key_usage(0x06)], ..upper.clone() }));
+    assert!(!through(&Make { extensions: vec![authority(0), key_usage(0x06)], ..upper.clone() }), "pathLen off by one");
+    // A certificate that a CA gives to itself, for a new key, does not count.
+    let renewed = Make { subject: "upper", issuer: "upper", key: 4, signer: 3, ..root() };
+    let below = Make { signer: 4, ..middle.clone() };
+    let old = Make { extensions: vec![authority(1), key_usage(0x06)], ..upper };
+    let trust = Trust::Roots(vec![keys.cert(&root())]);
+    let chain = [keys.cert(&leaf()), keys.cert(&below), keys.cert(&renewed), keys.cert(&old)];
+    assert!(verify_server(&trust, &dns("a.example.com"), NOW, &chain).is_ok());
+}
+
+fn name_rules(keys: &Keys) {
+    // The constraint on the root, then on the intermediate.
+    let allows = |permitted: &[Vec<u8>], excluded: &[Vec<u8>], list: &[Vec<u8>], name: &Name| {
+        let rule = constraints(permitted, excluded);
+        let above = judge(keys, &with(root(), rule.clone()), &middle(), &named(list), name).is_ok();
+        let beside = judge(keys, &root(), &with(middle(), rule), &named(list), name).is_ok();
+        assert!(above == beside);
+        above
+    };
+    let dns_allows = |permitted: &[&str], excluded: &[&str], name: &str| {
+        let of = |list: &[&str]| -> Vec<Vec<u8>> { list.iter().map(|name| dns_name(name)).collect() };
+        let wanted = if name.starts_with("*.") { dns(&name.replace("*", "w")) } else { dns(name) };
+        allows(&of(permitted), &of(excluded), &[dns_name(name)], &wanted)
+    };
+    assert!(dns_allows(&["example.com"], &[], "a.example.com"), "a permitted name");
+    assert!(dns_allows(&["a.Example.com"], &[], "a.example.com"));
+    assert!(dns_allows(&["other.com", "example.com"], &[], "a.example.com"));
+    assert!(!dns_allows(&["other.com"], &[], "a.example.com"), "permitted names ignored");
+    assert!(!dns_allows(&["ample.com"], &[], "a.example.com"));
+    assert!(!dns_allows(&["b.a.example.com"], &[], "a.example.com"));
+    assert!(!dns_allows(&[], &["example.com"], "a.example.com"), "excluded names ignored");
+    assert!(!dns_allows(&["example.com"], &["a.example.com"], "a.example.com"));
+    assert!(dns_allows(&[], &["b.example.com"], "a.example.com"));
+    // A wildcard stands for many names: all must be permitted, none excluded.
+    assert!(dns_allows(&["example.com"], &[], "*.example.com"));
+    assert!(!dns_allows(&["w.example.com"], &[], "*.example.com"));
+    assert!(!dns_allows(&[], &["w.example.com"], "*.example.com"), "a wildcard over an excluded name");
+    assert!(dns_allows(&[], &["b.w.example.com"], "*.example.com"));
+    for bad in ["*.example.com", ".example.com", "example..com"] {
+        assert!(!dns_allows(&[bad], &[], "a.example.com"), "{bad}");
+    }
+
+    let net = |a, b, c, d, mask| ip_name(&[a, b, c, d, 255, 255, mask, 0]);
+    let ip_allows = |permitted: &[Vec<u8>], excluded: &[Vec<u8>]| {
+        allows(permitted, excluded, &[ip_name(&[192, 0, 2, 1])], &Name::Ip(vec![192, 0, 2, 1]))
+    };
+    assert!(ip_allows(&[net(192, 0, 2, 0, 255)], &[]));
+    assert!(ip_allows(&[net(192, 0, 3, 0, 254)], &[]));
+    assert!(!ip_allows(&[net(192, 0, 3, 0, 255)], &[]));
+    assert!(!ip_allows(&[], &[net(192, 0, 2, 0, 255)]));
+    assert!(ip_allows(&[], &[net(192, 0, 3, 0, 255)]));
+    assert!(!ip_allows(&[net(192, 0, 2, 0, 0x0f)], &[]), "a mask with a gap");
+    assert!(!ip_allows(&[ip_name(&[0; 32])], &[]), "only IPv6 is permitted");
+    // A constraint on one kind of name says nothing about the others.
+    assert!(ip_allows(&[dns_name("example.com")], &[]));
+    // Names of a kind that cannot be compared: the subject is a directory name.
+    let directory = tlv(0xa4, &[&name_of("leaf")]);
+    assert!(!good(keys, &with(root(), constraints(&[directory], &[])), &middle(), &leaf()));
+    let mail = tlv(0x81, &[b"example.com"]);
+    assert!(good(keys, &with(root(), constraints(&[mail.clone()], &[])), &middle(), &leaf()));
+    let with_mail = named(&[dns_name("a.example.com"), tlv(0x81, &[b"a@example.com"])]);
+    assert!(!good(keys, &with(root(), constraints(&[mail], &[])), &middle(), &with_mail));
+}
+
+/// Finds a path whatever the order, and gives up in bounded time.
+fn paths(keys: &Keys) {
+    let trust = Trust::Roots(vec![keys.cert(&root())]);
+    let check = |chain: &[Vec<u8>]| verify_server(&trust, &dns("a.example.com"), NOW, chain).map(|_| ());
+    // A chain of CAs from the root down to the leaf, `count` of them.
+    let long = |count: u8| {
+        const NAMES: [&str; 10] = ["root", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9"];
+        let mut chain = Vec::new();
+        for i in 1..=count {
+            let ca = Make { subject: NAMES[i as usize], issuer: NAMES[i as usize - 1], key: i, signer: i - 1, ..root() };
+            chain.insert(0, keys.cert(&ca));
+        }
+        let end = Make { issuer: NAMES[count as usize], signer: count, key: 11, ..leaf() };
+        chain.insert(0, keys.cert(&end));
+        chain
+    };
+    for count in 0..=8 {
+        let mut chain = long(count);
+        assert!(check(&chain) == Ok(()), "{count} intermediates");
+        chain[1..].reverse();
+        assert!(check(&chain) == Ok(()));
+    }
+    assert!(check(&long(9)) == Err(UNKNOWN_CA));
+
+    // Two CAs that sign each other and lead nowhere, many times over.
+    let first = keys.cert(&Make { subject: "middle", issuer: "other", key: 1, signer: 3, ..root() });
+    let second = keys.cert(&Make { subject: "other", issuer: "middle", key: 3, signer: 1, ..root() });
+    let mut circle = vec![keys.cert(&leaf())];
+    for _ in 0..100 {
+        circle.push(first.clone());
+        circle.push(second.clone());
+    }
+    assert!(check(&circle) == Err(UNKNOWN_CA));
+
+    // Certificates that look like the right one and are not, before it: some are tried in vain, too
+    // many end the search.
+    let wrong = keys.cert(&Make { signer: 3, ..middle() });
+    let mut crowd = vec![keys.cert(&leaf())];
+    crowd.resize(11, wrong.clone());
+    crowd.push(keys.cert(&middle()));
+    assert!(check(&crowd) == Ok(()));
+    crowd.truncate(1);
+    crowd.resize(101, wrong);
+    crowd.push(keys.cert(&middle()));
+    assert!(check(&crowd) == Err(UNKNOWN_CA));
+
+    // What cannot be read is passed over, but not as the first certificate.
+    assert!(check(&[keys.cert(&leaf()), vec![0x30, 0], keys.cert(&middle())]) == Ok(()));
+    assert!(check(&[]) == Err(BAD_CERTIFICATE));
+    assert!(check(&[vec![], keys.cert(&middle())]) == Err(BAD_CERTIFICATE));
+    assert!(verify_server(&Trust::Roots(vec![]), &dns("a.example.com"), NOW, &long(1)).is_err());
+}
+
+fn fingerprints(keys: &Keys) {
+    let pinned = |der: &[u8], now: u64| {
+        let mut hash = [0; 32];
+        hash.copy_from_slice(digest(Alg::Sha256, der).as_slice());
+        let trust = Trust::Fingerprints(vec![[0; 32], hash]);
+        verify_server(&trust, &dns("elsewhere.test"), now, &[der.to_vec()]).map(|_| ())
+    };
+    let own = |not_before, not_after| Make { issuer: "leaf", signer: 2, not_before, not_after, extensions: vec![], ..leaf() };
+    // Fourteen days exactly, and one second more.
+    let fortnight = keys.cert(&own("251225000000Z", "260108000000Z"));
+    assert!(pinned(&fortnight, NOW) == Ok(()));
+    assert!(pinned(&keys.cert(&own("251225000000Z", "260108000001Z")), NOW) == Err(BAD_CERTIFICATE), "over 14 days");
+    assert!(pinned(&fortnight, 1766620799) == Err(CERTIFICATE_EXPIRED));
+    assert!(pinned(&fortnight, 1767830401) == Err(CERTIFICATE_EXPIRED), "expired pin");
+    let trust = Trust::Fingerprints(vec![[1; 32]]);
+    assert!(verify_server(&trust, &dns("a.example.com"), NOW, &[fortnight]).err() == Some(UNKNOWN_CA), "not pinned");
+    let rsa = assemble(&own("251225000000Z", "260101000000Z"), &hex(RSA_SPKI), &ED25519_ALGORITHM, &ED25519_ALGORITHM, &|_| vec![0; 64]);
+    assert!(pinned(&rsa, NOW) == Err(UNSUPPORTED_CERTIFICATE), "a pinned RSA key");
+}
+
+/// Certificates signed with RSASSA-PSS, whose algorithm is written here after RFC 4055.
+fn pss(keys: &Keys) {
+    let signer = SigningKey::from_pkcs8(&hex(RSA_PKCS8)).unwrap();
+    let authority = Make { subject: "middle", ..root() };
+    let ca = assemble(&authority, &hex(RSA_SPKI), &ED25519_ALGORITHM, &ED25519_ALGORITHM, &|body| {
+        key(0).sign(ED25519, body, &mut Same).unwrap()
+    });
+    let trust = Trust::Roots(vec![keys.cert(&root())]);
+    for (scheme, hash, salt) in [(RSA_PSS_RSAE_SHA256, 1, 32), (RSA_PSS_RSAE_SHA384, 2, 48), (RSA_PSS_RSAE_SHA512, 3, 64)] {
+        let id = seq(&[&[6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, hash], &[5, 0]]);
+        let mask = seq(&[&[6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 8], &id]);
+        let parameters = seq(&[&tlv(0xa0, &[&id]), &tlv(0xa1, &[&mask]), &tlv(0xa2, &[&[2, 1, salt]])]);
+        let algorithm = seq(&[&[6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 10], &parameters]);
+        let spki = &keys.keys[2].1;
+        let end = assemble(&leaf(), spki, &algorithm, &algorithm, &|body| signer.sign(scheme, body, &mut Same).unwrap());
+        assert!(verify_server(&trust, &dns("a.example.com"), NOW, &[end.clone(), ca.clone()]).is_ok());
+        let mut changed = end;
+        let last = changed.len() - 1;
+        changed[last] ^= 1;
+        assert!(verify_server(&trust, &dns("a.example.com"), NOW, &[changed, ca.clone()]).is_err());
+    }
+}
+
+fn main() {
+    damaged(ECDSA_LEAF, ECDSA_INTERMEDIATE, ECDSA_ROOT, ECDSA_NAME, ECDSA_TIME);
+    damaged(RSA_LEAF, RSA_INTERMEDIATE, RSA_ROOT, RSA_NAME, RSA_TIME);
+    let keys = Keys::new();
+    names_of_servers(&keys);
+    validity(&keys);
+    authorities(&keys);
+    path_lengths(&keys);
+    name_rules(&keys);
+    paths(&keys);
+    fingerprints(&keys);
+    pss(&keys);
+    println!("tls_x509 ok");
+}

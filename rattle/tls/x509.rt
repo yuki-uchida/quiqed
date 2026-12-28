@@ -1,1 +1,678 @@
 //! Certificates (RFC 5280) and whether to trust them.
+//!
+//! The profile is that of the web: names from subjectAltName only (RFC 6125), and no revocation.
+//! What a certificate asks for in a critical extension that is not known here refuses it.
+use super::der::{single, Reader, GENERALIZED_TIME, OCTET_STRING, OID, SEQUENCE, UTC_TIME};
+use super::signature::{self, PublicKey};
+use crate::crypto::hash::{digest, Alg};
+
+pub enum Trust {
+    /// Certificates of authorities that are trusted as they are.
+    Roots(Vec<Vec<u8>>),
+    /// SHA-256 of certificates, as for `serverCertificateHashes` of WebTransport.
+    Fingerprints(Vec<[u8; 32]>),
+}
+
+pub enum Name {
+    Dns(Vec<u8>),
+    /// 4 or 16 bytes.
+    Ip(Vec<u8>),
+}
+
+/// The alerts of TLS that a certificate is refused with.
+pub const BAD_CERTIFICATE: u8 = 42;
+pub const UNSUPPORTED_CERTIFICATE: u8 = 43;
+pub const CERTIFICATE_EXPIRED: u8 = 45;
+pub const UNKNOWN_CA: u8 = 48;
+
+/// Bounds on the work for one chain, far above what chains of the web need.
+const MAX_INTERMEDIATES: usize = 8;
+const MAX_SIGNATURES: usize = 64;
+const MAX_NAME_COMPARISONS: usize = 250_000;
+const MAX_EXTENSIONS: usize = 64;
+
+/// The longest a certificate that is trusted by its fingerprint may be valid, in seconds.
+const MAX_PINNED_VALIDITY: i64 = 14 * 86400;
+
+// Object identifiers.
+const BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
+const KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
+const SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
+const NAME_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x1e];
+const CERTIFICATE_POLICIES: &[u8] = &[0x55, 0x1d, 0x20];
+const EXTENDED_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
+const SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+
+// Tags of `GeneralName`.
+const DNS_NAME: u8 = 0x82;
+const DIRECTORY_NAME: u8 = 0xa4;
+const IP_ADDRESS: u8 = 0x87;
+
+// Bits of the first byte of keyUsage.
+const DIGITAL_SIGNATURE: u8 = 0x80;
+const KEY_CERT_SIGN: u8 = 0x04;
+
+/// The content of each `AlgorithmIdentifier` a certificate may be signed with.
+const ECDSA_SHA256: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+const ECDSA_SHA384: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+const ED25519: &[u8] = &[0x06, 0x03, 0x2b, 0x65, 0x70];
+const RSA_SHA256: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05, 0x00];
+const RSA_SHA384: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c, 0x05, 0x00];
+const RSA_SHA512: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d, 0x05, 0x00];
+
+/// RSASSA-PSS with one hash for the message and for MGF1, and a salt as long as it (RFC 4055). The
+/// three differ in the last byte of the hash's identifier and in the length of the salt.
+fn is_pss(algorithm: &[u8], hash: u8, salt: u8) -> bool {
+    let expected = [
+        0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a, 0x30, 0x34, 0xa0, 0x0f, 0x30, 0x0d, 0x06, 0x09,
+        0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, hash, 0x05, 0x00, 0xa1, 0x1c, 0x30, 0x1a, 0x06, 0x09, 0x2a, 0x86,
+        0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+        hash, 0x05, 0x00, 0xa2, 0x03, 0x02, 0x01, salt,
+    ];
+    algorithm == expected
+}
+
+/// What is read of a certificate. All slices are of its bytes.
+struct Certificate<'a> {
+    /// The signed part, with its header.
+    tbs: &'a [u8],
+    algorithm: &'a [u8],
+    signature: &'a [u8],
+    issuer: &'a [u8],
+    subject: &'a [u8],
+    not_before: i64,
+    not_after: i64,
+    spki: &'a [u8],
+    ca: bool,
+    path_len: Option<usize>,
+    /// The first byte of keyUsage.
+    key_usage: Option<u8>,
+    /// Whether extendedKeyUsage, if there is one, allows serverAuth.
+    server_auth: bool,
+    /// The content of the `GeneralNames`, and whether the extension is critical.
+    names: Option<(&'a [u8], bool)>,
+    /// The content of `NameConstraints`.
+    constraints: Option<&'a [u8]>,
+}
+
+fn days_in(year: i64, month: i64) -> i64 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// `UTCTime` or `GeneralizedTime` in the only forms of RFC 5280 (4.1.2.5), as seconds since 1970.
+fn time(reader: &mut Reader) -> Option<i64> {
+    let (tag, text, _) = reader.element()?;
+    let year_digits = match tag {
+        UTC_TIME => 2,
+        GENERALIZED_TIME => 4,
+        _ => return None,
+    };
+    if text.len() != year_digits + 11 || text[text.len() - 1] != b'Z' {
+        return None;
+    }
+    let mut parts = [0i64; 6];
+    let mut at = 0;
+    for i in 0..6 {
+        for _ in 0..if i == 0 { year_digits } else { 2 } {
+            if !text[at].is_ascii_digit() {
+                return None;
+            }
+            parts[i] = 10 * parts[i] + (text[at] - b'0') as i64;
+            at += 1;
+        }
+    }
+    let [mut year, month, day, hour, minute, second] = parts;
+    if tag == UTC_TIME {
+        year += if year < 50 { 2000 } else { 1900 };
+    }
+    if year < 1950 || month < 1 || month > 12 || day < 1 || day > days_in(year, month) || hour > 23 || minute > 59 || second > 59
+    {
+        return None;
+    }
+    // Days since 1970-01-01, counting years from March so that the leap day comes last.
+    let year = if month <= 2 { year - 1 } else { year };
+    let month = (month + 9) % 12;
+    let days = 365 * year + year / 4 - year / 100 + year / 400 + (153 * month + 2) / 5 + day - 1 - 719468;
+    Some(86400 * days + 3600 * hour + 60 * minute + second)
+}
+
+/// Letters, digits and hyphens in labels of up to 63. A last label of digits only would make it an
+/// address.
+fn is_dns_name(name: &[u8]) -> bool {
+    if name.is_empty() || name.len() > 253 {
+        return false;
+    }
+    let mut label = 0;
+    let mut digits = true;
+    for &byte in name {
+        if byte == b'.' {
+            if label == 0 {
+                return false;
+            }
+            label = 0;
+            digits = true;
+        } else if (byte.is_ascii_alphanumeric() || byte == b'-') && label < 63 {
+            label += 1;
+            digits &= byte.is_ascii_digit();
+        } else {
+            return false;
+        }
+    }
+    label > 0 && !digits
+}
+
+/// A wildcard is the whole leftmost label, above at least two more.
+fn is_certificate_name(name: &[u8]) -> bool {
+    match name.strip_prefix(b"*.") {
+        Some(rest) => is_dns_name(rest) && rest.contains(&b'.'),
+        None => is_dns_name(name),
+    }
+}
+
+/// Ones, then zeros.
+fn is_mask(mask: &[u8]) -> bool {
+    let mut ended = false;
+    for &byte in mask {
+        if ended && byte != 0 || byte.leading_ones() + byte.trailing_zeros() < 8 {
+            return false;
+        }
+        ended |= byte != 0xff;
+    }
+    true
+}
+
+/// The `GeneralNames` of a certificate. Every name in them must be in order.
+fn alternative_names(value: &[u8]) -> Option<&[u8]> {
+    let content = single(value, SEQUENCE)?;
+    let mut names = Reader::new(content);
+    if names.is_empty() {
+        return None;
+    }
+    while !names.is_empty() {
+        let (tag, name, _) = names.element()?;
+        let good = match tag {
+            DNS_NAME => is_certificate_name(name),
+            IP_ADDRESS => name.len() == 4 || name.len() == 16,
+            _ => true,
+        };
+        if !good {
+            return None;
+        }
+    }
+    Some(content)
+}
+
+/// The next `GeneralSubtree`, which is its base only: minimum and maximum are not used on the web.
+fn subtree<'a>(list: &mut Reader<'a>) -> Option<(u8, &'a [u8])> {
+    let mut tree = list.sequence()?;
+    let (tag, base, _) = tree.element()?;
+    tree.end()?;
+    Some((tag, base))
+}
+
+fn name_constraints(value: &[u8]) -> Option<&[u8]> {
+    let content = single(value, SEQUENCE)?;
+    let mut fields = Reader::new(content);
+    if fields.is_empty() {
+        return None;
+    }
+    for tag in [0xa0, 0xa1] {
+        let Some(list) = fields.optional(tag)? else {
+            continue;
+        };
+        let mut list = Reader::new(list);
+        if list.is_empty() {
+            return None;
+        }
+        while !list.is_empty() {
+            let (tag, base) = subtree(&mut list)?;
+            let good = match tag {
+                DNS_NAME => base.is_empty() || is_dns_name(base),
+                IP_ADDRESS => (base.len() == 8 || base.len() == 32) && is_mask(&base[base.len() / 2..]),
+                _ => true,
+            };
+            if !good {
+                return None;
+            }
+        }
+    }
+    fields.end()?;
+    Some(content)
+}
+
+impl<'a> Certificate<'a> {
+    /// `None` unless it is a certificate of version 3 in DER that can be understood.
+    fn parse(der: &'a [u8]) -> Option<Certificate<'a>> {
+        let mut outer = Reader::new(single(der, SEQUENCE)?);
+        let (tag, body, tbs) = outer.element()?;
+        let algorithm = outer.read(SEQUENCE)?;
+        let signature = outer.bytes()?;
+        outer.end()?;
+        if tag != SEQUENCE {
+            return None;
+        }
+
+        let mut fields = Reader::new(body);
+        let mut version = Reader::new(fields.read(0xa0)?);
+        if version.integer()? != [2] {
+            return None;
+        }
+        version.end()?;
+        fields.integer()?; // serial number
+        // The algorithm that is signed must be the one that is used.
+        if fields.read(SEQUENCE)? != algorithm {
+            return None;
+        }
+        let issuer = fields.read(SEQUENCE)?;
+        if issuer.is_empty() {
+            return None;
+        }
+        let mut validity = fields.sequence()?;
+        let not_before = time(&mut validity)?;
+        let not_after = time(&mut validity)?;
+        validity.end()?;
+        let subject = fields.read(SEQUENCE)?;
+        let (tag, _, spki) = fields.element()?;
+        if tag != SEQUENCE {
+            return None;
+        }
+        let extensions = fields.optional(0xa3)?;
+        fields.end()?;
+
+        let mut certificate = Certificate {
+            tbs,
+            algorithm,
+            signature,
+            issuer,
+            subject,
+            not_before,
+            not_after,
+            spki,
+            ca: false,
+            path_len: None,
+            key_usage: None,
+            server_auth: true,
+            names: None,
+            constraints: None,
+        };
+        if let Some(extensions) = extensions {
+            certificate.extensions(single(extensions, SEQUENCE)?)?;
+        }
+        // Without a subject the names are all there is, and they must say so.
+        if subject.is_empty() && !matches!(certificate.names, Some((_, true))) {
+            return None;
+        }
+        Some(certificate)
+    }
+
+    fn extensions(&mut self, list: &'a [u8]) -> Option<()> {
+        let mut list = Reader::new(list);
+        let mut seen: Vec<&[u8]> = Vec::new();
+        while !list.is_empty() {
+            let mut extension = list.sequence()?;
+            let id = extension.read(OID)?;
+            let critical = extension.flag()?;
+            let value = extension.read(OCTET_STRING)?;
+            extension.end()?;
+            if seen.len() == MAX_EXTENSIONS || seen.contains(&id) {
+                return None;
+            }
+            seen.push(id);
+            if id == BASIC_CONSTRAINTS {
+                let mut fields = Reader::new(single(value, SEQUENCE)?);
+                self.ca = fields.flag()?;
+                if !fields.is_empty() {
+                    let length = fields.unsigned()?;
+                    let mut number = 0;
+                    for &byte in length {
+                        number = (256 * number + byte as usize).min(1000);
+                    }
+                    self.path_len = Some(number);
+                }
+                fields.end()?;
+            } else if id == KEY_USAGE {
+                let mut bits = Reader::new(value);
+                let (_, bytes) = bits.bit_string()?;
+                bits.end()?;
+                if !bytes.iter().any(|&byte| byte != 0) {
+                    return None;
+                }
+                self.key_usage = Some(bytes[0]);
+            } else if id == EXTENDED_KEY_USAGE {
+                let mut uses = Reader::new(single(value, SEQUENCE)?);
+                if uses.is_empty() {
+                    return None;
+                }
+                self.server_auth = false;
+                while !uses.is_empty() {
+                    self.server_auth |= uses.read(OID)? == SERVER_AUTH;
+                }
+            } else if id == SUBJECT_ALT_NAME {
+                self.names = Some((alternative_names(value)?, critical));
+            } else if id == NAME_CONSTRAINTS {
+                self.constraints = Some(name_constraints(value)?);
+            } else if critical && id != CERTIFICATE_POLICIES {
+                // Policies constrain nothing as long as no certificate demands one.
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    fn valid_at(&self, now: i64) -> bool {
+        self.not_before <= now && now <= self.not_after
+    }
+
+    fn is_self_issued(&self) -> bool {
+        self.issuer == self.subject
+    }
+
+    fn may_sign_certificates(&self) -> bool {
+        match self.key_usage {
+            Some(usage) => usage & KEY_CERT_SIGN != 0,
+            None => true,
+        }
+    }
+
+    fn is_signed_by(&self, issuer: &Certificate) -> bool {
+        let Some(key) = PublicKey::from_spki(issuer.spki) else {
+            return false;
+        };
+        let (algorithm, message, signature) = (self.algorithm, self.tbs, self.signature);
+        if algorithm == ECDSA_SHA256 {
+            return key.verify_ecdsa(Alg::Sha256, message, signature);
+        }
+        if algorithm == ECDSA_SHA384 {
+            return key.verify_ecdsa(Alg::Sha384, message, signature);
+        }
+        let scheme = if algorithm == ED25519 {
+            signature::ED25519
+        } else if algorithm == RSA_SHA256 {
+            signature::RSA_PKCS1_SHA256
+        } else if algorithm == RSA_SHA384 {
+            signature::RSA_PKCS1_SHA384
+        } else if algorithm == RSA_SHA512 {
+            signature::RSA_PKCS1_SHA512
+        } else if is_pss(algorithm, 1, 32) {
+            signature::RSA_PSS_RSAE_SHA256
+        } else if is_pss(algorithm, 2, 48) {
+            signature::RSA_PSS_RSAE_SHA384
+        } else if is_pss(algorithm, 3, 64) {
+            signature::RSA_PSS_RSAE_SHA512
+        } else {
+            return false;
+        };
+        key.verify(scheme, message, signature)
+    }
+}
+
+/// Whether `name` is `domain` or lies below it. The empty domain holds all names.
+fn is_within(name: &[u8], domain: &[u8]) -> bool {
+    if domain.is_empty() {
+        return true;
+    }
+    if name.len() < domain.len() {
+        return false;
+    }
+    let (front, end) = name.split_at(name.len() - domain.len());
+    end.eq_ignore_ascii_case(domain) && (front.is_empty() || front[front.len() - 1] == b'.')
+}
+
+/// Whether one of the names that `name` stands for lies below `domain`.
+fn touches(name: &[u8], domain: &[u8]) -> bool {
+    if is_within(name, domain) {
+        return true;
+    }
+    // A wildcard also stands for the domain itself if that is one label below the rest.
+    let Some(rest) = name.strip_prefix(b"*.") else {
+        return false;
+    };
+    match domain.iter().position(|&byte| byte == b'.') {
+        Some(dot) => domain[dot + 1..].eq_ignore_ascii_case(rest),
+        None => false,
+    }
+}
+
+fn is_in_network(address: &[u8], network: &[u8]) -> bool {
+    if network.len() != 2 * address.len() {
+        return false;
+    }
+    let (base, mask) = network.split_at(address.len());
+    (0..address.len()).all(|i| (address[i] ^ base[i]) & mask[i] == 0)
+}
+
+/// Whether the constraints of a CA allow one name of a certificate below it. A name of a kind that
+/// is constrained but cannot be compared here is not allowed.
+fn name_is_allowed(constraints: &[u8], tag: u8, name: &[u8], comparisons: &mut usize) -> Option<bool> {
+    let mut fields = Reader::new(constraints);
+    let permitted = fields.optional(0xa0)?;
+    let excluded = fields.optional(0xa1)?;
+    let mut limited = false;
+    let mut found = false;
+    for (list, excluding) in [(permitted, false), (excluded, true)] {
+        let Some(list) = list else {
+            continue;
+        };
+        let mut list = Reader::new(list);
+        while !list.is_empty() {
+            let (kind, base) = subtree(&mut list)?;
+            if *comparisons == 0 {
+                return Some(false);
+            }
+            *comparisons -= 1;
+            if kind != tag {
+                continue;
+            }
+            let matches = match tag {
+                DNS_NAME if excluding => touches(name, base),
+                DNS_NAME => is_within(name, base),
+                IP_ADDRESS => is_in_network(name, base),
+                _ => return Some(false),
+            };
+            if excluding {
+                if matches {
+                    return Some(false);
+                }
+            } else {
+                limited = true;
+                found |= matches;
+            }
+        }
+    }
+    Some(found || !limited)
+}
+
+fn names_are_allowed(constraints: &[u8], certificate: &Certificate, comparisons: &mut usize) -> bool {
+    if !certificate.subject.is_empty()
+        && name_is_allowed(constraints, DIRECTORY_NAME, certificate.subject, comparisons) != Some(true)
+    {
+        return false;
+    }
+    let Some((names, _)) = certificate.names else {
+        return true;
+    };
+    let mut names = Reader::new(names);
+    while !names.is_empty() {
+        let Some((tag, name, _)) = names.element() else {
+            return false;
+        };
+        if name_is_allowed(constraints, tag, name, comparisons) != Some(true) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The search for a path from the certificate of the server to a root.
+struct Search {
+    now: i64,
+    signatures: usize,
+    comparisons: usize,
+    /// A certificate on the way was not valid now.
+    expired: bool,
+}
+
+impl Search {
+    /// Whether `issuer` may stand above the certificates of `path`, apart from its signature.
+    fn may_issue(&mut self, issuer: &Certificate, path: &[&Certificate]) -> bool {
+        if issuer.subject != path[path.len() - 1].issuer || !issuer.ca || !issuer.may_sign_certificates() {
+            return false;
+        }
+        if !issuer.valid_at(self.now) {
+            self.expired = true;
+            return false;
+        }
+        // The certificates that a CA gives to itself do not make the path longer (RFC 5280, 6.1.4).
+        let below = path[1..].iter().filter(|certificate| !certificate.is_self_issued()).count();
+        if issuer.path_len.is_some_and(|limit| below > limit) {
+            return false;
+        }
+        let Some(constraints) = issuer.constraints else {
+            return true;
+        };
+        for i in 0..path.len() {
+            if (i == 0 || !path[i].is_self_issued()) && !names_are_allowed(constraints, path[i], &mut self.comparisons) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn signed(&mut self, certificate: &Certificate, issuer: &Certificate) -> bool {
+        if self.signatures == 0 {
+            return false;
+        }
+        self.signatures -= 1;
+        certificate.is_signed_by(issuer)
+    }
+
+    /// Puts issuers above the last certificate of `path` until a root has signed one. The calls go no
+    /// deeper than `MAX_INTERMEDIATES`.
+    fn reaches_root<'c, 'a>(
+        &mut self,
+        roots: &'c [Certificate<'a>],
+        intermediates: &'c [Certificate<'a>],
+        path: &mut Vec<&'c Certificate<'a>>,
+    ) -> bool {
+        let top = path[path.len() - 1];
+        for root in roots {
+            if self.may_issue(root, path) && self.signed(top, root) {
+                return true;
+            }
+        }
+        if path.len() > MAX_INTERMEDIATES {
+            return false;
+        }
+        for issuer in intermediates {
+            // A CA that is on the path already leads nowhere new.
+            let used = path.iter().any(|other| other.subject == issuer.subject && other.spki == issuer.spki);
+            if !used && issuer.server_auth && self.may_issue(issuer, path) && self.signed(top, issuer) {
+                path.push(issuer);
+                if self.reaches_root(roots, intermediates, path) {
+                    return true;
+                }
+                path.pop();
+            }
+        }
+        false
+    }
+}
+
+/// Whether the certificate is for `name` (RFC 6125).
+fn is_for(certificate: &Certificate, name: &Name) -> bool {
+    let (tag, wanted) = match name {
+        Name::Dns(wanted) => {
+            let wanted = wanted.strip_suffix(b".").unwrap_or(wanted);
+            if !is_dns_name(wanted) {
+                return false;
+            }
+            (DNS_NAME, wanted)
+        }
+        Name::Ip(wanted) => (IP_ADDRESS, wanted.as_slice()),
+    };
+    let Some((names, _)) = certificate.names else {
+        return false;
+    };
+    let mut names = Reader::new(names);
+    while !names.is_empty() {
+        let Some((kind, found, _)) = names.element() else {
+            return false;
+        };
+        if kind != tag {
+            continue;
+        }
+        let matches = if tag == IP_ADDRESS {
+            found == wanted
+        } else if let Some(rest) = found.strip_prefix(b"*.") {
+            match wanted.iter().position(|&byte| byte == b'.') {
+                Some(dot) => wanted[dot + 1..].eq_ignore_ascii_case(rest),
+                None => false,
+            }
+        } else {
+            found.eq_ignore_ascii_case(wanted)
+        };
+        if matches {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether to trust the chain a server with the name `name` sent, its own certificate first and the
+/// others in any order, at the time `now` in seconds since 1970. Gives the key of the server, or the
+/// alert to end the handshake with.
+pub fn verify_server(trust: &Trust, name: &Name, now: u64, chain: &[Vec<u8>]) -> Result<PublicKey, u8> {
+    let Some(first) = chain.first() else {
+        return Err(BAD_CERTIFICATE);
+    };
+    let Some(leaf) = Certificate::parse(first) else {
+        return Err(BAD_CERTIFICATE);
+    };
+    let Some(key) = PublicKey::from_spki(leaf.spki) else {
+        return Err(UNSUPPORTED_CERTIFICATE);
+    };
+    let now = now.min(i64::MAX as u64) as i64;
+    if !leaf.valid_at(now) {
+        return Err(CERTIFICATE_EXPIRED);
+    }
+    let roots = match trust {
+        // The requirements of https://www.w3.org/TR/webtransport/#custom-certificate-requirements.
+        // The fingerprint stands for the name.
+        Trust::Fingerprints(fingerprints) => {
+            let hash = digest(Alg::Sha256, first);
+            if !fingerprints.iter().any(|fingerprint| fingerprint.as_slice() == hash.as_slice()) {
+                return Err(UNKNOWN_CA);
+            }
+            if leaf.not_after - leaf.not_before > MAX_PINNED_VALIDITY {
+                return Err(BAD_CERTIFICATE);
+            }
+            if key.is_rsa() {
+                return Err(UNSUPPORTED_CERTIFICATE);
+            }
+            return Ok(key);
+        }
+        Trust::Roots(roots) => roots,
+    };
+    // A certificate of a CA is not one of a server, and only a CA constrains names.
+    let usable = !leaf.ca
+        && leaf.constraints.is_none()
+        && leaf.server_auth
+        && leaf.key_usage.map_or(true, |usage| usage & DIGITAL_SIGNATURE != 0 && usage & KEY_CERT_SIGN == 0);
+    if !usable || !is_for(&leaf, name) {
+        return Err(BAD_CERTIFICATE);
+    }
+    // What cannot be read is left out; a path may do without it.
+    let roots: Vec<Certificate> = roots.iter().filter_map(|der| Certificate::parse(der)).collect();
+    let intermediates: Vec<Certificate> = chain[1..].iter().filter_map(|der| Certificate::parse(der)).collect();
+    let mut search = Search { now, signatures: MAX_SIGNATURES, comparisons: MAX_NAME_COMPARISONS, expired: false };
+    let mut path = vec![&leaf];
+    if search.reaches_root(&roots, &intermediates, &mut path) {
+        return Ok(key);
+    }
+    Err(if search.expired { CERTIFICATE_EXPIRED } else { UNKNOWN_CA })
+}
