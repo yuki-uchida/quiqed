@@ -224,6 +224,9 @@ def decided():
         ("a subtree that is no Name", "no", constrained_to([], excluded=[made.directory(made.NULL)])),
         # RFC 5280, 4.1.2.2: users should handle serial numbers that are negative or zero.
         ("a negative serial number", "ok", lambda root, ca, server: setattr(server, "serial", -1)),
+        # RFC 5280, 4.1.2.5: UTCTime begins in 1950, and GeneralizedTime is for the years from 2050.
+        ("notBefore in 1949", "no",
+         lambda root, ca, server: setattr(server, "not_before", made.tlv(0x18, b"19491231235959Z"))),
     ]
     for name, answer, change in cases:
         yield f"decided, {name}", small(change), answer
