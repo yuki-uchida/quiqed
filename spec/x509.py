@@ -183,6 +183,11 @@ def fingerprinted(question):
     return "x509-pinned", question[1], hashlib.sha256(server).hexdigest(), server.hex()
 
 
+def off_the_curve(root, ca, server):
+    spki = server.key.spki
+    server.fields["spki"] = spki[:-1] + bytes([spki[-1] ^ 1])
+
+
 def decided():
     """Cases that random_x509.py found the languages to differ on, or that they both had wrong, with the answer of the
     RFC or of docs/tls.md."""
@@ -227,6 +232,8 @@ def decided():
         # RFC 5280, 4.1.2.5: UTCTime begins in 1950, and GeneralizedTime is for the years from 2050.
         ("notBefore in 1949", "no",
          lambda root, ca, server: setattr(server, "not_before", made.tlv(0x18, b"19491231235959Z"))),
+        # RFC 8446, 4.2.8.2 and RFC 5480, 2.2: a key is a point of its curve.
+        ("a key that is no point of its curve", "no", off_the_curve),
     ]
     for name, answer, change in cases:
         yield f"decided, {name}", small(change), answer
