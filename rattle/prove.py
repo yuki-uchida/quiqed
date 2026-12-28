@@ -42,6 +42,10 @@ MUTATIONS = [
     ("src/ranges.rt", "if self.ranges[mid].1 < n {", "if self.ranges[mid].1 <= n {"),
     ("src/ranges.rt", "if n < end => start <= n,", "if n <= end => start <= n,"),
     ("src/ranges.rt", "self.ranges[drop - 1].1;", "self.ranges[drop - 1].0;"),
+    ("src/ranges.rt", "self.ranges[to].0 <= end {", "self.ranges[to].0 < end {"),
+    ("src/ranges.rt", "high = high.max(b);", "high = high.max(end);"),
+    ("src/ranges.rt", "let right = end < b;", "let right = end <= b;"),
+    ("src/ranges.rt", "} else if b <= start {", "} else if b < start {"),
 ]
 
 # Attributes and clauses that only the prover reads.

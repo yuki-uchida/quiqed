@@ -1,0 +1,399 @@
+-- What `insert` and `remove` promise, about the lists alone: the code's part is to show that it
+-- builds these lists under these conditions.
+from RattleGenerated.Prelude use ThisTarget
+mod Update ⦃this_target : ThisTarget⦄ where
+
+from Rattle.proved.crate.proofs.Splice use
+    Outside, Ranges, at_drop, ends_rise, in_middle, inside, into_middle, into_outside, origin,
+    present, single, splice, splice_canonical
+from Rattle.proved.specs use Canonical, Inserted, Member, Removed
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from RattleGenerated.Prelude use ltb
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.List use drop, get_elem?, length, set, take
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the lists that the code builds
+
+-- The code says `i + 1`, which is `suc i` only by arithmetic, not by computation.
+set_step : (c : Ranges) (i : ℕ) (x : ℕ × ℕ) → i < length c → set c i x ≡ splice c i (suc i) [ x ]
+set_step [] _ _ less = absurd (grind only less)
+set_step (_ ∷ _) zero _ _ = refl
+set_step (first ∷ rest) (suc i) x less =
+  let smaller : i < length rest = grind only less in
+  ap (λ r. first ∷ r) (set_step rest i x smaller)
+
+insert_step : (c : Ranges) (i : ℕ) (x y : ℕ × ℕ) → i < length c
+    → take (suc i) (set c i x) ++ (y ∷ drop (suc i) (set c i x)) ≡ splice c i (suc i) [ x, y ]
+insert_step [] _ _ _ less = absurd (grind only less)
+insert_step (_ ∷ _) zero _ _ _ = refl
+insert_step (first ∷ rest) (suc i) x y less =
+  let smaller : i < length rest = grind only less in
+  ap (λ r. first ∷ r) (insert_step rest i x y smaller)
+
+drain_step : (c : Ranges) (f t : ℕ) (x : ℕ × ℕ) → f < length c → f < t
+    → take (suc f) (set c f x) ++ drop t (set c f x) ≡ splice c f t [ x ]
+drain_step [] _ _ _ less _ = absurd (grind only less)
+drain_step (_ ∷ _) zero zero _ _ order = absurd (omega only order)
+drain_step (_ ∷ _) zero (suc _) _ _ _ = refl
+drain_step (_ ∷ _) (suc _) zero _ _ order = absurd (omega only order)
+drain_step (first ∷ rest) (suc f) (suc t) x less order =
+  let smaller : f < length rest = grind only less in
+  let still : f < t = omega order in
+  ap (λ r. first ∷ r) (drain_step rest f t x smaller still)
+
+pub set_splice : (c : Ranges) (i : ℕ) (x : ℕ × ℕ) → i < length c → set c i x ≡ splice c i (i + 1) [ x ]
+set_splice c i x less =
+  let same : i + 1 ≡ suc i = omega in
+  set_step c i x less ∙ ap (λ j. splice c i j [ x ]) (sym same)
+
+pub set_then_insert : (c : Ranges) (i : ℕ) (x y : ℕ × ℕ) → i < length c
+    → take (i + 1) (set c i x) ++ (y ∷ drop (i + 1) (set c i x)) ≡ splice c i (i + 1) [ x, y ]
+set_then_insert c i x y less =
+  let same : i + 1 ≡ suc i = omega in
+  ap (λ j. take j (set c i x) ++ (y ∷ drop j (set c i x))) same ∙ insert_step c i x y less
+    ∙ ap (λ j. splice c i j [ x, y ]) (sym same)
+
+pub set_then_drain : (c : Ranges) (f t : ℕ) (x : ℕ × ℕ) → f < length c → f < t
+    → take (f + 1) (set c f x) ++ drop t (set c f x) ≡ splice c f t [ x ]
+set_then_drain c f t x less order =
+  let same : f + 1 ≡ suc f = omega in
+  ap (λ j. take j (set c f x) ++ drop t (set c f x)) same ∙ drain_step c f t x less order
+
+-- ---- insert
+
+-- The ranges from `f` up to `t` are those that touch [s, e); one range [low, high) replaces them.
+pub inserted : (old : Ranges) (f t low high s e : ℕ)
+    → Canonical old → f ≤ t → t ≤ length old → s < e → low ≤ s → e ≤ high
+    → (low ≡ s) ⊎ (f < t) × ((b : ℕ) × (get_elem? old f ≡ some (low, b)))
+    → (high ≡ e) ⊎ (f < t) × ((a : ℕ) × (get_elem? old (t - 1) ≡ some (a, high)))
+    → ((i a b : ℕ) → f ≤ i → i < t → get_elem? old i ≡ some (a, b) → (low ≤ a) × (b ≤ high) × (a ≤ e))
+    → ((i a b : ℕ) → i < f → get_elem? old i ≡ some (a, b) → b < s)
+    → ((i a b : ℕ) → f ≤ i → get_elem? old i ≡ some (a, b) → s ≤ b)
+    → ((a b : ℕ) → get_elem? old t ≡ some (a, b) → e < a)
+    → Inserted old (splice old f t [ (low, high) ]) s e
+inserted old f t low high s e good ordered fits real early late lower upper covered before after next =
+  let room : f ≤ length old = omega (ordered, fits) in
+  let new = splice old f t [ (low, high) ] in
+  let only_one : (j c d : ℕ) → get_elem? [ (low, high) ] j ≡ some (c, d) → (c ≡ low) × (d ≡ high) =
+    λ j c d found.
+      let same : (c, d) ≡ (low, high) = (single (low, high) (c, d) j found).1 in
+      (ap (λ p. p.0) same, ap (λ p. p.1) same) in
+  let one : Canonical [ (low, high) ] = record {
+    nonempty = λ j c d found.
+      let is = only_one j c d found in
+      omega (is.0, is.1, early, late, real);
+    apart = λ i j a b c d less first second.
+      let here : j ≡ 0 = (single (low, high) (c, d) j second).0 in
+      absurd (omega only (less, here));
+  } in
+  let left : (i j a b c d : ℕ) → i < f → get_elem? old i ≡ some (a, b)
+      → get_elem? [ (low, high) ] j ≡ some (c, d) → b < c =
+    λ i j a b c d under first second.
+      let is : c ≡ low = (only_one j c d second).0 in
+      let short : b < s = before i a b under first in
+      elim lower [
+        inl same ↦ omega (short, is, same)
+      | inr way ↦
+          let gap : b < low = good.apart i f a b low way.1.0 under first way.1.1 in
+          omega (gap, is)
+      ] in
+  let right : (j k a b c d : ℕ) → t ≤ k → get_elem? [ (low, high) ] j ≡ some (c, d)
+      → get_elem? old k ≡ some (a, b) → d < a =
+    λ j k a b c d over first second.
+      let is : d ≡ high = (only_one j c d first).1 in
+      let stored : k < length old = inside old k (a, b) second in
+      let there : t < length old = omega (over, stored) in
+      let at_t = present old t there in
+      let past : e < at_t.0.0 = next at_t.0.0 at_t.0.1 at_t.1 in
+      by_bool (ltb t k)
+        (λ yes.
+          let beyond : t < k = grind only yes in
+          let gap : at_t.0.1 < a =
+            good.apart t k at_t.0.0 at_t.0.1 a b beyond at_t.1 second in
+          let full : at_t.0.0 < at_t.0.1 = good.nonempty t at_t.0.0 at_t.0.1 at_t.1 in
+          elim upper [
+            inl same ↦ omega (past, full, gap, is, same)
+          | inr way ↦
+              let order : t - 1 < k = omega (beyond, way.0) in
+              let apart : high < a = good.apart (t - 1) k way.1.0 high a b order way.1.1 second in
+              omega (apart, is)
+          ])
+        λ no.
+          let same_index : k ≡ t = grind only (no, over) in
+          let again : some (a, b) ≡ some (at_t.0.0, at_t.0.1) =
+            sym second ∙ ap (get_elem? old) same_index ∙ at_t.1 in
+          let starts : a ≡ at_t.0.0 = grind only again in
+          elim upper [
+            inl same ↦ omega (past, starts, is, same)
+          | inr way ↦
+              let order : t - 1 < k = omega (same_index, way.0) in
+              let apart : high < a = good.apart (t - 1) k way.1.0 high a b order way.1.1 second in
+              omega (apart, is)
+          ] in
+  let new_good : Canonical new =
+    splice_canonical old [ (low, high) ] f t good one ordered room left right in
+  let middle : (n : ℕ) → low ≤ n → n < high → Member new n =
+    λ n from under.
+      let held : Member [ (low, high) ] n = (0, low, high, refl, from, under) in
+      into_middle old [ (low, high) ] f t n room held in
+  record {
+    canonical = new_good;
+    only = λ n member.
+      let i = member.0 in
+      let a = member.1 in
+      let b = member.2 in
+      let from : a ≤ n = member.4 in
+      let under : n < b = member.5 in
+      let source = origin old [ (low, high) ] f t i (a, b) room member.3 in
+      elim source [
+        inl way ↦ inl (i, a, b, way.1, from, under)
+      | inr rest ↦ elim rest [
+          inl way ↦
+            let is = only_one way.0 a b way.2 in
+            by_bool (ltb n s)
+              (λ yes.
+                let small : n < s = grind only yes in
+                elim lower [
+                  inl same ↦ absurd (omega only (small, same, is.0, from))
+                | inr first ↦
+                    let ends : s ≤ first.1.0 =
+                      after f low first.1.0 (omega) first.1.1 in
+                    let starts : low ≤ n = omega (is.0, from) in
+                    let inside_first : n < first.1.0 = omega (small, ends) in
+                    inl (f, low, first.1.0, first.1.1, starts, inside_first)
+                ])
+              λ no.
+                by_bool (ltb n e)
+                  (λ yes2.
+                    let big : s ≤ n = grind only no in
+                    let small : n < e = grind only yes2 in
+                    inr (big, small))
+                  λ no2.
+                    let big : e ≤ n = grind only no2 in
+                    elim upper [
+                      inl same ↦ absurd (omega only (big, same, is.1, under))
+                    | inr last ↦
+                        let index : f ≤ t - 1 = omega last.0 in
+                        let previous : t - 1 < t = omega last.0 in
+                        let held = covered (t - 1) last.1.0 high index previous last.1.1 in
+                        let starts : last.1.0 ≤ n = omega (held.2, big) in
+                        let ends : n < high = omega (is.1, under) in
+                        inl (t - 1, last.1.0, high, last.1.1, starts, ends)
+                    ]
+        | inr way ↦
+            let found : get_elem? old (t + way.0) ≡ some (a, b) = way.2 in
+            inl (t + way.0, a, b, found, from, under)
+        ]
+      ];
+    keeps = λ n member.
+      let i = member.0 in
+      let a = member.1 in
+      let b = member.2 in
+      let found : get_elem? old i ≡ some (a, b) = member.3 in
+      let from : a ≤ n = member.4 in
+      let under : n < b = member.5 in
+      by_bool (ltb i f)
+        (λ yes.
+          let under_f : i < f = grind only yes in
+          let held : Outside old f t n = (i, a, b, inl under_f, found, from, under) in
+          into_outside old [ (low, high) ] f t n ordered room held)
+        λ no.
+          by_bool (ltb i t)
+            (λ yes2.
+              let from_f : f ≤ i = grind only no in
+              let under_t : i < t = grind only yes2 in
+              let held = covered i a b from_f under_t found in
+              let starts : low ≤ n = omega (held.0, from) in
+              let ends : n < high = omega (held.1, under) in
+              middle n starts ends)
+            λ no2.
+              let over : t ≤ i = grind only no2 in
+              let held : Outside old f t n = (i, a, b, inr over, found, from, under) in
+              into_outside old [ (low, high) ] f t n ordered room held;
+    adds = λ n from under.
+      let starts : low ≤ n = omega (early, from) in
+      let ends : n < high = omega (late, under) in
+      middle n starts ends;
+  }
+
+-- ---- remove
+
+-- The range [a, b) at `at` gives way to `m`, which lies inside it.
+pub replaced_canonical : (c m : Ranges) (at a b : ℕ) → Canonical c
+    → get_elem? c at ≡ some (a, b) → Canonical m
+    → ((j x y : ℕ) → get_elem? m j ≡ some (x, y) → (a ≤ x) × (y ≤ b))
+    → Canonical (splice c at (at + 1) m)
+replaced_canonical c m at a b good here mgood within =
+  let stored : at < length c = inside c at (a, b) here in
+  let ordered : at ≤ at + 1 = omega in
+  let room : at ≤ length c = omega stored in
+  splice_canonical c m at (at + 1) good mgood ordered room
+    (λ i j x y z w under first second.
+      let gap : y < a = good.apart i at x y a b under first here in
+      let bounds = within j z w second in
+      omega (gap, bounds.0))
+    λ j k x y z w over first second.
+      let order : at < k = omega over in
+      let gap : b < x = good.apart at k a b x y order here second in
+      let bounds = within j z w first in
+      omega (gap, bounds.1)
+
+-- Members of the new list were members before.
+pub replaced_only : (c m : Ranges) (at a b n : ℕ) → get_elem? c at ≡ some (a, b)
+    → ((j x y : ℕ) → get_elem? m j ≡ some (x, y) → (a ≤ x) × (y ≤ b))
+    → Member (splice c at (at + 1) m) n → Member c n
+replaced_only c m at a b n here within member =
+  let stored : at < length c = inside c at (a, b) here in
+  let room : at ≤ length c = omega stored in
+  let i = member.0 in
+  let x = member.1 in
+  let y = member.2 in
+  let from : x ≤ n = member.4 in
+  let under : n < y = member.5 in
+  elim (origin c m at (at + 1) i (x, y) room member.3) [
+    inl way ↦ (i, x, y, way.1, from, under)
+  | inr rest ↦ elim rest [
+      inl way ↦
+        let bounds = within way.0 x y way.2 in
+        let starts : a ≤ n = omega (bounds.0, from) in
+        let ends : n < b = omega (bounds.1, under) in
+        (at, a, b, here, starts, ends)
+    | inr way ↦
+        let found : get_elem? c (at + 1 + way.0) ≡ some (x, y) = way.2 in
+        (at + 1 + way.0, x, y, found, from, under)
+    ]
+  ]
+
+-- Members outside what was taken out stay.
+pub replaced_keeps : (c m : Ranges) (at a b s e n : ℕ) → get_elem? c at ≡ some (a, b)
+    → ((n : ℕ) → a ≤ n → n < b → (n < s) ⊎ (e ≤ n) → Member m n)
+    → Member c n → (n < s) ⊎ (e ≤ n) → Member (splice c at (at + 1) m) n
+replaced_keeps c m at a b s e n here cover member outside =
+  let stored : at < length c = inside c at (a, b) here in
+  let room : at ≤ length c = omega stored in
+  let ordered : at ≤ at + 1 = omega in
+  let i = member.0 in
+  let x = member.1 in
+  let y = member.2 in
+  let found : get_elem? c i ≡ some (x, y) = member.3 in
+  let from : x ≤ n = member.4 in
+  let under : n < y = member.5 in
+  by_bool (ltb i at)
+    (λ yes.
+      let early : i < at = grind only yes in
+      let held : Outside c at (at + 1) n = (i, x, y, inl early, found, from, under) in
+      into_outside c m at (at + 1) n ordered room held)
+    λ no.
+      by_bool (ltb at i)
+        (λ yes2.
+          let late : at + 1 ≤ i = grind only yes2 in
+          let held : Outside c at (at + 1) n = (i, x, y, inr late, found, from, under) in
+          into_outside c m at (at + 1) n ordered room held)
+        λ no2.
+          let same : i ≡ at = grind only (no, no2) in
+          let again : some (x, y) ≡ some (a, b) = sym found ∙ ap (get_elem? c) same ∙ here in
+          let starts : x ≡ a = grind only again in
+          let ends : y ≡ b = grind only again in
+          let low : a ≤ n = omega (starts, from) in
+          let high : n < b = omega (ends, under) in
+          into_middle c m at (at + 1) n room (cover n low high outside)
+
+-- At a return inside the loop the ranges before `at` end by `s`, and those after it start past `e`.
+pub removed_here : (first c m : Ranges) (at a b s e : ℕ)
+    → Canonical c → get_elem? c at ≡ some (a, b) → e < b → Canonical m
+    → ((j x y : ℕ) → get_elem? m j ≡ some (x, y) → (a ≤ x) × (y ≤ b))
+    → ((n : ℕ) → a ≤ n → n < b → (n < s) ⊎ (e ≤ n) → Member m n)
+    → ((n : ℕ) → Member m n → (n < s) ⊎ (e ≤ n))
+    → ((i x y : ℕ) → i < at → get_elem? c i ≡ some (x, y) → y ≤ s)
+    → ((n : ℕ) → Member c n → Member first n)
+    → ((n : ℕ) → Member first n → (n < s) ⊎ (e ≤ n) → Member c n)
+    → Removed first (splice c at (at + 1) m) s e
+removed_here first c m at a b s e good here past mgood within cover clear done only_old keeps_old =
+  let stored : at < length c = inside c at (a, b) here in
+  let room : at ≤ length c = omega stored in
+  record {
+    canonical = replaced_canonical c m at a b good here mgood within;
+    only = λ n member.
+      let was : Member first n = only_old n (replaced_only c m at a b n here within member) in
+      let i = member.0 in
+      let x = member.1 in
+      let y = member.2 in
+      let from : x ≤ n = member.4 in
+      let under : n < y = member.5 in
+      let out : (n < s) ⊎ (e ≤ n) =
+        elim (origin c m at (at + 1) i (x, y) room member.3) [
+          inl way ↦
+            let ends : y ≤ s = done i x y way.0 way.1 in
+            let small : n < s = omega (ends, under) in
+            inl small
+        | inr rest ↦ elim rest [
+            inl way ↦ clear n (way.0, x, y, way.2, from, under)
+          | inr way ↦
+              let order : at < at + 1 + way.0 = omega in
+              let gap : b < x = good.apart at (at + 1 + way.0) a b x y order here way.2 in
+              let big : e ≤ n = omega (past, gap, from) in
+              inr big
+          ]
+        ] in
+      (was, out);
+    keeps = λ n member outside.
+      replaced_keeps c m at a b s e n here cover (keeps_old n member outside) outside;
+  }
+
+-- ---- the ranges that take the place of one
+
+pub none_canonical : Canonical []
+none_canonical = record {
+  nonempty = λ _ _ _ found. absurd (grind only found);
+  apart = λ _ _ _ _ _ _ _ found _. absurd (grind only found);
+}
+
+pub one_canonical : (x y : ℕ) → x < y → Canonical [ (x, y) ]
+one_canonical x y real = record {
+  nonempty = λ j c d found.
+    let same : (c, d) ≡ (x, y) = (single (x, y) (c, d) j found).1 in
+    let is_c : c ≡ x = ap (λ p. p.0) same in
+    let is_d : d ≡ y = ap (λ p. p.1) same in
+    omega (real, is_c, is_d);
+  apart = λ i j a b c d less first second.
+    let here : j ≡ 0 = (single (x, y) (c, d) j second).0 in
+    absurd (omega only (less, here));
+}
+
+pub pair : (x y found : ℕ × ℕ) (j : ℕ) → get_elem? [ x, y ] j ≡ some found
+    → (j ≡ 0) × (found ≡ x) ⊎ (j ≡ 1) × (found ≡ y)
+pair _ _ _ zero got = inl (refl, grind only got)
+pair _ _ _ (suc zero) got = inr (refl, grind only got)
+pair _ _ _ (suc (suc _)) got = absurd (grind only got)
+
+pub two_canonical : (x y z w : ℕ) → x < y → y < z → z < w → Canonical [ (x, y), (z, w) ]
+two_canonical x y z w first_real gap second_real = record {
+  nonempty = λ j c d found. elim (pair (x, y) (z, w) (c, d) j found) [
+    inl way ↦
+      let is_c : c ≡ x = ap (λ p. p.0) way.1 in
+      let is_d : d ≡ y = ap (λ p. p.1) way.1 in
+      omega (first_real, is_c, is_d)
+  | inr way ↦
+      let is_c : c ≡ z = ap (λ p. p.0) way.1 in
+      let is_d : d ≡ w = ap (λ p. p.1) way.1 in
+      omega (second_real, is_c, is_d)
+  ];
+  apart = λ i j a b c d less first second.
+    elim (pair (x, y) (z, w) (a, b) i first) [
+      inl one ↦ elim (pair (x, y) (z, w) (c, d) j second) [
+        inl two ↦ absurd (omega only (less, one.0, two.0))
+      | inr two ↦
+          let is_b : b ≡ y = ap (λ p. p.1) one.1 in
+          let is_c : c ≡ z = ap (λ p. p.0) two.1 in
+          omega (gap, is_b, is_c)
+      ]
+    | inr one ↦ elim (pair (x, y) (z, w) (c, d) j second) [
+        inl two ↦ absurd (omega only (less, one.0, two.0))
+      | inr two ↦ absurd (omega only (less, one.0, two.0))
+      ]
+    ];
+}
