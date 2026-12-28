@@ -1,0 +1,215 @@
+namespace quiqed.crypto.chacha
+
+// ChaCha20-Poly1305 (RFC 8439). The time depends on the lengths only.
+
+@inline
+@overflow(wrap)
+priv fn quarter_round(mut s: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    s[a] += s[b]
+    s[d] = (s[d] ^ s[a]).rotate_left(16)
+    s[c] += s[d]
+    s[b] = (s[b] ^ s[c]).rotate_left(12)
+    s[a] += s[b]
+    s[d] = (s[d] ^ s[a]).rotate_left(8)
+    s[c] += s[d]
+    s[b] = (s[b] ^ s[c]).rotate_left(7)
+}
+
+/// The state before the rounds; word 12 is the counter.
+priv fn start(key: [u8; 32], counter: u32, nonce: [u8; 12]) -> [u32; 16] {
+    let s = [0u32; 16]
+    s[0] = 0x61707865
+    s[1] = 0x3320646e
+    s[2] = 0x79622d32
+    s[3] = 0x6b206574
+    for i in 0..8 {
+        s[4 + i] = std.bytes.load_u32_le(key, 4 * i)
+    }
+    s[12] = counter
+    for i in 0..3 {
+        s[13 + i] = std.bytes.load_u32_le(nonce, 4 * i)
+    }
+    s
+}
+
+@overflow(wrap)
+priv fn words(input: [u32; 16]) -> [u32; 16] {
+    let s = input
+    for _ in 0..10 {
+        for i in 0..4 {
+            quarter_round(mut s, i, i + 4, i + 8, i + 12)
+        }
+        for i in 0..4 {
+            quarter_round(mut s, i, (i + 1) % 4 + 4, (i + 2) % 4 + 8, (i + 3) % 4 + 12)
+        }
+    }
+    for i in 0..16 {
+        s[i] += input[i]
+    }
+    s
+}
+
+/// A block of the key stream. QUIC also protects its headers with it.
+pub fn block(key: [u8; 32], counter: u32, nonce: [u8; 12]) -> [u8; 64] {
+    let s = words(start(key, counter, nonce))
+    let out = [0u8; 64]
+    for i in 0..16 {
+        std.bytes.store_u32_le_slice(mut out, 4 * i, s[i])
+    }
+    out
+}
+
+/// Poly1305 of whole blocks, which is all that the AEAD needs. The sum is
+/// `high * 2^128 + h1 * 2^64 + h0`, modulo 2^130 - 5, where `high` stays below 5.
+pub struct Poly1305 {
+    r0: u64
+    r1: u64
+    end0: u64
+    end1: u64
+    h0: u64
+    h1: u64
+    high: u64
+}
+
+/// The key is the first 32 bytes.
+pub fn Poly1305.new(key: [u8; 64]) -> Poly1305 {
+    Poly1305 {
+        r0: std.bytes.load_u64_le(key, 0) & 0x0ffffffc0fffffff,
+        r1: std.bytes.load_u64_le(key, 8) & 0x0ffffffc0ffffffc,
+        end0: std.bytes.load_u64_le(key, 16),
+        end1: std.bytes.load_u64_le(key, 24),
+        h0: 0,
+        h1: 0,
+        high: 0,
+    }
+}
+
+/// Adds one block of 16 bytes.
+@inline
+@overflow(wrap)
+priv fn Poly1305.add(mut p: Poly1305, m0: u64, m1: u64) {
+    // r1 is a multiple of 4, thus 2^128 r1 = 2^130 r1 / 4 = 5 r1 / 4.
+    let folded = p.r1 + (p.r1 >> 2)
+    let (h0, carry) = std.u64.add_carry(p.h0, m0, 0)
+    let (h1, carry) = std.u64.add_carry(p.h1, m1, carry)
+    let high = p.high + carry + 1
+
+    let a = std.u64.mul_wide(h0, p.r0)
+    let b = std.u64.mul_wide(h1, folded)
+    let (first, carry) = std.u64.add_carry(a.lo, b.lo, 0)
+    let first_high = a.hi + b.hi + carry
+
+    let c = std.u64.mul_wide(h0, p.r1)
+    let d = std.u64.mul_wide(h1, p.r0)
+    let (second, carry) = std.u64.add_carry(c.lo, d.lo, 0)
+    let second_high = c.hi + d.hi + carry
+    let (second, carry) = std.u64.add_carry(second, high * folded, 0)
+    let second_high = second_high + carry
+    let (second, carry) = std.u64.add_carry(second, first_high, 0)
+    let top = high * p.r0 + second_high + carry
+
+    // What is above 2^130 counts five times.
+    let (low, carry) = std.u64.add_carry(first, (top >> 2) + (top & ~3), 0)
+    let (middle, carry) = std.u64.add_carry(second, 0, carry)
+    p.h0 = low
+    p.h1 = middle
+    p.high = (top & 3) + carry
+}
+
+/// Adds the data, with zeros until the last block is full.
+pub fn Poly1305.update(mut p: Poly1305, data: [u8]) {
+    let at: u64 = 0
+    while at + 16 <= data.len() {
+        p.add(std.bytes.load_u64_le(data, at), std.bytes.load_u64_le(data, at + 8))
+        at += 16
+    }
+    if at < data.len() {
+        let block = [0u8; 16]
+        for i in 0..data.len() - at {
+            block[i] = data[at + i]
+        }
+        p.add(std.bytes.load_u64_le(block, 0), std.bytes.load_u64_le(block, 8))
+    }
+}
+
+@overflow(wrap)
+pub fn Poly1305.finish(p: Poly1305) -> [u8; 16] {
+    // Less 2^130 - 5, if it is not below that.
+    let (low, carry) = std.u64.add_carry(p.h0, 5, 0)
+    let (middle, carry) = std.u64.add_carry(p.h1, 0, carry)
+    let above = quiqed.crypto.constant_time.mask((p.high + carry) >> 2)
+    let low = quiqed.crypto.constant_time.select(above, low, p.h0)
+    let middle = quiqed.crypto.constant_time.select(above, middle, p.h1)
+    let (low, carry) = std.u64.add_carry(low, p.end0, 0)
+    let (middle, _) = std.u64.add_carry(middle, p.end1, carry)
+    let out = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut out, 0, low)
+    std.bytes.store_u64_le_slice(mut out, 8, middle)
+    out
+}
+
+@derive(Copy)
+pub struct ChaCha20Poly1305 {
+    key: [u8; 32]
+}
+
+/// Nothing when the key has not 32 bytes.
+pub fn ChaCha20Poly1305.new(key: [u8]) -> Option<ChaCha20Poly1305> {
+    if key.len() != 32 {
+        return .None
+    }
+    let own = [0u8; 32]
+    for i in 0..32 {
+        own[i] = key[i]
+    }
+    .Some(ChaCha20Poly1305 { key: own })
+}
+
+priv fn ChaCha20Poly1305.tag(c: ChaCha20Poly1305, nonce: [u8; 12], aad: [u8], data: [u8]) -> [u8; 16] {
+    let poly = Poly1305.new(block(c.key, 0, nonce))
+    poly.update(aad)
+    poly.update(data)
+    poly.add(aad.len(), data.len())
+    poly.finish()
+}
+
+/// Encrypts and decrypts.
+@overflow(wrap)
+priv fn ChaCha20Poly1305.crypt(c: ChaCha20Poly1305, nonce: [u8; 12], mut data: [u8]) {
+    let input = start(c.key, 1, nonce)
+    let at: u64 = 0
+    while at + 64 <= data.len() {
+        let stream = words(input)
+        for i in 0..16 {
+            let word = std.bytes.load_u32_le(data, at + 4 * i)
+            std.bytes.store_u32_le_slice(mut data, at + 4 * i, word ^ stream[i])
+        }
+        input[12] += 1
+        at += 64
+    }
+    if at < data.len() {
+        let stream = words(input)
+        for i in 0..data.len() - at {
+            data[at + i] ^= (stream[i / 4] >> (8 * (i % 4).to_u32())).to_u8()
+        }
+    }
+}
+
+/// Encrypts the data and returns the tag.
+pub fn ChaCha20Poly1305.seal(c: ChaCha20Poly1305, nonce: [u8; 12], aad: [u8], mut data: [u8]) -> [u8; 16] {
+    c.crypt(nonce, mut data)
+    c.tag(nonce, aad, data)
+}
+
+/// Decrypts the data. If the tag is wrong, zeros are left and the result is `false`.
+pub fn ChaCha20Poly1305.open(c: ChaCha20Poly1305, nonce: [u8; 12], aad: [u8], mut data: [u8], tag: [u8]) -> bool {
+    let genuine = quiqed.crypto.constant_time.equal(c.tag(nonce, aad, data), tag)
+    if genuine {
+        c.crypt(nonce, mut data)
+    } else {
+        for i in 0..data.len() {
+            data[i] = 0
+        }
+    }
+    genuine
+}
