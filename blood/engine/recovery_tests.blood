@@ -1,0 +1,350 @@
+namespace quiqed.engine.recovery
+
+// Loss recovery and congestion control against plain lists and the formulas of RFC 9002.
+
+priv struct Mine {
+    pn: u64
+    time: u64
+    eliciting: bool
+}
+
+priv fn pns(list: [Mine]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in list {
+        out.push(p.pn)
+    }
+    out
+}
+
+priv fn pns_of(list: [Sent<u64>]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..list.len() {
+        out.push(list[i].pn)
+    }
+    out
+}
+
+priv fn acked_or_refused(mut sp: SentPackets<u64>, ranges: quiqed.engine.ranges.RangeSet) -> Option<Vec<Sent<u64>>> {
+    try {
+        .Some(sp.ack(ranges)?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn agrees(sp: SentPackets<u64>, out: [Mine], next: u64, largest: Option<u64>) -> bool {
+    let first: Option<u64> = .None
+    let last: Option<u64> = .None
+    for p in out {
+        if p.eliciting {
+            if first.is_none() {
+                first = .Some(p.time)
+            }
+            last = .Some(p.time)
+        }
+    }
+    sp.in_flight_count() == out.len() && sp.next_pn() == .Some(next) && sp.largest_acked() == largest
+        && sp.first_eliciting() == first && sp.last_eliciting() == last
+}
+
+// RFC 9002 sections 6.1 and A.7: a packet leaves once, as acknowledged or as lost, and is lost
+// when one sent three later is acknowledged or it is older than the loss delay.
+test "every sent packet is acknowledged or lost exactly once, and only when it may be" {
+    verify.property(seed: 9002, trials: 3000) { mut t =>
+        let sp: SentPackets<u64> = SentPackets.new(3)
+        let out: Vec<Mine> = []
+        let next: u64 = 0
+        let largest: Option<u64> = .None
+        let now: u64 = 0
+        let rtt = Rtt.new(333_000)
+        let steps = t.pick(60)
+        for _ in 0..steps {
+            now += t.pick(3) * t.pick(200_000)
+            match t.pick(8) {
+                0 | 1 | 2 => {
+                    let eliciting = t.pick(4) != 0
+                    t.show("sent", "${(next, now, eliciting)}")
+                    sp.record(Sent { pn: next, time: now, bytes: 1200, eliciting, payload: next })
+                    out.push(Mine { pn: next, time: now, eliciting })
+                    next += 1
+                }
+                3 => {
+                    t.show("skipped", next)
+                    sp.skip()
+                    next += 1
+                }
+                4 | 5 => {
+                    let ranges = quiqed.engine.ranges.RangeSet.new()
+                    let count = t.pick(4)
+                    for _ in 0..count {
+                        let start = t.pick(next + 2)
+                        ranges.insert(start, start + 1 + t.pick(5))
+                    }
+                    let end = match ranges.last() { .Some(r) => r.1, .None => 0 }
+                    t.show("ack", "${ranges.get(0)} ${ranges.get(1)} ${ranges.get(2)}")
+                    let got = acked_or_refused(mut sp, ranges)
+                    if end > next {
+                        // A number that was never sent is acknowledged: nothing happens.
+                        if got.is_some() {
+                            return false
+                        }
+                    } else {
+                        let gone: Vec<Mine> = []
+                        let kept: Vec<Mine> = []
+                        for p in move out {
+                            if ranges.contains(p.pn) {
+                                gone.push(p)
+                            } else {
+                                kept.push(p)
+                            }
+                        }
+                        out = kept
+                        if end > 0 {
+                            largest = .Some(std.num.max(largest ?? 0, end - 1))
+                        }
+                        if !(got is .Some(packets) && pns_of(packets.view_of()) == pns(gone.view_of())) {
+                            return false
+                        }
+                    }
+                }
+                6 => {
+                    let latest = 1 + t.pick(400_000)
+                    rtt.update(latest, t.pick(30_000))
+                    let base = std.num.max(rtt.smoothed, rtt.latest)
+                    let delay = std.num.max(base + base / 8, GRANULARITY)
+                    let gone: Vec<Mine> = []
+                    let kept: Vec<Mine> = []
+                    let wake: Option<u64> = .None
+                    for p in move out {
+                        let behind = match largest { .Some(l) => p.pn < l, .None => false }
+                        if behind && (p.pn + 3 <= (largest ?? 0) || p.time + delay <= now) {
+                            gone.push(p)
+                        } else {
+                            if behind {
+                                wake = .Some(std.num.min(wake ?? std.u64.MAX, p.time + delay))
+                            }
+                            kept.push(p)
+                        }
+                    }
+                    out = kept
+                    t.show("detect", "${(now, delay)}")
+                    let lost = sp.detect_lost(now, rtt)
+                    if pns_of(lost.view_of()) != pns(gone.view_of()) || sp.loss_time() != wake {
+                        return false
+                    }
+                }
+                _ => {
+                    if t.pick(6) == 5 {
+                        t.show("discard", true)
+                        let all = sp.take_all()
+                        if pns_of(all.view_of()) != pns(out.view_of()) || sp.loss_time().is_some() {
+                            return false
+                        }
+                        out = []
+                    }
+                }
+            }
+            if !agrees(sp, out.view_of(), next, largest) {
+                return false
+            }
+        }
+        true
+    }
+}
+
+// RFC 9002 section 7: the window halves at most once a recovery period, never goes below two
+// datagrams, and grows only with acknowledgments of a full window.
+test "the congestion window follows the events" {
+    verify.property(seed: 7, trials: 3000) { mut t =>
+        let mtu = [1200u64, 1472, 9000, 65527][t.pick(4)]
+        let cc = NewReno.new(mtu)
+        if cc.window != std.num.min(10 * mtu, std.num.max(14720, 2 * mtu)) {
+            return false
+        }
+        let in_flight: u64 = 0
+        let since: Option<u64> = .None
+        let now: u64 = 100
+        // Bytes acknowledged in congestion avoidance that have not yet paid for a step.
+        let paid: u64 = 0
+        let steps = t.pick(60)
+        for _ in 0..steps {
+            now += 1 + t.pick(50)
+            let window = cc.window
+            // A packet of before or of after the start of the recovery period.
+            let sent_at = if t.bool() { now } else { since ?? 0 }
+            let bytes = t.pick(3 * mtu)
+            let old = match since { .Some(s) => sent_at <= s, .None => false }
+            match t.pick(6) {
+                0 => {
+                    cc.on_sent(bytes)
+                    in_flight += bytes
+                }
+                1 | 2 => {
+                    let limited = t.pick(4) != 0
+                    t.show("acked", "${(bytes, sent_at, limited)}")
+                    let slow = match cc.threshold { .Some(at) => window < at, .None => true }
+                    cc.on_acked(bytes, sent_at, limited)
+                    in_flight = in_flight.saturating_sub(bytes)
+                    let want = if !limited || old {
+                        window
+                    } else if slow {
+                        window + bytes
+                    } else {
+                        paid += bytes
+                        if paid >= window {
+                            paid -= window
+                            window + mtu
+                        } else {
+                            window
+                        }
+                    }
+                    if cc.window != want {
+                        return false
+                    }
+                }
+                3 => {
+                    t.show("lost", bytes)
+                    if t.bool() { cc.on_lost(bytes) } else { cc.forget(bytes) }
+                    in_flight = in_flight.saturating_sub(bytes)
+                }
+                4 => {
+                    t.show("congestion", "${(sent_at, now)}")
+                    let events = cc.events
+                    cc.on_congestion(sent_at, now)
+                    if old {
+                        if cc.window != window || cc.events != events {
+                            return false
+                        }
+                    } else {
+                        since = .Some(now)
+                        paid = 0
+                        if cc.window != std.num.max(window / 2, 2 * mtu) || cc.threshold != .Some(window / 2) || cc.events != events + 1 {
+                            return false
+                        }
+                    }
+                }
+                _ => {
+                    if t.pick(4) == 3 {
+                        t.show("persistent", true)
+                        cc.on_persistent()
+                        since = .None
+                        paid = 0
+                        if cc.window != 2 * mtu {
+                            return false
+                        }
+                    }
+                }
+            }
+            if cc.in_flight != in_flight || cc.window < 2 * mtu || cc.available() != cc.window.saturating_sub(in_flight) {
+                return false
+            }
+        }
+        true
+    }
+}
+
+// RFC 9002 section 5.3, with the integers small enough to compute in one step.
+test "the round trip estimate is that of the formulas" {
+    verify.property(seed: 53, trials: 3000) { mut t =>
+        let initial = t.pick(1_000_000)
+        let rtt = Rtt.new(initial)
+        let smoothed = initial
+        let variance = initial / 2
+        let least: Option<u64> = .None
+        let steps = t.pick(30)
+        for i in 0..steps {
+            let latest = if t.bool() { t.pick(1_000_000) } else { 1_000 + t.pick(8) }
+            let delay = if t.bool() { t.pick(1_000_000) } else { t.pick(16) }
+            t.show("sample", "${(latest, delay)}")
+            rtt.update(latest, delay)
+            let floor = std.num.min(least ?? latest, latest)
+            least = .Some(floor)
+            if i == 0 {
+                smoothed = latest
+                variance = latest / 2
+            } else {
+                // The delay the peer reports is taken off, unless that leaves less than the least.
+                let adjusted = if latest >= floor + delay { latest - delay } else { latest }
+                let apart = if smoothed >= adjusted { smoothed - adjusted } else { adjusted - smoothed }
+                variance = (3 * variance + apart) / 4
+                smoothed = (7 * smoothed + adjusted) / 8
+            }
+            if rtt.smoothed != smoothed || rtt.variance != variance || rtt.min != floor || rtt.latest != latest
+                || !rtt.sampled() || rtt.pto(25_000) != smoothed + std.num.max(4 * variance, 1_000) + 25_000
+            {
+                return false
+            }
+        }
+        true
+    }
+}
+
+// Section 7.6: two packets that ask for an ACK, both sent after the first sample, more than the
+// duration apart, with every number between them lost too.
+test "persistent congestion is what section 7.6 says" {
+    verify.property(seed: 76, trials: 4000) { mut t =>
+        let count = t.pick(9)
+        let lost: Vec<(u64, u64, bool)> = []
+        let pn: u64 = 0
+        let time: u64 = 0
+        for _ in 0..count {
+            pn += if t.pick(5) == 4 { 2 } else { 1 }
+            time += t.pick(50)
+            lost.push((pn, time, t.pick(4) != 0))
+        }
+        let sample: Option<u64> = if t.pick(8) == 7 { .None } else { .Some(t.pick(100)) }
+        let duration = t.pick(120)
+        let expected = false
+        if sample is .Some(first) {
+            for i in 0..count {
+                for j in i + 1..count {
+                    let a = lost[i]
+                    let b = lost[j]
+                    if a.2 && b.2 && a.1 > first && b.1 > first && b.0 - a.0 == j - i && b.1 - a.1 > duration {
+                        expected = true
+                    }
+                }
+            }
+        }
+        t.show("lost", "${lost}")
+        t.show("sample", "${sample}")
+        t.show("duration", duration)
+        persistent_congestion(lost.view_of(), sample, duration) == expected
+    }
+}
+
+// Section 7.7: what goes out is never more than a burst and 5/4 of the window each round trip,
+// and at the time the pacer names a quarter of a burst may go.
+test "the pacer spreads the window over the round trip" {
+    verify.property(seed: 77, trials: 3000) { mut t =>
+        let mtu = 1200u64
+        let p = Pacer.new(mtu)
+        let window = 2 * mtu + t.pick(1_000_000)
+        let rtt = 1 + if t.bool() { t.pick(1_000) } else { t.pick(1_000_000) }
+        let burst = std.num.min(std.num.max(window * 10_000 / rtt, 10 * mtu), 256 * mtu)
+        let now: u64 = 0
+        let total: u64 = 0
+        let steps = t.pick(40)
+        t.show("window", window)
+        t.show("rtt", rtt)
+        for _ in 0..steps {
+            now += match t.pick(3) { 0 => 0, 1 => t.pick(100), _ => t.pick(100_000) }
+            let credit = p.credit(now, window, rtt)
+            if credit > burst {
+                return false
+            }
+            let bytes = if t.bool() { credit } else { t.pick(credit + 1) }
+            t.show("sent", "${(now, bytes)}")
+            p.on_sent(bytes, now, window, rtt)
+            total += bytes
+            if total > 10 * mtu + now * window * 5 / (4 * rtt) {
+                return false
+            }
+            let at = p.ready_at(window, rtt)
+            if p.credit(std.num.max(at, now), window, rtt) < burst / 4 {
+                return false
+            }
+        }
+        true
+    }
+}

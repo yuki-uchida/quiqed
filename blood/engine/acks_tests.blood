@@ -1,0 +1,202 @@
+namespace quiqed.engine.acks
+
+// What an endpoint acknowledges, against the set of the packet numbers it has taken.
+
+priv const NUMBERS: u64 = 400
+
+priv struct Taken {
+    has: Vec<bool>
+    // Below this nothing is taken any more: what is forgotten cannot be told from new.
+    floor: u64
+}
+
+priv fn Taken.runs(m: Taken) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < m.has.len() {
+        if !m.has[i] {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < m.has.len() && m.has[i] {
+            i += 1
+        }
+        out.push((start, i))
+    }
+    out
+}
+
+priv fn Taken.forget_below(mut m: Taken, floor: u64) {
+    for i in 0..std.num.min(floor, m.has.len()) {
+        m.has[i] = false
+    }
+    m.floor = std.num.max(m.floor, floor)
+}
+
+priv fn Taken.take(mut m: Taken, pn: u64) {
+    if pn < m.floor || m.has[pn] {
+        return
+    }
+    m.has[pn] = true
+    // Only so many runs are kept, the highest ones.
+    let runs = m.runs()
+    if runs.len() > 64 {
+        m.forget_below(runs[runs.len() - 65].1)
+    }
+}
+
+// The ACK the engine would send now, as ranges (smallest, one past the largest) from the top, and
+// its delay. Writing it takes what is owed, so it is the last thing done with `rec`.
+priv fn sent_ack(mut rec: Received, now: u64, exponent: u64) -> Option<(Vec<(u64, u64)>, u64)> {
+    let out: Vec<u8> = []
+    let _ = rec.write(mut out, 100_000, .None, now, exponent)?
+    try {
+        let (frame, _) = quiqed.engine.frames.parse(out.view_of())?
+        match frame {
+            .Ack(ack) => {
+                let ranges: Vec<(u64, u64)> = []
+                let each = ack.ranges()
+                while each.next() is .Some(r) {
+                    ranges.push((r.smallest, r.largest + 1))
+                }
+                .Some((ranges, ack.delay))
+            }
+            _ => .None,
+        }
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn packet_number(mut t: std.Tape, next: u64) -> u64 {
+    match t.pick(8) {
+        0 => t.pick(NUMBERS),
+        1 => next,
+        // Gaps, which make more runs than are kept.
+        _ => std.num.min(NUMBERS - 1, next + t.pick(3)),
+    }
+}
+
+test "what is acknowledged is what was taken, and nothing is taken twice" {
+    verify.property(seed: 132, trials: 1500) { mut t =>
+        let rec = Received.new(false)
+        let m = Taken { has: Vec.filled(NUMBERS, false), floor: 0 }
+        let next: u64 = 0
+        let now: u64 = 0
+        let arrived: u64 = 0
+        let top: Option<u64> = .None
+        let steps = if t.bool() { t.pick(250) } else { t.pick(20) }
+        for _ in 0..steps {
+            now += t.pick(2000)
+            if t.pick(30) == 29 && top.is_some() {
+                // The peer has seen an ACK that reached this far.
+                let largest = t.pick((top ?? 0) + 1)
+                if largest < NUMBERS && m.has[largest] {
+                    t.show("confirmed", largest)
+                    rec.confirmed(largest)
+                    m.forget_below(largest)
+                }
+                continue
+            }
+            let pn = packet_number(mut t, next)
+            next = std.num.min(NUMBERS - 1, pn + 1)
+            t.show("record", pn)
+            if rec.is_new(pn) != (pn >= m.floor && !m.has[pn]) {
+                return false
+            }
+            if rec.is_new(pn) && (top.is_none() || pn > (top ?? 0)) {
+                top = .Some(pn)
+                arrived = now
+            }
+            rec.record(pn, t.bool(), now, 25_000)
+            m.take(pn)
+            if rec.is_new(pn) || rec.largest() != top {
+                return false
+            }
+        }
+        for pn in 0..NUMBERS {
+            if rec.is_new(pn) != (pn >= m.floor && !m.has[pn]) {
+                return false
+            }
+        }
+        let exponent = t.pick(12)
+        let later = now + t.pick(100_000)
+        let runs = m.runs()
+        match sent_ack(mut rec, later, exponent) {
+            .Some((ranges, delay)) => {
+                if ranges.len() != runs.len() || delay != (later - arrived) >> exponent {
+                    return false
+                }
+                for i in 0..runs.len() {
+                    if ranges[i] != runs[runs.len() - 1 - i] {
+                        return false
+                    }
+                }
+                !rec.pending() && rec.deadline().is_none()
+            }
+            .None => runs.is_empty(),
+        }
+    }
+}
+
+// RFC 9000 section 13.2: an ACK is due within max_ack_delay of a packet that asks for one, and at
+// once after a second one or one out of order.
+test "an ACK is due in time" {
+    verify.property(seed: 133, trials: 3000) { mut t =>
+        let at_once = t.pick(4) == 3
+        let rec = Received.new(at_once)
+        let now: u64 = 0
+        let next: u64 = 0
+        let first: Option<u64> = .None
+        // The latest time by which the ACK has to go.
+        let due: u64 = std.u64.MAX
+        let asking: u64 = 0
+        let top: Option<u64> = .None
+        let steps = t.pick(20)
+        for _ in 0..steps {
+            now += t.pick(40_000)
+            if t.pick(8) == 7 {
+                let out: Vec<u8> = []
+                if rec.write(mut out, 1000, .None, now, 3).is_some() {
+                    first = .None
+                    due = std.u64.MAX
+                    asking = 0
+                }
+                continue
+            }
+            let pn = match t.pick(6) {
+                0 => t.pick(next + 1),
+                1 => next + 1 + t.pick(4),
+                _ => next,
+            }
+            if !rec.is_new(pn) {
+                continue
+            }
+            let eliciting = t.pick(3) != 0
+            let out_of_order = match top { .Some(h) => pn != h + 1, .None => false }
+            t.show("record", "${(pn, eliciting, now)}")
+            rec.record(pn, eliciting, now, 25_000)
+            next = std.num.max(next, pn + 1)
+            top = .Some(std.num.max(top ?? 0, pn))
+            if eliciting {
+                asking += 1
+                if first.is_none() {
+                    first = .Some(now)
+                }
+                due = std.num.min(due, if at_once || asking >= 2 || out_of_order { now } else { now + 25_000 })
+            }
+            if rec.pending() != (asking > 0) {
+                return false
+            }
+            let held = match rec.deadline() {
+                .Some(d) => asking > 0 && d <= due && d >= (first ?? 0),
+                .None => asking == 0,
+            }
+            if !held {
+                return false
+            }
+        }
+        true
+    }
+}

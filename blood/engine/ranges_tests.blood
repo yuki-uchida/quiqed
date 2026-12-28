@@ -1,0 +1,116 @@
+namespace quiqed.engine.ranges
+
+// A RangeSet against a plain set of numbers: one flag for each number of a window.
+
+priv const WINDOW: u64 = 48
+
+// The maximal runs of the flags, as intervals above `base`.
+priv fn runs_of(flags: [bool], base: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < flags.len() {
+        if !flags[i] {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < flags.len() && flags[i] {
+            i += 1
+        }
+        out.push((base + start, base + i))
+    }
+    out
+}
+
+priv fn agrees(set: RangeSet, flags: [bool], base: u64) -> bool {
+    let runs = runs_of(flags, base)
+    if set.len() != runs.len() || set.is_empty() != runs.is_empty() {
+        return false
+    }
+    for i in 0..runs.len() {
+        if set.get(i) != .Some(runs[i]) {
+            return false
+        }
+    }
+    let none: Option<(u64, u64)> = .None
+    if set.get(runs.len()) != none
+        || set.first() != (if runs.is_empty() { none } else { .Some(runs[0]) })
+        || set.last() != (if runs.is_empty() { none } else { .Some(runs[runs.len() - 1]) })
+    {
+        return false
+    }
+    for i in 0..flags.len() {
+        if set.contains(base + i) != flags[i] {
+            return false
+        }
+    }
+    !(base > 0 && set.contains(base - 1))
+}
+
+priv fn base_of(mut t: std.Tape) -> u64 {
+    match t.pick(4) {
+        0 => 0,
+        // The window ends at the largest number.
+        1 => std.u64.MAX - WINDOW,
+        2 => 1,
+        _ => t.draw<u64>() >> 1,
+    }
+}
+
+test "insert and remove say how many numbers changed, and the runs are those of the set" {
+    verify.property(seed: 1, trials: 3000) { mut t =>
+        let base = base_of(mut t)
+        let flags: Vec<bool> = Vec.filled(WINDOW, false)
+        let set = RangeSet.new()
+        let steps = t.pick(30)
+        for _ in 0..steps {
+            let a = t.pick(WINDOW + 1)
+            let b = t.pick(WINDOW + 1)
+            // An empty or reversed interval changes nothing.
+            let low = std.num.min(a, b)
+            let high = std.num.max(a, b)
+            let (start, end) = if t.pick(8) == 7 { (high, low) } else { (low, high) }
+            let insert = t.pick(3) != 0
+            let changed: u64 = 0
+            for i in start..end {
+                if flags[i] != insert {
+                    flags[i] = insert
+                    changed += 1
+                }
+            }
+            t.show(if insert { "insert" } else { "remove" }, "${(start, end)}")
+            let said = if insert { set.insert(base + start, base + end) } else { set.remove(base + start, base + end) }
+            if said != changed || !agrees(set, flags.view_of(), base) {
+                return false
+            }
+        }
+        true
+    }
+}
+
+test "keep_highest drops the lowest runs and says where they ended" {
+    verify.property(seed: 2, trials: 3000) { mut t =>
+        let base = base_of(mut t)
+        let flags: Vec<bool> = Vec.filled(WINDOW, false)
+        let set = RangeSet.new()
+        for i in 0..WINDOW {
+            if t.bool() {
+                flags[i] = true
+                set.insert(base + i, base + i + 1)
+            }
+        }
+        let limit = t.pick(16)
+        let runs = runs_of(flags.view_of(), base)
+        let floor: Option<u64> = .None
+        if runs.len() > limit {
+            let end = runs[runs.len() - limit - 1].1
+            floor = .Some(end)
+            for i in 0..end - base {
+                flags[i] = false
+            }
+        }
+        t.show("runs", "${runs}")
+        t.show("limit", limit)
+        set.keep_highest(limit) == floor && agrees(set, flags.view_of(), base)
+    }
+}
