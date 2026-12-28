@@ -899,6 +899,33 @@ fn unauthentic() {
     assert!(server.transmit(0, &mut Vec::new()).is_none() && server.table_sizes() == [0; 10]);
 }
 
+// The first packet of a client is authentic, but the handshake fails on it: the client is told.
+fn failed_at_once() {
+    let mut client: Endpoint<FakeCrypto> = Endpoint::new(None);
+    let mut server: Endpoint<FakeCrypto> = Endpoint::new(Some(config()));
+    let start = Endpoint::<FakeCrypto>::prepare(&config(), vec![1; 8], vec![4; 8]);
+    let crypto = FakeCrypto::new(Side::Client, start.params.clone(), &start.original, 1);
+    client.connect(config(), start, crypto, 0, address(0, 0), 0);
+    let mut out = Vec::new();
+    assert!(client.transmit(0, &mut out).is_some());
+    server.receive(0, 0, address(1, 0), &mut out);
+    let attempt = server.incoming(vec![2; 8]).unwrap();
+    let mut crypto = FakeCrypto::new(Side::Server, attempt.params.clone(), &attempt.original, 2);
+    crypto.fail_handshake();
+    let handle = server.accept(attempt, crypto, 0);
+    match server.event() {
+        Some((h, Event::Closed(Reason::Local(close)))) => assert!(h == handle && close.code == 0x128),
+        _ => panic!("no Closed"),
+    }
+    assert!(server.event().is_none() && server.len() == 1);
+    assert!(server.transmit(0, &mut out) == Some((0, address(1, 0))));
+    client.receive(0, 0, address(0, 0), &mut out);
+    match client.event() {
+        Some((_, Event::Closed(Reason::Peer(close)))) => assert!(close.code == 0x128),
+        _ => panic!("the client is not told"),
+    }
+}
+
 // The token of every ID that was issued, read back from the frame that gives it to the peer.
 fn tokens(ids: &mut LocalIds, path: u32) -> Vec<[u8; 16]> {
     for sequence in 0..ids.next() {
@@ -1312,6 +1339,7 @@ fn main() {
     watched();
     versions();
     unauthentic();
+    failed_at_once();
     stateless_reset();
     retired_tokens();
     version_mismatch();
