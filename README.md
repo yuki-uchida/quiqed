@@ -1,42 +1,56 @@
-# QUIC path core
+# Rattleで書いたQUIC
 
-Rattleで書いた通信処理の研究用ライブラリ。Rustの呼び出し側は同じソースを直接コンパイルできる。現在の単位は復号後のフレーム。外部に公開できるQUICエンドポイントはまだない。
+- 対応しているもの: QUIC v1、ストリーム、DATAGRAM、接続の移動、複数経路。
+- まだないもの: 0-RTT、Retry、MTU探索、ECN。データグラムは1200バイトに固定。
+- 確かめた環境: Windows x86-64だけ。
 
-## 再現手順
+## 構成
 
-Windows x86-64、PowerShell、Python 3.10以上、Rust MSVCとリンカーを使う。初回のセットアップはGitHub ReleasesからRattle FoundationとAnTTの0.1.0-preview.4、anomalyco Blood 0.0.25を取得し、SHA-256を照合して作業先の .tools に展開する。マシン全体のPATHは変更しない。
-
-```powershell
-.\setup.ps1
-python verify.py
-python bench.py
+```text
+rattle/        接続の処理。I/Oも時計も持たない
+blood_engine/  同じ処理をBloodに移植したもの
+proof/         AnTTの証明と、実行コードとの照合
 ```
 
-verify.py はRattleとBloodの実行結果をPythonの独立した期待値と比較し、Bloodのテスト、AnTTの検査、Rattleのフレーム試験を実行する。
+`rattle/`のソースはRattleとrustcのどちらでもコンパイルできる範囲で書いてある。判断の理由は[設計](docs/design.md)、開発中の判断の記録は[decisions.tsv](decisions.tsv)にある。
 
-## 実装と境界
+## 証明
 
-- [core.rt](rattle/core.rt) は[RFC 9000 §16](https://www.rfc-editor.org/rfc/rfc9000#section-16)の可変長整数を扱う。最短形式で符号化し、復号側は長い形式も受理する。複製した1つのデータに対して2経路の状態を保持し、最初のACKだけが新規配送を通知する。
-- [stream.rt](rattle/stream.rt) はSTREAMの全フラグを読み、明示的な長さとオフセットで書き出す。単一ストリームの並べ替え領域は呼び出し側が確保する。重複範囲の整合性を検査するため既読データも保持する。長く使うには受信ウィンドウの更新が必要。
-- [multipath.rt](rattle/multipath.rt) は[Multipath QUIC draft-21 §4.1](https://www.ietf.org/archive/id/draft-ietf-quic-multipath-21.html#section-4.1)のPATH_ACKを扱う。経路0と1で番号を別々に採番し、ACK、ACK_ECN、PATH_ACK、PATH_ACK_ECNを読む。出力は単一番号のPATH_ACK。呼び出し側が拡張交渉、経路検証、認証と復号を済ませ、同じ接続の送信記録を渡す。番号は欠番なしで送信したと仮定する。RTT、ECN制御、輻輳制御は未実装。
-- [Blood移植](blood/main.blood) は可変長整数と2経路の状態遷移を対象とする。STREAMとPATH_ACKのワイヤ形式はまだ移植していない。
+AnTTで書いたモデルについて、どの順番で何が起きても成り立つことを証明した。
 
-## 証明範囲
+| モデル | 証明したこと |
+|---|---|
+| [Receive](proof/src/Receive.antt) | 経路ごとの受信番号は互いに影響しない。同じパケットは2回目から必ず重複と分かる |
+| [Window](proof/src/Window.antt) | 覚えておく番号を減らしても、同じパケットを2回処理しない。範囲内の新しいパケットは断らない |
+| [Send](proof/src/Send.antt) | 3つの経路で送信、損失、経路の廃止、遅れたACKがどう重なっても、未確認のデータは必ず「送る必要がある」か「送信中」のどちらかにある。届いていないものを確認済みにしない。アプリには1回だけ渡る |
+| [Credit](proof/src/Credit.antt) | 上限の通知が失われても、入れ替わっても、送信側は受信側の上限を超えない。古い通知は上限を下げない |
+| [Flight](proof/src/Flight.antt) | 送信中のバイト数は記録中のパケットの合計と常に等しい。どのパケットも1回だけ精算される。輻輳ウィンドウは下限を割らず、送信が止まったままにならない |
+| [Nonce](proof/src/Nonce.antt) | 経路の開始、廃止、鍵の更新、相手からの通知がどの順番で起きても、同じ鍵と経路と番号の組で2回暗号化しない。閉じた経路の番号は二度と使わず、同時に持つ経路は上限を超えない |
 
-[AnTTのモデル](proof/src/Lib.antt)は2つの経路と飛行中、損失、確認済みの3状態を持つ。重複ACKの冪等性、異なる経路のACKの可換性、他経路の不変性、ACK後の損失通知の無効性、損失後のACKの有効性を検査する。実行コードとの対応は両言語の9状態×4イベントでテストする。モデルと実装の等価性、QUIC全体の正しさは未証明。WindowsのRattleは --unproved でビルドし、AnTTは独立に実行する。
+証明の対象はモデルで、Rattleのコードそのものではない。両者が同じ動きをすることは、`proof/check_*.py`が同じ入力を与えて照合する。わざと誤りを入れたコードを見分けることも、その都度確かめている。パケットの読み書き、タイマー、TLSは証明の対象外で、試験だけで確かめている。
 
-## ビルド比較
+コードに直接書くRattleの証明は使っていない。いまのRattleではLinuxでしか検査できず、開発したWindowsでは確かめられないため。
 
-[timings.json](timings.json) はこの環境での記録。再実行結果は .work/timings.json に出る。単位はミリ秒。初回以外は5回の中央値と最小〜最大。
+## Bloodへの移植
 
-| 開発用実行ファイルの生成 | Rattle baseline | Blood dev |
+`rattle/`の接続処理をすべて`blood_engine/`に移植した。シミュレートした通信路で56通りの接続を両方に通し、送受信、タイマー、イベントの記録が1行も違わないことを`compare_blood.py`が確かめる。
+
+編集してから実行ファイルができるまでの時間（ms、5回の中央値、`bench_engine.py`）は次のとおり。どちらも約17,000行ある。
+
+| | Rattle | Blood |
 |---|---:|---:|
-| 初回1回 | 91.56 | 1982.64 |
-| 無変更 | 85.27 (82.75〜87.41) | 268.59 (261.62〜309.81) |
-| 一行編集 | 82.26 (77.37〜84.44) | 407.38 (399.32〜435.15) |
-| 同じ編集を毎回新しいキャッシュでビルド | 未計測 | 1982.80 (1887.71〜2194.89) |
+| 最初のビルド（1回だけ計測） | 466 | 8,455 |
+| 変更なし | 227 | 674 |
+| 末端のモジュールを1か所編集 | 209 | 764 |
+| 接続の処理を1か所編集 | 234 | 1,100 |
+| 全体が使うモジュールを1か所編集 | 252 | 1,135 |
 
-共通処理のドライバーの戻り値を1ずつ変え、コンパイラプロセスの起動からリンク終了までを測った。言語の順序を交互に入れ替え、空キャッシュ対照は最後に別途測定した。毎回、計測の外で生成物の49行を照合した。ソース編集、証明、実行時間は含まない。Windows版Rattleにはビルド間キャッシュがない。Bloodは別実行の --self-profile で編集後のemitが41ヒット、1ミス、リンクが197msで全体の41%を占めた。
+## 開発
 
-この規模ではBloodのキャッシュ再利用に効果がある。Rattleから全面移植する速度上の根拠は得られなかった。大規模な依存関係の変更については再測定が必要。
+Windows x86-64、Python 3.10以上、Rust（MSVC）を使う。
 
+```powershell
+.\setup.ps1                          # Rattle、AnTT、Bloodを.toolsに置く。PATHは変えない
+python verify.py                     # すべての検査。約1分半
+python check.py connection           # Rattleの1モジュールだけ
+```
