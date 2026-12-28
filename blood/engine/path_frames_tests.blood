@@ -1,0 +1,185 @@
+namespace quiqed.engine.path_frames
+
+// Properties of the reader of the path frames. The layouts are those of draft-ietf-quic-multipath-21
+// section 4, written field by field by the encoder of the tests.
+
+priv const LAST_PATH: u64 = 4294967295
+
+priv fn int(n: u64) -> quiqed.engine.frames.Field {
+    quiqed.engine.frames.Field.Int(n)
+}
+
+priv fn raw(data: [u8]) -> quiqed.engine.frames.Field {
+    quiqed.engine.frames.Field.Raw(std.slice.to_vec(data))
+}
+
+priv fn path_of(mut t: std.Tape) -> u64 {
+    match t.pick(4) {
+        0 => LAST_PATH,
+        1 => t.pick(3),
+        _ => quiqed.engine.frames.up_to(mut t, LAST_PATH),
+    }
+}
+
+/// Any path frame a sender may write: its type and fields.
+priv fn draw_path_frame(mut t: std.Tape) -> Vec<quiqed.engine.frames.Field> {
+    match t.pick(8) {
+        0 => {
+            let ecn = t.bool()
+            let out: Vec<quiqed.engine.frames.Field> = [int(if ecn { 0x3f } else { 0x3e }), int(path_of(mut t))]
+            for field in move quiqed.engine.frames.draw_ack(mut t, ecn) {
+                out.push(field)
+            }
+            out
+        }
+        1 => [int(0x3e75), int(path_of(mut t)), int(quiqed.engine.gen.number(mut t))],
+        2 => [int([0x3e76u64, 0x3e77, 0x3e79, 0x3e7c][t.pick(4)]), int(path_of(mut t)), int(quiqed.engine.gen.number(mut t))],
+        3 => {
+            let path = path_of(mut t)
+            let sequence = quiqed.engine.gen.number(mut t)
+            let retire = quiqed.engine.frames.up_to(mut t, sequence)
+            let len = 1 + t.pick(20)
+            let id = quiqed.engine.gen.filled(mut t, len)
+            let token = quiqed.engine.gen.filled(mut t, 16)
+            [int(0x3e78), int(path), int(sequence), int(retire), raw([len.to_u8()]), raw(id.view_of()), raw(token.view_of())]
+        }
+        _ => [int([0x3e7au64, 0x3e7b][t.pick(2)]), int(path_of(mut t))],
+    }
+}
+
+priv fn fields_of(frame: PathFrame) -> Vec<quiqed.engine.frames.Field> {
+    let out: Vec<quiqed.engine.frames.Field> = []
+    match frame {
+        .Ack { path, ack } => {
+            out.push(int(if ack.ecn.is_some() { 0x3f } else { 0x3e }))
+            out.push(int(path.to_u64()))
+            quiqed.engine.frames.ack_fields(ack, mut out)
+        }
+        .Abandon { path, code } => out = [int(0x3e75), int(path.to_u64()), int(code)],
+        .Backup { path, sequence } => out = [int(0x3e76), int(path.to_u64()), int(sequence)],
+        .Available { path, sequence } => out = [int(0x3e77), int(path.to_u64()), int(sequence)],
+        .NewConnectionId { path, sequence, retire_prior_to, id, token } => {
+            out = [int(0x3e78), int(path.to_u64()), int(sequence), int(retire_prior_to), raw([id.len().to_u8()]), raw(id), raw(token)]
+        }
+        .RetireConnectionId { path, sequence } => out = [int(0x3e79), int(path.to_u64()), int(sequence)],
+        .MaxPathId(path) => out = [int(0x3e7a), int(path.to_u64())],
+        .PathsBlocked(path) => out = [int(0x3e7b), int(path.to_u64())],
+        .PathCidsBlocked { path, sequence } => out = [int(0x3e7c), int(path.to_u64()), int(sequence)],
+    }
+    out
+}
+
+priv fn read(data: [u8]) -> Option<(Vec<quiqed.engine.frames.Field>, u64)> {
+    try {
+        let parsed = parse(data)?
+        .Some((fields_of(parsed.0), parsed.1))
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn written(fields: [quiqed.engine.frames.Field]) -> Vec<u8> {
+    let t = std.tape.zeros()
+    quiqed.engine.frames.encoded(fields, mut t, false)
+}
+
+test "a written path frame is read back as the same value" {
+    verify.property(seed: 21, trials: 3000) { mut t =>
+        let fields = draw_path_frame(mut t)
+        let wide = t.bool()
+        let data = quiqed.engine.frames.encoded(fields.view_of(), mut t, wide)
+        let len = data.len()
+        let after = quiqed.engine.gen.noise(mut t, 6)
+        data.push_bytes(after.view_of())
+        t.show("bytes", quiqed.engine.gen.hex(data.view_of()))
+        is_path_frame(data.view_of()) && read(data.view_of()) is .Some((value, used)) && value == fields && used == len
+    }
+}
+
+test "a path ID above 2^32 - 1 is refused" {
+    verify.property(seed: 4, trials: 600) { mut t =>
+        let fields = draw_path_frame(mut t)
+        let above = LAST_PATH + 1 + quiqed.engine.frames.up_to(mut t, 4611686018427387903 - LAST_PATH - 1)
+        fields[1] = int(above)
+        let data = written(fields.view_of())
+        t.show("bytes", quiqed.engine.gen.hex(data.view_of()))
+        read(data.view_of()).is_none()
+    }
+}
+
+priv fn input(mut t: std.Tape) -> Vec<u8> {
+    let first = draw_path_frame(mut t)
+    let second = draw_path_frame(mut t)
+    let wide = t.pick(4) == 3
+    let a = quiqed.engine.frames.encoded(first.view_of(), mut t, wide)
+    let b = written(second.view_of())
+    if t.pick(8) == 0 {
+        quiqed.engine.gen.noise(mut t, 40)
+    } else {
+        quiqed.engine.gen.damaged(mut t, a.view_of(), b.view_of())
+    }
+}
+
+// As for the other frames, and the two readers never both take the same bytes.
+priv fn honest(data: [u8]) -> bool {
+    let other = try {
+        let _ = quiqed.engine.frames.parse(data)?
+        true
+    } catch {
+        _ => false
+    }
+    let .Some((value, used)) = read(data) else { return true }
+    if other || !is_path_frame(data) || used == 0 || used > data.len() {
+        return false
+    }
+    if !(read(data[..used]) is .Some((again, n)) && again == value && n == used) {
+        return false
+    }
+    let out = written(value.view_of())
+    if !(read(out.view_of()) is .Some((back, n)) && back == value && n == out.len()) {
+        return false
+    }
+    out.len() < used || out.len() == used && out.view_of() == data[..used]
+}
+
+test "any bytes that are read as a path frame can be written again" {
+    verify.property(seed: 5, trials: 6000) { mut t =>
+        let data = input(mut t)
+        t.show("bytes", quiqed.engine.gen.hex(data.view_of()))
+        honest(data.view_of())
+    }
+}
+
+priv fn walk(data: [u8]) {
+    let _ = is_path_frame(data)
+    try {
+        let parsed = parse(data)?
+        if parsed.0 is .Ack { ack, .. } {
+            let ranges = ack.ranges()
+            while ranges.next() is .Some(_) {}
+        }
+    } catch {
+        _ => {}
+    }
+}
+
+priv fn inputs(mut t: std.Tape) -> Vec<Vec<u8>> {
+    t.vec(200) { mut t => input(mut t) }
+}
+
+test "no bytes make the path frame reader trap" (seed: u64, mut t: std.Tape) {
+    for data in inputs(mut t) {
+        walk(data.view_of())
+    }
+}
+
+test "path frames: print the input of a token" {
+    provide { std.sys.Host } {
+        if quiqed.engine.gen.replayed() is .Some(t) {
+            for data in inputs(mut t) {
+                std.sys.Stdio.eprintln(quiqed.engine.gen.hex(data.view_of()))
+                walk(data.view_of())
+            }
+        }
+    }
+}

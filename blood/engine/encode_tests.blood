@@ -1,0 +1,299 @@
+namespace quiqed.engine.encode
+
+// What every writer must do: write what the frame reader reads back, stay within the limit, and
+// write nothing when it says no.
+
+priv const TOP: u64 = 4611686018427387903
+
+// A buffer that already holds something, and the limit for what a writer may make of it.
+priv fn start(mut t: std.Tape) -> (Vec<u8>, u64) {
+    let used = t.pick(4)
+    let out: Vec<u8> = Vec.filled(used, 0xaau8)
+    let room = match t.pick(6) {
+        0 => 0,
+        1 => t.pick(12),
+        2 => t.pick(48),
+        3 => t.pick(400),
+        _ => 100_000,
+    }
+    (out, used + room)
+}
+
+priv fn untouched(out: [u8], used: u64) -> bool {
+    out.len() == used && std.slice.eq(out, Vec.filled(used, 0xaau8).view_of())
+}
+
+priv fn number(mut t: std.Tape) -> u64 {
+    quiqed.engine.gen.number(mut t)
+}
+
+priv fn fields(values: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for n in values {
+        quiqed.engine.frames.put_varint_wide(mut out, n, varint_len(n))
+    }
+    out
+}
+
+test "numbers are written in their shortest form, or not at all" {
+    verify.property(seed: 31, trials: 3000) { mut t =>
+        let (out, limit) = start(mut t)
+        let used = out.len()
+        let values = t.vec(5) { mut t => number(mut t) }
+        if values.is_empty() {
+            return !numbers(mut out, limit, values.view_of()) && untouched(out.view_of(), used)
+        }
+        // One value too large for a varint refuses all.
+        let over = t.pick(8) == 7
+        if over {
+            let at = t.pick(values.len())
+            values[at] = TOP + 1 + t.pick(3)
+        }
+        t.show("values", "${values}")
+        t.show("limit", limit - used)
+        let ok = numbers(mut out, limit, values.view_of())
+        if over {
+            return !ok && untouched(out.view_of(), used)
+        }
+        let need: u64 = 0
+        for n in values {
+            need += if n < 64 { 1 } else if n < 16384 { 2 } else if n < 1073741824 { 4 } else { 8 }
+        }
+        if ok {
+            out.len() == used + need && out.len() <= limit && std.slice.eq(out[used..], fields(values.view_of()).view_of())
+        } else {
+            used + need > limit && untouched(out.view_of(), used)
+        }
+    }
+}
+
+// A set of numbers as runs that leave gaps between them, the lowest first.
+priv fn draw_runs(mut t: std.Tape) -> Vec<(u64, u64)> {
+    // Around 64 their number takes two bytes; a failure shrinks to there from the long ones.
+    let count = 1 + match t.pick(12) {
+        11 => t.pick(600),
+        10 => 60 + t.pick(10),
+        _ => t.pick(8),
+    }
+    let out: Vec<(u64, u64)> = []
+    let at = quiqed.engine.gen.number(mut t)
+    for _ in 0..count {
+        let gap = if count > 8 { t.pick(3) } else { t.pick(40_000) }
+        let len = 1 + if count > 8 { t.pick(3) } else { t.pick(40_000) }
+        let first = at.saturating_add(gap + 1)
+        if first > TOP - len {
+            break
+        }
+        out.push((first, first + len))
+        at = first + len
+    }
+    if out.is_empty() {
+        out.push((TOP, TOP + 1))
+    }
+    out
+}
+
+// The ACK with the `k` highest runs, RFC 9000 section 19.3.
+priv fn ack_of(runs: [(u64, u64)], path: Option<u32>, delay: u64, ecn: Option<quiqed.engine.frames.EcnCounts>, k: u64) -> Vec<u8> {
+    let kind: u64 = if path.is_some() {
+        if ecn.is_some() { 0x3f } else { 0x3e }
+    } else {
+        if ecn.is_some() { 0x03 } else { 0x02 }
+    }
+    let top = runs[runs.len() - 1]
+    let values: Vec<u64> = [kind]
+    if path is .Some(id) {
+        values.push(id.to_u64())
+    }
+    values.push(top.1 - 1)
+    values.push(delay)
+    values.push(k - 1)
+    values.push(top.1 - 1 - top.0)
+    let smallest = top.0
+    for i in 1..k {
+        let run = runs[runs.len() - 1 - i]
+        values.push(smallest - run.1 - 1)
+        values.push(run.1 - 1 - run.0)
+        smallest = run.0
+    }
+    if ecn is .Some(c) {
+        values.push(c.ect0)
+        values.push(c.ect1)
+        values.push(c.ce)
+    }
+    fields(values.view_of())
+}
+
+test "an ACK carries the highest ranges that fit" {
+    verify.property(seed: 41, trials: 2000) { mut t =>
+        let runs = draw_runs(mut t)
+        let set = quiqed.engine.ranges.RangeSet.new()
+        for run in runs {
+            set.insert(run.0, run.1)
+        }
+        let (out, limit) = start(mut t)
+        let used = out.len()
+        let path: Option<u32> = if t.bool() { .Some(t.draw<u32>()) } else { .None }
+        let ecn: Option<quiqed.engine.frames.EcnCounts> = if t.bool() {
+            .Some(quiqed.engine.frames.EcnCounts { ect0: number(mut t), ect1: number(mut t), ce: number(mut t) })
+        } else {
+            .None
+        }
+        let delay = number(mut t)
+        // Half of the time the limit is within a byte of what some number of ranges takes.
+        if t.bool() {
+            let k = 1 + if runs.len() > 65 && t.bool() { 62 + t.pick(4) } else { t.pick(runs.len()) }
+            limit = used + ack_of(runs.view_of(), path, delay, ecn, k).len() - 1 + t.pick(3)
+        }
+        // There may be hundreds, and only their number and the highest ones say something.
+        t.show("runs", runs.len())
+        t.show("highest", "${runs[runs.len() - 1]}")
+        t.show("limit", limit - used)
+
+        if !ack(mut out, limit, path, set, delay, ecn) {
+            return used + ack_of(runs.view_of(), path, delay, ecn, 1).len() > limit && untouched(out.view_of(), used)
+        }
+        if out.len() > limit {
+            return false
+        }
+        let written = out[used..]
+        // Some number of the highest runs, and one more would not have fitted.
+        let k: u64 = 1
+        while k <= runs.len() {
+            if std.slice.eq(written, ack_of(runs.view_of(), path, delay, ecn, k).view_of()) {
+                return k == runs.len() || used + ack_of(runs.view_of(), path, delay, ecn, k + 1).len() > limit
+            }
+            k += 1
+        }
+        false
+    }
+}
+
+priv fn draw_bytes(mut t: std.Tape, min: u64, max: u64) -> Vec<u8> {
+    let n = t.uint_span(min, max)
+    quiqed.engine.gen.filled(mut t, n)
+}
+
+test "NEW_CONNECTION_ID, PATH_CHALLENGE and PATH_RESPONSE" {
+    verify.property(seed: 51, trials: 2000) { mut t =>
+        let (out, limit) = start(mut t)
+        let used = out.len()
+        let path: Option<u32> = if t.bool() { .Some(t.draw<u32>()) } else { .None }
+        let sequence = number(mut t)
+        let retire = number(mut t)
+        let id = draw_bytes(mut t, 0, 22)
+        let token = [0x5au8; 16]
+        let ok = new_connection_id(mut out, limit, path, sequence, retire, id.view_of(), token)
+        let legal = retire <= sequence && id.len() >= 1 && id.len() <= 20
+        let values: Vec<u64> = [if path.is_some() { 0x3e78 } else { 0x18 }]
+        if path is .Some(p) {
+            values.push(p.to_u64())
+        }
+        values.push(sequence)
+        values.push(retire)
+        let expected = fields(values.view_of())
+        expected.push(id.len().to_u8())
+        expected.push_bytes(id.view_of())
+        expected.push_bytes(token)
+        t.show("limit", limit - used)
+        let first = if ok {
+            legal && out.len() <= limit && std.slice.eq(out[used..], expected.view_of())
+        } else {
+            (!legal || used + expected.len() > limit) && untouched(out.view_of(), used)
+        }
+
+        let (other, bound) = start(mut t)
+        let before = other.len()
+        let data = [t.draw<u8>(), 1, 2, 3, 4, 5, 6, 7]
+        let response = t.bool()
+        let done = if response { path_response(mut other, bound, data) } else { path_challenge(mut other, bound, data) }
+        let second = if done {
+            other.len() == before + 9 && other.len() <= bound && other[before] == (if response { 0x1b } else { 0x1a })
+                && std.slice.eq(other[before + 1..], data)
+        } else {
+            before + 9 > bound && untouched(other.view_of(), before)
+        }
+        first && second
+    }
+}
+
+test "CONNECTION_CLOSE takes as much of its reason as fits" {
+    verify.property(seed: 61, trials: 3000) { mut t =>
+        let (out, limit) = start(mut t)
+        let used = out.len()
+        let application = t.bool()
+        let code = number(mut t)
+        let kind = number(mut t)
+        let reason_len = quiqed.engine.gen.length(mut t)
+        let reason = quiqed.engine.gen.filled(mut t, reason_len)
+        t.show("limit", limit - used)
+        t.show("reason", reason.len())
+        let ok = close(mut out, limit, application, code, kind, reason.view_of())
+        let head: Vec<u64> = [if application { 0x1d } else { 0x1c }, code]
+        if !application {
+            head.push(kind)
+        }
+        let size = fields(head.view_of()).len()
+        if !ok {
+            return used + size + 1 > limit && untouched(out.view_of(), used)
+        }
+        if out.len() > limit {
+            return false
+        }
+        try {
+            let parsed = quiqed.engine.frames.parse(out[used..])?
+            if parsed.1 != out.len() - used {
+                return false
+            }
+            match parsed.0 {
+                .ConnectionClose { application: a, code: c, frame_type, reason: got } => {
+                    let n = got.len()
+                    a == application && c == code
+                        && frame_type == (if application { .None } else { .Some(kind) })
+                        && n <= reason.len() && std.slice.eq(got, reason[..n])
+                        // The longest that fits.
+                        && (n == reason.len() || used + size + varint_len(n + 1) + n + 1 > limit)
+                }
+                _ => false,
+            }
+        } catch {
+            _ => false
+        }
+    }
+}
+
+test "CRYPTO, DATAGRAM and STREAM writers, into a buffer of any size" {
+    verify.property(seed: 71, trials: 2000) { mut t =>
+        let data_len = quiqed.engine.gen.length(mut t)
+        let data = quiqed.engine.gen.filled(mut t, data_len)
+        let offset = number(mut t)
+        let id = number(mut t)
+        let fin = t.bool()
+        let which = t.pick(3)
+        let size = if t.bool() { data.len() + 40 } else { t.pick(data.len() + 30) }
+        let out: Vec<u8> = Vec.filled(size, 0xaau8)
+        let fits = offset <= TOP - data.len()
+        let values: Vec<u64> = if which == 0 {
+            [0x06, offset, data.len()]
+        } else if which == 1 {
+            [0x31, data.len()]
+        } else {
+            [if fin { 0x0f } else { 0x0e }, id, offset, data.len()]
+        }
+        let expected = fields(values.view_of())
+        expected.push_bytes(data.view_of())
+        let result: Option<u64> = if which == 0 {
+            quiqed.engine.frames.crypto(offset, data.view_of(), mut out)
+        } else if which == 1 {
+            quiqed.engine.frames.datagram(data.view_of(), mut out)
+        } else {
+            quiqed.engine.stream.write(quiqed.engine.stream.StreamFrame { id, offset, fin, data: data.view_of() }, mut out)
+        }
+        let legal = which == 1 || fits
+        match result {
+            .Some(n) => legal && n == expected.len() && std.slice.eq(out[..n], expected.view_of())
+                && std.slice.eq(out[n..], Vec.filled(size - n, 0xaau8).view_of()),
+            .None => (!legal || expected.len() > size) && std.slice.eq(out.view_of(), Vec.filled(size, 0xaau8).view_of()),
+        }
+    }
+}

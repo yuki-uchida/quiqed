@@ -218,3 +218,209 @@ test "no bytes make the reader trap" {
         true
     }
 }
+
+// An element, or something near one: what `element` writes, with one place changed.
+priv fn near_element(mut t: std.Tape) -> Vec<u8> {
+    let first = written_element(mut t)
+    let second = written_element(mut t)
+    if t.pick(8) == 0 {
+        quiqed.engine.gen.noise(mut t, 12)
+    } else {
+        quiqed.engine.gen.damaged(mut t, first.view_of(), second.view_of())
+    }
+}
+
+priv fn written_element(mut t: std.Tape) -> Vec<u8> {
+    let tag = [BOOLEAN, INTEGER, BIT_STRING, OCTET_STRING, OID, UTC_TIME, GENERALIZED_TIME, SEQUENCE, SET, 0xa0u8][t.pick(10)]
+    let len = [0u64, 1, 2, 3, 127, 128, 255, 256][t.pick(8)]
+    element(tag, quiqed.engine.gen.filled(mut t, len).view_of())
+}
+
+// DER allows one writing of a value (X.690, 10.1), so what is read is what would be written.
+test "an element that is read is written again as the same bytes" {
+    verify.property(seed: 690, trials: 6000) { mut t =>
+        let drawn = near_element(mut t)
+        let data = drawn.view_of()
+        t.show("data", quiqed.engine.gen.hex(data))
+        let .Some(e) = split(data) else { return true }
+        e.raw.len() + e.rest.len() == data.len()
+            && std.slice.eq(e.raw, data[..e.raw.len()])
+            && std.slice.eq(e.rest, data[e.raw.len()..])
+            && element(e.tag, e.body).view_of() == e.raw
+            && std.slice.eq(e.body, e.raw[e.raw.len() - e.body.len()..])
+    }
+}
+
+// The shortest two's complement of a number that is not negative (X.690, 8.3).
+priv fn integer_of(digits: [u8]) -> Vec<u8> {
+    let at: u64 = 0
+    while at + 1 < digits.len() && digits[at] == 0 {
+        at += 1
+    }
+    let out: Vec<u8> = []
+    if digits[at] >= 0x80 {
+        out.push(0)
+    }
+    out.push_bytes(digits[at..])
+    out
+}
+
+// A BIT STRING of named bits ends with its highest set bit (X.690, 11.2.2).
+priv fn bits_of(value: u64) -> Vec<u8> {
+    if value == 0 {
+        return [0]
+    }
+    let top: u64 = 63
+    while value >> top & 1 == 0 {
+        top -= 1
+    }
+    let out: Vec<u8> = Vec.filled(top / 8 + 2, 0u8)
+    out[0] = (7 - top % 8).to_u8()
+    for bit in 0..=top {
+        if value >> bit & 1 == 1 {
+            out[1 + bit / 8] |= 1u8 << (7 - bit % 8).to_u8()
+        }
+    }
+    out
+}
+
+test "a value that is read is written again as the same bytes" {
+    verify.property(seed: 8300, trials: 6000) { mut t =>
+        let n = t.pick(11)
+        let body: Vec<u8> = []
+        for _ in 0..n {
+            body.push([0u8, 1, 6, 7, 8, 0x7f, 0x80, 0xfe, 0xff, t.draw<u8>()][t.pick(10)])
+        }
+        t.show("body", quiqed.engine.gen.hex(body.view_of()))
+        let number = if unsigned(body.view_of()) is .Some(digits) {
+            integer_of(digits).view_of() == body.view_of()
+                && (small(body.view_of()) is .Some(v) && (v == std.u64.MAX) == (digits.len() > 8 || v == std.u64.MAX))
+        } else {
+            small(body.view_of()).is_none()
+        }
+        let bits = match named_bits(body.view_of()) {
+            .Some(v) => bits_of(v).view_of() == body.view_of(),
+            .None => true,
+        }
+        let truth = boolean(body.view_of()).is_some() == (body.len() == 1 && (body[0] == 0 || body[0] == 0xff))
+        number && bits && truth
+    }
+}
+
+test "every set of named bits that fits is read" {
+    verify.property(seed: 8301, trials: 2000) { mut t =>
+        let value = t.pick(65536)
+        t.show("value", value)
+        named_bits(bits_of(value).view_of()) == .Some(value)
+    }
+}
+
+// The calendar, counted a year and a month at a time.
+priv fn seconds_of(year: u64, month: u64, day: u64, second: u64) -> Option<u64> {
+    let months: [u64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    if month < 1 || month > 12 {
+        return .None
+    }
+    let leap = year % 4 == 0 && year % 100 != 0 || year % 400 == 0
+    let length = months[month - 1] + (if month == 2 && leap { 1 } else { 0 })
+    if day < 1 || day > length {
+        return .None
+    }
+    // 1 January 1970 is `UNIX_EPOCH` seconds after the start of the year 0.
+    let days: u64 = 0
+    for y in 1950..year {
+        days += if y % 4 == 0 && y % 100 != 0 || y % 400 == 0 { 366 } else { 365 }
+    }
+    for m in 1..month {
+        days += months[m - 1] + (if m == 2 && leap { 1 } else { 0 })
+    }
+    let before_1970: u64 = 7305 * 86400
+    .Some(UNIX_EPOCH - before_1970 + (days + day - 1) * 86400 + second)
+}
+
+priv fn decimal(mut out: str, n: u64, width: u64) {
+    let scale: u64 = 1
+    for _ in 1..width {
+        scale *= 10
+    }
+    for _ in 0..width {
+        std.text.push_u64(mut out, n / scale % 10)
+        scale /= 10
+    }
+}
+
+test "any time of the right shape is read by the calendar, or refused" {
+    verify.property(seed: 5280, trials: 1500) { mut t =>
+        let short = t.bool()
+        let year = if short {
+            1950 + t.pick(100)
+        } else {
+            std.num.min(9999, 1950 + [0u64, 49, 50, 149, 150, 399, 449, 450, 8048][t.pick(9)] + t.pick(2))
+        }
+        let month = if t.pick(8) == 7 { t.pick(100) } else { 1 + t.pick(12) }
+        let day = if t.pick(3) == 0 { t.pick(100) } else { [1u64, 28, 29, 30, 31][t.pick(5)] }
+        let hour = if t.pick(8) == 7 { t.pick(100) } else { t.pick(24) }
+        let minute = if t.pick(8) == 7 { t.pick(100) } else { t.pick(60) }
+        let second = if t.pick(8) == 7 { t.pick(100) } else { t.pick(60) }
+        let text: str = ""
+        if short {
+            decimal(mut text, year % 100, 2)
+        } else {
+            decimal(mut text, year, 4)
+        }
+        decimal(mut text, month, 2)
+        decimal(mut text, day, 2)
+        decimal(mut text, hour, 2)
+        decimal(mut text, minute, 2)
+        decimal(mut text, second, 2)
+        text.push("Z")
+        t.show("time", text)
+        let expected: Option<u64> = if hour < 24 && minute < 60 && second < 60 {
+            seconds_of(year, month, day, hour * 3600 + minute * 60 + second)
+        } else {
+            .None
+        }
+        moment(if short { UTC_TIME } else { GENERALIZED_TIME }, text) == expected
+    }
+}
+
+priv fn walk(data: [u8]) {
+    if split(data) is .Some(e) {
+        let _ = time(e)
+        let _ = only(data, e.tag)
+        let _ = take(e.body, INTEGER)
+        walk_body(e.body)
+    }
+    walk_body(data)
+}
+
+priv fn walk_body(body: [u8]) {
+    let _ = boolean(body)
+    let _ = is_integer(body)
+    let _ = unsigned(body)
+    let _ = small(body)
+    let _ = octets(body)
+    let _ = named_bits(body)
+    let _ = is_oid(body)
+}
+
+priv fn strangers(mut t: std.Tape) -> Vec<Vec<u8>> {
+    t.vec(100) { mut t => near_element(mut t) }
+}
+
+test "no bytes make a reader trap" (seed: u64, mut t: std.Tape) {
+    for data in strangers(mut t) {
+        walk(data.view_of())
+    }
+}
+
+test "DER: print the input of a token" {
+    provide { std.sys.Host } {
+        if quiqed.engine.gen.replayed() is .Some(t) {
+            for data in strangers(mut t) {
+                std.sys.Stdio.eprintln(quiqed.engine.gen.hex(data.view_of()))
+                walk(data.view_of())
+            }
+        }
+    }
+}

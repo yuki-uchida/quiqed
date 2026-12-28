@@ -441,3 +441,506 @@ test "every answer to the same share has a secret of its own" {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Properties of the readers and writers on drawn input.
+// ---------------------------------------------------------------------------
+
+// Extensions that each message may hold, from the table of RFC 8446, 4.2, and some it does not list.
+priv fn drawn_kinds(place: Place) -> Vec<u16> {
+    let out: Vec<u16> = match place {
+        .ClientHello => [0, 1, 5, 10, 13, 14, 15, 16, 18, 19, 20, 21, 42, 43, 44, 45, 47, 49, 50, 51, 0x39],
+        .ServerHello => [41, 43, 51],
+        .HelloRetryRequest => [43, 44, 51],
+        .EncryptedExtensions => [0, 1, 10, 14, 15, 16, 19, 20, 42, 0x39],
+        .Certificate => [5, 18],
+        .CertificateRequest => [5, 13, 18, 47, 48, 50],
+        .NewSessionTicket => [42],
+    }
+    out.push(0x1234)
+    out.push(2570)
+    out.push(65535)
+    out
+}
+
+// The data of an extension: `room` is how much the list can still hold.
+priv fn drawn_data(mut t: std.Tape, room: u64) -> Vec<u8> {
+    let n = if room > 40_000 && t.pick(40) == 39 { room } else { std.num.min(quiqed.engine.gen.length(mut t), room) }
+    quiqed.engine.gen.filled(mut t, n)
+}
+
+priv fn drawn_extensions(mut t: std.Tape, place: Place) -> Vec<Extension> {
+    let kinds = drawn_kinds(place)
+    let count = if t.pick(4) == 0 { 0 } else { t.pick(6) }
+    let out: Vec<Extension> = []
+    // The list and its parts have a length of two bytes.
+    let room: u64 = 65535
+    for _ in 0..count {
+        if kinds.is_empty() || room < 4 {
+            break
+        }
+        let at = t.pick(kinds.len())
+        let kind = kinds.try_remove(at) ?? 0
+        let data = drawn_data(mut t, room - 4)
+        room -= 4 + data.len()
+        out.push(Extension { kind, data })
+    }
+    // Only the binders of a pre-shared key may follow it.
+    if place == .ClientHello && room >= 4 && t.pick(5) == 4 {
+        out.push(Extension { kind: PRE_SHARED_KEY, data: drawn_data(mut t, room - 4) })
+    }
+    out
+}
+
+priv fn drawn_random(mut t: std.Tape, retry: bool) -> [u8; 32] {
+    if retry {
+        return RETRY_RANDOM
+    }
+    let out = [0u8; 32]
+    for i in 0..32 {
+        out[i] = t.draw<u8>()
+    }
+    // Not the one value that means a HelloRetryRequest.
+    if out[..] == RETRY_RANDOM[..] {
+        out[0] = 0
+    }
+    out
+}
+
+// A length that is at a limit of its field now and then.
+priv fn drawn_length(mut t: std.Tape, least: u64, most: u64) -> u64 {
+    match t.pick(12) {
+        0 => least,
+        1 => if t.pick(6) == 5 { most } else { std.num.min(most, 255) },
+        _ => std.num.min(most, std.num.max(least, quiqed.engine.gen.length(mut t))),
+    }
+}
+
+priv fn drawn_bytes(mut t: std.Tape, least: u64, most: u64) -> Vec<u8> {
+    let n = drawn_length(mut t, least, most)
+    quiqed.engine.gen.filled(mut t, n)
+}
+
+priv fn drawn_u16(mut t: std.Tape) -> u16 {
+    [0u16, 1, 0x001d, 0x0303, 0x0304, 0x11ec, 0xffff][t.pick(7)]
+}
+
+priv fn drawn_u16s(mut t: std.Tape, least: u64, most: u64) -> Vec<u16> {
+    let n = drawn_length(mut t, least, most)
+    let out: Vec<u16> = []
+    for i in 0..n {
+        out.push(if i == 0 { drawn_u16(mut t) } else { (i % 65536).to_u16() })
+    }
+    out
+}
+
+priv fn drawn_client_hello(mut t: std.Tape) -> ClientHello {
+    ClientHello {
+        version: drawn_u16(mut t),
+        random: drawn_random(mut t, false),
+        session_id: drawn_bytes(mut t, 0, 32),
+        suites: drawn_u16s(mut t, 1, 32767),
+        compression: drawn_bytes(mut t, 1, 255),
+        extensions: drawn_extensions(mut t, .ClientHello),
+    }
+}
+
+priv fn drawn_server_hello(mut t: std.Tape) -> ServerHello {
+    let retry = t.bool()
+    ServerHello {
+        version: drawn_u16(mut t),
+        random: drawn_random(mut t, retry),
+        session_id: drawn_bytes(mut t, 0, 32),
+        suite: drawn_u16(mut t),
+        compression: t.draw<u8>(),
+        extensions: drawn_extensions(mut t, if retry { .HelloRetryRequest } else { .ServerHello }),
+    }
+}
+
+priv fn drawn_certificate(mut t: std.Tape) -> Certificate {
+    let entries = t.vec(4) { mut t =>
+        CertificateEntry { certificate: drawn_bytes(mut t, 1, 60_000), extensions: drawn_extensions(mut t, .Certificate) }
+    }
+    Certificate { context: drawn_bytes(mut t, 0, 255), entries }
+}
+
+priv fn drawn_ticket(mut t: std.Tape) -> NewSessionTicket {
+    NewSessionTicket {
+        lifetime: t.draw<u32>(),
+        age_add: t.draw<u32>(),
+        nonce: drawn_bytes(mut t, 0, 255),
+        ticket: drawn_bytes(mut t, 1, 65535),
+        extensions: drawn_extensions(mut t, .NewSessionTicket),
+    }
+}
+
+priv fn same_list(a: [Extension], b: [Extension]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].kind != b[i].kind || a[i].data.view_of() != b[i].data.view_of() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn same_certificate(a: Certificate, b: Certificate) -> bool {
+    if a.context.view_of() != b.context.view_of() || a.entries.len() != b.entries.len() {
+        return false
+    }
+    for i in 0..a.entries.len() {
+        if a.entries[i].certificate.view_of() != b.entries[i].certificate.view_of()
+            || !same_list(a.entries[i].extensions, b.entries[i].extensions)
+        {
+            return false
+        }
+    }
+    true
+}
+
+// Whether a message of the drawn kind is read back with every field as it was written.
+priv fn round_trip(mut t: std.Tape, which: u64) -> bool {
+    try {
+        match which {
+            0 => {
+                let h = drawn_client_hello(mut t)
+                let got = decode_client_hello(encode_client_hello(h).view_of())?
+                got.version == h.version && got.random[..] == h.random[..] && got.session_id.view_of() == h.session_id.view_of()
+                    && got.suites.view_of() == h.suites.view_of() && got.compression.view_of() == h.compression.view_of()
+                    && same_list(got.extensions, h.extensions)
+            }
+            1 => {
+                let h = drawn_server_hello(mut t)
+                let got = decode_server_hello(encode_server_hello(h).view_of())?
+                got.version == h.version && got.random[..] == h.random[..] && got.session_id.view_of() == h.session_id.view_of()
+                    && got.suite == h.suite && got.compression == h.compression && same_list(got.extensions, h.extensions)
+            }
+            2 => {
+                let extensions = drawn_extensions(mut t, .EncryptedExtensions)
+                let got = decode_encrypted_extensions(encode_encrypted_extensions(extensions.view_of()).view_of())?
+                same_list(got, extensions)
+            }
+            3 => {
+                let r = CertificateRequest {
+                    context: drawn_bytes(mut t, 0, 255),
+                    extensions: drawn_extensions(mut t, .CertificateRequest),
+                }
+                let got = decode_certificate_request(encode_certificate_request(r).view_of())?
+                got.context.view_of() == r.context.view_of() && same_list(got.extensions, r.extensions)
+            }
+            4 => {
+                let c = drawn_certificate(mut t)
+                let got = decode_certificate(encode_certificate(c).view_of())?
+                same_certificate(got, c)
+            }
+            5 => {
+                let v = CertificateVerify { scheme: drawn_u16(mut t), signature: drawn_bytes(mut t, 0, 65535) }
+                let got = decode_certificate_verify(encode_certificate_verify(v).view_of())?
+                got.scheme == v.scheme && got.signature.view_of() == v.signature.view_of()
+            }
+            _ => {
+                let n = drawn_ticket(mut t)
+                let got = decode_new_session_ticket(encode_new_session_ticket(n).view_of())?
+                got.lifetime == n.lifetime && got.age_add == n.age_add && got.nonce.view_of() == n.nonce.view_of()
+                    && got.ticket.view_of() == n.ticket.view_of() && same_list(got.extensions, n.extensions)
+            }
+        }
+    } catch {
+        _ => false
+    }
+}
+
+test "every message is read back with the values it was written with" {
+    verify.property(seed: 8446, trials: 2000) { mut t =>
+        let which = t.pick(7)
+        t.show("kind", which)
+        round_trip(mut t, which)
+    }
+}
+
+priv fn drawn_names(mut t: std.Tape) -> Vec<Vec<u8>> {
+    let count = 1 + t.pick(4)
+    let out: Vec<Vec<u8>> = []
+    for _ in 0..count {
+        out.push(drawn_bytes(mut t, 1, 255))
+    }
+    out
+}
+
+priv fn drawn_shares(mut t: std.Tape) -> Vec<KeyShare> {
+    let count = t.pick(4)
+    let out: Vec<KeyShare> = []
+    let room: u64 = 65535
+    for _ in 0..count {
+        if room < 5 {
+            break
+        }
+        let key = drawn_bytes(mut t, 1, room - 4)
+        room -= 4 + key.len()
+        out.push(KeyShare { group: drawn_u16(mut t), key })
+    }
+    out
+}
+
+priv fn same_shares(a: [KeyShare], b: [KeyShare]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].group != b[i].group || a[i].key.view_of() != b[i].key.view_of() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn data_round_trip(mut t: std.Tape, which: u64) -> bool {
+    match which {
+        0 => {
+            let values = drawn_u16s(mut t, 1, 32767)
+            decode_u16_list(encode_u16_list(values.view_of()).view_of()) is .Some(got) && got.view_of() == values.view_of()
+        }
+        1 => {
+            let values = drawn_u16s(mut t, 1, 127)
+            decode_versions(encode_versions(values.view_of()).view_of()) is .Some(got) && got.view_of() == values.view_of()
+        }
+        2 => {
+            let value = drawn_u16(mut t)
+            decode_u16(encode_u16(value).view_of()) == .Some(value)
+        }
+        3 => {
+            let names = drawn_names(mut t)
+            let data = encode_protocols(names.view_of())
+            decode_protocols(data.view_of()) is .Some(got) && got.len() == names.len()
+                && encode_protocols(got.view_of()).view_of() == data.view_of()
+        }
+        4 => {
+            let host = drawn_bytes(mut t, 1, 65532)
+            try {
+                decode_server_name(encode_server_name(host.view_of()).view_of())? is .Some(got) && got.view_of() == host.view_of()
+            } catch {
+                _ => false
+            }
+        }
+        5 => {
+            let shares = drawn_shares(mut t)
+            decode_client_shares(encode_client_shares(shares.view_of()).view_of()) is .Some(got) && same_shares(got, shares)
+        }
+        6 => {
+            let share = KeyShare { group: drawn_u16(mut t), key: drawn_bytes(mut t, 1, 65535) }
+            decode_server_share(encode_server_share(share).view_of()) is .Some(got) && got.group == share.group
+                && got.key.view_of() == share.key.view_of()
+        }
+        _ => {
+            let cookie = drawn_bytes(mut t, 1, 65535)
+            decode_cookie(encode_cookie(cookie.view_of()).view_of()) is .Some(got) && got.view_of() == cookie.view_of()
+        }
+    }
+}
+
+test "the data of every extension is read back with the values it was written with" {
+    verify.property(seed: 7301, trials: 1500) { mut t =>
+        let which = t.pick(8)
+        t.show("decoder", which)
+        data_round_trip(mut t, which)
+    }
+}
+
+// The body of the message of this kind, read and written again; `.None` when it is refused.
+priv fn reread(kind: u8, body: [u8]) -> Option<Vec<u8>> {
+    try {
+        if kind == CLIENT_HELLO {
+            .Some(encode_client_hello(decode_client_hello(body)?))
+        } else if kind == SERVER_HELLO {
+            .Some(encode_server_hello(decode_server_hello(body)?))
+        } else if kind == ENCRYPTED_EXTENSIONS {
+            .Some(encode_encrypted_extensions(decode_encrypted_extensions(body)?))
+        } else if kind == CERTIFICATE_REQUEST {
+            .Some(encode_certificate_request(decode_certificate_request(body)?))
+        } else if kind == CERTIFICATE {
+            .Some(encode_certificate(decode_certificate(body)?))
+        } else if kind == CERTIFICATE_VERIFY {
+            .Some(encode_certificate_verify(decode_certificate_verify(body)?))
+        } else {
+            .Some(encode_new_session_ticket(decode_new_session_ticket(body)?))
+        }
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn drawn_kind(mut t: std.Tape) -> u8 {
+    [CLIENT_HELLO, SERVER_HELLO, ENCRYPTED_EXTENSIONS, CERTIFICATE_REQUEST, CERTIFICATE, CERTIFICATE_VERIFY,
+        NEW_SESSION_TICKET][t.pick(7)]
+}
+
+// A body as it could come: short, so that the damage often falls on a length.
+priv fn drawn_body(mut t: std.Tape, kind: u8) -> Vec<u8> {
+    let tape = std.tape.zeros()
+    let small = if t.bool() { std.tape.fresh(t.pick(1 << 20)) } else { tape }
+    if kind == CLIENT_HELLO {
+        let h = drawn_client_hello(mut small)
+        h.suites.truncate(20)
+        h.compression.truncate(3)
+        trim(mut h.extensions)
+        encode_client_hello(h)
+    } else if kind == SERVER_HELLO {
+        let h = drawn_server_hello(mut small)
+        trim(mut h.extensions)
+        encode_server_hello(h)
+    } else if kind == ENCRYPTED_EXTENSIONS {
+        let extensions = drawn_extensions(mut small, .EncryptedExtensions)
+        trim(mut extensions)
+        encode_encrypted_extensions(extensions.view_of())
+    } else if kind == CERTIFICATE_REQUEST {
+        let extensions = drawn_extensions(mut small, .CertificateRequest)
+        trim(mut extensions)
+        encode_certificate_request(CertificateRequest { context: [1, 2], extensions })
+    } else if kind == CERTIFICATE {
+        let c = drawn_certificate(mut small)
+        for i in 0..c.entries.len() {
+            c.entries[i].certificate.truncate(30)
+            trim(mut c.entries[i].extensions)
+        }
+        c.context.truncate(3)
+        encode_certificate(c)
+    } else if kind == CERTIFICATE_VERIFY {
+        encode_certificate_verify(CertificateVerify { scheme: 0x0403, signature: drawn_bytes(mut small, 0, 30) })
+    } else {
+        let n = drawn_ticket(mut small)
+        n.nonce.truncate(8)
+        n.ticket.truncate(20)
+        trim(mut n.extensions)
+        encode_new_session_ticket(n)
+    }
+}
+
+priv fn trim(mut extensions: Vec<Extension>) {
+    for i in 0..extensions.len() {
+        extensions[i].data.truncate(12)
+    }
+}
+
+// A hello of an older TLS has no list, and this library reads an empty one as none: the two
+// writings mean the same (RFC 8446, 4.1.2).
+priv fn empty_list(kind: u8, body: [u8], out: [u8]) -> bool {
+    (kind == CLIENT_HELLO || kind == SERVER_HELLO)
+        && body.len() == out.len() + 2 && body[..out.len()] == out && body[out.len()..] == [0u8, 0][..]
+}
+
+priv fn honest_body(kind: u8, body: [u8]) -> bool {
+    let .Some(out) = reread(kind, body) else { return true }
+    out.view_of() == body || empty_list(kind, body, out.view_of())
+}
+
+test "any body that is read is the one that is written for what was read" {
+    verify.property(seed: 4648, trials: 5000) { mut t =>
+        let kind = drawn_kind(mut t)
+        let other = drawn_kind(mut t)
+        let a = drawn_body(mut t, kind)
+        let b = drawn_body(mut t, other)
+        let body = quiqed.engine.gen.damaged(mut t, a.view_of(), b.view_of())
+        t.show("kind", kind)
+        t.show("body", quiqed.engine.gen.hex(body.view_of()))
+        honest_body(kind, body.view_of())
+    }
+}
+
+// The bytes of an extension, read by the decoder for them and written again.
+priv fn reread_data(which: u64, data: [u8]) -> Option<Vec<u8>> {
+    match which {
+        0 => .Some(encode_u16_list(decode_u16_list(data)?)),
+        1 => .Some(encode_versions(decode_versions(data)?)),
+        2 => .Some(encode_u16(decode_u16(data)?)),
+        3 => .Some(encode_protocols(decode_protocols(data)?)),
+        4 => .Some(encode_client_shares(decode_client_shares(data)?)),
+        5 => .Some(encode_server_share(decode_server_share(data)?)),
+        _ => .Some(encode_cookie(decode_cookie(data)?)),
+    }
+}
+
+priv fn drawn_extension_data(mut t: std.Tape) -> Vec<u8> {
+    match t.pick(6) {
+        0 => encode_u16_list([1, 2, 3]),
+        1 => encode_versions([0x0304, 0x0303]),
+        2 => encode_protocols([std.bytes.of_str("h3"), std.bytes.of_str("chat-1")]),
+        3 => encode_client_shares([KeyShare { group: 29, key: [1, 2, 3] }, KeyShare { group: 23, key: [4] }]),
+        4 => encode_server_name(b"server.test"),
+        _ => quiqed.engine.gen.noise(mut t, 12),
+    }
+}
+
+test "any extension data that is read is the one that is written for what was read" {
+    verify.property(seed: 6066, trials: 6000) { mut t =>
+        let which = t.pick(7)
+        let a = drawn_extension_data(mut t)
+        let b = drawn_extension_data(mut t)
+        let data = quiqed.engine.gen.damaged(mut t, a.view_of(), b.view_of())
+        t.show("decoder", which)
+        t.show("data", quiqed.engine.gen.hex(data.view_of()))
+        match reread_data(which, data.view_of()) {
+            .Some(out) => out.view_of() == data.view_of(),
+            .None => true,
+        }
+    }
+}
+
+priv fn walk_message(kind: u8, body: [u8]) {
+    let _ = reread(kind, body)
+}
+
+priv fn walk_data(data: [u8]) {
+    for which in 0..7u64 {
+        let _ = reread_data(which, data)
+    }
+    try {
+        let _ = decode_server_name(data)?
+    } catch {
+        _ => {}
+    }
+}
+
+priv struct Stranger {
+    kind: u8
+    body: Vec<u8>
+    data: Vec<u8>
+}
+
+priv fn strangers(mut t: std.Tape) -> Vec<Stranger> {
+    t.vec(30) { mut t =>
+        let kind = drawn_kind(mut t)
+        let other = drawn_kind(mut t)
+        let a = drawn_body(mut t, kind)
+        let b = drawn_body(mut t, other)
+        let body = if t.pick(8) == 0 {
+            quiqed.engine.gen.noise(mut t, 60)
+        } else {
+            quiqed.engine.gen.damaged(mut t, a.view_of(), b.view_of())
+        }
+        let c = drawn_extension_data(mut t)
+        let d = drawn_extension_data(mut t)
+        Stranger { kind, body, data: quiqed.engine.gen.damaged(mut t, c.view_of(), d.view_of()) }
+    }
+}
+
+test "no bytes make a message or extension reader trap" (seed: u64, mut t: std.Tape) {
+    for s in strangers(mut t) {
+        walk_message(s.kind, s.body.view_of())
+        walk_data(s.data.view_of())
+    }
+}
+
+test "messages: print the input of a token" {
+    provide { std.sys.Host } {
+        if quiqed.engine.gen.replayed() is .Some(t) {
+            for s in strangers(mut t) {
+                std.sys.Stdio.eprintln("kind ${s.kind} body ${quiqed.engine.gen.hex(s.body.view_of())}")
+                std.sys.Stdio.eprintln("extension data ${quiqed.engine.gen.hex(s.data.view_of())}")
+                walk_message(s.kind, s.body.view_of())
+                walk_data(s.data.view_of())
+            }
+        }
+    }
+}
