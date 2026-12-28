@@ -1,0 +1,120 @@
+#![dialect(Rust)]
+mod constant_time;
+mod curve25519;
+mod field25519;
+mod hash;
+
+use crate::curve25519::{ed25519_public, ed25519_sign, ed25519_verify, x25519, x25519_public};
+use crate::field25519::{add, from_words, invert, mul, sub, to_words, Fe};
+
+/// The laws of a field, for limbs where carries run far.
+fn field() {
+    let max = (1u64 << 52) - 1;
+    let low = (1u64 << 51) - 1;
+    let values: [Fe; 12] = [
+        [0; 5],
+        [1, 0, 0, 0, 0],
+        [18, 0, 0, 0, 0],
+        [low - 19, low, low, low, low],
+        [low - 18, low, low, low, low],
+        [low, low, low, low, low],
+        [2 * (low - 18), 2 * low, 2 * low, 2 * low, 2 * low],
+        [max, max, max, max, max],
+        [max, 0, max, 0, max],
+        [0, max, 0, max, 0],
+        [0, 0, 0, 0, max],
+        [929955233495203, 466365720129213, 1662059464998953, 2033849074728123, 1442794654840575],
+    ];
+    let zero = to_words(&values[0]);
+    let one = to_words(&values[1]);
+    for a in &values {
+        assert_eq!(to_words(&from_words(&to_words(a))), to_words(a));
+        assert_eq!(to_words(&mul(a, &values[1])), to_words(a));
+        let product = to_words(&mul(a, &invert(a)));
+        assert_eq!(product, if to_words(a) == zero { zero } else { one });
+        for b in &values {
+            assert_eq!(to_words(&add(&sub(a, b), b)), to_words(a));
+            assert_eq!(to_words(&mul(a, b)), to_words(&mul(b, a)));
+            for c in &values {
+                assert_eq!(to_words(&mul(&add(a, b), c)), to_words(&add(&mul(a, c), &mul(b, c))));
+                assert_eq!(to_words(&mul(&mul(a, b), c)), to_words(&mul(a, &mul(b, c))));
+            }
+        }
+    }
+    let p = [u64::MAX - 18, u64::MAX, u64::MAX, u64::MAX >> 1];
+    assert_eq!(to_words(&values[3]), [p[0] - 1, p[1], p[2], p[3]]);
+    assert_eq!(to_words(&values[4]), zero);
+    assert_eq!(to_words(&values[5]), [18, 0, 0, 0]);
+    assert_eq!(to_words(&values[6]), zero);
+    assert_eq!(to_words(&sub(&values[0], &values[1])), [p[0] - 1, p[1], p[2], p[3]]);
+}
+
+fn unhex<const N: usize>(text: &str) -> [u8; N] {
+    let mut out = [0; N];
+    for i in 0..N {
+        out[i] = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap();
+    }
+    out
+}
+
+fn main() {
+    field();
+
+    // RFC 7748, section 5.2.
+    let private = unhex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
+    let peer = unhex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
+    let shared = unhex("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552");
+    assert_eq!(x25519(&private, &peer), Some(shared));
+    let mut base = [0; 32];
+    base[0] = 9;
+    assert_eq!(x25519(&private, &base), Some(x25519_public(&private)));
+    let mut small = [0; 32];
+    assert_eq!(x25519(&private, &small), None);
+    small[0] = 1;
+    assert_eq!(x25519(&private, &small), None);
+
+    // RFC 8032, section 7.1, tests 1 and 3.
+    let seed = unhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+    let public = unhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+    let signature = unhex("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
+    assert_eq!(ed25519_public(&seed), public);
+    assert_eq!(ed25519_sign(&seed, &[]), signature);
+    assert!(ed25519_verify(&public, &[], &signature));
+    let seed = unhex("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7");
+    let public = unhex("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025");
+    let mut signature = unhex("6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a");
+    assert_eq!(ed25519_public(&seed), public);
+    assert_eq!(ed25519_sign(&seed, &[0xaf, 0x82]), signature);
+    assert!(ed25519_verify(&public, &[0xaf, 0x82], &signature));
+
+    assert!(!ed25519_verify(&public, &[0xaf, 0x83], &signature));
+    // The same scalar plus the order of the group.
+    let order: [u8; 32] = unhex("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010");
+    let mut carry = 0;
+    for i in 0..32 {
+        carry += signature[32 + i] as u32 + order[i] as u32;
+        signature[32 + i] = carry as u8;
+        carry >>= 8;
+    }
+    assert!(!ed25519_verify(&public, &[0xaf, 0x82], &signature));
+
+    // With the identity as the public key and as the point, and the scalar 0, everything is
+    // signed. Only the one right encoding of y = 1 counts.
+    let mut identity = [0; 32];
+    identity[0] = 1;
+    let mut signature = [0; 64];
+    signature[0] = 1;
+    assert!(ed25519_verify(&identity, &[], &signature));
+    identity[31] = 0x80;
+    assert!(!ed25519_verify(&identity, &[], &signature));
+    let mut above_p = [0xff; 32];
+    above_p[0] = 0xee;
+    above_p[31] = 0x7f;
+    assert!(!ed25519_verify(&above_p, &[], &signature));
+    signature[0] = 0xee;
+    signature[1..31].copy_from_slice(&[0xff; 30]);
+    signature[31] = 0x7f;
+    identity[31] = 0;
+    assert!(!ed25519_verify(&identity, &[], &signature));
+    println!("curve25519 ok");
+}

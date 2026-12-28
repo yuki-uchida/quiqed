@@ -1,0 +1,277 @@
+//! X25519 (RFC 7748) and Ed25519 (RFC 8032).
+//!
+//! Private keys, seeds and all that is computed from them are secret, and the time does not
+//! depend on them. The length of a message is not secret.
+use crate::constant_time::{is_zero, mask, select};
+use crate::field25519::{add, from_words, invert, mul, root, sub, to_words, Fe};
+use crate::hash::{Alg, Hasher};
+
+const ZERO: Fe = [0; 5];
+const ONE: Fe = [1, 0, 0, 0, 0];
+/// -121665 / 121666.
+const D: Fe = [929955233495203, 466365720129213, 1662059464998953, 2033849074728123, 1442794654840575];
+/// The square root of -1.
+const I: Fe = [1718705420411056, 234908883556509, 2233514472574048, 2117202627021982, 765476049583133];
+/// The number of points in the group that the base point generates.
+const ORDER: [u64; 4] = [0x5812631a5cf5d3ed, 0x14def9dea2f79cd6, 0, 1 << 60];
+
+/// Little-endian.
+fn words<const N: usize>(bytes: &[u8]) -> [u64; N] {
+    let mut out = [0; N];
+    for i in 0..8 * N {
+        out[i / 8] |= (bytes[i] as u64) << (8 * (i % 8));
+    }
+    out
+}
+
+fn bytes(words: &[u64; 4]) -> [u8; 32] {
+    let mut out = [0; 32];
+    for i in 0..32 {
+        out[i] = (words[i / 8] >> (8 * (i % 8))) as u8;
+    }
+    out
+}
+
+/// A multiple of 8, so that points of small order vanish, with a fixed highest bit.
+fn clamp(mut scalar: [u64; 4]) -> [u64; 4] {
+    scalar[0] &= !7;
+    scalar[3] = scalar[3] & (u64::MAX >> 1) | 1 << 62;
+    scalar
+}
+
+/// The u coordinate of a multiple of the point with coordinate `u`.
+fn ladder(scalar: &[u64; 4], u: &Fe) -> [u8; 32] {
+    // x2 / z2 is the multiple by the bits so far, x3 / z3 the multiple by one more.
+    let (mut x2, mut z2, mut x3, mut z3) = (ONE, ZERO, *u, ONE);
+    let mut swapped = 0;
+    for i in (0..255).rev() {
+        let bit = scalar[i / 64] >> (i % 64) & 1;
+        let swap = mask(swapped ^ bit);
+        swapped = bit;
+        for j in 0..5 {
+            (x2[j], x3[j]) = (select(swap, x3[j], x2[j]), select(swap, x2[j], x3[j]));
+            (z2[j], z3[j]) = (select(swap, z3[j], z2[j]), select(swap, z2[j], z3[j]));
+        }
+        let (a, b) = (add(&x2, &z2), sub(&x2, &z2));
+        let (aa, bb) = (mul(&a, &a), mul(&b, &b));
+        let e = sub(&aa, &bb);
+        let da = mul(&sub(&x3, &z3), &a);
+        let cb = mul(&add(&x3, &z3), &b);
+        let (sum, difference) = (add(&da, &cb), sub(&da, &cb));
+        x3 = mul(&sum, &sum);
+        z3 = mul(u, &mul(&difference, &difference));
+        x2 = mul(&aa, &bb);
+        z2 = mul(&e, &add(&aa, &mul(&e, &[121665, 0, 0, 0, 0])));
+    }
+    // The last bit of a clamped scalar is 0, so nothing is left swapped.
+    bytes(&to_words(&mul(&x2, &invert(&z2))))
+}
+
+pub fn x25519_public(private: &[u8; 32]) -> [u8; 32] {
+    ladder(&clamp(words(private)), &[9, 0, 0, 0, 0])
+}
+
+/// `None` when the peer sent a point of small order, for which every private key gives zero.
+pub fn x25519(private: &[u8; 32], peer: &[u8; 32]) -> Option<[u8; 32]> {
+    let shared = ladder(&clamp(words(private)), &from_words(&words(peer)));
+    let mut any = 0;
+    for byte in &shared {
+        any |= *byte;
+    }
+    if is_zero(any as u64) != 0 {
+        return None;
+    }
+    Some(shared)
+}
+
+/// (X, Y, Z, T) with x = X / Z, y = Y / Z, x y = T / Z.
+type Point = [Fe; 4];
+
+const IDENTITY: Point = [ZERO, ONE, ONE, ZERO];
+const BASE: Point = [
+    [1738742601995546, 1146398526822698, 2070867633025821, 562264141797630, 587772402128613],
+    [1801439850948184, 1351079888211148, 450359962737049, 900719925474099, 1801439850948198],
+    ONE,
+    [1841354044333475, 16398895984059, 755974180946558, 900171276175154, 1821297809914039],
+];
+
+/// Right for all points, also for equal ones and the identity.
+fn plus(p: &Point, q: &Point) -> Point {
+    let a = mul(&sub(&p[1], &p[0]), &sub(&q[1], &q[0]));
+    let b = mul(&add(&p[1], &p[0]), &add(&q[1], &q[0]));
+    let c = mul(&mul(&p[3], &q[3]), &add(&D, &D));
+    let zz = mul(&p[2], &q[2]);
+    let d = add(&zz, &zz);
+    let (e, f, g, h) = (sub(&b, &a), sub(&d, &c), add(&d, &c), add(&b, &a));
+    [mul(&e, &f), mul(&g, &h), mul(&f, &g), mul(&e, &h)]
+}
+
+fn double(p: &Point) -> Point {
+    let [x, y, z, _] = p;
+    let (xx, yy, zz) = (mul(x, x), mul(y, y), mul(z, z));
+    let sum = add(x, y);
+    let h = add(&xx, &yy);
+    let e = sub(&h, &mul(&sum, &sum));
+    let g = sub(&xx, &yy);
+    let f = add(&add(&zz, &zz), &g);
+    [mul(&e, &f), mul(&g, &h), mul(&f, &g), mul(&e, &h)]
+}
+
+/// The sum of the points, each times its scalar.
+fn multiply(terms: &[([u64; 4], Point)]) -> Point {
+    let mut tables = Vec::new();
+    for (_, point) in terms {
+        let mut table = [IDENTITY; 16];
+        for i in 1..16 {
+            table[i] = plus(&table[i - 1], point);
+        }
+        tables.push(table);
+    }
+    let mut out = IDENTITY;
+    for i in (0..64).rev() {
+        for _ in 0..4 {
+            out = double(&out);
+        }
+        for n in 0..terms.len() {
+            let digit = terms[n].0[i / 16] >> (4 * (i % 16)) & 15;
+            // Reads the whole table, since the place that is read could be seen in the cache.
+            let mut chosen = [[0; 5]; 4];
+            for k in 0..16 {
+                let this = is_zero(digit ^ k as u64);
+                for c in 0..4 {
+                    for j in 0..5 {
+                        chosen[c][j] |= this & tables[n][k][c][j];
+                    }
+                }
+            }
+            out = plus(&out, &chosen);
+        }
+    }
+    out
+}
+
+fn encode(p: &Point) -> [u8; 32] {
+    let z = invert(&p[2]);
+    let mut y = to_words(&mul(&p[1], &z));
+    y[3] |= to_words(&mul(&p[0], &z))[0] << 63;
+    bytes(&y)
+}
+
+/// `None` when the bytes are not the one encoding of a point. The time depends on them.
+fn decode(encoded: &[u8; 32]) -> Option<Point> {
+    let mut wanted = words(encoded);
+    let sign = wanted[3] >> 63;
+    wanted[3] &= u64::MAX >> 1;
+    let y = from_words(&wanted);
+    if to_words(&y) != wanted {
+        return None;
+    }
+    // x^2 = u / v
+    let yy = mul(&y, &y);
+    let (u, v) = (sub(&yy, &ONE), add(&mul(&D, &yy), &ONE));
+    let v3 = mul(&mul(&v, &v), &v);
+    let v7 = mul(&mul(&v3, &v3), &v);
+    let mut x = mul(&mul(&u, &v3), &root(&mul(&u, &v7)));
+    if to_words(&mul(&v, &mul(&x, &x))) != to_words(&u) {
+        x = mul(&x, &I);
+        if to_words(&mul(&v, &mul(&x, &x))) != to_words(&u) {
+            return None;
+        }
+    }
+    let plain = to_words(&x);
+    if plain == [0; 4] && sign == 1 {
+        return None;
+    }
+    if plain[0] & 1 != sign {
+        x = sub(&ZERO, &x);
+    }
+    Some([x, y, ONE, mul(&x, &y)])
+}
+
+/// `x - ORDER`, and 1 if that is negative.
+fn minus_order(x: &[u64; 4]) -> ([u64; 4], u64) {
+    let mut out = [0; 4];
+    let mut borrow = 0;
+    for i in 0..4 {
+        let difference = (x[i] as u128).wrapping_sub(ORDER[i] as u128 + borrow as u128);
+        out[i] = difference as u64;
+        borrow = (difference >> 127) as u64;
+    }
+    (out, borrow)
+}
+
+/// The remainder of `x / ORDER`, one bit after the other.
+fn reduce(x: &[u64; 8]) -> [u64; 4] {
+    let mut rest = [0; 4];
+    for i in (0..512).rev() {
+        let mut bit = x[i / 64] >> (i % 64) & 1;
+        for j in 0..4 {
+            let next = rest[j] >> 63;
+            rest[j] = rest[j] << 1 | bit;
+            bit = next;
+        }
+        let (less, negative) = minus_order(&rest);
+        let negative = mask(negative);
+        for j in 0..4 {
+            rest[j] = select(negative, rest[j], less[j]);
+        }
+    }
+    rest
+}
+
+/// `(a b + c) mod ORDER`.
+fn multiply_add(a: &[u64; 4], b: &[u64; 4], c: &[u64; 4]) -> [u64; 4] {
+    let mut wide = [c[0], c[1], c[2], c[3], 0, 0, 0, 0];
+    for i in 0..4 {
+        let mut carry = 0;
+        for j in 0..4 {
+            let sum = a[i] as u128 * b[j] as u128 + wide[i + j] as u128 + carry;
+            wide[i + j] = sum as u64;
+            carry = sum >> 64;
+        }
+        wide[i + 4] = carry as u64;
+    }
+    reduce(&wide)
+}
+
+fn sha512(parts: &[&[u8]]) -> [u8; 64] {
+    let mut hasher = Hasher::new(Alg::Sha512);
+    for part in parts {
+        hasher.update(part);
+    }
+    let mut out = [0; 64];
+    out.copy_from_slice(hasher.finish().as_slice());
+    out
+}
+
+pub fn ed25519_public(seed: &[u8; 32]) -> [u8; 32] {
+    encode(&multiply(&[(clamp(words(&sha512(&[seed]))), BASE)]))
+}
+
+/// Computes the public key again: signing with a wrong one would give away the private key.
+pub fn ed25519_sign(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
+    let secret = sha512(&[seed]);
+    let scalar = clamp(words(&secret));
+    let public = encode(&multiply(&[(scalar, BASE)]));
+    let nonce = reduce(&words(&sha512(&[&secret[32..], message])));
+    let point = encode(&multiply(&[(nonce, BASE)]));
+    let challenge = reduce(&words(&sha512(&[&point, &public, message])));
+    let mut out = [0; 64];
+    out[..32].copy_from_slice(&point);
+    out[32..].copy_from_slice(&bytes(&multiply_add(&challenge, &scalar, &nonce)));
+    out
+}
+
+pub fn ed25519_verify(public: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
+    let (point, scalar) = signature.split_at(32);
+    let scalar = words(scalar);
+    if minus_order(&scalar).1 == 0 {
+        return false;
+    }
+    let Some([x, y, z, t]) = decode(public) else {
+        return false;
+    };
+    let negative = [sub(&ZERO, &x), y, z, sub(&ZERO, &t)];
+    let challenge = reduce(&words(&sha512(&[point, public, message])));
+    encode(&multiply(&[(scalar, BASE), (challenge, negative)])) == *point
+}
