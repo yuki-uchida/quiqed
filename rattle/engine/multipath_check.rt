@@ -19,6 +19,7 @@ mod recovery;
 mod stream;
 mod streams;
 
+use crate::cids::RemoteIds;
 use crate::connection::{
     Config, Connection, PathError, PathStats, Reason, State, PATH_UNSTABLE_OR_POOR,
     PROTOCOL_VIOLATION,
@@ -1297,8 +1298,9 @@ fn silent_paths_are_probed_often() {
     run(&mut p, &mut net, &mut app, 4_000_000);
     let before = (app.server_got.len(), app.client_got.len());
     net.links.get_mut(&0).unwrap().on(true);
-    // A probe a second and a round trip, also on the path that was given up last.
-    run(&mut p, &mut net, &mut app, 1_300_000);
+    // A probe a second and a round trip, which its queue makes a third of one, also on the path
+    // that was given up last.
+    run(&mut p, &mut net, &mut app, 1_500_000);
     assert!(app.server_got.len() > before.0 && app.client_got.len() > before.1);
     run(&mut p, &mut net, &mut app, 10_000_000);
     assert!(app.server_done && app.client_done);
@@ -1621,43 +1623,34 @@ fn a_cut_is_noticed_under_steady_traffic() {
     );
 }
 
-// What the fast path sends a moment later arrives sooner than what the slow one sends now.
-fn the_slow_path_does_not_fill_in_for_the_pacer() {
+// What the fast path can send before the slow one could deliver it waits for the fast one, even
+// while only its pacer holds it back.
+fn a_slow_path_waits_for_what_the_fast_one_sends_sooner() {
     let (mut p, mut net, mut now) = two_path_net(311, 30_000, 20_000_000, 60_000, 20_000_000);
     let mut app = Track::new(300_000, 0, 312);
     let limit = now + 20_000_000;
     track_done(&mut p, &mut net, &mut now, &mut app, limit);
     settle(&mut p, &mut net, &mut now, 1_500_000);
-    let stream = p.client.streams().open(Dir::Uni).unwrap();
-    assert!(p.client.streams().write(stream, &[3; 1_000_000]) == Ok(1_000_000));
-    let window = p.client.paths[&0].congestion.window;
+    let window = p.client.paths[&0].congestion.window as usize;
     assert!(window > 100_000 && window < 900_000, "{}", window);
     assert!(p.client.paths[&0].rtt.smoothed < p.client.paths[&1].rtt.smoothed);
+    let stream = p.client.streams().open(Dir::Uni).unwrap();
+    assert!(p.client.streams().write(stream, &vec![3; window / 4 * 3]) == Ok(window / 4 * 3));
     let mut buf: Vec<u8> = Vec::new();
     let mut waits = 0;
-    let mut helped = 0;
-    for _ in 0..50 {
+    while p.client.streams().waiting() > 0 {
         while let Some(route) = p.client.transmit(now, &mut buf) {
             // A PING asks for the RTT of the other path, once.
-            if route == 1 && buf.len() > 100 {
-                assert!(p.client.paths[&0].congestion.available() < 1_200);
-                helped += 1;
-            }
+            assert!(route == 0 || buf.len() < 100, "{} waits", waits);
         }
-        if helped > 0 {
-            break;
+        if p.client.streams().waiting() > 0 {
+            let next = p.client.timeout().unwrap();
+            assert!(next > now);
+            now = next;
+            waits += 1;
         }
-        let next = p.client.timeout().unwrap();
-        assert!(next > now);
-        now = next;
-        waits += 1;
     }
-    assert!(
-        waits > 3 && helped > 0,
-        "{} waits, {} packets",
-        waits,
-        helped
-    );
+    assert!(waits > 3, "{} waits", waits);
 }
 
 // draft-21 sections 3.4 and 4.3: a closed path ID never comes back, as its packet numbers
@@ -1918,8 +1911,8 @@ fn one_late_answer_does_not_decide_the_rtt() {
     );
 }
 
-// A faster path with a small window that waits for its pacer would send little. It does not stop a
-// slower path with a larger window, which can carry the rest.
+// A faster path with a small window sends little in the time by which it is faster. The slower
+// path takes what is more than that, and what is less waits.
 fn a_small_fast_path_does_not_stop_a_large_one() {
     let mut p = pair_with(mp_config(2), mp_config(2), 21);
     let mut net = links2(20_000, 4_000_000, 5_000, 4_000_000);
@@ -1933,7 +1926,194 @@ fn a_small_fast_path_does_not_stop_a_large_one() {
     let id = p.client.streams().open(Dir::Uni).unwrap();
     assert!(p.client.streams().write(id, &[7; 8_000]) == Ok(8_000));
     let mut buf: Vec<u8> = Vec::new();
+    assert!(p.client.transmit(now, &mut buf) != Some(0));
+    assert!(p.client.streams().write(id, &[7; 100_000]) == Ok(100_000));
     assert!(p.client.transmit(now, &mut buf) == Some(0));
+}
+
+// Path 1 with a round trip of 10 ms and a full window of 20 000 bytes beside path 0 with 50 ms:
+// until path 0 could be there, path 1 sends 160 000 bytes, of which half arrive in time.
+// Whether path 0 takes the data after `change`.
+fn the_slow_path_takes(
+    written: usize,
+    send_window: usize,
+    slow_start: bool,
+    change: fn(&mut Connection<FakeCrypto>),
+) -> bool {
+    let mut config = data_config(2);
+    config.send_window = send_window;
+    let mut p = pair_with(config, data_config(2), 331);
+    let mut net = links2(20_000, 4_000_000, 5_000, 4_000_000);
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    assert!(p.client.open_path(now, 1) == Ok(1));
+    settle(&mut p, &mut net, &mut now, 500_000);
+    for (path, rtt) in [(0, 50_000), (1, 10_000)] {
+        p.client.paths.get_mut(&path).unwrap().rtt.smoothed = rtt;
+    }
+    let fast = p.client.paths.get_mut(&1).unwrap();
+    fast.congestion.window = 20_000;
+    fast.congestion.in_flight = 20_000;
+    fast.congestion.threshold = if slow_start { None } else { Some(1) };
+    let id = p.client.streams().open(Dir::Uni).unwrap();
+    let taken = p.client.streams().write(id, &vec![7; written]).unwrap();
+    assert!(taken == written.min(send_window));
+    change(&mut p.client);
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(route) = p.client.transmit(now, &mut buf) {
+        if route == 0 && buf.len() > 1_000 {
+            return true;
+        }
+    }
+    false
+}
+
+fn the_slow_path_takes_what_the_fast_one_would_not_bring_sooner() {
+    let keep: fn(&mut Connection<FakeCrypto>) = |_| {};
+    let all = 1 << 20;
+    // The fast path is past slow start and all is written: arriving counts.
+    assert!(!the_slow_path_takes(39_999, all, false, keep));
+    assert!(the_slow_path_takes(40_000, all, false, keep));
+    // It is still in slow start, and may carry half as much again as its window shows.
+    assert!(!the_slow_path_takes(119_999, all, true, keep));
+    assert!(the_slow_path_takes(120_000, all, true, keep));
+    // A write was cut short, so an ACK has to come back before the next one is taken.
+    assert!(!the_slow_path_takes(80_000, 79_999, false, keep));
+    assert!(the_slow_path_takes(80_001, 80_000, false, keep));
+    // In slow start too it doubles every round trip then: 1, 2, 4 and 8 windows.
+    assert!(!the_slow_path_takes(300_000, 299_999, true, keep));
+    assert!(the_slow_path_takes(300_001, 300_000, true, keep));
+    // A writer that waits for room stands for a whole send window.
+    let again: fn(&mut Connection<FakeCrypto>) = |client| {
+        let id = 2;
+        assert!(client.streams().write(id, &[7]) == Ok(0));
+    };
+    assert!(the_slow_path_takes(90_000, 90_000, false, again));
+    // Datagrams wait as stream data does.
+    let datagrams: fn(&mut Connection<FakeCrypto>) = |client| {
+        for _ in 0..30 {
+            assert!(client.send_datagram(vec![1; 1_000], false).is_ok());
+        }
+    };
+    assert!(!the_slow_path_takes(9_999, all, false, datagrams));
+    assert!(the_slow_path_takes(10_000, all, false, datagrams));
+    // A faster path that cannot be counted on is not waited for.
+    let lost: [fn(&mut Connection<FakeCrypto>); 6] = [
+        |c| c.paths.get_mut(&1).unwrap().suspect = true,
+        |c| c.paths.get_mut(&1).unwrap().abandon_code = Some(0),
+        |c| c.paths.get_mut(&1).unwrap().validated = false,
+        |c| c.paths.get_mut(&1).unwrap().local_backup = true,
+        |c| c.paths.get_mut(&1).unwrap().remote_ids = RemoteIds::new(None, 2),
+        |c| c.paths.get_mut(&1).unwrap().space.pto_count = 1,
+    ];
+    assert!(!the_slow_path_takes(1_000, all, false, keep));
+    for (which, change) in lost.into_iter().enumerate() {
+        assert!(the_slow_path_takes(1_000, all, false, change), "{}", which);
+    }
+    // What concerns the whole connection does not wait with the data.
+    let control: fn(&mut Connection<FakeCrypto>) = |client| {
+        let id = client.streams().open(Dir::Bi).unwrap();
+        assert!(client.streams().stop(id, 0).is_ok());
+    };
+    let mut p = pair_with(mp_config(2), mp_config(2), 332);
+    let mut net = links2(20_000, 4_000_000, 5_000, 4_000_000);
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    assert!(p.client.open_path(now, 1) == Ok(1));
+    settle(&mut p, &mut net, &mut now, 500_000);
+    for (path, rtt) in [(0, 50_000), (1, 10_000)] {
+        p.client.paths.get_mut(&path).unwrap().rtt.smoothed = rtt;
+    }
+    let fast = p.client.paths.get_mut(&1).unwrap();
+    fast.congestion.in_flight = fast.congestion.window;
+    control(&mut p.client);
+    let mut buf: Vec<u8> = Vec::new();
+    assert!(p.client.transmit(now, &mut buf) == Some(0));
+    assert!(!p.client.streams().control_pending());
+}
+
+// one-way delay in us, bytes per second, longest queue in us, losses per thousand
+type Way = (u64, u64, u64, u64);
+
+// How long the server takes to send `size` bytes over all the ways at once.
+fn download(ways: &[Way], size: usize) -> u64 {
+    let mut config = mp_config(ways.len().max(2) as u32);
+    config.mtu = 1200;
+    let mut p = pair_with(config.clone(), config, 1);
+    let mut net = Net::new(1);
+    for (route, (delay, rate, queue, loss)) in ways.iter().enumerate() {
+        let mut link = Link::new(*delay, *rate);
+        link.queue = *queue;
+        link.loss = *loss;
+        net.links.insert(route as u32, link);
+    }
+    let mut now = 0u64;
+    let mut idle = BulkApp::new(0, 0, 1);
+    idle.client_stream = Some(u64::MAX);
+    idle.server_stream = Some(u64::MAX);
+    run_net(&mut p, &mut net, &mut now, 1_000_000, &mut idle);
+    for route in 1..ways.len() {
+        assert!(p.client.open_path(now, route as u32).is_ok());
+    }
+    run_net(&mut p, &mut net, &mut now, 2_000_000, &mut idle);
+    let mut app = BulkApp::new(0, size, 1);
+    app.client_stream = Some(u64::MAX);
+    let start = now;
+    while !app.client_done {
+        let until = now + 2_000;
+        run_net(&mut p, &mut net, &mut now, until, &mut app);
+        assert!(now - start < 120_000_000, "stuck at {} bytes", app.client_got.len());
+    }
+    assert!(app.client_got == app.server_data, "content");
+    now - start
+}
+
+// With several paths a transfer takes hardly longer than over the best of them alone, however
+// slow the others are, and where they added up before they still do. The limits are in percent
+// of the best path alone, for 200 kB and for 8 MB.
+fn several_paths_are_no_slower_than_the_best() {
+    let ms = 1_000;
+    let mb = 1_000_000;
+    let cases: [(&[Way], [u64; 2]); 9] = [
+        (&[(5 * ms, 2 * mb, 50 * ms, 0), (50 * ms, 2 * mb, 100 * ms, 0)], [99, 62]),
+        (&[(5 * ms, mb / 2, 50 * ms, 0), (50 * ms, 10 * mb, 100 * ms, 0)], [77, 76]),
+        (&[(10 * ms, 10 * mb, 40 * ms, 0), (100 * ms, 10 * mb, 100 * ms, 0)], [110, 110]),
+        (
+            &[
+                (5 * ms, mb, 50 * ms, 0),
+                (20 * ms, 4 * mb, 50 * ms, 0),
+                (80 * ms, 8 * mb, 100 * ms, 0),
+            ],
+            [96, 75],
+        ),
+        (&[(5 * ms, 4 * mb, 50 * ms, 30), (40 * ms, 4 * mb, 80 * ms, 0)], [91, 92]),
+        (&[(ms, 12 * mb, 20 * ms, 0), (30 * ms, 3 * mb, 60 * ms, 0)], [110, 110]),
+        (&[(20 * ms, 4 * mb, 8 * ms, 0), (60 * ms, 4 * mb, 8 * ms, 0)], [110, 97]),
+        (&[(5 * ms, 4 * mb, 50 * ms, 0), (200 * ms, mb / 10, 500 * ms, 0)], [110, 110]),
+        (
+            &[
+                (10 * ms, 3 * mb, 50 * ms, 0),
+                (11 * ms, 3 * mb, 50 * ms, 0),
+                (12 * ms, 3 * mb, 50 * ms, 0),
+            ],
+            [73, 44],
+        ),
+    ];
+    for (case, (ways, limits)) in cases.iter().enumerate() {
+        for (size, limit) in [200_000, 8_000_000].into_iter().zip(limits) {
+            let best = ways.iter().map(|way| download(&[*way], size)).min().unwrap();
+            let all = download(ways, size);
+            assert!(
+                all * 100 / best <= *limit,
+                "case {}, {} bytes: {} us, the best path alone {} us, {} percent allowed",
+                case,
+                size,
+                all,
+                best,
+                limit
+            );
+        }
+    }
 }
 
 fn main() {
@@ -1993,7 +2173,9 @@ fn main() {
     late_frames_change_nothing();
     idle_paths_are_kept_alive();
     a_cut_is_noticed_under_steady_traffic();
-    the_slow_path_does_not_fill_in_for_the_pacer();
+    a_slow_path_waits_for_what_the_fast_one_sends_sooner();
+    several_paths_are_no_slower_than_the_best();
+    the_slow_path_takes_what_the_fast_one_would_not_bring_sooner();
     an_ack_for_a_path_never_used();
     control_frames_pass_a_transfer();
     closing_a_dead_path_is_no_delay();

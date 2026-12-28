@@ -367,6 +367,42 @@ fn send_directed() {
     assert!(w.event().is_none());
 }
 
+// The count of what waits to be sent follows writing, sending, loss, ACKs and resets.
+fn waiting_is_counted() {
+    let local = client_params();
+    let mut s = Streams::new(Side::Client, &local, 100);
+    let mut peer = server_params();
+    peer.initial_max_stream_data_bidi_remote = 500;
+    s.set_peer(&peer);
+    let id = s.open(Dir::Bi).unwrap();
+    assert!(s.write(id, &[1; 60]).unwrap() == 60);
+    assert!(s.waiting() == 60 && !s.cut_short());
+    let mut out: Vec<u8> = Vec::new();
+    let mut records: Vec<StreamRecord> = Vec::new();
+    s.fill(&mut out, 30, &mut records);
+    let first = records[0];
+    let sent = match first {
+        StreamRecord::Stream { chunk, .. } => chunk.len as u64,
+        _ => 0,
+    };
+    assert!(sent > 0 && s.waiting() == 60 - sent);
+    s.lost(&first);
+    assert!(s.waiting() == 60);
+    s.lost(&first);
+    assert!(s.waiting() == 60);
+    // What was taken for lost had arrived.
+    s.acked(&first);
+    assert!(s.waiting() == 60 - sent);
+    // A writer that waits for room stands for the whole send window.
+    assert!(s.write(id, &[2; 200]).unwrap() == (100 - (60 - sent)) as usize);
+    assert!(s.cut_short());
+    let held = s.waiting();
+    assert!(held < 100 + sent && s.write(id, &[2]).unwrap() == 0);
+    assert!(s.waiting() == 100);
+    assert!(s.reset(id, 1).is_ok());
+    assert!(s.waiting() == 0);
+}
+
 fn flow_directed() {
     let local = client_params();
     let mut peer = server_params();
@@ -1886,6 +1922,7 @@ fn main() {
     ids_and_limits();
     recv_directed();
     send_directed();
+    waiting_is_counted();
     flow_directed();
     stop_reset_directed();
     recv_windows_directed();

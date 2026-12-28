@@ -179,6 +179,10 @@ pub struct Streams {
     conn_window: u64
     data_blocked_at: Option<u64>
     buffered: u64
+    // Bytes that wait to be sent, for the first time or again, kept as a count.
+    unsent_bytes: u64
+    // Whether the last write was taken only in part: there is more than is held here.
+    cut: bool
     pub blocked_connection: u64
     pub blocked_stream: u64
     streams: Vec<StreamEntry>
@@ -247,6 +251,8 @@ pub fn Streams.new(side: quiqed.engine.crypto.Side, local: quiqed.engine.params.
         conn_window: local.initial_max_data,
         data_blocked_at: .None,
         buffered: 0,
+        unsent_bytes: 0,
+        cut: false,
         blocked_connection: 0,
         blocked_stream: 0,
         streams: Vec.new(),
@@ -710,6 +716,7 @@ pub fn Streams.write(mut s: Streams, id: u64, data: [u8]) -> u64 fails { WriteEr
     if accepted > 0 {
         s.streams[idx].send.buffer.write(data[..accepted])
         s.buffered = std.u64.saturating_add(s.buffered, accepted)
+        s.unsent_bytes = std.u64.saturating_add(s.unsent_bytes, accepted)
         s.make_ready(id)
     } else if window == 0 {
         if !s.streams[idx].send.blocked {
@@ -721,6 +728,7 @@ pub fn Streams.write(mut s: Streams, id: u64, data: [u8]) -> u64 fails { WriteEr
         s.blocked_stream += 1
         s.control_insert(Control.StreamDataBlocked(id))
     }
+    s.cut = accepted < data.len()
     accepted
 }
 
@@ -780,6 +788,7 @@ priv fn Streams.reset_send(mut s: Streams, id: u64, code: u64) -> bool {
     }
     let final_size = s.streams[idx].send.buffer.sent()
     let freed = s.streams[idx].send.buffer.buffered()
+    let waited = s.streams[idx].send.buffer.unsent()
     let place = s.streams[idx].send.place
     let priority = s.streams[idx].send.priority
     s.streams[idx].send.buffer = quiqed.engine.buffers.SendBuffer.new()
@@ -791,6 +800,7 @@ priv fn Streams.reset_send(mut s: Streams, id: u64, code: u64) -> bool {
         s.ready_remove(id, priority)
     }
     s.buffered = std.u64.saturating_sub(s.buffered, freed)
+    s.unsent_bytes -= waited
     s.control_insert(Control.Reset(id))
     s.wake_writers()
     true
@@ -1027,10 +1037,27 @@ pub fn Streams.on_frame(mut s: Streams, frame: quiqed.engine.frames.Frame) -> bo
 }
 
 pub fn Streams.pending(s: Streams) -> bool {
-    s.control.len() > 0 || s.ready.len() > 0
+    s.control_pending() || s.ready.len() > 0
 }
 
-priv fn Streams.emit_controls(mut s: Streams, mut out: Vec<u8>, limit: u64, mut sent: Vec<StreamRecord>) {
+pub fn Streams.control_pending(s: Streams) -> bool {
+    s.control.len() > 0
+}
+
+// While a writer waits for room, at least a whole send window is still to come.
+pub fn Streams.waiting(s: Streams) -> u64 {
+    if s.writers.len() > 0 && s.send_window > s.unsent_bytes {
+        s.send_window
+    } else {
+        s.unsent_bytes
+    }
+}
+
+pub fn Streams.cut_short(s: Streams) -> bool {
+    s.cut
+}
+
+pub fn Streams.emit_controls(mut s: Streams, mut out: Vec<u8>, limit: u64, mut sent: Vec<StreamRecord>) {
     loop {
         if s.control.len() == 0 {
             return
@@ -1218,6 +1245,7 @@ pub fn Streams.fill(mut s: Streams, mut out: Vec<u8>, limit: u64, mut sent: Vec<
         out.push_bytes(bytes.view_of())
         s.streams[idx].send.place = Place.Idle
         s.conn_sent += growth
+        s.unsent_bytes -= chunk.len
         sent.push(StreamRecord.Stream { id, chunk })
         s.make_ready(id)
     }
@@ -1231,13 +1259,17 @@ pub fn Streams.acked(mut s: Streams, record: StreamRecord) {
             let finished_now = false
             let removed = false
             let priority: i32 = 0
+            let settled: u64 = 0
             let found = s.stream_index(id)
             if found is .Some(idx) {
                 if s.streams[idx].has_send && s.streams[idx].send.reset.is_none() {
                     live = true
                     let before = s.streams[idx].send.buffer.buffered()
                     let was_done = s.streams[idx].send.buffer.done()
+                    // What was taken for lost may have arrived after all.
+                    let waited = s.streams[idx].send.buffer.unsent()
                     s.streams[idx].send.buffer.acked(chunk)
+                    settled = waited - s.streams[idx].send.buffer.unsent()
                     let after = s.streams[idx].send.buffer.buffered()
                     freed = std.u64.saturating_sub(before, after)
                     finished_now = !was_done && s.streams[idx].send.buffer.done()
@@ -1252,6 +1284,7 @@ pub fn Streams.acked(mut s: Streams, record: StreamRecord) {
             }
             if live {
                 s.buffered = std.u64.saturating_sub(s.buffered, freed)
+                s.unsent_bytes -= settled
                 if removed {
                     s.ready_remove(id, priority)
                 }
@@ -1305,7 +1338,10 @@ pub fn Streams.lost(mut s: Streams, record: StreamRecord) {
             let found = s.stream_index(id)
             if found is .Some(idx) {
                 if s.streams[idx].has_send && s.streams[idx].send.reset.is_none() {
+                    let waited = s.streams[idx].send.buffer.unsent()
                     s.streams[idx].send.buffer.lost(chunk)
+                    let again = s.streams[idx].send.buffer.unsent() - waited
+                    s.unsent_bytes = std.u64.saturating_add(s.unsent_bytes, again)
                     live = true
                 }
             }

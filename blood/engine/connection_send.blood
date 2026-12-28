@@ -393,7 +393,7 @@ priv fn Connection.wait_for_pacer<C: quiqed.engine.crypto.Crypto>(mut c: Connect
             .None => false,
         }
         if held && c.space_existing(id) {
-            if c.other_content(id, now) || c.ping_due(id) {
+            if c.other_content(id) || c.ping_due(id) {
                 match pi {
                     .Some(v) => {
                         let window = c.paths[v].congestion.window
@@ -465,30 +465,53 @@ priv fn Connection.carries_data<C: quiqed.engine.crypto.Crypto>(c: Connection<C>
     true
 }
 
-// Whether the path gets such content now. While a faster path only waits for its pacer, that one
-// will send it sooner, unless its window is smaller: it would send little and the rest would wait.
-priv fn Connection.takes_data<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, path: u32, now: u64) -> bool {
+// Whether stream data and datagrams go on a path that carries data: not while the faster ones
+// would have sent all that waits before it could be there this way.
+priv fn Connection.takes_data<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, path: u32) -> bool {
     let pi = match c.path_index(path) {
         .Some(i) => i,
         .None => return false,
     }
     let rtt = c.paths[pi].rtt.smoothed
-    let window = c.paths[pi].congestion.window
-    if !c.carries_data(path) {
-        return false
-    }
+    let waiting = std.u64.saturating_add(c.streams.waiting(), c.datagram_bytes_out)
+    let more = c.streams.cut_short()
+    let faster: u64 = 0
     let i: u64 = 0
     while i < c.paths.len() {
-        let other_rtt = c.paths[i].rtt.smoothed
-        let other_id = c.paths[i].id
-        let earlier = other_rtt < rtt || (other_rtt == rtt && other_id < path)
-        let large = c.paths[i].congestion.window >= window
-        if earlier && large && c.held_by_pacer(c.paths[i], now) && c.carries_data(other_id) {
-            return false
+        let ahead = c.paths[i].rtt.smoothed
+        // Nor is one to wait for that has not answered since its probe timeout ran out.
+        let answers = c.paths[i].usable() && c.paths[i].space.pto_count == 0
+        if ahead < rtt && answers && c.carries_data(c.paths[i].id) {
+            // What this one sends in the time by which its round trip is shorter.
+            let window = c.paths[i].congestion.window
+            let time = rtt - ahead
+            let divisor: u64 = if ahead > 1 { ahead } else { 1 }
+            let steady = std.u64.saturating_mul(window, time) / divisor
+            let slow_start = match c.paths[i].congestion.threshold {
+                .Some(t) => window < t,
+                .None => true,
+            }
+            let sends: u64 = if slow_start && more {
+                // Its window doubles every round trip. A slow path that is waited for in vain
+                // holds up the windows of the streams, and so all the others.
+                let rounds = lo(time / divisor, 32)
+                let doubled = std.u64.saturating_mul(window, (1u64 << rounds) - 1)
+                if doubled > steady { doubled } else { steady }
+            } else if slow_start {
+                // What it can carry is not known yet.
+                std.u64.saturating_add(steady, steady / 2)
+            } else if more {
+                // An ACK has to come back before the windows move on.
+                steady
+            } else {
+                // All is here: arriving counts, which takes half a round trip.
+                steady / 2
+            }
+            faster = std.u64.saturating_add(faster, sends)
         }
         i += 1
     }
-    true
+    waiting >= faster
 }
 
 // Whether another path has to send the ACKs of this one.
@@ -500,7 +523,7 @@ priv fn acks_elsewhere(p: Path) -> bool {
     }
 }
 
-priv fn Connection.other_content<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, id: SpaceId, now: u64) -> bool {
+priv fn Connection.other_content<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, id: SpaceId) -> bool {
     let crypto = c.crypto_streams[level_index(id.level())].send.pending(quiqed.engine.core.MAX_VARINT)
     let path = match id {
         .Path(v) => v,
@@ -521,10 +544,13 @@ priv fn Connection.other_content<C: quiqed.engine.crypto.Crypto>(c: Connection<C
     } else {
         return false
     }
-    if !c.takes_data(path, now) {
+    if !c.carries_data(path) {
         return false
     }
-    if crypto || c.handshake_done_due || c.datagrams_out.len() > 0 || c.streams.pending() || c.max_path_due {
+    if crypto || c.handshake_done_due || c.streams.control_pending() || c.max_path_due {
+        return true
+    }
+    if (c.datagrams_out.len() > 0 || c.streams.pending()) && c.takes_data(path) {
         return true
     }
     let i: u64 = 0
@@ -585,7 +611,7 @@ priv fn Connection.level_due<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, i
         }
     }
     // While the window is closed, ACKs wait for their own deadline.
-    c.window_open(id, 1, now) && (c.other_content(id, now) || c.ping_due(id))
+    c.window_open(id, 1, now) && (c.other_content(id) || c.ping_due(id))
 }
 
 priv fn Connection.record_sent<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, id: SpaceId, now: u64, move b: Built) {
@@ -857,7 +883,7 @@ priv fn Connection.build<C: quiqed.engine.crypto.Crypto>(
     let eliciting = false
     let wrote = false
     let validation_frame = false
-    let other = c.other_content(id, now)
+    let other = c.other_content(id)
     let sending_other = other
         || c.space_probes(id) > 0
         || c.space_non_eliciting(id) >= 32
@@ -911,7 +937,7 @@ priv fn Connection.build<C: quiqed.engine.crypto.Crypto>(
         _ => .None,
     }
     let data_ok = match id {
-        .Path(path) => c.takes_data(path, now),
+        .Path(path) => c.carries_data(path),
         _ => true,
     }
     if own is .Some(path) {
@@ -955,16 +981,24 @@ priv fn Connection.build<C: quiqed.engine.crypto.Crypto>(
         wrote = true
     }
     if own.is_some() && data_ok {
+        let content = match id {
+            .Path(path) => c.takes_data(path),
+            _ => true,
+        }
         // Longer than a packet can hold since the peer chose a longer connection ID.
         let whole = !wrote && window_open && room == c.config.mtu
-        if c.write_datagrams(mut out, data_limit, whole) {
+        if content && c.write_datagrams(mut out, data_limit, whole) {
             eliciting = true
             wrote = true
         }
         if out.len() < data_limit && c.streams.pending() {
             let before = out.len()
             let scratch: Vec<quiqed.engine.streams.StreamRecord> = Vec.new()
-            c.streams.fill(mut out, data_limit, mut scratch)
+            if content {
+                c.streams.fill(mut out, data_limit, mut scratch)
+            } else {
+                c.streams.emit_controls(mut out, data_limit, mut scratch)
+            }
             if out.len() > before {
                 eliciting = true
                 wrote = true

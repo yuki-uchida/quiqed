@@ -225,7 +225,7 @@ impl<C: Crypto> Connection<C> {
             if !held || self.space(id).is_none() {
                 continue;
             }
-            if !self.other_content(id, now) && !self.ping_due(id) {
+            if !self.other_content(id) && !self.ping_due(id) {
                 continue;
             }
             if let Some(p) = self.path_of_mut(id) {
@@ -266,20 +266,48 @@ impl<C: Crypto> Connection<C> {
         }
     }
 
-    // Whether the path gets such content now. While a faster path only waits for its pacer, that one
-    // will send it sooner, unless its window is smaller: it would send little and the rest would wait.
-    fn takes_data(&self, path: u32, now: u64) -> bool {
-        let (rtt, window) = match self.paths.get(&path) {
-            Some(p) => (p.rtt.smoothed, p.congestion.window),
+    // Whether stream data and datagrams go on a path that carries data: not while the faster ones
+    // would have sent all that waits before it could be there this way.
+    fn takes_data(&self, path: u32) -> bool {
+        let rtt = match self.paths.get(&path) {
+            Some(p) => p.rtt.smoothed,
             None => return false,
         };
-        self.carries_data(path)
-            && !self.paths.iter().any(|(id, p)| {
-                (p.rtt.smoothed, *id) < (rtt, path)
-                    && p.congestion.window >= window
-                    && self.held_by_pacer(p, now)
-                    && self.carries_data(*id)
-            })
+        let waiting = self
+            .streams
+            .waiting()
+            .saturating_add(self.datagram_bytes_out as u64);
+        let more = self.streams.cut_short();
+        let mut faster = 0u64;
+        for (id, p) in &self.paths {
+            let ahead = p.rtt.smoothed;
+            // Nor is one to wait for that has not answered since its probe timeout ran out.
+            let answers = p.usable() && p.space.pto_count == 0;
+            if ahead >= rtt || !answers || !self.carries_data(*id) {
+                continue;
+            }
+            // What this one sends in the time by which its round trip is shorter.
+            let window = p.congestion.window;
+            let time = rtt - ahead;
+            let steady = window.saturating_mul(time) / ahead.max(1);
+            let slow_start = p.congestion.threshold.map_or(true, |t| window < t);
+            let sends = match (slow_start, more) {
+                // Its window doubles every round trip. A slow path that is waited for in vain
+                // holds up the windows of the streams, and so all the others.
+                (true, true) => {
+                    let rounds = (time / ahead.max(1)).min(32);
+                    steady.max(window.saturating_mul((1u64 << rounds) - 1))
+                }
+                // What it can carry is not known yet.
+                (true, false) => steady.saturating_add(steady / 2),
+                // An ACK has to come back before the windows move on.
+                (false, true) => steady,
+                // All is here: arriving counts, which takes half a round trip.
+                (false, false) => steady / 2,
+            };
+            faster = faster.saturating_add(sends);
+        }
+        waiting >= faster
     }
 
     // Whether another path has to send the ACKs of this one.
@@ -291,7 +319,7 @@ impl<C: Crypto> Connection<C> {
         }
     }
 
-    fn other_content(&self, id: SpaceId, now: u64) -> bool {
+    fn other_content(&self, id: SpaceId) -> bool {
         let crypto = self.crypto_streams[level_index(id.level())]
             .send
             .pending(MAX_VARINT);
@@ -311,11 +339,11 @@ impl<C: Crypto> Connection<C> {
             }
             _ => return false,
         }
-        self.takes_data(path, now)
+        self.carries_data(path)
             && (crypto
                 || self.handshake_done_due
-                || !self.datagrams_out.is_empty()
-                || self.streams.pending()
+                || self.streams.control_pending()
+                || (!self.datagrams_out.is_empty() || self.streams.pending()) && self.takes_data(path)
                 || self.max_path_due
                 || self.pending.values().any(|u| u.local_ids.unsent() || u.remote_ids.retiring())
                 || self.paths.iter().any(|(id, p)| {
@@ -347,7 +375,7 @@ impl<C: Crypto> Connection<C> {
             }
         }
         // While the window is closed, ACKs wait for their own deadline.
-        self.window_open(id, 1, now) && (self.other_content(id, now) || self.ping_due(id))
+        self.window_open(id, 1, now) && (self.other_content(id) || self.ping_due(id))
     }
 
     fn record_sent(&mut self, id: SpaceId, now: u64, b: Built) {
@@ -555,7 +583,7 @@ impl<C: Crypto> Connection<C> {
         let mut eliciting = false;
         let mut wrote = false;
         let mut validation_frame = false;
-        let other = self.other_content(id, now);
+        let other = self.other_content(id);
         let sending_other = other
             || self
                 .space(id)
@@ -596,7 +624,7 @@ impl<C: Crypto> Connection<C> {
             _ => None,
         };
         let data_ok = match id {
-            SpaceId::Path(path) => self.takes_data(path, now),
+            SpaceId::Path(path) => self.carries_data(path),
             _ => true,
         };
         if let (Some(path), true) = (own, data_ok) {
@@ -630,16 +658,25 @@ impl<C: Crypto> Connection<C> {
         eliciting |= records.len() > before_frames || validation_frame;
         wrote |= eliciting;
         if own.is_some() && data_ok {
+            let content = match id {
+                SpaceId::Path(path) => self.takes_data(path),
+                _ => true,
+            };
             // Longer than a packet can hold since the peer chose a longer connection ID.
             let whole = !wrote && window_open && room == self.config.mtu;
-            if self.write_datagrams(out, data_limit, whole) {
+            if content && self.write_datagrams(out, data_limit, whole) {
                 eliciting = true;
                 wrote = true;
             }
             if out.len() < data_limit && self.streams.pending() {
                 let before = out.len();
                 self.fill_scratch.clear();
-                self.streams.fill(out, data_limit, &mut self.fill_scratch);
+                if content {
+                    self.streams.fill(out, data_limit, &mut self.fill_scratch);
+                } else {
+                    self.streams
+                        .emit_controls(out, data_limit, &mut self.fill_scratch);
+                }
                 if out.len() > before {
                     eliciting = true;
                     wrote = true;
