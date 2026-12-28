@@ -1,0 +1,219 @@
+namespace quiqed.tls.der
+
+priv fn hex(text: str) -> Vec<u8> {
+    quiqed.answer.hex(text)
+}
+
+priv fn draw(mut t: std.Tape, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..len {
+        out.push(t.draw<u8>())
+    }
+    out
+}
+
+/// Whether `data` is read as this element with these bytes behind it.
+priv fn reads(data: [u8], tag: u8, body: [u8], rest: [u8]) -> bool {
+    let .Some(e) = split(data) else { return false }
+    e.tag == tag && e.body == body && e.rest == rest && e.raw.len() + rest.len() == data.len()
+}
+
+test "what element writes, split reads" {
+    verify.property(seed: 21, trials: 200) { mut t =>
+        let tag = [BOOLEAN, INTEGER, OCTET_STRING, SEQUENCE, SET, 0xa3u8][t.pick(6)]
+        // Around the lengths where the form changes.
+        let len = [0u64, 1, 127, 128, 255, 256, 65535, 65536][t.pick(8)] + t.pick(3)
+        let body: Vec<u8> = Vec.filled(len, t.draw<u8>())
+        let data = element(tag, body)
+        let count = t.pick(4)
+        let rest = draw(mut t, count)
+        for byte in rest {
+            data.push(byte)
+        }
+        reads(data, tag, body, rest)
+            && (only(data[..data.len() - rest.len()], tag) is .Some(found) && found == body.view_of())
+            && only(data, tag).is_some() == (rest.len() == 0)
+            && take(data, tag ^ 1).is_none()
+            && split(data[..data.len() - rest.len() - 1]).is_none()
+    }
+}
+
+test "lengths that are not the shortest, or not definite, are refused" {
+    assert split(hex("3000")).is_some()
+    for text in [
+        // The indefinite form, a long form for a short length, and a zero in front of a length.
+        "30800000", "30810100", "308200800000", "3081", "3082", "30", "",
+        // Longer than what follows.
+        "3002", "300100ff", "3085ffffffffff00", "3084ffffffff00",
+        // A tag of more than one byte, and the tag that ends the indefinite form.
+        "1f0100", "bf810100", "0000",
+    ] {
+        if text != "300100ff" {
+            assert split(hex(text)).is_none()
+        }
+    }
+    let long: Vec<u8> = [0x04, 0x81, 0x7f]
+    for _ in 0..127 {
+        long.push(0)
+    }
+    assert split(long).is_none()
+    let padded: Vec<u8> = [0x04, 0x82, 0x00, 0x80]
+    for _ in 0..128 {
+        padded.push(0)
+    }
+    assert split(padded).is_none()
+}
+
+test "numbers have their shortest form" {
+    for text in ["", "007f", "0000", "80", "ff", "ff80"] {
+        assert unsigned(hex(text)).is_none()
+    }
+    assert small(hex("00")) == .Some(0)
+    assert small(hex("7f")) == .Some(127)
+    assert small(hex("0080")) == .Some(128)
+    assert small(hex("00ffffffffffffffff")) == .Some(std.u64.MAX)
+    assert small(hex("010000000000000000")) == .Some(std.u64.MAX)
+    assert small(hex("0100000000000000")) == .Some(72057594037927936)
+}
+
+test "booleans, bit strings and object identifiers" {
+    assert boolean(hex("00")) == .Some(false)
+    assert boolean(hex("ff")) == .Some(true)
+    for text in ["", "01", "0000", "ffff"] {
+        assert boolean(hex(text)).is_none()
+    }
+    assert octets(hex("00abcd")) is .Some(_)
+    assert octets(hex("")).is_none()
+    assert octets(hex("01ab")).is_none()
+    // X.690: the named bit 0 is the highest of the first byte.
+    assert named_bits(hex("00")) == .Some(0)
+    assert named_bits(hex("0780")) == .Some(1)
+    assert named_bits(hex("0204")) == .Some(32)
+    assert named_bits(hex("070080")) == .Some(256)
+    for text in ["", "01", "0800", "0600", "0700", "0001", "0681", "0000", "07ffffff"] {
+        assert named_bits(hex(text)).is_some() == (text == "0001")
+    }
+    assert is_oid(hex("2a8648ce3d0201"))
+    for text in ["", "2a86", "80", "2a8001"] {
+        assert !is_oid(hex(text))
+    }
+}
+
+priv fn moment(tag: u8, text: str) -> Option<u64> {
+    let data = element(tag, std.bytes.of_str(text))
+    let e = split(data)?
+    time(e)
+}
+
+test "times of RFC 5280" {
+    // The expected seconds are Python's calendar.timegm plus the seconds before 1970.
+    assert moment(UTC_TIME, "700101000000Z") == .Some(UNIX_EPOCH)
+    assert moment(UTC_TIME, "000229235959Z") == .Some(63119087999)
+    assert moment(UTC_TIME, "491231235959Z") == .Some(64691827199)
+    assert moment(UTC_TIME, "500101000000Z") == .Some(61536067200)
+    assert moment(UTC_TIME, "241231000000Z") == .Some(63902822400)
+    assert moment(GENERALIZED_TIME, "20500101000000Z") == .Some(64691827200)
+    assert moment(GENERALIZED_TIME, "21000301120000Z") == .Some(66274804800)
+    assert moment(GENERALIZED_TIME, "99991231235959Z") == .Some(315569519999)
+    assert moment(GENERALIZED_TIME, "00010101000000Z") == .Some(31622400)
+    assert moment(GENERALIZED_TIME, "00000101000000Z") == .Some(0)
+    for text in [
+        "", "Z", "240101000000", "240101000000+0000", "2401010000Z", "240001000000Z", "241301000000Z", "240100000000Z",
+        "240132000000Z", "230229000000Z", "240431000000Z", "240101240000Z", "240101006000Z", "240101000060Z",
+        "2401010000 0Z", "24010100000-Z", "240101000000.5Z",
+    ] {
+        assert moment(UTC_TIME, text).is_none()
+    }
+    assert moment(GENERALIZED_TIME, "21000229000000Z").is_none()
+    assert moment(GENERALIZED_TIME, "240101000000Z").is_none()
+    assert moment(UTC_TIME, "20240101000000Z").is_none()
+    assert moment(OCTET_STRING, "240101000000Z").is_none()
+}
+
+test "a later time is a larger number" {
+    verify.property(seed: 22, trials: 500) { mut t =>
+        let days: [u64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+        let year = t.pick(100)
+        let month = t.pick(12)
+        let day = t.pick(days[month])
+        let second = t.pick(86400)
+        // The next second, carried through the date.
+        let (y, m, d, s) = (year, month, day, second + 1)
+        let leap = (y + 2000) % 4 == 0
+        if s == 86400 {
+            s = 0
+            d += 1
+            if d == days[m] + (if m == 1 && leap { 1 } else { 0 }) {
+                d = 0
+                m += 1
+            }
+        }
+        if m == 12 {
+            m = 0
+            y += 1
+        }
+        // 29 February is left out by the draw, so the second before 1 March is skipped there.
+        let skipped = leap && month == 1 && day == 27 && second == 86399
+        if year >= 49 || skipped {
+            true
+        } else {
+            let first = moment(UTC_TIME, written(year, month, day, second))
+            let next = moment(UTC_TIME, written(y, m, d, s))
+            (first is .Some(a) && next is .Some(b)) && b == a + 1
+        }
+    }
+}
+
+priv fn two(mut out: str, n: u64) {
+    std.text.push_u64(mut out, n / 10)
+    std.text.push_u64(mut out, n % 10)
+}
+
+/// UTCTime of a year of this century, months and days counted from 0.
+priv fn written(year: u64, month: u64, day: u64, second: u64) -> str {
+    let out: str = ""
+    two(mut out, year)
+    two(mut out, month + 1)
+    two(mut out, day + 1)
+    two(mut out, second / 3600)
+    two(mut out, second / 60 % 60)
+    two(mut out, second % 60)
+    out.push("Z")
+    out
+}
+
+test "no bytes make the reader trap" {
+    verify.property(seed: 23, trials: 3000) { mut t =>
+        let count = t.pick(40)
+        let data = draw(mut t, count)
+        if data.len() > 1 && t.pick(2) == 0 {
+            // A length that fits, so that the contents are looked at.
+            data[1] = (data.len() - 2).to_u8()
+        }
+        let _ = split(data)
+        if split(data) is .Some(e) {
+            let _ = time(e)
+            let _ = small(e.body)
+            let _ = boolean(e.body)
+            let _ = octets(e.body)
+            let _ = named_bits(e.body)
+            let _ = is_oid(e.body)
+        }
+        let _ = named_bits(data)
+        let _ = small(data)
+        true
+    }
+    verify.property(seed: 24, trials: 500) { mut t =>
+        let tag: u8 = if t.pick(2) == 0 { UTC_TIME } else { GENERALIZED_TIME }
+        let count = t.pick(18)
+        let body: Vec<u8> = []
+        for _ in 0..count {
+            body.push([48u8, 49, 50, 51, 52, 57, 58, 47, 90, 43][t.pick(10)])
+        }
+        let data = element(tag, body)
+        if split(data) is .Some(e) {
+            let _ = time(e)
+        }
+        true
+    }
+}
