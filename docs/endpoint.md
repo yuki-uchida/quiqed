@@ -77,7 +77,7 @@ impl<C: Crypto> Driver<C> {
     pub fn bind(&mut self, address: &str) -> io::Result<u32>;    // ソケットの番号。"127.0.0.1:0"なら空きポート
     pub fn local_address(&self, socket: u32) -> io::Result<Address>;
     pub fn now(&self) -> u64;                                    // Driverを作ってからのマイクロ秒
-    pub fn step(&mut self, until: u64) -> io::Result<()>;        // 何か届くか、期限が来るか、untilになるまで待ち、届いたものと送るものを片付ける
+    pub fn step(&mut self, until: u64) -> io::Result<()>;        // 何か届くか、期限が来るか、untilになるまで待ち、届いたものと送るものを片付ける。読んでいないイベントがあれば待たない
     pub fn endpoint(&mut self) -> &mut Endpoint<C>;
 }
 ```
