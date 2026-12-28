@@ -88,7 +88,7 @@ impl<C: Crypto> Driver<C> {
 
 ## 相互接続の試験に使うプログラム
 
-言語ごとに同じ使い方のプログラムを1つずつ置く（`rattle/peer.rt`、`blood/peer/`）。Quinnとrustlsを使う同じプログラムは`interop/quinn/`にあり、`--suite`と`--group`で暗号スイートと鍵交換を1つに絞れる。`python interop/run.py`が、すべての組み合わせを動かして表にする。間に中継を置き、サーバーが実際に送った量も数えるので、成功したと書くだけのプログラムは通らない。やり取りはQUIC Interop Runnerの`hq-interop`と同じで、ALPNは`hq-interop`。クライアントは双方向ストリームごとに`GET /大きさ`と改行を送って閉じ、サーバーはその大きさのデータを返して閉じる。データの`i`バイト目は、`i`を251で割った余り。
+言語ごとに同じ使い方のプログラムを1つずつ置く（`rattle/peer.rt`、`blood/peer/`）。Quinnとrustlsを使う同じプログラムは`interop/quinn/`にあり、`--suite`と`--group`で暗号スイートと鍵交換を1つに絞れる。`python interop/run.py`が、すべての組み合わせを動かして表にする。間に中継を置き、サーバーが実際に送った量も数えるので、成功したと書くだけのプログラムは通らない。中身がQUICかどうかは中継では分からず、実装の違う相手との組み合わせで確かめる。やり取りはQUIC Interop Runnerの`hq-interop`と同じで、ALPNは`hq-interop`。クライアントは双方向ストリームごとに`GET /大きさ`と改行を送って閉じ、サーバーはその大きさのデータを返して閉じる。データの`i`バイト目は、`i`を251で割った余り。
 
 ```text
 peer server 127.0.0.1:0 CERTIFICATE.der[,ISSUER.der...] KEY.der [--paths N]

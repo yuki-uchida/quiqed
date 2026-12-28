@@ -4,7 +4,8 @@ python rattle/prove.py            compare the derived files and prove the packag
 python rattle/prove.py --write    write the derived files, then prove
 python rattle/prove.py --mutate   succeed only if the prover refuses every planted mistake
 
-Proofs run on Linux, in the WSL distribution `quiqed`. Exit status 3: nothing was proved.
+Proofs run on Linux, in the WSL distribution `quiqed`. Exit status 3: there is no prover on this
+computer. A prover that is there and does not finish its work is a failure.
 """
 import argparse
 import difflib
@@ -31,6 +32,7 @@ USED = {"src/crypto/hash.rt": "crypto/hash.rt"}
 DISTRIBUTION = "quiqed"
 RATTLE = "/opt/rattle/rattle-x86_64-linux"
 NOT_CHECKED = 3
+TIME_LIMIT = 1200
 
 # (file of the package, text that occurs once in it, the mistake put in its place)
 MUTATIONS = [
@@ -140,12 +142,25 @@ def compare(write):
 
 
 def wsl(script, data=b""):
+    """The exit status of the script and what it printed."""
     command = ["wsl.exe", "-d", DISTRIBUTION, "--exec", "bash", "-c", script]
-    return subprocess.run(command, input=data, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=1200)
+    try:
+        done = subprocess.run(command, input=data, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              timeout=TIME_LIMIT)
+    except subprocess.TimeoutExpired:
+        return 1, f"not finished after {TIME_LIMIT} s"
+    # wsl.exe writes its own errors in UTF-16.
+    encoding = "utf-16-le" if b"\0" in done.stdout else "utf-8"
+    return done.returncode, done.stdout.decode(encoding, "replace").strip()
 
 
-class NotRun(Exception):
-    """No verdict either way: the prover could not be run."""
+def missing():
+    """Why this computer has no prover, or None if it has one."""
+    try:
+        status, out = wsl(f"test -x {RATTLE}/cargo-rattle")
+    except OSError as error:
+        return str(error)
+    return None if status == 0 else out or f"no {RATTLE}/cargo-rattle"
 
 
 def prove(mutation=None):
@@ -166,16 +181,9 @@ def prove(mutation=None):
         for name, source in USED.items():
             tar.add(HERE / source, arcname=name)
     # A folder of its own for each run, so that no earlier result is taken over.
-    try:
-        done = wsl(f'export PATH={RATTLE}:/usr/bin:/bin; d=$(mktemp -d) && cd "$d" && tar -xf - && cargo-rattle prove; '
-                   's=$?; cd /; rm -rf "$d"; exit $s', archive.getvalue())
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise NotRun(str(error))
-    out = done.stdout.replace(b"\0", b"").decode("utf-8", "replace")
-    if "Proving proved" not in out:
-        # wsl.exe writes its own errors in UTF-16.
-        raise NotRun(done.stdout.decode("utf-16-le" if b"\0" in done.stdout else "utf-8", "replace").strip())
-    return done.returncode == 0 and "Proved `proved`" in out, out
+    status, out = wsl(f'export PATH={RATTLE}:/usr/bin:/bin; d=$(mktemp -d) && cd "$d" && tar -xf - && '
+                      'cargo-rattle prove; s=$?; cd /; rm -rf "$d"; exit $s', archive.getvalue())
+    return status == 0 and "Proved `proved`" in out, out
 
 
 def refusal(mutation):
@@ -201,12 +209,12 @@ def main():
             found = (PACKAGE / name).read_text(encoding="utf-8").count(old)
             if found != 1:
                 sys.exit(f"rattle/proved/{name} contains {found} times: {old}")
-    try:
-        sys.exit(check(args.mutate) or not same)
-    except NotRun as error:
-        print(f"{error}\nNOT CHECKED: the proofs need the WSL distribution `{DISTRIBUTION}` with Rattle in {RATTLE}. "
+    absent = missing()
+    if absent:
+        print(f"{absent}\nNOT CHECKED: the proofs need the WSL distribution `{DISTRIBUTION}` with Rattle in {RATTLE}. "
               "Nothing was proved.")
         sys.exit(NOT_CHECKED if same else 1)
+    sys.exit(check(args.mutate) or not same)
 
 
 def check(mutate):

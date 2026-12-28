@@ -1,7 +1,7 @@
 // The "peer " group: a peer that breaks the rules, speaking with the keys of one honest side.
 // Each table entry carries the error code that RFC 9000, RFC 9001 or the multipath draft
 // (draft-ietf-quic-multipath-21) demands. Ported line for line to blood/trace/peer.blood.
-use super::connection::{self, Config, Connection, Event, Ids, Reason, SpaceId, State};
+use super::connection::{self, Config, Connection, Event, Ids, PathError, Reason, SpaceId, State};
 use super::crypto::{Crypto, Level, Side};
 use super::fake_crypto::FakeCrypto;
 use super::frames;
@@ -1074,6 +1074,55 @@ fn path_rules(out: &mut String) {
     hit(out, &mut p, "leaving-stream-on-the-path", true, h, NONE, NONE);
 }
 
+fn expect(out: &mut String, p: &Pair, what: &str, holds: bool, is_server: bool) {
+    if !holds {
+        violation(out, what, p.now, is_server);
+    }
+}
+
+// Whether the peer of this side asked for path 1 to be a backup path only.
+fn backup(c: &Connection<FakeCrypto>) -> bool {
+    c.paths.get(&1).map_or(false, |path| path.peer_backup)
+}
+
+fn validated(c: &Connection<FakeCrypto>) -> bool {
+    c.paths.get(&1).map_or(false, |path| path.validated)
+}
+
+// What frames that break no rule must bring about, and what they must leave as it is.
+fn path_effects(out: &mut String) {
+    // Draft-21 section 4.6: a MAX_PATH_ID that does not raise the limit is ignored.
+    let mut p = at(out, PATHS);
+    strike(out, &mut p, "max-path-id-late", true, &hostile(2, varints(&[0x3e7a, 9, 0x3e7a, 4])));
+    let limit = p.server.peer_max_path_id;
+    expect(out, &p, "the path limit is not the highest one received", limit == 9, true);
+    // Section 4.3: a status with a number that is not above all earlier ones is ignored.
+    let mut p = at(out, PATHS);
+    strike(out, &mut p, "path-status-first", true, &hostile(2, varints(&[0x3e76, 1, 5])));
+    expect(out, &p, "the first path status was not taken", backup(&p.server), true);
+    strike(out, &mut p, "path-status-lower", true, &hostile(2, varints(&[0x3e77, 1, 3])));
+    expect(out, &p, "an older path status was taken", backup(&p.server), true);
+    strike(out, &mut p, "path-status-equal", true, &hostile(2, varints(&[0x3e77, 1, 5])));
+    expect(out, &p, "a path status with a used number was taken", backup(&p.server), true);
+    strike(out, &mut p, "path-status-higher", true, &hostile(2, varints(&[0x3e77, 1, 6])));
+    expect(out, &p, "a newer path status was not taken", !backup(&p.server), true);
+    // RFC 9000 section 8.2.3: only the data of the challenge validates a path. Until then the
+    // other path is the last one, which cannot be given up.
+    let mut p = at_setup(out, OPEN, setup(3));
+    let _ = p.client.open_path(p.now, 1);
+    flush(&mut p, false, true);
+    let mut h = hostile(2, varints(&[0x1b, 0, 0, 0, 0, 0, 0, 0, 0]));
+    h.path = 1;
+    strike(out, &mut p, "path-response-other-data", false, &h);
+    expect(out, &p, "a path was validated by other data", !validated(&p.client), false);
+    let given_up = p.client.abandon_path(p.now, 0, 0);
+    expect(out, &p, "the last validated path was given up", given_up == Err(PathError::LastPath), false);
+    flush(&mut p, true, true);
+    expect(out, &p, "the answer did not validate the path", validated(&p.client), false);
+    let given_up = p.client.abandon_path(p.now, 0, 0);
+    expect(out, &p, "one of two validated paths could not be given up", given_up == Ok(()), false);
+}
+
 // A transport parameter with these bytes.
 fn raw_param(wire: &mut Vec<u8>, id: u64, value: &[u8]) {
     wire.extend_from_slice(&varints(&[id, value.len() as u64]));
@@ -1228,6 +1277,7 @@ fn table(out: &mut String) {
     cid_rules(out);
     packet_rules(out);
     path_rules(out);
+    path_effects(out);
     param_rules(out);
 }
 
