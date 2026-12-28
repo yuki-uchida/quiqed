@@ -59,6 +59,46 @@ pub fn block(key: [u8; 32], counter: u32, nonce: [u8; 12]) -> [u8; 64] {
     out
 }
 
+@inline(always)
+priv fn quarter_round8(mut s: [simd<u32, 8>; 16], a: u64, b: u64, c: u64, d: u64) {
+    s[a] = std.simd.u32x8.wrapping_add(s[a], s[b])
+    s[d] = std.simd.u32x8.rotate_left(s[d] ^ s[a], 16)
+    s[c] = std.simd.u32x8.wrapping_add(s[c], s[d])
+    s[b] = std.simd.u32x8.rotate_left(s[b] ^ s[c], 12)
+    s[a] = std.simd.u32x8.wrapping_add(s[a], s[b])
+    s[d] = std.simd.u32x8.rotate_left(s[d] ^ s[a], 8)
+    s[c] = std.simd.u32x8.wrapping_add(s[c], s[d])
+    s[b] = std.simd.u32x8.rotate_left(s[b] ^ s[c], 7)
+}
+
+/// The eight blocks from the counter of `input` on, one in each lane: word w of block j is
+/// `out[16 * j + w]`.
+@overflow(wrap)
+priv fn eight_blocks(input: [u32; 16], mut out: [u32; 128]) {
+    let first = [std.simd.u32x8.splat(0); 16]
+    for i in 0..16 {
+        first[i] = std.simd.u32x8.splat(input[i])
+    }
+    first[12] = std.simd.u32x8.wrapping_add(first[12], std.simd.u32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7]))
+    let s = first
+    for _ in 0..10 {
+        quarter_round8(mut s, 0, 4, 8, 12)
+        quarter_round8(mut s, 1, 5, 9, 13)
+        quarter_round8(mut s, 2, 6, 10, 14)
+        quarter_round8(mut s, 3, 7, 11, 15)
+        quarter_round8(mut s, 0, 5, 10, 15)
+        quarter_round8(mut s, 1, 6, 11, 12)
+        quarter_round8(mut s, 2, 7, 8, 13)
+        quarter_round8(mut s, 3, 4, 9, 14)
+    }
+    for i in 0..16 {
+        let lanes = std.simd.u32x8.to_array(std.simd.u32x8.wrapping_add(s[i], first[i]))
+        for j in 0..8 {
+            out[16 * j + i] = lanes[j]
+        }
+    }
+}
+
 /// Poly1305 of whole blocks, which is all that the AEAD needs. The sum is
 /// `high * 2^128 + h1 * 2^64 + h0`, modulo 2^130 - 5, where `high` stays below 5.
 pub struct Poly1305 {
@@ -177,20 +217,28 @@ priv fn ChaCha20Poly1305.tag(c: ChaCha20Poly1305, nonce: [u8; 12], aad: [u8], da
 @overflow(wrap)
 priv fn ChaCha20Poly1305.crypt(c: ChaCha20Poly1305, nonce: [u8; 12], mut data: [u8]) {
     let input = start(c.key, 1, nonce)
+    let stream = [0u32; 128]
     let at: u64 = 0
-    while at + 64 <= data.len() {
-        let stream = words(input)
-        for i in 0..16 {
+    while at + 4 <= data.len() {
+        eight_blocks(input, mut stream)
+        input[12] += 8
+        let take = std.num.min(128, (data.len() - at) / 4)
+        for i in 0..take {
             let word = std.bytes.load_u32_le(data, at + 4 * i)
             std.bytes.store_u32_le_slice(mut data, at + 4 * i, word ^ stream[i])
         }
-        input[12] += 1
-        at += 64
+        at += 4 * take
     }
     if at < data.len() {
-        let stream = words(input)
+        // At the end of eight blocks nothing is left over, so the word after `at` is not used yet.
+        let word = if at % 512 == 0 {
+            eight_blocks(input, mut stream)
+            stream[0]
+        } else {
+            stream[at % 512 / 4]
+        }
         for i in 0..data.len() - at {
-            data[at + i] ^= (stream[i / 4] >> (8 * (i % 4).to_u32())).to_u8()
+            data[at + i] ^= (word >> (8 * i).to_u32()).to_u8()
         }
     }
 }
