@@ -99,6 +99,14 @@ impl<R: Random> Tls<R> {                                        // Cryptoを実�
 - サーバーの証明書と秘密鍵が対になっているかは、ここでは確かめない。違っていれば、クライアントが`decrypt_error`で断る。
 - TLSの`KeyUpdate`を受け取ったら`unexpected_message`。鍵の更新はQUICの仕組みで行う。
 - CAの名前の制約（RFC 5280 4.2.1.10）は、DNS名、IPアドレス、ディレクトリ名を比べる。ディレクトリ名は、許す側の制約だけをバイト列のまま先頭のRDNから比べ、除く側の制約があればディレクトリ名を持つ証明書はすべて断る。文字の種類や大文字の違いを同じとみなす規則は入れないので、断りすぎることはあっても、許しすぎることはない。`.example.com`のように点で始まるDNS名の制約は、RFCがURIにしか認めていないので断る。OpenSSLは受け入れる。
+- 証明書で、仕様書だけでは決まらないことと、間違えやすいこと:
+  - 重要（critical）とされた拡張のうち、読むのは`basicConstraints`、`keyUsage`、`extendedKeyUsage`、`subjectAltName`、`nameConstraints`だけ。`certificatePolicies`も、重要なら断る（RFC 5280 4.2.1.4）。
+  - `extendedKeyUsage`があれば、信頼するルートも含めたどの証明書でも、`serverAuth`が要る。
+  - `issuerUniqueID`と`subjectUniqueID`のある証明書は断る。
+  - 署名は、TLSのクライアントが求めるもの（ECDSAとSHA-256かSHA-384、Ed25519、RSA）だけ。RSAのパラメーターとハッシュのパラメーターは、NULLでも、なくてもよい（RFC 4055）。
+  - `subjectAltName`の中の読めない名前（下線のある名前など）は、どの名前とも合わない。ほかの名前は使える。CAの制約がその種類の名前にあれば、証明書ごと断る。
+  - 探す名前の最後の点は、1つだけなら無視する。`server_name`でも送らない（RFC 6066 3）。
+  - 断るときのアラートは、2つの版で違ってよい。
 - RSAの秘密鍵は、読み込むときに一度署名してみて、壊れていれば断る。壊れた鍵のサーバーが起動だけして、すべてのハンドシェイクに失敗するのを防ぐ。
 - `NewSessionTicket`は形だけ確かめて捨てる。ハンドシェイク中の`CertificateRequest`には空の証明書を返す。
 - 使い終わった秘密は、上書きしてから捨てる。Rattleの最適化で消えないことは確かめられないので、約束はしない。
