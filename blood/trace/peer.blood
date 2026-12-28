@@ -1855,8 +1855,97 @@ priv fn peer_random_run(mut t: Trace, index: u64, mut tally: PeerTally) {
     peer_put_state(mut t, p, true)
 }
 
+// Lets a side do all it can at this time, and writes how much it sent.
+priv fn peer_put_drained(mut t: Trace, mut p: PeerPair, budget: u64) {
+    let now = p.now
+    let buf: Vec<u8> = Vec.new()
+    p.server.on_timeout(now)
+    t.text("peer budget=")
+    t.num(budget)
+    t.text(" sent=")
+    while p.server.transmit(now, mut buf) is .Some(_) {
+        t.num(buf.len())
+        t.text(",")
+    }
+    t.nl()
+    if p.server.timeout() is .Some(due) {
+        if due <= now { peer_violation(mut t, "due", now, true) }
+    }
+}
+
+priv fn peer_allow(mut p: PeerPair, budget: u64) {
+    p.server.paths[0].validated = false
+    p.server.paths[0].bytes_received = 1000
+    p.server.paths[0].bytes_sent = 3000 - budget
+}
+
+// No forbidden packet, but allowed ones without end: what the server keeps stays bounded, and
+// however little it may still send, no timer stays due.
+priv fn peer_endless(mut t: Trace) {
+    let p = peer_at(mut t, OPEN)
+    let probe = peer_varints([0x1a, 1, 2, 3, 4, 5, 6, 7, 8])
+    probe.resize_u8(30, 0)
+    let buf: Vec<u8> = Vec.new()
+    for _ in 0..600 {
+        p.now += 1000
+        let now = p.now
+        let datagram = peer_send_from(mut p, true, peer_hostile(2, probe.clone()))
+        p.server.receive(now, 6, mut datagram)
+        p.server.on_timeout(now)
+        while p.server.transmit(now, mut buf) is .Some(_) {}
+    }
+    let kept = p.server.sent_queued()
+    t.text("peer probes kept=")
+    t.num(kept)
+    t.nl()
+    if kept > 300 { peer_violation(mut t, "kept", p.now, true) }
+
+    let q = peer_at(mut t, OPEN)
+    q.server.config.datagram_buffer = 100
+    let empty: Vec<u8> = Vec.new()
+    for _ in 0..300 {
+        empty.push(0x31)
+        empty.push(0)
+    }
+    let datagram = peer_send_from(mut q, true, peer_hostile(2, move empty))
+    let at = q.now
+    q.server.receive(at, 0, mut datagram)
+    let queued = q.server.datagrams_in.len()
+    t.text("peer datagrams queued=")
+    t.num(queued)
+    t.nl()
+    if queued != 100 { peer_violation(mut t, "queued", at, true) }
+
+    let s = peer_setup(1)
+    s.client_cid_len = 20
+    s.server_cid_len = 20
+    let r = peer_at_setup(mut t, OPEN, s)
+    // The numbers, and with them the ACKs, have grown when little is left. The caller comes late,
+    // which makes the delay longer, too.
+    for step: u64 in 0..467 {
+        let ping = peer_send_from(mut r, true, peer_hostile(2, peer_varints([1, 0, 0, 0])))
+        let now = r.now
+        r.server.receive(now, 0, mut ping)
+        r.now += 200_000
+        let budget = 1398 - 3 * step
+        peer_allow(mut r, budget)
+        peer_put_drained(mut t, mut r, budget)
+    }
+    for step: u64 in 0..467 {
+        let n = peer_pair(s)
+        if n.client.transmit(n.now, mut buf) is .Some(_) {
+            n.server.receive(n.now, 0, mut buf)
+        }
+        n.now += 50_000
+        let budget = 1398 - 3 * step
+        peer_allow(mut n, budget)
+        peer_put_drained(mut t, mut n, budget)
+    }
+}
+
 pub fn Trace.trace_peer(mut t: Trace) {
     peer_table(mut t)
+    peer_endless(mut t)
     let tally = PeerTally { packets: 0, accepted: 0, frames: 0 }
     let index: u64 = 0
     while index < 600 {

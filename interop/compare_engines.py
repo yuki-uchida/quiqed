@@ -1,9 +1,10 @@
 """Build rattle/engine/trace.rt and blood/trace, run both and compare every line.
 
 python interop/compare_engines.py            compare the two traces
-python interop/compare_engines.py --mutate   break the range set on a copy under .work and
+python interop/compare_engines.py --mutate   plant each of MISTAKES in a copy of the Blood library and
                                    require that the comparison reports a difference
 """
+import concurrent.futures
 import shutil
 import subprocess
 import sys
@@ -59,14 +60,26 @@ def run(command, **kwargs):
     )
 
 
+# What --mutate plants in a copy of the Blood library: a name, the file, the text and its replacement.
+MISTAKES = [
+    ("empty range", "engine/ranges.blood", "    if start >= end {\n        return 0\n    }", "    if start > end {\n        return 0\n    }"),
+    ("answers kept", "engine/connection_send.blood", "        eliciting: false,\n        off_route: true,",
+     "        eliciting: true,\n        off_route: true,"),
+    ("room of a short packet", "engine/connection_send.blood", "ROOM_SHORT + dcid", "28 + dcid"),
+    ("room of a long packet", "engine/connection_send.blood", "ROOM_LONG + dcid", "8 + dcid"),
+    ("empty datagrams", "engine/connection.blood", "if datagram.len() == 0 { 1 } else { datagram.len() }", "datagram.len()"),
+]
+
+
 def build_rattle(exe):
-    built = run([RATTLE, "rattle/engine/trace.rt", exe], cwd=ROOT)
+    # Optimized, as the run takes longer than the build. Overflow is still trapped, in Blood, too.
+    built = run([RATTLE, "rattle/engine/trace.rt", exe, "-O3"], cwd=ROOT)
     if built.returncode:
         raise RuntimeError("rattle build failed\n" + built.stdout[-4000:] + built.stderr[-4000:])
 
 
 def build_blood(package, exe, cache):
-    built = run([BLOOD, "build", "--dev", "-o", exe], cwd=package, env=toolchain.blood_cache(cache))
+    built = run([BLOOD, "build", "--release", "-o", exe], cwd=package, env=toolchain.blood_cache(cache))
     if built.returncode:
         raise RuntimeError("blood build failed\n" + built.stdout[-4000:] + built.stderr[-4000:])
 
@@ -149,50 +162,59 @@ def report(difference):
     print("blood:  " + right)
 
 
-def compare_traces(package, rattle_lines, cache):
+def blood_trace(package, cache):
     exe = Path(cache) / "blood_trace.exe"
     build_blood(package, exe, cache)
-    blood_lines = trace_of(exe)
-    difference = compare(rattle_lines, blood_lines)
-    if difference is not None:
-        return difference
-    validate(rattle_lines)
-    return None
+    return trace_of(exe)
+
+
+def rattle_trace(folder):
+    exe = Path(folder) / "rattle_trace.exe"
+    build_rattle(exe)
+    return trace_of(exe)
+
+
+def with_mistake(folder, mistake):
+    """The trace of a copy of the Blood library with one mistake."""
+    name, file, old, new = mistake
+    package = Path(folder) / name / "blood"
+    shutil.copytree(ROOT / "blood", package, ignore=shutil.ignore_patterns("*.exe", "cache"))
+    text = (package / file).read_text(encoding="utf-8")
+    if old not in text:
+        raise RuntimeError(f"no text to replace for {name!r} in blood/{file}")
+    (package / file).write_text(text.replace(old, new, 1), encoding="utf-8", newline="\n")
+    cache = package.with_name("cache")
+    # Most of the library is the same as in the build before.
+    shutil.copytree(Path(folder) / "cache", cache)
+    return blood_trace(package, cache)
 
 
 def main():
-    mutate = "--mutate" in sys.argv[1:]
     WORK.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=WORK) as td, tempfile.TemporaryDirectory(
-        prefix="quiqed-blood-cache-"
-    ) as cache:
-        rattle_exe = ROOT / td / "rattle_trace.exe"
-        build_rattle(rattle_exe)
-        rattle_lines = trace_of(rattle_exe)
-        if not mutate:
-            difference = compare_traces(ROOT / "blood", rattle_lines, cache)
-        else:
-            package = Path(td) / "blood"
-            shutil.copytree(ROOT / "blood", package, ignore=shutil.ignore_patterns("*.exe", "cache"))
-            ranges = package / "engine/ranges.blood"
-            text = ranges.read_text(encoding="utf-8")
-            old = "    if start >= end {\n        return 0\n    }"
-            new = "    if start > end {\n        return 0\n    }"
-            if old not in text:
-                raise RuntimeError("mutation target not found in blood/engine/ranges.blood")
-            ranges.write_text(text.replace(old, new, 1), encoding="utf-8")
-            difference = compare_traces(package, rattle_lines, cache)
-            if difference is None:
-                print("mutant produced no difference")
+    with tempfile.TemporaryDirectory(prefix="quiqed-engines-", ignore_cleanup_errors=True) as folder, \
+            concurrent.futures.ThreadPoolExecutor(4) as pool:
+        rattle = pool.submit(rattle_trace, folder)
+        cache = Path(folder) / "cache"
+        cache.mkdir()
+        if "--mutate" not in sys.argv[1:]:
+            blood = pool.submit(blood_trace, ROOT / "blood", cache)
+            difference = compare(rattle.result(), blood.result())
+            if difference:
+                report(difference)
                 return 1
-            print("mutant detected")
-            report(difference)
+            validate(rattle.result())
+            print(f"blood port matches {len(rattle.result())} lines")
             return 0
-    if difference is not None:
-        report(difference)
-        return 1
-    print(f"blood port matches {len(rattle_lines)} lines")
-    return 0
+        build_blood(ROOT / "blood", Path(folder) / "blood.exe", cache)
+        traces = [(mistake[0], pool.submit(with_mistake, folder, mistake)) for mistake in MISTAKES]
+        missed = 0
+        for name, trace in traces:
+            difference = compare(rattle.result(), trace.result())
+            print(f"{'noticed' if difference else 'NOT NOTICED'}  {name}")
+            if difference:
+                report(difference)
+            missed += difference is None
+        return min(missed, 1)
 
 
 if __name__ == "__main__":

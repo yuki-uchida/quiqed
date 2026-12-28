@@ -1649,8 +1649,98 @@ fn random_run(out: &mut String, lcg: &mut Lcg, samples: &[Vec<u8>], index: u64, 
     put_state(out, &p, true);
 }
 
+// Lets a side do all it can at this time, and writes how much it sent.
+fn put_drained(out: &mut String, p: &mut Pair, budget: u64) {
+    let mut buf = Vec::new();
+    p.server.on_timeout(p.now);
+    out.push_str("peer budget=");
+    put_u64(out, budget);
+    out.push_str(" sent=");
+    while p.server.transmit(p.now, &mut buf).is_some() {
+        put_u64(out, buf.len() as u64);
+        out.push(',');
+    }
+    out.push('\n');
+    if p.server.timeout().map_or(false, |due| due <= p.now) {
+        violation(out, "due", p.now, true);
+    }
+}
+
+fn allow(p: &mut Pair, budget: u64) {
+    if let Some(path) = p.server.paths.get_mut(&0) {
+        path.validated = false;
+        path.bytes_received = 1000;
+        path.bytes_sent = 3000 - budget;
+    }
+}
+
+// No forbidden packet, but allowed ones without end: what the server keeps stays bounded, and
+// however little it may still send, no timer stays due.
+fn endless(out: &mut String) {
+    let mut p = at(out, OPEN);
+    let mut probe = varints(&[0x1a, 1, 2, 3, 4, 5, 6, 7, 8]);
+    probe.resize(30, 0);
+    let mut buf = Vec::new();
+    for _ in 0..600 {
+        p.now += 1000;
+        let mut datagram = send_from(&mut p, true, &hostile(2, probe.clone()));
+        p.server.receive(p.now, 6, &mut datagram);
+        p.server.on_timeout(p.now);
+        while p.server.transmit(p.now, &mut buf).is_some() {}
+    }
+    let kept = p.server.sent_queued() as u64;
+    out.push_str("peer probes kept=");
+    put_u64(out, kept);
+    out.push('\n');
+    if kept > 300 {
+        violation(out, "kept", p.now, true);
+    }
+
+    let mut p = at(out, OPEN);
+    p.server.config.datagram_buffer = 100;
+    let mut empty = Vec::new();
+    for _ in 0..300 {
+        empty.extend_from_slice(&[0x31, 0]);
+    }
+    let mut datagram = send_from(&mut p, true, &hostile(2, empty));
+    p.server.receive(p.now, 0, &mut datagram);
+    let queued = p.server.datagrams_in.len() as u64;
+    out.push_str("peer datagrams queued=");
+    put_u64(out, queued);
+    out.push('\n');
+    if queued != 100 {
+        violation(out, "queued", p.now, true);
+    }
+
+    let mut s = setup(1);
+    s.client_cid_len = 20;
+    s.server_cid_len = 20;
+    let mut p = at_setup(out, OPEN, s);
+    // The numbers, and with them the ACKs, have grown when little is left. The caller comes late,
+    // which makes the delay longer, too.
+    for step in 0..467 {
+        let mut ping = send_from(&mut p, true, &hostile(2, varints(&[1, 0, 0, 0])));
+        p.server.receive(p.now, 0, &mut ping);
+        p.now += 200_000;
+        let budget = 1398 - 3 * step;
+        allow(&mut p, budget);
+        put_drained(out, &mut p, budget);
+    }
+    for step in 0..467 {
+        let mut p = pair(s);
+        if p.client.transmit(p.now, &mut buf).is_some() {
+            p.server.receive(p.now, 0, &mut buf);
+        }
+        p.now += 50_000;
+        let budget = 1398 - 3 * step;
+        allow(&mut p, budget);
+        put_drained(out, &mut p, budget);
+    }
+}
+
 pub fn trace_peer(out: &mut String, lcg: &mut Lcg, samples: &[Vec<u8>]) {
     table(out);
+    endless(out);
     let mut tally = Tally { packets: 0, accepted: 0, frames: 0 };
     let mut index = 0;
     while index < 600 {
