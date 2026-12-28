@@ -137,7 +137,7 @@ def mlkem():
 
 
 def random_questions(count, seed):
-    """Questions that every program can answer; most of them have an answer other than `no`."""
+    """Questions without a published answer; most of them have an answer other than `no`."""
     r = random.Random(seed)
     data = lambda size: bytes(r.getrandbits(8) for _ in range(size)).hex()
     size = lambda: r.choice([0, 1, 15, 16, 17, 55, 56, 63, 64, 65, 111, 112, 127, 128, 129, r.randrange(2000)])
@@ -169,6 +169,10 @@ def random_questions(count, seed):
         (1, lambda: on_curve("ecdsa-sign", alg, None, lambda: data(size()), None)),
         (1, lambda: ("mlkem768-public", data(64))), (1, lambda: ("mlkem768-decaps", data(64), data(1088))),
     ]
+    # RFC 8032 leaves these to the implementation, but the languages have to agree.
+    for tests, test, name in vectors("ed25519"):
+        if test["result"] == "acceptable":
+            yield name, ("ed25519-verify", tests["publicKey"]["pk"], test["msg"], test["sig"]), None
     for number_ in range(count):
         question = r.choices([make for _, make in kinds], [weight for weight, _ in kinds])[0]()
         yield f"random {number_}", question, None
