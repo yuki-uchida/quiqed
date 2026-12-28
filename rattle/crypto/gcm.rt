@@ -62,6 +62,14 @@ pub(crate) fn product(a: u128, b: u128) -> u128 {
     reduce(sum)
 }
 
+fn add_stream(data: &mut [u8], stream: &[[u8; 16]]) {
+    for (part, key) in data.chunks_mut(16).zip(stream.iter()) {
+        for i in 0..part.len() {
+            part[i] ^= key[i];
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AesGcm {
     aes: Aes,
@@ -115,40 +123,41 @@ impl AesGcm {
         blocks
     }
 
-    /// Encrypts and decrypts. The first counter block is left for the tag.
-    fn crypt(&self, nonce: &[u8; 12], data: &mut [u8]) {
-        let mut count = 2u32;
-        for chunk in data.chunks_mut(16 * LANES) {
-            let stream = self.stream(nonce, count);
-            for (part, key) in chunk.chunks_mut(16).zip(stream.iter()) {
-                for i in 0..part.len() {
-                    part[i] ^= key[i];
-                }
-            }
+    /// Encrypts and decrypts. The first of the blocks from counter 1 on is left for the tag, the
+    /// others serve the start of the data.
+    fn crypt(&self, nonce: &[u8; 12], first: &[[u8; 16]; LANES], data: &mut [u8]) {
+        let start = data.len().min(16 * (LANES - 1));
+        let (head, rest) = data.split_at_mut(start);
+        add_stream(head, &first[1..]);
+        let mut count = 1 + LANES as u32;
+        for chunk in rest.chunks_mut(16 * LANES) {
+            add_stream(chunk, &self.stream(nonce, count));
             count = count.wrapping_add(LANES as u32);
         }
     }
 
     /// The tag of the data as it is sent, which is encrypted.
-    fn tag(&self, nonce: &[u8; 12], aad: &[u8], data: &[u8]) -> [u8; 16] {
+    fn tag(&self, mask: [u8; 16], aad: &[u8], data: &[u8]) -> [u8; 16] {
         let lengths = (aad.len() as u128 * 8) << 64 | data.len() as u128 * 8;
         let hash = self.update(self.update(0, aad), data);
         let hash = self.update(hash, &lengths.to_be_bytes());
-        (hash ^ u128::from_be_bytes(self.stream(nonce, 1)[0])).to_be_bytes()
+        (hash ^ u128::from_be_bytes(mask)).to_be_bytes()
     }
 
     /// Encrypts the data and returns the tag.
     pub fn seal(&self, nonce: &[u8; 12], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
-        self.crypt(nonce, data);
-        self.tag(nonce, aad, data)
+        let first = self.stream(nonce, 1);
+        self.crypt(nonce, &first, data);
+        self.tag(first[0], aad, data)
     }
 
     /// Decrypts the data. If the tag is wrong, zeros are left and the result is `false`.
     #[must_use]
     pub fn open(&self, nonce: &[u8; 12], aad: &[u8], data: &mut [u8], tag: &[u8]) -> bool {
-        let genuine = equal(&self.tag(nonce, aad, data), tag);
+        let first = self.stream(nonce, 1);
+        let genuine = equal(&self.tag(first[0], aad, data), tag);
         if genuine {
-            self.crypt(nonce, data);
+            self.crypt(nonce, &first, data);
         } else {
             data.fill(0);
         }
