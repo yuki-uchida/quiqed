@@ -537,6 +537,51 @@ fn matrix() {
     run.collect();
     run.finish();
     assert!(run.error.is_none() && run.done() && run.server.server_name().is_none());
+    // The dot that ends a full name is not sent (RFC 6066, section 3).
+    config.name = Name::Dns(b"example.com.".to_vec());
+    let mut run = Run::new(Kind::P256, &all, &all);
+    run.client = Tls::client(&config, CLIENT_PARAMS.to_vec(), &DCID, Rng::new(1));
+    run.queue.clear();
+    run.log.clear();
+    run.collect();
+    run.finish();
+    agree(&mut run);
+}
+
+/// Nothing that must be new each time depends on anything but the random numbers.
+fn fresh_values() {
+    let randoms = |seed: u64| {
+        let mut random = Rng::new(seed);
+        let mut out = Vec::new();
+        Client::new(&client_config(Kind::P256), &Choices::all(), CLIENT_PARAMS.to_vec(), &mut random, &mut out);
+        let hello = sent(&out[0]);
+        // The server of each is given other numbers than its client.
+        let mut random = Rng::new(seed + 100);
+        let mut server = Server::new(&server_config(Kind::P256), &Choices::all(), SERVER_PARAMS.to_vec());
+        out.clear();
+        server.handle(&hello, &mut random, &mut out).expect("an answer");
+        (hello_of(&hello), hello_of(&sent(&out[0])))
+    };
+    let (client, server) = randoms(1);
+    let (other_client, other_server) = randoms(2);
+    assert!(client.random != other_client.random && server.random != other_server.random);
+    assert!(client.random != server.random);
+    assert!(shares_of(&client).iter().zip(&shares_of(&other_client)).all(|(a, b)| a.key != b.key));
+    assert!(shares_of(&server)[0].key != shares_of(&other_server)[0].key);
+}
+
+/// The schemes for the handshake and those for certificates (RFC 8446, 4.2.3).
+fn offered_schemes() {
+    let (_, _, hello) = offering();
+    let mut found = (false, false);
+    for extension in &hello_of(&hello).extensions {
+        match extension {
+            Extension::SignatureAlgorithms(list) => found.0 = !list.contains(&0x0401) && list.contains(&0x0403),
+            Extension::SignatureAlgorithmsCert(list) => found.1 = list.contains(&0x0401) && list.contains(&0x0403),
+            _ => {}
+        }
+    }
+    assert!(found == (true, true));
 }
 
 /// Passes on what a client and a server say without their packet keys; gives all of it.
@@ -630,7 +675,9 @@ fn levels_and_leftovers() {
         let sent = run.queue.pop_front().expect("a message");
         let mut bytes = sent.bytes.clone();
         bytes.push(0);
+        let before = run.log.len();
         assert!(run.give(sent.from_client, sent.level, &bytes) == Err(PROTOCOL_VIOLATION), "after {}", count);
+        assert!(run.log.len() == before, "the answer to the message is not sent");
     }
     // New bytes of a level that was left, and bytes of a level not reached.
     for (count, to_server, level, error) in [
@@ -670,6 +717,7 @@ fn headers() {
     wrong[5] ^= 1;
     assert!(run.give(true, Level::Handshake, &wrong) == Err(DECRYPT_ERROR));
     assert!(run.server.handshaking() && run.server.peer_params().is_none() && run.server.server_name().is_none());
+    assert!(run.server.alpn().is_none());
     assert!(run.give(true, Level::Handshake, &finished.bytes) == Err(DECRYPT_ERROR));
 }
 
@@ -703,6 +751,9 @@ fn after_the_handshake() {
             for byte in &message {
                 assert!(run.give(to_server, Level::OneRtt, &[*byte]) == Ok(()));
             }
+        } else {
+            let side = if to_server { &run.server } else { &run.client };
+            assert!(side.handshaking() && side.alpn().is_none(), "nothing holds after a failure");
         }
     }
 }
@@ -893,6 +944,7 @@ fn client_rules_of_server_hello() {
     }
     assert!(hello(&|h| remove(h, SUPPORTED_VERSIONS)) == Err(PROTOCOL_VERSION));
     assert!(hello(&|h| set(h, Extension::SelectedVersion(0x0303))) == Err(ILLEGAL_PARAMETER));
+    assert!(hello(&|h| h.version = 0x0300) == Err(PROTOCOL_VERSION));
     assert!(hello(&|h| h.session_id = vec![1]) == Err(ILLEGAL_PARAMETER));
     assert!(hello(&|h| h.suites = vec![0x1304]) == Err(ILLEGAL_PARAMETER));
     assert!(hello(&|h| h.compression = vec![1]) == Err(ILLEGAL_PARAMETER));
@@ -1114,6 +1166,13 @@ fn entry(group: u16, random: &mut Rng) -> Share {
 fn server_rules() {
     assert!(serve(|_| {}) == Ok(()));
     assert!(serve(|h| h.version = 0x0304) == Ok(()));
+    assert!(serve(|h| h.version = 0x0301) == Ok(()));
+    assert!(serve(|h| h.version = 0x0300) == Err(PROTOCOL_VERSION));
+    let modes = Extension::Other(PSK_KEY_EXCHANGE_MODES, vec![1, 1]);
+    let psk = Extension::Other(PRE_SHARED_KEY, PSK_OFFER.to_vec());
+    assert!(serve(|h| h.extensions.push(modes.clone())) == Ok(()));
+    assert!(serve(|h| h.extensions.push(psk.clone())) == Err(MISSING_EXTENSION));
+    assert!(serve(|h| h.extensions.extend([modes.clone(), psk.clone()])) == Ok(()));
     assert!(serve(|h| h.session_id = vec![0; 32]) == Err(PROTOCOL_VIOLATION));
     assert!(serve(|h| h.compression = vec![1, 0]) == Err(ILLEGAL_PARAMETER));
     assert!(serve(|h| h.compression = vec![1]) == Err(ILLEGAL_PARAMETER));
@@ -1163,6 +1222,19 @@ fn server_rules() {
     assert!(offer(&[X25519MLKEM768], &[high]) == Err(ILLEGAL_PARAMETER));
 }
 
+/// The same for a first ClientHello with more in it than ours has.
+fn second_after<F: Fn(&mut Hello)>(more: Extension, change: F) -> Result<(), u64> {
+    let (_, mut random, bytes) = offering();
+    let mut hello = hello_of(&bytes);
+    hello.extensions.push(more);
+    let mut server = Server::new(&server_config(Kind::P256), &groups(&[SECP256R1]), SERVER_PARAMS.to_vec());
+    server.handle(&encode(&Message::ClientHello(hello.clone())), &mut random, &mut Vec::new()).expect("a first hello");
+    let share = entry(SECP256R1, &mut random);
+    set(&mut hello, Extension::KeyShares(vec![share]));
+    change(&mut hello);
+    server.handle(&encode(&Message::ClientHello(hello)), &mut random, &mut Vec::new())
+}
+
 /// What a server that asked for secp256r1 makes of the second ClientHello after a change.
 fn second<F: Fn(&mut Hello, &Hello)>(change: F) -> Result<(), u64> {
     let (mut client, mut random, first) = offering();
@@ -1179,7 +1251,21 @@ fn second<F: Fn(&mut Hello, &Hello)>(change: F) -> Result<(), u64> {
 fn server_rules_of_the_second_hello() {
     assert!(second(|_, _| {}) == Ok(()));
     assert!(second(|h, _| set(h, Extension::Other(PADDING, vec![0; 9]))) == Ok(()));
-    let changes: [fn(&mut Hello, &Hello); 9] = [
+    // Early data ends with the retry, and the offer of a key is made anew.
+    let early = Extension::Other(EARLY_DATA, Vec::new());
+    assert!(second_after(early.clone(), |h| remove(h, EARLY_DATA)) == Ok(()));
+    assert!(second_after(early, |_| {}) == Err(ILLEGAL_PARAMETER));
+    let unknown = Extension::Other(0xfafa, Vec::new());
+    assert!(second_after(unknown.clone(), |_| {}) == Ok(()));
+    assert!(second_after(unknown, |h| remove(h, 0xfafa)) == Err(ILLEGAL_PARAMETER));
+    let changes: [fn(&mut Hello, &Hello); 11] = [
+        |h, _| h.version = 0x0302,
+        // The share that was asked for, and one more that would be in order.
+        |h, _| {
+            let mut shares = shares_of(h);
+            shares.push(entry(SECP384R1, &mut Rng::new(6)));
+            set(h, Extension::KeyShares(shares));
+        },
         |h, _| h.random[0] ^= 1,
         |h, _| h.suites.truncate(1),
         |h, _| set(h, Extension::Other(0xfafa, Vec::new())),
@@ -1199,6 +1285,16 @@ fn server_rules_of_the_second_hello() {
     }
 }
 
+/// An identity of one byte with its age, and a binder of 32 bytes (RFC 8446, 4.2.11).
+const PSK_OFFER: [u8; 44] = {
+    let mut offer = [0; 44];
+    offer[1] = 7;
+    offer[3] = 1;
+    offer[10] = 33;
+    offer[11] = 32;
+    offer
+};
+
 fn hybrid_order() {
     let (d, z, x, y) = ([1; 32], [2; 32], [3; 32], [4; 32]);
     let mut script = Script([d, z, x].concat());
@@ -1213,7 +1309,19 @@ fn hybrid_order() {
     // ML-KEM first, then X25519 (draft-ietf-tls-ecdhe-mlkem, 4.3).
     assert!(secret[..32] == key.decaps(&answer[..1088]).expect("a ciphertext"));
     assert!(secret[32..] == x25519(&y, &x25519_public(&x)).expect("a secret"));
-    assert!(share.shared(&answer) == Ok(secret));
+    assert!(share.shared(&answer) == Ok(secret.clone()));
+    // Other numbers for ML-KEM alone give another ciphertext and another secret.
+    let mut script = Script([[6; 32], y].concat());
+    let (other, other_secret) = respond(X25519MLKEM768, &share.public, &mut script).expect("an answer");
+    assert!(other[..1088] != answer[..1088] && other[1088..] == answer[1088..]);
+    assert!(other_secret[..32] != secret[..32] && other_secret[32..] == secret[32..]);
+    // A point of small order in the second half, on either side.
+    let mut low = answer.clone();
+    low[1088..].fill(0);
+    assert!(share.shared(&low) == Err(ILLEGAL_PARAMETER));
+    let mut low = share.public.clone();
+    low[1184..].fill(0);
+    assert!(respond(X25519MLKEM768, &low, &mut Rng::new(7)).err() == Some(ILLEGAL_PARAMETER));
 }
 
 // -- an adversary
@@ -1512,6 +1620,8 @@ fn main() {
     simple_trace();
     retry_trace();
     hybrid_order();
+    fresh_values();
+    offered_schemes();
     matrix();
     every_rsa_scheme();
     pieces();
