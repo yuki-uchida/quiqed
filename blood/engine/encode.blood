@@ -1,0 +1,238 @@
+namespace quiqed.engine.encode
+
+/// Bytes a minimal varint needs. Returns 0 when n is above 2^62-1.
+pub fn varint_len(n: u64) -> u64 {
+    if n < 64 {
+        1
+    } else if n < 16384 {
+        2
+    } else if n < 1073741824 {
+        4
+    } else if n <= quiqed.engine.core.MAX_VARINT {
+        8
+    } else {
+        0
+    }
+}
+
+pub fn varint(mut out: Vec<u8>, n: u64) -> bool {
+    let bytes = [0u8; 8]
+    let used = match quiqed.engine.core.encode(n, mut bytes) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let i: u64 = 0
+    while i < used {
+        out.push(bytes[i])
+        i += 1
+    }
+    true
+}
+
+/// True when `extra` more bytes still leave out.len() <= limit.
+priv fn fits(out: Vec<u8>, limit: u64, extra: u64) -> bool {
+    out.len() <= limit && extra <= limit - out.len()
+}
+
+/// Writes `values[0]` as the frame type and the rest as varint fields.
+pub fn numbers(mut out: Vec<u8>, limit: u64, values: [u64]) -> bool {
+    if values.len() == 0 {
+        return false
+    }
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < values.len() {
+        let width = varint_len(values[i])
+        if width == 0 {
+            return false
+        }
+        total += width
+        i += 1
+    }
+    if !fits(out, limit, total) {
+        return false
+    }
+    i = 0
+    while i < values.len() {
+        varint(mut out, values[i])
+        i += 1
+    }
+    true
+}
+
+/// ACK (0x02/0x03) or PATH_ACK (0x3e/0x3f, path id after the type).
+pub fn ack(
+    mut out: Vec<u8>,
+    limit: u64,
+    path: Option<u32>,
+    received: quiqed.engine.ranges.RangeSet,
+    delay: u64,
+    ecn: Option<quiqed.engine.frames.EcnCounts>,
+) -> bool {
+    let range = match received.last() {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let first = range.0
+    let end = range.1
+    let largest = end - 1
+    if largest > quiqed.engine.core.MAX_VARINT || delay > quiqed.engine.core.MAX_VARINT {
+        return false
+    }
+    let kind: u64 = if path.is_some() {
+        if ecn.is_some() { 0x3f } else { 0x3e }
+    } else {
+        if ecn.is_some() { 0x03 } else { 0x02 }
+    }
+    let size = varint_len(kind) + varint_len(largest) + varint_len(delay) + varint_len(largest - first)
+    if path is .Some(id) {
+        size += varint_len(id.to_u64())
+    }
+    if ecn is .Some(counts) {
+        if counts.ect0 > quiqed.engine.core.MAX_VARINT || counts.ect1 > quiqed.engine.core.MAX_VARINT || counts.ce > quiqed.engine.core.MAX_VARINT {
+            return false
+        }
+        size += varint_len(counts.ect0) + varint_len(counts.ect1) + varint_len(counts.ce)
+    }
+    if !fits(out, limit, size + 1) {
+        return false
+    }
+    // Gap and length of each further range, as many as fit.
+    let pairs: Vec<(u64, u64)> = Vec.new()
+    let smallest = first
+    let index = received.len() - 1
+    while index > 0 {
+        index -= 1
+        let current = match received.get(index) {
+            .Some(value) => value,
+            .None => break,
+        }
+        let start = current.0
+        let finish = current.1
+        let gap = smallest - finish - 1
+        let length = finish - 1 - start
+        size += varint_len(gap) + varint_len(length)
+        if !fits(out, limit, size + varint_len(pairs.len() + 1)) {
+            break
+        }
+        pairs.push((gap, length))
+        smallest = start
+    }
+    varint(mut out, kind)
+    if path is .Some(id) {
+        varint(mut out, id.to_u64())
+    }
+    varint(mut out, largest)
+    varint(mut out, delay)
+    varint(mut out, pairs.len())
+    varint(mut out, largest - first)
+    for pair in pairs {
+        varint(mut out, pair.0)
+        varint(mut out, pair.1)
+    }
+    if ecn is .Some(counts) {
+        varint(mut out, counts.ect0)
+        varint(mut out, counts.ect1)
+        varint(mut out, counts.ce)
+    }
+    true
+}
+
+/// NEW_CONNECTION_ID (0x18) or PATH_NEW_CONNECTION_ID (0x3e78) with the path id.
+pub fn new_connection_id(
+    mut out: Vec<u8>,
+    limit: u64,
+    path: Option<u32>,
+    sequence: u64,
+    retire_prior_to: u64,
+    id: [u8],
+    token: [u8; 16],
+) -> bool {
+    if retire_prior_to > sequence || sequence > quiqed.engine.core.MAX_VARINT || retire_prior_to > quiqed.engine.core.MAX_VARINT {
+        return false
+    }
+    if id.len() < 1 || id.len() > 20 {
+        return false
+    }
+    let kind: u64 = if path.is_some() { 0x3e78 } else { 0x18 }
+    let total = varint_len(kind) + varint_len(sequence) + varint_len(retire_prior_to)
+    total += 1 + id.len() + token.len()
+    if path is .Some(p) {
+        total += varint_len(p.to_u64())
+    }
+    if !fits(out, limit, total) {
+        return false
+    }
+    varint(mut out, kind)
+    if path is .Some(p) {
+        varint(mut out, p.to_u64())
+    }
+    varint(mut out, sequence)
+    varint(mut out, retire_prior_to)
+    out.push(id.len().to_u8())
+    out.push_bytes(id)
+    out.push_bytes(token)
+    true
+}
+
+priv fn path_data(mut out: Vec<u8>, limit: u64, kind: u64, data: [u8; 8]) -> bool {
+    let total = varint_len(kind) + 8
+    if !fits(out, limit, total) {
+        return false
+    }
+    varint(mut out, kind)
+    out.push_bytes(data)
+    true
+}
+
+pub fn path_challenge(mut out: Vec<u8>, limit: u64, data: [u8; 8]) -> bool {
+    path_data(mut out, limit, 0x1a, data)
+}
+
+pub fn path_response(mut out: Vec<u8>, limit: u64, data: [u8; 8]) -> bool {
+    path_data(mut out, limit, 0x1b, data)
+}
+
+/// CONNECTION_CLOSE: 0x1c carries frame_type, 0x1d does not.
+pub fn close(
+    mut out: Vec<u8>,
+    limit: u64,
+    application: bool,
+    code: u64,
+    frame_type: u64,
+    reason: [u8],
+) -> bool {
+    if code > quiqed.engine.core.MAX_VARINT || (!application && frame_type > quiqed.engine.core.MAX_VARINT) {
+        return false
+    }
+    let kind: u64 = if application { 0x1d } else { 0x1c }
+    let header = varint_len(kind) + varint_len(code)
+    if !application {
+        header += varint_len(frame_type)
+    }
+    if !fits(out, limit, header + 1) {
+        return false
+    }
+    let room = limit - out.len() - header
+    let n = reason.len()
+    if n > quiqed.engine.core.MAX_VARINT {
+        n = quiqed.engine.core.MAX_VARINT
+    }
+    if n > room - 1 {
+        n = room - 1
+    }
+    while n > 0 && varint_len(n) + n > room {
+        n -= 1
+    }
+    if varint_len(n) + n > room {
+        return false
+    }
+    varint(mut out, kind)
+    varint(mut out, code)
+    if !application {
+        varint(mut out, frame_type)
+    }
+    varint(mut out, n)
+    out.push_bytes(reason[..n])
+    true
+}

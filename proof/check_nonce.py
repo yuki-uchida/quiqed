@@ -62,7 +62,7 @@ sys.path.insert(0, str(ROOT))
 from toolchain import RATTLE  # noqa: E402
 
 RATTLE_BUILD = RATTLE / "build.cmd"
-SRC = ROOT / "rattle"
+SRC = ROOT / "rattle/engine"
 
 MODULES = (
     "acks.rt", "buffers.rt", "cids.rt", "connection.rt",

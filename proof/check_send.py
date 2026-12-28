@@ -5,7 +5,7 @@ status (todo / inFlight / acked), three per-path lists of copies (newest first,
 each with an arrived bit), and a receiver delivery count. This script transcribes
 those transitions directly in Python, one model state per byte, and runs the
 same deterministic pseudo-random events against the model and against
-SendBuffer/RecvBuffer from rattle/buffers.rt compiled with Rattle. The driver
+SendBuffer/RecvBuffer from rattle/engine/buffers.rt compiled with Rattle. The driver
 keeps copies of sent chunks in a list on three paths; ack and loss name a copy;
 abandon removes all copies on a path.
 
@@ -32,7 +32,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / ".work"
 RATTLE = ROOT / ".tools" / "rattle-x86_64-windows" / "build.cmd"
-BUFFERS = ROOT / "rattle" / "buffers.rt"
+BUFFERS = ROOT / "rattle/engine" / "buffers.rt"
 
 SIZE = 24
 ROUND = 60
@@ -566,7 +566,7 @@ def run_check(mutate: int = 0) -> Counter:
         root = Path(temp)
         (root / "buffers.rt").write_text(source, encoding="utf-8")
         for name in ("core.rt", "ranges.rt", "stream.rt"):
-            (root / name).write_text((ROOT / "rattle" / name).read_text(encoding="utf-8"),
+            (root / name).write_text((ROOT / "rattle/engine" / name).read_text(encoding="utf-8"),
                                      encoding="utf-8")
         (root / "driver.rt").write_text(driver_source(ops), encoding="utf-8")
         try:

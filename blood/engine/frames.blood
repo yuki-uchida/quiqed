@@ -1,0 +1,475 @@
+namespace quiqed.engine.frames
+
+/// Failures raised while parsing an RFC 9000 frame.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Truncated
+    InvalidFrame
+    UnknownFrame
+}
+
+/// RFC 9000 section 19.11: MAX_STREAMS and STREAMS_BLOCKED counts top out at 2^60.
+pub const MAX_STREAM_COUNT: u64 = 1152921504606846976
+
+@derive(Copy, Eq, Show)
+pub struct EcnCounts {
+    pub ect0: u64
+    pub ect1: u64
+    pub ce: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct AckRange {
+    pub smallest: u64
+    pub largest: u64
+}
+
+pub struct Ack {
+    pub largest: u64
+    pub delay: u64
+    pub first_range: u64
+    pub range_count: u64
+    priv range_bytes: [u8]
+    pub ecn: Option<EcnCounts>
+}
+
+/// Iterates every acknowledged range from largest to smallest, decoding on demand.
+pub struct AckRanges {
+    bytes: [u8]
+    at: u64
+    left: u64
+    largest: u64
+    smallest: u64
+    first: bool
+}
+
+pub fn Ack.ranges(ack: Ack) -> AckRanges {
+    AckRanges {
+        bytes: ack.range_bytes,
+        at: 0,
+        left: ack.range_count,
+        largest: ack.largest,
+        smallest: ack.largest - ack.first_range,
+        first: true,
+    }
+}
+
+pub fn AckRanges.remaining(it: AckRanges) -> u64 {
+    if it.first {
+        it.left + 1
+    } else {
+        it.left
+    }
+}
+
+pub fn AckRanges.next(mut it: AckRanges) -> Option<AckRange> {
+    if it.first {
+        it.first = false
+        return .Some(AckRange {
+            smallest: it.smallest,
+            largest: it.largest,
+        })
+    }
+    if it.left == 0 {
+        return .None
+    }
+    let first = match quiqed.engine.core.decode(it.bytes[it.at..]) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    it.at += first.1
+    let second = match quiqed.engine.core.decode(it.bytes[it.at..]) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    it.at += second.1
+    let gap = first.0
+    let len = second.0
+    if it.smallest < gap {
+        return .None
+    }
+    let after_gap = it.smallest - gap
+    if after_gap < 2 {
+        return .None
+    }
+    let largest = after_gap - 2
+    if largest < len {
+        return .None
+    }
+    let smallest = largest - len
+    it.largest = largest
+    it.smallest = smallest
+    it.left -= 1
+    .Some(AckRange { smallest, largest })
+}
+
+pub enum Frame {
+    Padding
+    Ping
+    Ack(Ack)
+    ResetStream {
+        id: u64,
+        code: u64,
+        final_size: u64,
+    }
+    StopSending {
+        id: u64,
+        code: u64,
+    }
+    Crypto {
+        offset: u64,
+        data: [u8],
+    }
+    NewToken {
+        token: [u8],
+    }
+    Stream(quiqed.engine.stream.StreamFrame)
+    MaxData(u64)
+    MaxStreamData {
+        id: u64,
+        limit: u64,
+    }
+    MaxStreams {
+        bidi: bool,
+        limit: u64,
+    }
+    DataBlocked(u64)
+    StreamDataBlocked {
+        id: u64,
+        limit: u64,
+    }
+    StreamsBlocked {
+        bidi: bool,
+        limit: u64,
+    }
+    NewConnectionId {
+        sequence: u64,
+        retire_prior: u64,
+        cid: [u8],
+        reset_token: [u8],
+    }
+    RetireConnectionId(u64)
+    PathChallenge([u8])
+    PathResponse([u8])
+    ConnectionClose {
+        application: bool,
+        code: u64,
+        frame_type: Option<u64>,
+        reason: [u8],
+    }
+    HandshakeDone
+    Datagram([u8])
+}
+
+priv fn take(input: [u8], mut at: u64) -> u64 fails { Error } {
+    let parsed = match quiqed.engine.core.decode(input[at..]) {
+        .Some(value) => value,
+        .None => fail Error.Truncated,
+    }
+    at += parsed.1
+    parsed.0
+}
+
+priv fn take_byte(input: [u8], mut at: u64) -> u8 fails { Error } {
+    if at >= input.len() {
+        fail Error.Truncated
+    }
+    let value = input[at]
+    at += 1
+    value
+}
+
+priv fn take_slice(input: [u8], mut at: u64, len: u64) -> [u8] fails { Error } {
+    if len > input.len() - at {
+        fail Error.Truncated
+    }
+    let end = at + len
+    let data = input[at..end]
+    at = end
+    data
+}
+
+pub fn parse_ack(input: [u8], ecn: bool, mut at: u64) -> (Ack, u64) fails { Error } {
+    let largest = take(input, mut at)?
+    let delay = take(input, mut at)?
+    let count = take(input, mut at)?
+    let first_range = take(input, mut at)?
+    if first_range > largest {
+        fail Error.InvalidFrame
+    }
+    let smallest = largest - first_range
+    let start = at
+    let left: u64 = 0
+    while left < count {
+        let gap = take(input, mut at)?
+        let len = take(input, mut at)?
+        if smallest < gap {
+            fail Error.InvalidFrame
+        }
+        let after_gap = smallest - gap
+        if after_gap < 2 {
+            fail Error.InvalidFrame
+        }
+        let next_largest = after_gap - 2
+        if next_largest < len {
+            fail Error.InvalidFrame
+        }
+        smallest = next_largest - len
+        left += 1
+    }
+    let range_bytes = input[start..at]
+    let counts: Option<EcnCounts> = if ecn {
+        let ect0 = take(input, mut at)?
+        let ect1 = take(input, mut at)?
+        let ce = take(input, mut at)?
+        .Some(EcnCounts { ect0, ect1, ce })
+    } else {
+        .None
+    }
+    (
+        Ack {
+            largest,
+            delay,
+            first_range,
+            range_count: count,
+            range_bytes,
+            ecn: counts,
+        },
+        at,
+    )
+}
+
+pub fn parse(input: [u8]) -> (Frame, u64) fails { Error } {
+    let head = match quiqed.engine.core.decode(input) {
+        .Some(value) => value,
+        .None => fail Error.Truncated,
+    }
+    let kind = head.0
+    let at = head.1
+    let minimal = [0u8; 8]
+    if at != (quiqed.engine.core.encode(kind, mut minimal) ?? 0) {
+        let known = kind <= 0x1e || kind == 0x30 || kind == 0x31
+        let error = if known { Error.InvalidFrame } else { Error.UnknownFrame }
+        fail error
+    }
+    match kind {
+        0x00 => (Frame.Padding, at),
+        0x01 => (Frame.Ping, at),
+        0x02 | 0x03 => {
+            let parsed = parse_ack(input, kind == 0x03, mut at)?
+            (Frame.Ack(parsed.0), parsed.1)
+        }
+        0x04 => {
+            let id = take(input, mut at)?
+            let code = take(input, mut at)?
+            let final_size = take(input, mut at)?
+            (
+                Frame.ResetStream {
+                    id,
+                    code,
+                    final_size,
+                },
+                at,
+            )
+        }
+        0x05 => {
+            let id = take(input, mut at)?
+            let code = take(input, mut at)?
+            (Frame.StopSending { id, code }, at)
+        }
+        0x06 => {
+            let offset = take(input, mut at)?
+            let len = take(input, mut at)?
+            if len > quiqed.engine.core.MAX_VARINT - offset {
+                fail Error.InvalidFrame
+            }
+            let data = take_slice(input, mut at, len)?
+            (Frame.Crypto { offset, data }, at)
+        }
+        0x07 => {
+            let len = take(input, mut at)?
+            if len == 0 {
+                fail Error.InvalidFrame
+            }
+            let token = take_slice(input, mut at, len)?
+            (Frame.NewToken { token }, at)
+        }
+        0x08 | 0x09 | 0x0a | 0x0b | 0x0c | 0x0d | 0x0e | 0x0f => {
+            let parsed = try {
+                quiqed.engine.stream.parse(input)?
+            } catch {
+                quiqed.engine.stream.StreamError.Truncated => fail Error.Truncated,
+                _ => fail Error.InvalidFrame,
+            }
+            (Frame.Stream(parsed.0), parsed.1)
+        }
+        0x10 => {
+            let limit = take(input, mut at)?
+            (Frame.MaxData(limit), at)
+        }
+        0x11 => {
+            let id = take(input, mut at)?
+            let limit = take(input, mut at)?
+            (Frame.MaxStreamData { id, limit }, at)
+        }
+        0x12 | 0x13 => {
+            let limit = take(input, mut at)?
+            if limit > MAX_STREAM_COUNT {
+                fail Error.InvalidFrame
+            }
+            (
+                Frame.MaxStreams {
+                    bidi: kind == 0x12,
+                    limit,
+                },
+                at,
+            )
+        }
+        0x14 => {
+            let limit = take(input, mut at)?
+            (Frame.DataBlocked(limit), at)
+        }
+        0x15 => {
+            let id = take(input, mut at)?
+            let limit = take(input, mut at)?
+            (Frame.StreamDataBlocked { id, limit }, at)
+        }
+        0x16 | 0x17 => {
+            let limit = take(input, mut at)?
+            if limit > MAX_STREAM_COUNT {
+                fail Error.InvalidFrame
+            }
+            (
+                Frame.StreamsBlocked {
+                    bidi: kind == 0x16,
+                    limit,
+                },
+                at,
+            )
+        }
+        0x18 => {
+            let sequence = take(input, mut at)?
+            let retire_prior = take(input, mut at)?
+            if retire_prior > sequence {
+                fail Error.InvalidFrame
+            }
+            let cid_len = take_byte(input, mut at)?
+            if cid_len < 1 || cid_len > 20 {
+                fail Error.InvalidFrame
+            }
+            let cid = take_slice(input, mut at, cid_len.to_u64())?
+            let reset_token = take_slice(input, mut at, 16)?
+            (
+                Frame.NewConnectionId {
+                    sequence,
+                    retire_prior,
+                    cid,
+                    reset_token,
+                },
+                at,
+            )
+        }
+        0x19 => {
+            let sequence = take(input, mut at)?
+            (Frame.RetireConnectionId(sequence), at)
+        }
+        0x1a => {
+            let data = take_slice(input, mut at, 8)?
+            (Frame.PathChallenge(data), at)
+        }
+        0x1b => {
+            let data = take_slice(input, mut at, 8)?
+            (Frame.PathResponse(data), at)
+        }
+        0x1c | 0x1d => {
+            let application = kind == 0x1d
+            let code = take(input, mut at)?
+            let frame_type: Option<u64> = if application {
+                .None
+            } else {
+                .Some(take(input, mut at)?)
+            }
+            let len = take(input, mut at)?
+            let reason = take_slice(input, mut at, len)?
+            (
+                Frame.ConnectionClose {
+                    application,
+                    code,
+                    frame_type,
+                    reason,
+                },
+                at,
+            )
+        }
+        0x1e => (Frame.HandshakeDone, at),
+        0x30 => {
+            let data = input[at..]
+            (Frame.Datagram(data), input.len())
+        }
+        0x31 => {
+            let len = take(input, mut at)?
+            let data = take_slice(input, mut at, len)?
+            (Frame.Datagram(data), at)
+        }
+        _ => fail Error.UnknownFrame,
+    }
+}
+
+pub fn crypto(offset: u64, data: [u8], mut out: [u8]) -> Option<u64> {
+    let len = data.len()
+    if len > quiqed.engine.core.MAX_VARINT {
+        return .None
+    }
+    if offset > quiqed.engine.core.MAX_VARINT - len {
+        return .None
+    }
+    let header = [0u8; 25]
+    let used: u64 = 0
+    used += quiqed.engine.core.encode(0x06, mut header[used..])?
+    let numbers = [offset, len]
+    for n in numbers {
+        used += quiqed.engine.core.encode(n, mut header[used..])?
+    }
+    if out.len() < used || out.len() - used < data.len() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < used {
+        out[i] = header[i]
+        i += 1
+    }
+    let end = used + data.len()
+    i = 0
+    while i < data.len() {
+        out[used + i] = data[i]
+        i += 1
+    }
+    .Some(end)
+}
+
+/// Writes the explicit-length DATAGRAM form (0x31); parse accepts 0x30 as well.
+pub fn datagram(data: [u8], mut out: [u8]) -> Option<u64> {
+    let len = data.len()
+    if len > quiqed.engine.core.MAX_VARINT {
+        return .None
+    }
+    let header = [0u8; 10]
+    let used: u64 = 0
+    used += quiqed.engine.core.encode(0x31, mut header[used..])?
+    used += quiqed.engine.core.encode(len, mut header[used..])?
+    if out.len() < used || out.len() - used < data.len() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < used {
+        out[i] = header[i]
+        i += 1
+    }
+    let end = used + data.len()
+    i = 0
+    while i < data.len() {
+        out[used + i] = data[i]
+        i += 1
+    }
+    .Some(end)
+}

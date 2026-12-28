@@ -1,0 +1,2152 @@
+use super::crypto::Side;
+use super::frames::{self, Frame};
+use super::packet::{Header, HeaderParams, PacketError, PacketType};
+use super::params::Params;
+use super::stream::StreamFrame;
+use super::streams::{Dir, Read, ReadError, StreamEvent, StreamRecord, Streams, WriteError};
+use super::{put_bool, put_hex, put_opt_u64, put_u64, Lcg};
+
+const FILL_LIMITS: [u64; 10] = [0, 1, 2, 4, 8, 12, 16, 24, 32, 48];
+
+// The first MIXED_ROUNDS rounds choose any operation on any ID. The later ones mostly
+// transfer data on open streams, so that they fill the stream and connection windows.
+const MIXED_ROUNDS: u64 = 3;
+const ROUNDS: u64 = 11;
+const TRANSFER_OPS: [u64; 32] = [
+    0, 0, 1, 1, 2, 2, 2, 2, 2, 2, 2, 3, 4, 5, 6, 6, 6, 6, 6, 6, 7, 8, 8, 8, 8, 8, 8, 9, 10, 10, 11,
+    11,
+];
+
+struct Packet {
+    at: u64,
+    bytes: Vec<u8>,
+    copy: bool,
+}
+
+struct Endpoint {
+    streams: Streams,
+    opened: Vec<u64>,
+    accepted: Vec<u64>,
+    readable: Vec<u64>,
+    records: Vec<StreamRecord>,
+}
+
+struct Sim {
+    client: Endpoint,
+    server: Endpoint,
+    to_server: Vec<Packet>,
+    to_client: Vec<Packet>,
+    time: u64,
+}
+
+struct PacketSample {
+    bytes: Vec<u8>,
+    cid_len: u64,
+}
+
+fn write_error_name(e: WriteError) -> &'static str {
+    match e {
+        WriteError::Closed => "Closed",
+        WriteError::Stopped(_) => "Stopped",
+        WriteError::InvalidStream => "InvalidStream",
+    }
+}
+
+fn put_event(out: &mut String, ev: StreamEvent) {
+    match ev {
+        StreamEvent::Opened(d) => {
+            out.push_str("Opened ");
+            out.push_str(dir_name(d));
+        }
+        StreamEvent::Available(d) => {
+            out.push_str("Available ");
+            out.push_str(dir_name(d));
+        }
+        StreamEvent::Readable(id) => {
+            out.push_str("Readable ");
+            put_u64(out, id);
+        }
+        StreamEvent::Writable(id) => {
+            out.push_str("Writable ");
+            put_u64(out, id);
+        }
+        StreamEvent::Stopped { id, code } => {
+            out.push_str("Stopped ");
+            put_u64(out, id);
+            out.push(' ');
+            put_u64(out, code);
+        }
+        StreamEvent::Finished(id) => {
+            out.push_str("Finished ");
+            put_u64(out, id);
+        }
+    }
+}
+
+fn dir_name(d: Dir) -> &'static str {
+    match d {
+        Dir::Bi => "Bi",
+        Dir::Uni => "Uni",
+    }
+}
+
+fn put_record(out: &mut String, rec: StreamRecord) {
+    match rec {
+        StreamRecord::Stream { id, chunk } => {
+            out.push_str("Stream id=");
+            put_u64(out, id);
+            out.push_str(" offset=");
+            put_u64(out, chunk.offset);
+            out.push_str(" len=");
+            put_u64(out, chunk.len as u64);
+            out.push_str(" fin=");
+            put_bool(out, chunk.fin);
+        }
+        StreamRecord::Reset(id) => {
+            out.push_str("Reset id=");
+            put_u64(out, id);
+        }
+        StreamRecord::Stop(id) => {
+            out.push_str("Stop id=");
+            put_u64(out, id);
+        }
+        StreamRecord::MaxData => out.push_str("MaxData"),
+        StreamRecord::MaxStreamData(id) => {
+            out.push_str("MaxStreamData id=");
+            put_u64(out, id);
+        }
+        StreamRecord::MaxStreams(d) => {
+            out.push_str("MaxStreams dir=");
+            out.push_str(dir_name(d));
+        }
+    }
+}
+
+fn line_head(out: &mut String, round: u64, step: u64, client_side: bool) {
+    out.push_str("streams r=");
+    put_u64(out, round);
+    out.push_str(" step=");
+    put_u64(out, step);
+    if client_side {
+        out.push_str(" side=client");
+    } else {
+        out.push_str(" side=server");
+    }
+}
+
+fn put_frame_result(out: &mut String, result: Result<bool, u64>) {
+    match result {
+        Ok(handled) => {
+            out.push_str(" -> ok handled=");
+            put_bool(out, handled);
+        }
+        Err(code) => {
+            out.push_str(" -> err ");
+            put_u64(out, code);
+        }
+    }
+}
+
+fn put_read_error(out: &mut String, e: ReadError) {
+    match e {
+        ReadError::Closed => out.push_str("Closed"),
+        ReadError::Reset(code) => {
+            out.push_str("Reset ");
+            put_u64(out, code);
+        }
+        ReadError::InvalidStream => out.push_str("InvalidStream"),
+    }
+}
+
+fn small_params(bidi_streams: u64, uni_streams: u64) -> Params {
+    let mut p = Params::new();
+    p.initial_max_data = 24;
+    p.initial_max_stream_data_bidi_local = 16;
+    p.initial_max_stream_data_bidi_remote = 12;
+    p.initial_max_stream_data_uni = 12;
+    p.initial_max_streams_bidi = bidi_streams;
+    p.initial_max_streams_uni = uni_streams;
+    p
+}
+
+fn put_invalid_events(out: &mut String, round: u64, client: &mut Streams, server: &mut Streams) {
+    while let Some(ev) = client.event() {
+        out.push_str("streams r=");
+        put_u64(out, round);
+        out.push_str(" step=invalid side=client event=");
+        put_event(out, ev);
+        out.push('\n');
+    }
+    while let Some(ev) = server.event() {
+        out.push_str("streams r=");
+        put_u64(out, round);
+        out.push_str(" step=invalid side=server event=");
+        put_event(out, ev);
+        out.push('\n');
+    }
+}
+
+fn trace_stream_invalid(out: &mut String, round: u64) {
+    let cp = small_params(2, 1);
+    let sp = small_params(2, 1);
+    let mut client = Streams::new(Side::Client, &cp, 32);
+    let mut server = Streams::new(Side::Server, &sp, 32);
+    client.set_peer(&sp);
+    server.set_peer(&cp);
+    out.push_str("streams r=");
+    put_u64(out, round);
+    out.push_str(" step=invalid setup pending_client=");
+    put_bool(out, client.pending());
+    out.push_str(" pending_server=");
+    put_bool(out, server.pending());
+    out.push('\n');
+
+    out.push_str("streams r=");
+    put_u64(out, round);
+    out.push_str(" step=invalid op=open side=client dir=Bi");
+    match client.open(Dir::Bi) {
+        Some(id) => {
+            out.push_str("ok ");
+            put_u64(out, id);
+        }
+        None => out.push_str("none"),
+    }
+    out.push('\n');
+
+    out.push_str("streams r=");
+    put_u64(out, round);
+    out.push_str(" step=invalid op=open side=server dir=Uni");
+    match server.open(Dir::Uni) {
+        Some(id) => {
+            out.push_str("ok ");
+            put_u64(out, id);
+        }
+        None => out.push_str("none"),
+    }
+    out.push('\n');
+
+    out.push_str("streams r=");
+    put_u64(out, round);
+    out.push_str(" step=invalid op=recv_stream side=server id=0 offset=1000000");
+    let over = Frame::Stream(StreamFrame {
+        id: 0,
+        offset: 1_000_000,
+        fin: false,
+        data: b"A",
+    });
+    put_frame_result(out, server.on_frame(&over));
+    out.push('\n');
+
+    out.push_str("streams r=");
+    put_u64(out, round);
+    out.push_str(" step=invalid op=recv_stream side=server id=3 offset=0");
+    let wrong_dir = Frame::Stream(StreamFrame {
+        id: 3,
+        offset: 0,
+        fin: false,
+        data: b"B",
+    });
+    put_frame_result(out, server.on_frame(&wrong_dir));
+    out.push('\n');
+
+    out.push_str("streams r=");
+    put_u64(out, round);
+    out.push_str(" step=invalid op=recv_stream side=client id=4 offset=0");
+    let unopened = Frame::Stream(StreamFrame {
+        id: 4,
+        offset: 0,
+        fin: false,
+        data: b"C",
+    });
+    put_frame_result(out, client.on_frame(&unopened));
+    out.push('\n');
+
+    out.push_str("streams r=");
+    put_u64(out, round);
+    out.push_str(" step=invalid op=recv_stream side=server id=0 offset=0 fin=true data=414243");
+    let first = Frame::Stream(StreamFrame {
+        id: 0,
+        offset: 0,
+        fin: true,
+        data: b"ABC",
+    });
+    put_frame_result(out, server.on_frame(&first));
+    out.push('\n');
+
+    out.push_str("streams r=");
+    put_u64(out, round);
+    out.push_str(" step=invalid op=recv_reset side=server id=0 final=2");
+    let bad_final = Frame::ResetStream {
+        id: 0,
+        code: 5,
+        final_size: 2,
+    };
+    put_frame_result(out, server.on_frame(&bad_final));
+    out.push('\n');
+
+    out.push_str("streams r=");
+    put_u64(out, round);
+    out.push_str(" step=invalid op=recv_reset side=server id=0 final=3");
+    let good_final = Frame::ResetStream {
+        id: 0,
+        code: 7,
+        final_size: 3,
+    };
+    put_frame_result(out, server.on_frame(&good_final));
+    out.push('\n');
+
+    out.push_str("streams r=");
+    put_u64(out, round);
+    out.push_str(" step=invalid op=recv_blocked side=client id=2");
+    let _ = client.open(Dir::Uni);
+    let blocked = Frame::StreamDataBlocked { id: 2, limit: 1 };
+    put_frame_result(out, client.on_frame(&blocked));
+    out.push('\n');
+
+    put_invalid_events(out, round, &mut client, &mut server);
+}
+
+// Three streams share a connection window of 10 bytes, which grows twice.
+fn trace_stream_parked(out: &mut String) {
+    let mut peer = small_params(3, 0);
+    peer.initial_max_data = 10;
+    peer.initial_max_stream_data_bidi_remote = 8;
+    let mut client = Streams::new(Side::Client, &small_params(1, 1), 32);
+    client.set_peer(&peer);
+    while let Some(id) = client.open(Dir::Bi) {
+        let _ = client.write(id, b"abcdefgh");
+    }
+    for limit in [10u64, 14, 40] {
+        let _ = client.on_frame(&Frame::MaxData(limit));
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut records: Vec<StreamRecord> = Vec::new();
+        client.fill(&mut bytes, 64, &mut records);
+        out.push_str("streams parked limit=");
+        put_u64(out, limit);
+        out.push_str(" out=");
+        put_hex(out, &bytes);
+        out.push_str(" pending=");
+        put_bool(out, client.pending());
+        out.push('\n');
+    }
+}
+
+// One of the four newest IDs, as older streams are mostly closed.
+fn pick_recent(lcg: &mut Lcg, ids: &[u64]) -> u64 {
+    let back = lcg.next(std::cmp::min(ids.len(), 4) as u64) as usize;
+    ids[ids.len() - 1 - back]
+}
+
+fn pick_id(lcg: &mut Lcg, ep: &Endpoint, prefer_opened: bool, transfer: bool) -> u64 {
+    if transfer && !ep.opened.is_empty() && !ep.accepted.is_empty() {
+        let own = if lcg.next(4) == 0 {
+            !prefer_opened
+        } else {
+            prefer_opened
+        };
+        return pick_recent(lcg, if own { &ep.opened } else { &ep.accepted });
+    }
+    if lcg.next(4) < 3 {
+        if prefer_opened {
+            if !ep.opened.is_empty() {
+                return ep.opened[lcg.next(ep.opened.len() as u64) as usize];
+            }
+            if !ep.accepted.is_empty() {
+                return ep.accepted[lcg.next(ep.accepted.len() as u64) as usize];
+            }
+        } else {
+            if !ep.accepted.is_empty() {
+                return ep.accepted[lcg.next(ep.accepted.len() as u64) as usize];
+            }
+            if !ep.opened.is_empty() {
+                return ep.opened[lcg.next(ep.opened.len() as u64) as usize];
+            }
+        }
+    }
+    lcg.next(20)
+}
+
+fn side_step(
+    out: &mut String,
+    lcg: &mut Lcg,
+    ep: &mut Endpoint,
+    client_side: bool,
+    round: u64,
+    step: u64,
+) -> Vec<u8> {
+    let transfer = round >= MIXED_ROUNDS;
+    let op = if transfer {
+        TRANSFER_OPS[lcg.next(32) as usize]
+    } else {
+        lcg.next(13)
+    };
+    line_head(out, round, step, client_side);
+    let produced: Vec<u8>;
+    let mut newline = true;
+    if op == 0 {
+        let dir = if lcg.next(2) == 0 { Dir::Bi } else { Dir::Uni };
+        out.push_str(" op=open dir=");
+        out.push_str(dir_name(dir));
+        out.push_str(" -> ");
+        match ep.streams.open(dir) {
+            Some(id) => {
+                ep.opened.push(id);
+                out.push_str("ok ");
+                put_u64(out, id);
+            }
+            None => out.push_str("none"),
+        }
+        produced = Vec::new();
+    } else if op == 1 {
+        let dir = if lcg.next(2) == 0 { Dir::Bi } else { Dir::Uni };
+        out.push_str(" op=accept dir=");
+        out.push_str(dir_name(dir));
+        out.push_str(" -> ");
+        match ep.streams.accept(dir) {
+            Some(id) => {
+                ep.accepted.push(id);
+                out.push_str("ok ");
+                put_u64(out, id);
+            }
+            None => out.push_str("none"),
+        }
+        produced = Vec::new();
+    } else if op == 2 {
+        let id = pick_id(lcg, ep, true, transfer);
+        let n = lcg.next(if transfer { 24 } else { 7 });
+        let mut data: Vec<u8> = Vec::new();
+        let mut j = 0u64;
+        while j < n {
+            data.push(lcg.byte());
+            j += 1;
+        }
+        out.push_str(" op=write id=");
+        put_u64(out, id);
+        out.push_str(" len=");
+        put_u64(out, n);
+        out.push_str(" data=");
+        put_hex(out, &data);
+        match ep.streams.write(id, &data) {
+            Ok(accepted) => {
+                out.push_str(" -> ok ");
+                put_u64(out, accepted as u64);
+            }
+            Err(e) => {
+                out.push_str(" -> err ");
+                out.push_str(write_error_name(e));
+                if let WriteError::Stopped(code) = e {
+                    out.push(' ');
+                    put_u64(out, code);
+                }
+            }
+        }
+        produced = Vec::new();
+    } else if op == 3 {
+        let id = pick_id(lcg, ep, true, transfer);
+        out.push_str(" op=finish id=");
+        put_u64(out, id);
+        match ep.streams.finish(id) {
+            Ok(()) => out.push_str(" -> ok"),
+            Err(e) => {
+                out.push_str(" -> err ");
+                out.push_str(write_error_name(e));
+                if let WriteError::Stopped(code) = e {
+                    out.push(' ');
+                    put_u64(out, code);
+                }
+            }
+        }
+        produced = Vec::new();
+    } else if op == 4 {
+        let id = pick_id(lcg, ep, true, transfer);
+        let code = lcg.next(100);
+        out.push_str(" op=reset id=");
+        put_u64(out, id);
+        out.push_str(" code=");
+        put_u64(out, code);
+        match ep.streams.reset(id, code) {
+            Ok(()) => out.push_str(" -> ok"),
+            Err(e) => {
+                out.push_str(" -> err ");
+                out.push_str(write_error_name(e));
+                if let WriteError::Stopped(c) = e {
+                    out.push(' ');
+                    put_u64(out, c);
+                }
+            }
+        }
+        produced = Vec::new();
+    } else if op == 5 {
+        let id = pick_id(lcg, ep, false, transfer);
+        let code = lcg.next(100);
+        out.push_str(" op=stop id=");
+        put_u64(out, id);
+        out.push_str(" code=");
+        put_u64(out, code);
+        match ep.streams.stop(id, code) {
+            Ok(()) => out.push_str(" -> ok"),
+            Err(e) => {
+                out.push_str(" -> err ");
+                put_read_error(out, e);
+            }
+        }
+        produced = Vec::new();
+    } else if op == 6 {
+        let id = if transfer && !ep.readable.is_empty() {
+            pick_recent(lcg, &ep.readable)
+        } else {
+            pick_id(lcg, ep, false, transfer)
+        };
+        let want = lcg.next(9);
+        let mut buf = vec![0u8; want as usize];
+        out.push_str(" op=read id=");
+        put_u64(out, id);
+        out.push_str(" want=");
+        put_u64(out, want);
+        match ep.streams.read(id, &mut buf) {
+            Ok(Read::Data(n)) => {
+                out.push_str(" -> ok data ");
+                put_u64(out, n as u64);
+                out.push_str(" bytes=");
+                put_hex(out, &buf[..n]);
+            }
+            Ok(Read::Blocked) => out.push_str(" -> ok blocked"),
+            Ok(Read::Finished) => out.push_str(" -> ok finished"),
+            Err(e) => {
+                out.push_str(" -> err ");
+                put_read_error(out, e);
+            }
+        }
+        produced = Vec::new();
+    } else if op == 7 {
+        let id = pick_id(lcg, ep, true, transfer);
+        let priority = (lcg.next(7) as i32) - 3;
+        out.push_str(" op=set_priority id=");
+        put_u64(out, id);
+        out.push_str(" priority=");
+        out.push_str(&priority.to_string());
+        match ep.streams.set_priority(id, priority) {
+            Ok(()) => out.push_str(" -> ok"),
+            Err(e) => {
+                out.push_str(" -> err ");
+                out.push_str(write_error_name(e));
+                if let WriteError::Stopped(c) = e {
+                    out.push(' ');
+                    put_u64(out, c);
+                }
+            }
+        }
+        produced = Vec::new();
+    } else if op == 8 {
+        let limit = FILL_LIMITS[lcg.next(FILL_LIMITS.len() as u64) as usize];
+        let mut outv: Vec<u8> = Vec::new();
+        let mut records: Vec<StreamRecord> = Vec::new();
+        ep.streams.fill(&mut outv, limit as usize, &mut records);
+        out.push_str(" op=fill limit=");
+        put_u64(out, limit);
+        out.push_str(" -> ok out=");
+        put_hex(out, &outv);
+        out.push_str(" records=");
+        put_u64(out, records.len() as u64);
+        out.push('\n');
+        for rec in &records {
+            line_head(out, round, step, client_side);
+            out.push_str(" rec=");
+            put_record(out, *rec);
+            out.push('\n');
+            ep.records.push(*rec);
+        }
+        newline = false;
+        produced = outv;
+    } else if op == 9 {
+        let p = ep.streams.pending();
+        out.push_str(" op=pending -> ");
+        put_bool(out, p);
+        out.push_str(" active=");
+        put_u64(out, ep.streams.active() as u64);
+        produced = Vec::new();
+    } else if op == 10 {
+        if ep.records.is_empty() {
+            out.push_str(" op=acked -> none");
+        } else {
+            let idx = lcg.next(ep.records.len() as u64) as usize;
+            let rec = if transfer {
+                ep.records.remove(idx)
+            } else {
+                ep.records[idx]
+            };
+            out.push_str(" op=acked rec=");
+            put_record(out, rec);
+            ep.streams.acked(&rec);
+            out.push_str(" -> ok");
+        }
+        produced = Vec::new();
+    } else if op == 11 {
+        if ep.records.is_empty() {
+            out.push_str(" op=lost -> none");
+        } else {
+            let idx = lcg.next(ep.records.len() as u64) as usize;
+            let rec = if transfer {
+                ep.records.remove(idx)
+            } else {
+                ep.records[idx]
+            };
+            out.push_str(" op=lost rec=");
+            put_record(out, rec);
+            ep.streams.lost(&rec);
+            out.push_str(" -> ok");
+        }
+        produced = Vec::new();
+    } else {
+        let kind = lcg.next(7);
+        out.push_str(" op=invalid kind=");
+        put_u64(out, kind);
+        if kind == 0 || kind == 6 {
+            let id = lcg.next(24);
+            let offset = if kind == 0 {
+                (1u64 << 40) + lcg.next(100)
+            } else {
+                0
+            };
+            let fin = kind == 6;
+            let a = lcg.byte();
+            let data = [a];
+            out.push_str(" id=");
+            put_u64(out, id);
+            out.push_str(" offset=");
+            put_u64(out, offset);
+            let frame = Frame::Stream(StreamFrame {
+                id,
+                offset,
+                fin,
+                data: &data,
+            });
+            let result = ep.streams.on_frame(&frame);
+            put_frame_result(out, result);
+        } else if kind == 1 {
+            let id = lcg.next(24);
+            let code = lcg.next(100);
+            let final_size = lcg.next(100000);
+            out.push_str(" id=");
+            put_u64(out, id);
+            out.push_str(" final=");
+            put_u64(out, final_size);
+            let frame = Frame::ResetStream {
+                id,
+                code,
+                final_size,
+            };
+            put_frame_result(out, ep.streams.on_frame(&frame));
+        } else if kind == 2 {
+            let id = lcg.next(24);
+            let code = lcg.next(100);
+            out.push_str(" id=");
+            put_u64(out, id);
+            let frame = Frame::StopSending { id, code };
+            put_frame_result(out, ep.streams.on_frame(&frame));
+        } else if kind == 3 {
+            let id = lcg.next(24);
+            let limit = lcg.next(100000);
+            out.push_str(" id=");
+            put_u64(out, id);
+            out.push_str(" limit=");
+            put_u64(out, limit);
+            let frame = Frame::MaxStreamData { id, limit };
+            put_frame_result(out, ep.streams.on_frame(&frame));
+        } else if kind == 4 {
+            let limit = lcg.next(8);
+            out.push_str(" limit=");
+            put_u64(out, limit);
+            let frame = Frame::MaxStreams {
+                bidi: lcg.next(2) == 0,
+                limit,
+            };
+            put_frame_result(out, ep.streams.on_frame(&frame));
+        } else {
+            let limit = lcg.next(1000);
+            out.push_str(" limit=");
+            put_u64(out, limit);
+            let frame = Frame::MaxData(limit);
+            put_frame_result(out, ep.streams.on_frame(&frame));
+        }
+        produced = Vec::new();
+    }
+    if newline {
+        out.push('\n');
+    }
+    produced
+}
+
+fn enqueue(
+    out: &mut String,
+    lcg: &mut Lcg,
+    sim: &mut Sim,
+    from_client: bool,
+    bytes: Vec<u8>,
+    round: u64,
+    step: u64,
+) {
+    out.push_str("streams r=");
+    put_u64(out, round);
+    out.push_str(" step=");
+    put_u64(out, step);
+    out.push_str(" channel to=");
+    if from_client {
+        out.push_str("server");
+    } else {
+        out.push_str("client");
+    }
+    let roll = lcg.next(10);
+    if roll == 0 && round < MIXED_ROUNDS {
+        out.push_str(" lost\n");
+        return;
+    }
+    let delay = lcg.next(4);
+    let copy = roll == 1;
+    let at = sim.time + delay;
+    out.push_str(" at=");
+    put_u64(out, at);
+    out.push_str(" copy=");
+    put_bool(out, copy);
+    out.push_str(" bytes=");
+    put_hex(out, &bytes);
+    out.push('\n');
+    let pkt = Packet { at, bytes, copy };
+    if from_client {
+        sim.to_server.push(pkt);
+    } else {
+        sim.to_client.push(pkt);
+    }
+}
+
+fn deliver(
+    out: &mut String,
+    lcg: &mut Lcg,
+    queue: &mut Vec<Packet>,
+    streams: &mut Streams,
+    to_server: bool,
+    time: u64,
+    round: u64,
+    step: u64,
+) {
+    loop {
+        let mut due: Option<usize> = None;
+        let mut i = 0usize;
+        while i < queue.len() {
+            if queue[i].at <= time {
+                due = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let idx = match due {
+            Some(v) => v,
+            None => break,
+        };
+        let pkt = queue.remove(idx);
+        let copy = pkt.copy;
+        let bytes = pkt.bytes;
+        let mut off = 0usize;
+        let mut frames = 0u64;
+        let mut handled_all = true;
+        let mut error_code: Option<u64> = None;
+        let mut parse_error = false;
+        while off < bytes.len() {
+            match frames::parse(&bytes[off..]) {
+                Ok((frame, used)) => {
+                    frames += 1;
+                    match streams.on_frame(&frame) {
+                        Ok(handled) => {
+                            if !handled {
+                                handled_all = false;
+                            }
+                        }
+                        Err(code) => {
+                            error_code = Some(code);
+                            break;
+                        }
+                    }
+                    off += used;
+                }
+                Err(_) => {
+                    parse_error = true;
+                    break;
+                }
+            }
+        }
+        out.push_str("streams r=");
+        put_u64(out, round);
+        out.push_str(" step=");
+        put_u64(out, step);
+        out.push_str(" deliver=");
+        if to_server {
+            out.push_str("to_server");
+        } else {
+            out.push_str("to_client");
+        }
+        out.push_str(" bytes=");
+        put_hex(out, &bytes);
+        out.push_str(" frames=");
+        put_u64(out, frames);
+        out.push_str(" -> ");
+        if let Some(code) = error_code {
+            out.push_str("err ");
+            put_u64(out, code);
+        } else if parse_error {
+            out.push_str("err Parse");
+        } else {
+            out.push_str("ok handled=");
+            put_bool(out, handled_all);
+        }
+        out.push('\n');
+        if copy {
+            let next_at = time + 1 + lcg.next(2);
+            out.push_str("streams r=");
+            put_u64(out, round);
+            out.push_str(" step=");
+            put_u64(out, step);
+            out.push_str(" channel duplicate to=");
+            if to_server {
+                out.push_str("server");
+            } else {
+                out.push_str("client");
+            }
+            out.push_str(" at=");
+            put_u64(out, next_at);
+            out.push('\n');
+            queue.push(Packet {
+                at: next_at,
+                bytes,
+                copy: false,
+            });
+        }
+    }
+}
+
+fn drain_events(out: &mut String, sim: &mut Sim, round: u64, step: u64) {
+    while let Some(ev) = sim.client.streams.event() {
+        if let StreamEvent::Readable(id) = ev {
+            sim.client.readable.push(id);
+        }
+        out.push_str("streams r=");
+        put_u64(out, round);
+        out.push_str(" step=");
+        put_u64(out, step);
+        out.push_str(" side=client event=");
+        put_event(out, ev);
+        out.push('\n');
+    }
+    while let Some(ev) = sim.server.streams.event() {
+        if let StreamEvent::Readable(id) = ev {
+            sim.server.readable.push(id);
+        }
+        out.push_str("streams r=");
+        put_u64(out, round);
+        out.push_str(" step=");
+        put_u64(out, step);
+        out.push_str(" side=server event=");
+        put_event(out, ev);
+        out.push('\n');
+    }
+}
+
+pub fn trace_streams(out: &mut String, lcg: &mut Lcg) {
+    trace_stream_parked(out);
+    let mut round = 0u64;
+    while round < ROUNDS {
+        trace_stream_invalid(out, round);
+        let least_data: u64 = if round < MIXED_ROUNDS { 24 } else { 10 };
+        let client_data = least_data + lcg.next(least_data);
+        let server_data = least_data + lcg.next(least_data);
+        let client_bidi_local = 8 + lcg.next(12);
+        let client_bidi_remote = 4 + lcg.next(12);
+        let client_uni = 6 + lcg.next(12);
+        let server_bidi_local = 8 + lcg.next(12);
+        let server_bidi_remote = 4 + lcg.next(12);
+        let server_uni = 6 + lcg.next(12);
+        let client_streams_bidi = 1 + lcg.next(3);
+        let client_streams_uni = lcg.next(3);
+        let server_streams_bidi = 1 + lcg.next(3);
+        let server_streams_uni = lcg.next(3);
+        let client_window = 16 + lcg.next(20);
+        let server_window = 16 + lcg.next(20);
+
+        let mut cp = Params::new();
+        cp.initial_max_data = client_data;
+        cp.initial_max_stream_data_bidi_local = client_bidi_local;
+        cp.initial_max_stream_data_bidi_remote = client_bidi_remote;
+        cp.initial_max_stream_data_uni = client_uni;
+        cp.initial_max_streams_bidi = client_streams_bidi;
+        cp.initial_max_streams_uni = client_streams_uni;
+
+        let mut sp = Params::new();
+        sp.initial_max_data = server_data;
+        sp.initial_max_stream_data_bidi_local = server_bidi_local;
+        sp.initial_max_stream_data_bidi_remote = server_bidi_remote;
+        sp.initial_max_stream_data_uni = server_uni;
+        sp.initial_max_streams_bidi = server_streams_bidi;
+        sp.initial_max_streams_uni = server_streams_uni;
+
+        let mut sim = Sim {
+            client: Endpoint {
+                streams: Streams::new(Side::Client, &cp, client_window),
+                opened: Vec::new(),
+                accepted: Vec::new(),
+                readable: Vec::new(),
+                records: Vec::new(),
+            },
+            server: Endpoint {
+                streams: Streams::new(Side::Server, &sp, server_window),
+                opened: Vec::new(),
+                accepted: Vec::new(),
+                readable: Vec::new(),
+                records: Vec::new(),
+            },
+            to_server: Vec::new(),
+            to_client: Vec::new(),
+            time: 0,
+        };
+        sim.client.streams.set_peer(&sp);
+        sim.server.streams.set_peer(&cp);
+
+        out.push_str("streams r=");
+        put_u64(out, round);
+        out.push_str(" step=setup client_data=");
+        put_u64(out, client_data);
+        out.push_str(" server_data=");
+        put_u64(out, server_data);
+        out.push_str(" client_limits=");
+        put_u64(out, client_bidi_local);
+        out.push(',');
+        put_u64(out, client_bidi_remote);
+        out.push(',');
+        put_u64(out, client_uni);
+        out.push_str(" server_limits=");
+        put_u64(out, server_bidi_local);
+        out.push(',');
+        put_u64(out, server_bidi_remote);
+        out.push(',');
+        put_u64(out, server_uni);
+        out.push_str(" pending_client=");
+        put_bool(out, sim.client.streams.pending());
+        out.push_str(" pending_server=");
+        put_bool(out, sim.server.streams.pending());
+        out.push('\n');
+
+        let mut step = 0u64;
+        while step < 200 {
+            sim.time = step;
+            let which = lcg.next(2);
+            let bytes = if which == 0 {
+                side_step(out, lcg, &mut sim.client, true, round, step)
+            } else {
+                side_step(out, lcg, &mut sim.server, false, round, step)
+            };
+            if !bytes.is_empty() {
+                enqueue(out, lcg, &mut sim, which == 0, bytes, round, step);
+            }
+            let now = sim.time;
+            deliver(
+                out,
+                lcg,
+                &mut sim.to_server,
+                &mut sim.server.streams,
+                true,
+                now,
+                round,
+                step,
+            );
+            deliver(
+                out,
+                lcg,
+                &mut sim.to_client,
+                &mut sim.client.streams,
+                false,
+                now,
+                round,
+                step,
+            );
+            drain_events(out, &mut sim, round, step);
+            step += 1;
+        }
+        round += 1;
+    }
+}
+
+fn kind_name(kind: PacketType) -> &'static str {
+    match kind {
+        PacketType::Initial => "Initial",
+        PacketType::ZeroRtt => "ZeroRtt",
+        PacketType::Handshake => "Handshake",
+        PacketType::Retry => "Retry",
+        PacketType::Short => "Short",
+        PacketType::VersionNegotiation => "VersionNegotiation",
+    }
+}
+
+fn packet_error_name(e: PacketError) -> &'static str {
+    match e {
+        PacketError::Truncated => "Truncated",
+        PacketError::UnsupportedVersion => "UnsupportedVersion",
+        PacketError::FixedBit => "FixedBit",
+        PacketError::ReservedBits => "ReservedBits",
+        PacketError::ConnectionId => "ConnectionId",
+        PacketError::Token => "Token",
+        PacketError::Length => "Length",
+        PacketError::PacketNumber => "PacketNumber",
+        PacketError::FirstByte => "FirstByte",
+        PacketError::UnsupportedPacket => "UnsupportedPacket",
+        PacketError::Output => "Output",
+    }
+}
+
+fn put_header(out: &mut String, h: &Header<'_>) {
+    out.push_str("kind=");
+    out.push_str(kind_name(h.kind));
+    out.push_str(" first=");
+    let first = [h.first];
+    put_hex(out, &first);
+    out.push_str(" version=");
+    put_u64(out, h.version as u64);
+    out.push_str(" dcid=");
+    put_hex(out, h.dcid);
+    out.push_str(" scid=");
+    put_hex(out, h.scid);
+    out.push_str(" token=");
+    put_hex(out, h.token);
+    out.push_str(" tag=");
+    put_hex(out, h.integrity_tag);
+    out.push_str(" pn_len=");
+    put_u64(out, h.pn_len as u64);
+    out.push_str(" pn_offset=");
+    put_u64(out, h.pn_offset as u64);
+    out.push_str(" payload_offset=");
+    put_u64(out, h.payload_offset as u64);
+    out.push_str(" packet_end=");
+    put_u64(out, h.packet_end as u64);
+    out.push_str(" long_length=");
+    put_u64(out, h.long_length);
+}
+
+fn make_bytes(len: u64, base: u8) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while (i as u64) < len {
+        v.push(base + (i as u8));
+        i += 1;
+    }
+    v
+}
+
+fn run_valid_packet(
+    out: &mut String,
+    kind: PacketType,
+    dcid: &[u8],
+    scid: &[u8],
+    token: &[u8],
+    spin: bool,
+    key_phase: bool,
+    pn: u64,
+    pn_len: u64,
+    payload: &[u8],
+    tag_len: u64,
+    extra_cap: u64,
+    samples: &mut Vec<PacketSample>,
+) {
+    let params = HeaderParams {
+        kind,
+        dcid,
+        scid,
+        token,
+        spin,
+        key_phase,
+    };
+    let long = match kind {
+        PacketType::Initial | PacketType::ZeroRtt | PacketType::Handshake => true,
+        _ => false,
+    };
+    let token_width: usize = if kind == PacketType::Initial {
+        super::encode::varint_len(token.len() as u64)
+    } else {
+        0
+    };
+    let length_value: u64 = pn_len + payload.len() as u64 + tag_len;
+    let header_len: usize = if long {
+        5 + 1
+            + dcid.len()
+            + 1
+            + scid.len()
+            + token_width
+            + token.len()
+            + super::encode::varint_len(length_value)
+    } else {
+        1 + dcid.len()
+    };
+    let cap = header_len + length_value as usize + extra_cap as usize;
+    let mut buf = vec![0u8; cap];
+    out.push_str("packet begin kind=");
+    out.push_str(kind_name(kind));
+    out.push_str(" pn=");
+    put_u64(out, pn);
+    out.push_str(" pn_len=");
+    put_u64(out, pn_len);
+    out.push_str(" cap=");
+    put_u64(out, cap as u64);
+    out.push_str(" -> ");
+    match super::packet::begin(
+        &mut buf,
+        &params,
+        pn,
+        pn_len as usize,
+        payload.len(),
+        tag_len as usize,
+    ) {
+        Ok(mut writer) => {
+            out.push_str("ok pn_offset=");
+            put_u64(out, writer.pn_offset() as u64);
+            out.push_str(" payload_offset=");
+            put_u64(out, writer.payload_offset() as u64);
+            out.push_str(" payload_len=");
+            put_u64(out, writer.payload_len() as u64);
+            out.push_str(" remaining=");
+            put_u64(out, writer.remaining() as u64);
+            out.push_str(" packet_len=");
+            put_u64(out, writer.packet_len() as u64);
+            out.push('\n');
+            let first_part = if payload.len() > 2 { 2 } else { payload.len() };
+            match writer.write(&payload[..first_part]) {
+                Ok(()) => {
+                    out.push_str("packet writer write kind=");
+                    out.push_str(kind_name(kind));
+                    out.push_str(" len=");
+                    put_u64(out, first_part as u64);
+                    out.push_str(" -> ok remaining=");
+                    put_u64(out, writer.remaining() as u64);
+                }
+                Err(e) => {
+                    out.push_str("packet writer write kind=");
+                    out.push_str(kind_name(kind));
+                    out.push_str(" -> err ");
+                    out.push_str(packet_error_name(e));
+                }
+            }
+            out.push('\n');
+            match writer.write(&payload[first_part..]) {
+                Ok(()) => {
+                    out.push_str("packet writer write kind=");
+                    out.push_str(kind_name(kind));
+                    out.push_str(" len=");
+                    put_u64(out, (payload.len() - first_part) as u64);
+                    out.push_str(" -> ok remaining=");
+                    put_u64(out, writer.remaining() as u64);
+                }
+                Err(e) => {
+                    out.push_str("packet writer write kind=");
+                    out.push_str(kind_name(kind));
+                    out.push_str(" -> err ");
+                    out.push_str(packet_error_name(e));
+                }
+            }
+            out.push('\n');
+            let extra = [0x99u8];
+            match writer.write(&extra) {
+                Ok(()) => {
+                    out.push_str("packet writer over kind=");
+                    out.push_str(kind_name(kind));
+                    out.push_str(" -> ok remaining=");
+                    put_u64(out, writer.remaining() as u64);
+                }
+                Err(e) => {
+                    out.push_str("packet writer over kind=");
+                    out.push_str(kind_name(kind));
+                    out.push_str(" -> err ");
+                    out.push_str(packet_error_name(e));
+                }
+            }
+            out.push('\n');
+            let ended = writer.finish();
+            out.push_str("packet writer finish kind=");
+            out.push_str(kind_name(kind));
+            out.push_str(" -> ok ");
+            put_u64(out, ended as u64);
+            out.push_str(" out=");
+            put_hex(out, &buf);
+            out.push('\n');
+            samples.push(PacketSample {
+                bytes: buf,
+                cid_len: dcid.len() as u64,
+            });
+        }
+        Err(e) => {
+            out.push_str("err ");
+            out.push_str(packet_error_name(e));
+            out.push('\n');
+        }
+    }
+}
+
+fn put_option_pn(out: &mut String, ok: Option<u64>) {
+    match ok {
+        Some(v) => {
+            out.push_str("ok ");
+            put_u64(out, v);
+        }
+        None => out.push_str("none"),
+    }
+}
+
+fn put_option_usize(out: &mut String, ok: Option<usize>) {
+    match ok {
+        Some(v) => {
+            out.push_str("ok ");
+            put_u64(out, v as u64);
+        }
+        None => out.push_str("none"),
+    }
+}
+
+fn run_unmask(out: &mut String, index: u64, h: &Header<'_>, first: u8) {
+    out.push_str("packet unmask i=");
+    put_u64(out, index);
+    out.push_str(" first=");
+    let raw = [first];
+    put_hex(out, &raw);
+    out.push_str(" -> ");
+    match h.with_unmasked_first(first) {
+        Ok(unmasked) => {
+            out.push_str("ok pn_len=");
+            put_u64(out, unmasked.pn_len as u64);
+            out.push_str(" payload_offset=");
+            put_u64(out, unmasked.payload_offset as u64);
+        }
+        Err(e) => {
+            out.push_str("err ");
+            out.push_str(packet_error_name(e));
+        }
+    }
+    out.push('\n');
+}
+
+fn run_parse_trunc(out: &mut String, index: u64, sample: &PacketSample, size: u64) {
+    out.push_str("packet parse_trunc i=");
+    put_u64(out, index);
+    out.push_str(" size=");
+    put_u64(out, size);
+    out.push_str(" -> ");
+    match super::packet::parse(&sample.bytes[..size as usize], 0, sample.cid_len as usize) {
+        Ok(h) => {
+            out.push_str("ok ");
+            put_header(out, &h);
+        }
+        Err(e) => {
+            out.push_str("err ");
+            out.push_str(packet_error_name(e));
+        }
+    }
+    out.push('\n');
+}
+
+pub fn trace_packet(out: &mut String, lcg: &mut Lcg) {
+    const PN_BOUNDS: [u64; 27] = [
+        0,
+        1,
+        63,
+        64,
+        127,
+        128,
+        129,
+        255,
+        256,
+        16383,
+        16384,
+        32767,
+        32768,
+        65535,
+        65536,
+        8388607,
+        8388608,
+        16777215,
+        16777216,
+        2147483647,
+        2147483648,
+        4294967295,
+        4294967296,
+        super::packet::MAX_PACKET_NUMBER - 1,
+        super::packet::MAX_PACKET_NUMBER,
+        super::packet::MAX_PACKET_NUMBER + 1,
+        u64::MAX,
+    ];
+    out.push_str("packet const VERSION_1=");
+    put_u64(out, super::packet::VERSION_1 as u64);
+    out.push_str(" MAX_CID_LEN=");
+    put_u64(out, super::packet::MAX_CID_LEN as u64);
+    out.push_str(" MAX_PACKET_NUMBER=");
+    put_u64(out, super::packet::MAX_PACKET_NUMBER);
+    out.push_str(" AEAD_TAG_LEN=");
+    put_u64(out, super::packet::AEAD_TAG_LEN as u64);
+    out.push_str(" RETRY_TAG_LEN=");
+    put_u64(out, super::packet::RETRY_TAG_LEN as u64);
+    out.push('\n');
+
+    let mut i = 0u64;
+    while i < 256 {
+        let first = i as u8;
+        out.push_str("packet pn_len_from_first first=");
+        let raw = [first];
+        put_hex(out, &raw);
+        out.push_str(" -> ok ");
+        put_u64(out, super::packet::pn_len_from_first(first) as u64);
+        out.push('\n');
+        i += 1;
+    }
+
+    // choose_pn_len
+    let mut idx = 0usize;
+    while idx < PN_BOUNDS.len() {
+        let pn = PN_BOUNDS[idx];
+        let opts: [Option<u64>; 5] = [
+            None,
+            Some(0),
+            Some(pn),
+            Some(super::packet::MAX_PACKET_NUMBER),
+            Some(super::packet::MAX_PACKET_NUMBER + 1),
+        ];
+        let mut k = 0usize;
+        while k < opts.len() {
+            let largest = opts[k];
+            out.push_str("packet choose_pn pn=");
+            put_u64(out, pn);
+            out.push_str(" largest=");
+            put_opt_u64(out, largest);
+            out.push_str(" -> ");
+            put_option_usize(out, super::packet::choose_pn_len(pn, largest));
+            out.push('\n');
+            k += 1;
+        }
+        idx += 1;
+    }
+    i = 0;
+    while i < 30 {
+        let pn = lcg.pick();
+        let largest: Option<u64> = if lcg.next(4) == 0 {
+            None
+        } else if lcg.next(2) == 0 {
+            Some(lcg.next(1u64 << 20))
+        } else {
+            Some(super::packet::MAX_PACKET_NUMBER - lcg.next(6))
+        };
+        out.push_str("packet choose_pn_r pn=");
+        put_u64(out, pn);
+        out.push_str(" largest=");
+        put_opt_u64(out, largest);
+        out.push_str(" -> ");
+        put_option_usize(out, super::packet::choose_pn_len(pn, largest));
+        out.push('\n');
+        i += 1;
+    }
+
+    // encode_pn
+    idx = 0;
+    while idx < PN_BOUNDS.len() {
+        let pn = PN_BOUNDS[idx];
+        let mut len = 0u64;
+        while len < 5 {
+            let mut buf = [0u8; 4];
+            let result = super::packet::encode_pn(pn, len as usize, &mut buf);
+            out.push_str("packet encode_pn pn=");
+            put_u64(out, pn);
+            out.push_str(" len=");
+            put_u64(out, len);
+            out.push_str(" -> ");
+            put_option_usize(out, result);
+            out.push_str(" out=");
+            put_hex(out, &buf);
+            out.push('\n');
+            len += 1;
+        }
+        idx += 1;
+    }
+    let small_pns = [0u64, 1, super::packet::MAX_PACKET_NUMBER];
+    idx = 0;
+    while idx < small_pns.len() {
+        let pn = small_pns[idx];
+        let mut olen = 0u64;
+        while olen < 4 {
+            let mut buf = vec![0u8; olen as usize];
+            let result = super::packet::encode_pn(pn, 4, &mut buf);
+            out.push_str("packet encode_pn_short pn=");
+            put_u64(out, pn);
+            out.push_str(" len=4 out_len=");
+            put_u64(out, olen);
+            out.push_str(" -> ");
+            put_option_usize(out, result);
+            out.push_str(" out=");
+            put_hex(out, &buf);
+            out.push('\n');
+            olen += 1;
+        }
+        idx += 1;
+    }
+    i = 0;
+    while i < 30 {
+        let pn = lcg.pick();
+        let len = lcg.next(6);
+        let olen = lcg.next(6);
+        let mut buf = vec![0u8; olen as usize];
+        let result = super::packet::encode_pn(pn, len as usize, &mut buf);
+        out.push_str("packet encode_pn_r pn=");
+        put_u64(out, pn);
+        out.push_str(" len=");
+        put_u64(out, len);
+        out.push_str(" out_len=");
+        put_u64(out, olen);
+        out.push_str(" -> ");
+        put_option_usize(out, result);
+        out.push_str(" out=");
+        put_hex(out, &buf);
+        out.push('\n');
+        i += 1;
+    }
+
+    // read_truncated_pn
+    let full = [0x01u8, 0x02, 0x03, 0x04];
+    i = 0;
+    while i < 5 {
+        let bytes = &full[..i as usize];
+        out.push_str("packet read_truncated_pn bytes=");
+        put_hex(out, bytes);
+        out.push_str(" -> ");
+        put_option_pn(out, super::packet::read_truncated_pn(bytes));
+        out.push('\n');
+        i += 1;
+    }
+    i = 0;
+    while i < 25 {
+        let len = lcg.next(6);
+        let mut v: Vec<u8> = Vec::new();
+        let mut j = 0u64;
+        while j < len {
+            v.push(lcg.byte());
+            j += 1;
+        }
+        out.push_str("packet read_truncated_pn_r bytes=");
+        put_hex(out, &v);
+        out.push_str(" -> ");
+        put_option_pn(out, super::packet::read_truncated_pn(&v));
+        out.push('\n');
+        i += 1;
+    }
+
+    // decode_pn
+    let largests: [Option<u64>; 13] = [
+        None,
+        Some(0),
+        Some(1),
+        Some(127),
+        Some(128),
+        Some(255),
+        Some(256),
+        Some(511),
+        Some(639),
+        Some(65535),
+        Some(super::packet::MAX_PACKET_NUMBER),
+        Some(super::packet::MAX_PACKET_NUMBER + 1),
+        Some(u64::MAX),
+    ];
+    let truncs = [
+        0u64,
+        1,
+        128,
+        255,
+        256,
+        65535,
+        65536,
+        super::packet::MAX_PACKET_NUMBER,
+        super::packet::MAX_PACKET_NUMBER + 1,
+    ];
+    let mut a = 0usize;
+    while a < largests.len() {
+        let largest = largests[a];
+        let mut b = 0usize;
+        while b < truncs.len() {
+            let truncated = truncs[b];
+            let mut plen = 0u64;
+            while plen < 5 {
+                out.push_str("packet decode_pn largest=");
+                put_opt_u64(out, largest);
+                out.push_str(" truncated=");
+                put_u64(out, truncated);
+                out.push_str(" len=");
+                put_u64(out, plen);
+                out.push_str(" -> ");
+                put_option_pn(
+                    out,
+                    super::packet::decode_pn(largest, truncated, plen as usize),
+                );
+                out.push('\n');
+                plen += 1;
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+    i = 0;
+    while i < 40 {
+        let largest: Option<u64> = if lcg.next(4) == 0 {
+            None
+        } else if lcg.next(2) == 0 {
+            Some(lcg.next(1u64 << 20))
+        } else {
+            Some(super::packet::MAX_PACKET_NUMBER - lcg.next(6))
+        };
+        let truncated = lcg.pick();
+        let plen = lcg.next(6);
+        out.push_str("packet decode_pn_r largest=");
+        put_opt_u64(out, largest);
+        out.push_str(" truncated=");
+        put_u64(out, truncated);
+        out.push_str(" len=");
+        put_u64(out, plen);
+        out.push_str(" -> ");
+        put_option_pn(
+            out,
+            super::packet::decode_pn(largest, truncated, plen as usize),
+        );
+        out.push('\n');
+        i += 1;
+    }
+
+    // valid generated packets
+    let payload = [0xdeu8, 0xad, 0xbe, 0xef, 0x42];
+    let mut samples: Vec<PacketSample> = Vec::new();
+    let long_kinds = [
+        PacketType::Initial,
+        PacketType::ZeroRtt,
+        PacketType::Handshake,
+    ];
+    let cid_cases = [[0u64, 0u64], [1, 3], [20, 20], [4, 1]];
+    let pns = [0u64, 0x7f, 0x1234, super::packet::MAX_PACKET_NUMBER];
+    let mut ki = 0usize;
+    while ki < long_kinds.len() {
+        let kind = long_kinds[ki];
+        let mut ci = 0usize;
+        while ci < cid_cases.len() {
+            let dcid = make_bytes(cid_cases[ci][0], 0x10);
+            let scid = make_bytes(cid_cases[ci][1], 0x40);
+            let mut token: Vec<u8> = Vec::new();
+            if kind == PacketType::Initial {
+                let tlen = match ci {
+                    0 => 0u64,
+                    1 => 1,
+                    2 => 8,
+                    _ => 20,
+                };
+                let mut t = 0u64;
+                while t < tlen {
+                    token.push(0xa0 + t as u8);
+                    t += 1;
+                }
+            }
+            let mut pi = 0usize;
+            while pi < 4 {
+                let pn_len = (pi as u64) + 1;
+                let pn = pns[pi];
+                let extra = if pi % 2 == 0 { 2 } else { 0 };
+                run_valid_packet(
+                    out,
+                    kind,
+                    &dcid,
+                    &scid,
+                    &token,
+                    false,
+                    false,
+                    pn,
+                    pn_len,
+                    &payload,
+                    16,
+                    extra,
+                    &mut samples,
+                );
+                pi += 1;
+            }
+            ci += 1;
+        }
+        ki += 1;
+    }
+    let short_cids = [0u64, 1, 4, 20];
+    let spins = [(false, false), (true, false), (false, true), (true, true)];
+    let mut di = 0usize;
+    while di < short_cids.len() {
+        let dcid = make_bytes(short_cids[di], 0x20);
+        let scid: Vec<u8> = Vec::new();
+        let token: Vec<u8> = Vec::new();
+        let mut si = 0usize;
+        while si < spins.len() {
+            let mut pi = 0usize;
+            while pi < 4 {
+                let pn_len = (pi as u64) + 1;
+                let pn = pns[pi];
+                let extra = if (di + pi) % 2 == 0 { 1 } else { 0 };
+                run_valid_packet(
+                    out,
+                    PacketType::Short,
+                    &dcid,
+                    &scid,
+                    &token,
+                    spins[si].0,
+                    spins[si].1,
+                    pn,
+                    pn_len,
+                    &payload,
+                    16,
+                    extra,
+                    &mut samples,
+                );
+                pi += 1;
+            }
+            si += 1;
+        }
+        di += 1;
+    }
+
+    // parse every valid packet and try unmasked first bytes
+    let mut sidx = 0usize;
+    while sidx < samples.len() {
+        let sample = &samples[sidx];
+        out.push_str("packet parse_valid i=");
+        put_u64(out, sidx as u64);
+        out.push_str(" -> ");
+        match super::packet::parse(&sample.bytes, 0, sample.cid_len as usize) {
+            Ok(h) => {
+                out.push_str("ok ");
+                put_header(out, &h);
+                out.push('\n');
+                let long = match h.kind {
+                    PacketType::Initial | PacketType::ZeroRtt | PacketType::Handshake => true,
+                    _ => false,
+                };
+                let mut k = 0u64;
+                while k < 4 {
+                    let candidate = (h.first & 0xfc) | (k as u8);
+                    run_unmask(out, sidx as u64, &h, candidate);
+                    k += 1;
+                }
+                for reserved in if long { [0x04, 0x08] } else { [0x08, 0x10] } {
+                    run_unmask(out, sidx as u64, &h, h.first | reserved);
+                }
+                let wrong = if long { h.first ^ 0x10 } else { h.first ^ 0x20 };
+                run_unmask(out, sidx as u64, &h, wrong);
+            }
+            Err(e) => {
+                out.push_str("err ");
+                out.push_str(packet_error_name(e));
+                out.push('\n');
+            }
+        }
+        sidx += 1;
+    }
+
+    // truncated prefixes
+    sidx = 0;
+    while sidx < samples.len() {
+        let sample = &samples[sidx];
+        let len = sample.bytes.len() as u64;
+        if sidx < 12 {
+            let mut size = 0u64;
+            while size < len {
+                run_parse_trunc(out, sidx as u64, sample, size);
+                size += 1;
+            }
+        } else {
+            let sizes = [0u64, 1, 2, 4, 7, len / 2, len - 1];
+            let mut z = 0usize;
+            while z < sizes.len() {
+                let size = sizes[z];
+                if size < len {
+                    run_parse_trunc(out, sidx as u64, sample, size);
+                }
+                z += 1;
+            }
+        }
+        sidx += 1;
+    }
+
+    // flipped headers
+    sidx = 0;
+    while sidx < samples.len() {
+        if sidx < 20 || sidx % 7 == 0 {
+            let sample = &samples[sidx];
+            if !sample.bytes.is_empty() {
+                let pos = lcg.next(sample.bytes.len() as u64);
+                let mask = (1 + lcg.next(255)) as u8;
+                let mut flipped = sample.bytes.clone();
+                flipped[pos as usize] ^= mask;
+                out.push_str("packet parse_flip i=");
+                put_u64(out, sidx as u64);
+                out.push_str(" pos=");
+                put_u64(out, pos);
+                out.push_str(" mask=");
+                let raw = [mask];
+                put_hex(out, &raw);
+                out.push_str(" -> ");
+                match super::packet::parse(&flipped, 0, sample.cid_len as usize) {
+                    Ok(h) => {
+                        out.push_str("ok ");
+                        put_header(out, &h);
+                    }
+                    Err(e) => {
+                        out.push_str("err ");
+                        out.push_str(packet_error_name(e));
+                    }
+                }
+                out.push('\n');
+            }
+        }
+        sidx += 1;
+    }
+
+    // begin error cases
+    let empty: &[u8] = &[];
+    let cid21 = make_bytes(21, 0x01);
+    let one = [0x11u8];
+    let p_initial = HeaderParams {
+        kind: PacketType::Initial,
+        dcid: empty,
+        scid: empty,
+        token: empty,
+        spin: false,
+        key_phase: false,
+    };
+    let p_retry = HeaderParams {
+        kind: PacketType::Retry,
+        dcid: empty,
+        scid: empty,
+        token: empty,
+        spin: false,
+        key_phase: false,
+    };
+    let p_vn = HeaderParams {
+        kind: PacketType::VersionNegotiation,
+        dcid: empty,
+        scid: empty,
+        token: empty,
+        spin: false,
+        key_phase: false,
+    };
+    let p_zero = HeaderParams {
+        kind: PacketType::ZeroRtt,
+        dcid: empty,
+        scid: empty,
+        token: empty,
+        spin: false,
+        key_phase: false,
+    };
+    let p_short = HeaderParams {
+        kind: PacketType::Short,
+        dcid: empty,
+        scid: empty,
+        token: empty,
+        spin: false,
+        key_phase: false,
+    };
+    let p_dcid21 = HeaderParams {
+        kind: PacketType::Initial,
+        dcid: &cid21,
+        scid: empty,
+        token: empty,
+        spin: false,
+        key_phase: false,
+    };
+    let p_scid21 = HeaderParams {
+        kind: PacketType::Initial,
+        dcid: empty,
+        scid: &cid21,
+        token: empty,
+        spin: false,
+        key_phase: false,
+    };
+    let p_scid_short = HeaderParams {
+        kind: PacketType::Short,
+        dcid: empty,
+        scid: &one,
+        token: empty,
+        spin: false,
+        key_phase: false,
+    };
+    let p_token_zero = HeaderParams {
+        kind: PacketType::ZeroRtt,
+        dcid: empty,
+        scid: empty,
+        token: &one,
+        spin: false,
+        key_phase: false,
+    };
+    let p_token_short = HeaderParams {
+        kind: PacketType::Short,
+        dcid: empty,
+        scid: empty,
+        token: &one,
+        spin: false,
+        key_phase: false,
+    };
+    let max_v = super::packet::MAX_PACKET_NUMBER;
+    run_invalid_begin(out, "pn_high", &p_initial, max_v + 1, 1, 4, 16, 200);
+    run_invalid_begin(out, "pn_u64max", &p_initial, u64::MAX, 1, 4, 16, 200);
+    run_invalid_begin(out, "pn_len0", &p_initial, 0, 0, 4, 16, 200);
+    run_invalid_begin(out, "pn_len5", &p_initial, 0, 5, 4, 16, 200);
+    run_invalid_begin(out, "kind_retry", &p_retry, 0, 1, 4, 16, 200);
+    run_invalid_begin(out, "kind_vn", &p_vn, 0, 1, 4, 16, 200);
+    run_invalid_begin(out, "dcid_long", &p_dcid21, 0, 1, 4, 16, 200);
+    run_invalid_begin(out, "scid_long", &p_scid21, 0, 1, 4, 16, 200);
+    run_invalid_begin(out, "scid_short", &p_scid_short, 0, 1, 4, 16, 200);
+    run_invalid_begin(out, "token_zero", &p_token_zero, 0, 1, 4, 16, 200);
+    run_invalid_begin(out, "token_short", &p_token_short, 0, 1, 4, 16, 200);
+    run_invalid_begin(
+        out,
+        "length_payload",
+        &p_initial,
+        0,
+        4,
+        super::core::MAX_VARINT as usize,
+        16,
+        200,
+    );
+    run_invalid_begin(
+        out,
+        "length_tag",
+        &p_initial,
+        0,
+        4,
+        (super::core::MAX_VARINT - 4) as usize,
+        2,
+        200,
+    );
+    let dcid4 = make_bytes(4, 0x30);
+    let scid4 = make_bytes(4, 0x50);
+    let p_out_short = HeaderParams {
+        kind: PacketType::Initial,
+        dcid: &dcid4,
+        scid: &scid4,
+        token: empty,
+        spin: false,
+        key_phase: false,
+    };
+    run_invalid_begin(out, "out_short", &p_out_short, 1, 2, 10, 16, 10);
+    let dcid8 = make_bytes(8, 0x30);
+    let p_short8 = HeaderParams {
+        kind: PacketType::Short,
+        dcid: &dcid8,
+        scid: empty,
+        token: empty,
+        spin: false,
+        key_phase: false,
+    };
+    run_invalid_begin(out, "short_out", &p_short8, 1, 1, 10, 16, 5);
+
+    // begin_auto
+    let dcid2 = [0x11u8, 0x22];
+    let scid1 = [0x33u8];
+    let p_hs = HeaderParams {
+        kind: PacketType::Handshake,
+        dcid: &dcid2,
+        scid: &scid1,
+        token: empty,
+        spin: false,
+        key_phase: false,
+    };
+    let auto_pns = [
+        0u64, 1, 127, 128, 32767, 32768, 8388607, 8388608, 2147483647, 2147483648,
+    ];
+    let mut ai = 0usize;
+    while ai < auto_pns.len() {
+        let pn = auto_pns[ai];
+        run_begin_auto(out, "none", &p_hs, pn, None, 8, 16, 200);
+        run_begin_auto(
+            out,
+            "prev",
+            &p_hs,
+            pn,
+            Some(pn.saturating_sub(1)),
+            8,
+            16,
+            200,
+        );
+        ai += 1;
+    }
+    i = 0;
+    while i < 10 {
+        let pn = lcg.pick();
+        let largest: Option<u64> = if lcg.next(2) == 0 {
+            None
+        } else {
+            Some(lcg.pick())
+        };
+        run_begin_auto(out, "random", &p_hs, pn, largest, 8, 16, 200);
+        i += 1;
+    }
+    run_begin_auto(out, "largest_equal", &p_hs, 5, Some(5), 8, 16, 200);
+    run_begin_auto(out, "largest_over", &p_hs, 5, Some(max_v + 1), 8, 16, 200);
+    run_begin_auto(out, "pn_over", &p_hs, max_v + 1, None, 8, 16, 200);
+
+    // write_retry
+    let tag16 = [0x71u8; 16];
+    let tag15 = [0x71u8; 15];
+    let tag17 = [0x71u8; 17];
+    let cid_lens = [[0u64, 0u64], [1, 2], [20, 20]];
+    let tok_lens = [0u64, 1, 5];
+    let mut ri = 0usize;
+    while ri < cid_lens.len() {
+        let dcid = make_bytes(cid_lens[ri][0], 0x11);
+        let scid = make_bytes(cid_lens[ri][1], 0x31);
+        let mut ti = 0usize;
+        while ti < tok_lens.len() {
+            let token = make_bytes(tok_lens[ti], 0x61);
+            let total = 5 + 1 + dcid.len() as u64 + 1 + scid.len() as u64 + token.len() as u64 + 16;
+            let extra = if (ri + ti) % 2 == 0 { 0 } else { 3 };
+            run_retry(
+                out,
+                &dcid,
+                &scid,
+                &token,
+                &tag16,
+                (total + extra) as usize,
+                true,
+            );
+            ti += 1;
+        }
+        ri += 1;
+    }
+    let dcid1 = [0x11u8];
+    let scid1r = [0x31u8];
+    let empty_tok: &[u8] = &[];
+    run_retry(out, &cid21, empty, empty_tok, &tag16, 200, false);
+    run_retry(out, empty, &cid21, empty_tok, &tag16, 200, false);
+    run_retry(out, &dcid1, &scid1r, empty_tok, &tag15, 200, false);
+    run_retry(out, &dcid1, &scid1r, empty_tok, &tag17, 200, false);
+    run_retry(out, &dcid1, &scid1r, empty_tok, &tag16, 24, false);
+    run_retry(out, &dcid1, &scid1r, empty_tok, &tag16, 0, false);
+
+    // handcrafted parse cases
+    let vn_ok = [0x80u8, 0, 0, 0, 0, 1, 0xaa, 2, 0xbb, 0xcc, 1, 0, 0, 0];
+    let vn_bad_tail = [0x80u8, 0, 0, 0, 0, 1, 0xaa, 2, 0xbb, 0xcc, 1, 0];
+    let vn_trunc = [0x80u8, 0, 0, 0, 0, 1, 0xaa, 2];
+    let unsupported = [0xc0u8, 0, 0, 0, 2];
+    let long_trunc4 = [0xc0u8, 0, 0, 0];
+    let long_fixed0 = [0x80u8, 0, 0, 0, 1];
+    let dcid21_case = [0xc0u8, 0, 0, 0, 1, 21];
+    let scid21_case = [0xc0u8, 0, 0, 0, 1, 0, 21];
+    let missing_scid = [0xc0u8, 0, 0, 0, 1, 0];
+    let scid_trunc = [0xc0u8, 0, 0, 0, 1, 0, 3, 0xaa];
+    let token_trunc = [0xc0u8, 0, 0, 0, 1, 0, 0, 5, 0xaa];
+    let len_zero = [0xc0u8, 0, 0, 0, 1, 0, 0, 0, 0];
+    let len_trunc = [0xc0u8, 0, 0, 0, 1, 0, 0, 0, 5];
+    let short_ok = [0x40u8, 0xaa, 0xbb, 0x01, 0x02, 0x03, 0x04];
+    let short_fixed0 = [0x00u8, 0xaa];
+    let short_one = [0x40u8];
+    let short_two = [0x40u8, 0xaa];
+    let short_offset = [0xffu8, 0x40, 0xaa, 0xbb, 0x01, 0x02, 0x03, 0x04];
+    run_parse_case(out, "vn_ok", &vn_ok, 0, 0, Some(0xc0));
+    run_parse_case(out, "vn_bad_tail", &vn_bad_tail, 0, 0, None);
+    run_parse_case(out, "vn_trunc", &vn_trunc, 0, 0, None);
+    run_parse_case(out, "unsupported_version", &unsupported, 0, 0, None);
+    run_parse_case(out, "long_trunc4", &long_trunc4, 0, 0, None);
+    run_parse_case(out, "long_fixed0", &long_fixed0, 0, 0, None);
+    run_parse_case(out, "long_dcid21", &dcid21_case, 0, 0, None);
+    run_parse_case(out, "long_scid21", &scid21_case, 0, 0, None);
+    run_parse_case(out, "long_missing_scid", &missing_scid, 0, 0, None);
+    run_parse_case(out, "long_scid_trunc", &scid_trunc, 0, 0, None);
+    run_parse_case(out, "initial_token_trunc", &token_trunc, 0, 0, None);
+    run_parse_case(out, "long_len_zero", &len_zero, 0, 0, None);
+    run_parse_case(out, "long_len_trunc", &len_trunc, 0, 0, None);
+    run_parse_case(out, "short_ok", &short_ok, 0, 2, Some(0x40));
+    run_parse_case(out, "short_fixed0", &short_fixed0, 0, 0, None);
+    run_parse_case(out, "short_cid21", &short_ok, 0, 21, None);
+    run_parse_case(out, "short_short0", &short_one, 0, 0, None);
+    run_parse_case(out, "short_short1", &short_two, 0, 1, None);
+    run_parse_case(out, "offset_eq_len", &short_ok, 7, 2, None);
+    run_parse_case(out, "offset_gt_len", &short_ok, 9, 2, None);
+    run_parse_case(out, "offset_inside", &short_offset, 1, 2, Some(0x40));
+}
+
+fn run_invalid_begin(
+    out: &mut String,
+    label: &str,
+    params: &HeaderParams<'_>,
+    pn: u64,
+    pn_len: usize,
+    payload_len: usize,
+    tag_len: usize,
+    cap: usize,
+) {
+    let mut buf = vec![0u8; cap];
+    out.push_str("packet begin_invalid case=");
+    out.push_str(label);
+    out.push_str(" -> ");
+    match super::packet::begin(&mut buf, params, pn, pn_len, payload_len, tag_len) {
+        Ok(_) => out.push_str("ok"),
+        Err(e) => {
+            out.push_str("err ");
+            out.push_str(packet_error_name(e));
+        }
+    }
+    out.push('\n');
+}
+
+fn run_begin_auto(
+    out: &mut String,
+    label: &str,
+    params: &HeaderParams<'_>,
+    pn: u64,
+    largest: Option<u64>,
+    payload_len: usize,
+    tag_len: usize,
+    cap: usize,
+) {
+    let mut buf = vec![0u8; cap];
+    out.push_str("packet begin_auto case=");
+    out.push_str(label);
+    out.push_str(" pn=");
+    put_u64(out, pn);
+    out.push_str(" largest=");
+    put_opt_u64(out, largest);
+    out.push_str(" -> ");
+    match super::packet::begin_auto(&mut buf, params, pn, largest, payload_len, tag_len) {
+        Ok(w) => {
+            out.push_str("ok pn_len=");
+            put_u64(out, w.pn_len() as u64);
+            out.push_str(" packet_len=");
+            put_u64(out, w.packet_len() as u64);
+        }
+        Err(e) => {
+            out.push_str("err ");
+            out.push_str(packet_error_name(e));
+        }
+    }
+    out.push('\n');
+}
+
+fn run_retry(
+    out: &mut String,
+    dcid: &[u8],
+    scid: &[u8],
+    token: &[u8],
+    tag: &[u8],
+    cap: usize,
+    parse_it: bool,
+) {
+    let mut buf = vec![0u8; cap];
+    out.push_str("packet write_retry dcid=");
+    put_hex(out, dcid);
+    out.push_str(" scid=");
+    put_hex(out, scid);
+    out.push_str(" token=");
+    put_hex(out, token);
+    out.push_str(" tag=");
+    put_hex(out, tag);
+    out.push_str(" cap=");
+    put_u64(out, cap as u64);
+    out.push_str(" -> ");
+    match super::packet::write_retry(&mut buf, dcid, scid, token, tag) {
+        Ok(total) => {
+            out.push_str("ok ");
+            put_u64(out, total as u64);
+            out.push_str(" out=");
+            put_hex(out, &buf);
+            out.push('\n');
+            if parse_it {
+                out.push_str("packet parse_retry -> ");
+                match super::packet::parse(&buf[..total], 0, 0) {
+                    Ok(h) => {
+                        out.push_str("ok ");
+                        put_header(out, &h);
+                        out.push('\n');
+                        let candidate = h.first | 3;
+                        out.push_str("packet unmask_retry first=");
+                        let raw = [candidate];
+                        put_hex(out, &raw);
+                        out.push_str(" -> ");
+                        match h.with_unmasked_first(candidate) {
+                            Ok(_) => out.push_str("ok"),
+                            Err(e) => {
+                                out.push_str("err ");
+                                out.push_str(packet_error_name(e));
+                            }
+                        }
+                        out.push('\n');
+                        let cut = total - 1;
+                        out.push_str("packet parse_retry_trunc size=");
+                        put_u64(out, cut as u64);
+                        out.push_str(" -> ");
+                        match super::packet::parse(&buf[..cut], 0, 0) {
+                            Ok(h2) => {
+                                out.push_str("ok ");
+                                put_header(out, &h2);
+                            }
+                            Err(e) => {
+                                out.push_str("err ");
+                                out.push_str(packet_error_name(e));
+                            }
+                        }
+                        out.push('\n');
+                    }
+                    Err(e) => {
+                        out.push_str("err ");
+                        out.push_str(packet_error_name(e));
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            out.push_str("err ");
+            out.push_str(packet_error_name(e));
+            out.push('\n');
+        }
+    }
+}
+
+fn run_parse_case(
+    out: &mut String,
+    label: &str,
+    bytes: &[u8],
+    offset: usize,
+    cid_len: usize,
+    unmask: Option<u8>,
+) {
+    out.push_str("packet parse case=");
+    out.push_str(label);
+    out.push_str(" -> ");
+    match super::packet::parse(bytes, offset, cid_len) {
+        Ok(h) => {
+            out.push_str("ok ");
+            put_header(out, &h);
+            out.push('\n');
+            if let Some(first) = unmask {
+                out.push_str("packet unmask_case case=");
+                out.push_str(label);
+                out.push_str(" first=");
+                let raw = [first];
+                put_hex(out, &raw);
+                out.push_str(" -> ");
+                match h.with_unmasked_first(first) {
+                    Ok(u) => {
+                        out.push_str("ok pn_len=");
+                        put_u64(out, u.pn_len as u64);
+                        out.push_str(" payload_offset=");
+                        put_u64(out, u.payload_offset as u64);
+                    }
+                    Err(e) => {
+                        out.push_str("err ");
+                        out.push_str(packet_error_name(e));
+                    }
+                }
+                out.push('\n');
+            }
+        }
+        Err(e) => {
+            out.push_str("err ");
+            out.push_str(packet_error_name(e));
+            out.push('\n');
+        }
+    }
+}

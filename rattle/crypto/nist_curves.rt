@@ -1,0 +1,312 @@
+//! ECDH and ECDSA (FIPS 186-5) on P-256, P-384 and P-521.
+//!
+//! Private keys, nonces and all that is computed from them are secret, and the time does not
+//! depend on them. Numbers are big-endian bytes, public keys 04 || x || y.
+use super::constant_time::is_zero;
+use super::montgomery::{from_bytes, minus, to_bytes, Modulus};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Curve {
+    P256,
+    P384,
+    P521,
+}
+
+impl Curve {
+    /// Bytes of a coordinate and of a private key.
+    pub fn len(self) -> usize {
+        match self {
+            Curve::P256 => 32,
+            Curve::P384 => 48,
+            Curve::P521 => 66,
+        }
+    }
+}
+
+/// (X, Y, Z) with x = X / Z and y = Y / Z, each times R as `Modulus` keeps them.
+type Point<const N: usize> = [[u64; N]; 3];
+
+/// The points of y^2 = x^3 - 3 x + b modulo a prime p. Their number is a prime, too.
+struct Group<const N: usize> {
+    p: Modulus<N>,
+    order: Modulus<N>,
+    b: [u64; N],
+    base: Point<N>,
+    len: usize,
+}
+
+fn p256() -> Option<Group<4>> {
+    Group::new(
+        [
+            0xffffffffffffffff, 0x00000000ffffffff, 0x0000000000000000, 0xffffffff00000001,
+        ],
+        [
+            0xf3b9cac2fc632551, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000,
+        ],
+        [
+            0x3bce3c3e27d2604b, 0x651d06b0cc53b0f6, 0xb3ebbd55769886bc, 0x5ac635d8aa3a93e7,
+        ],
+        [
+            0xf4a13945d898c296, 0x77037d812deb33a0, 0xf8bce6e563a440f2, 0x6b17d1f2e12c4247,
+        ],
+        [
+            0xcbb6406837bf51f5, 0x2bce33576b315ece, 0x8ee7eb4a7c0f9e16, 0x4fe342e2fe1a7f9b,
+        ],
+    )
+}
+
+fn p384() -> Option<Group<6>> {
+    Group::new(
+        [
+            0x00000000ffffffff, 0xffffffff00000000, 0xfffffffffffffffe, 0xffffffffffffffff,
+            0xffffffffffffffff, 0xffffffffffffffff,
+        ],
+        [
+            0xecec196accc52973, 0x581a0db248b0a77a, 0xc7634d81f4372ddf, 0xffffffffffffffff,
+            0xffffffffffffffff, 0xffffffffffffffff,
+        ],
+        [
+            0x2a85c8edd3ec2aef, 0xc656398d8a2ed19d, 0x0314088f5013875a, 0x181d9c6efe814112,
+            0x988e056be3f82d19, 0xb3312fa7e23ee7e4,
+        ],
+        [
+            0x3a545e3872760ab7, 0x5502f25dbf55296c, 0x59f741e082542a38, 0x6e1d3b628ba79b98,
+            0x8eb1c71ef320ad74, 0xaa87ca22be8b0537,
+        ],
+        [
+            0x7a431d7c90ea0e5f, 0x0a60b1ce1d7e819d, 0xe9da3113b5f0b8c0, 0xf8f41dbd289a147c,
+            0x5d9e98bf9292dc29, 0x3617de4a96262c6f,
+        ],
+    )
+}
+
+fn p521() -> Option<Group<9>> {
+    Group::new(
+        [
+            0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff,
+            0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff,
+            0x00000000000001ff,
+        ],
+        [
+            0xbb6fb71e91386409, 0x3bb5c9b8899c47ae, 0x7fcc0148f709a5d0, 0x51868783bf2f966b,
+            0xfffffffffffffffa, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff,
+            0x00000000000001ff,
+        ],
+        [
+            0xef451fd46b503f00, 0x3573df883d2c34f1, 0x1652c0bd3bb1bf07, 0x56193951ec7e937b,
+            0xb8b489918ef109e1, 0xa2da725b99b315f3, 0x929a21a0b68540ee, 0x953eb9618e1c9a1f,
+            0x0000000000000051,
+        ],
+        [
+            0xf97e7e31c2e5bd66, 0x3348b3c1856a429b, 0xfe1dc127a2ffa8de, 0xa14b5e77efe75928,
+            0xf828af606b4d3dba, 0x9c648139053fb521, 0x9e3ecb662395b442, 0x858e06b70404e9cd,
+            0x00000000000000c6,
+        ],
+        [
+            0x88be94769fd16650, 0x353c7086a272c240, 0xc550b9013fad0761, 0x97ee72995ef42640,
+            0x17afbd17273e662c, 0x98f54449579b4468, 0x5c8a5fb42c7d1bd9, 0x39296a789a3bc004,
+            0x0000000000000118,
+        ],
+    )
+}
+
+fn any<const N: usize>(x: &[u64; N]) -> u64 {
+    let mut out = 0;
+    for limb in x {
+        out |= *limb;
+    }
+    out
+}
+
+impl<const N: usize> Group<N> {
+    fn new(p: [u64; N], order: [u64; N], b: [u64; N], x: [u64; N], y: [u64; N]) -> Option<Group<N>> {
+        let p = Modulus::new(p)?;
+        let base = [p.enter(&x), p.enter(&y), p.one];
+        let len = (p.bits + 7) / 8;
+        Some(Group { order: Modulus::new(order)?, b: p.enter(&b), base, len, p })
+    }
+
+    fn triple(&self, a: &[u64; N]) -> [u64; N] {
+        self.p.add(&self.p.add(a, a), a)
+    }
+
+    /// Algorithm 4 of Renes, Costello and Batina (https://eprint.iacr.org/2015/1060). It is right
+    /// for all points, also for equal ones and the identity.
+    fn plus(&self, [x1, y1, z1]: &Point<N>, [x2, y2, z2]: &Point<N>) -> Point<N> {
+        let p = &self.p;
+        let (xx, yy, zz) = (p.mul(x1, x2), p.mul(y1, y2), p.mul(z1, z2));
+        // x1 y2 + x2 y1, and the same for the other pairs.
+        let xy = p.sub(&p.mul(&p.add(x1, y1), &p.add(x2, y2)), &p.add(&xx, &yy));
+        let yz = p.sub(&p.mul(&p.add(y1, z1), &p.add(y2, z2)), &p.add(&yy, &zz));
+        let xz = p.sub(&p.mul(&p.add(x1, z1), &p.add(x2, z2)), &p.add(&xx, &zz));
+        let c = self.triple(&p.sub(&xz, &p.mul(&self.b, &zz)));
+        let (low, high) = (p.sub(&yy, &c), p.add(&yy, &c));
+        let zz3 = self.triple(&zz);
+        let d = self.triple(&p.sub(&p.mul(&self.b, &xz), &p.add(&xx, &zz3)));
+        let e = p.sub(&self.triple(&xx), &zz3);
+        [
+            p.sub(&p.mul(&high, &xy), &p.mul(&yz, &d)),
+            p.add(&p.mul(&high, &low), &p.mul(&e, &d)),
+            p.add(&p.mul(&low, &yz), &p.mul(&xy, &e)),
+        ]
+    }
+
+    /// The sum of the points, each times its number.
+    fn multiply(&self, terms: &[([u64; N], Point<N>)]) -> Point<N> {
+        let identity = [[0; N], self.p.one, [0; N]];
+        let mut tables = Vec::new();
+        for (_, point) in terms {
+            let mut table = [identity; 16];
+            for i in 1..16 {
+                table[i] = self.plus(&table[i - 1], point);
+            }
+            tables.push(table);
+        }
+        let mut out = identity;
+        for i in (0..2 * self.len).rev() {
+            for _ in 0..4 {
+                out = self.plus(&out, &out);
+            }
+            for n in 0..terms.len() {
+                let digit = terms[n].0[i / 16] >> (4 * (i % 16)) & 15;
+                // Reads the whole table, since the place that is read could be seen in the cache.
+                let mut chosen = [[0; N]; 3];
+                for k in 0..16 {
+                    let this = is_zero(digit ^ k as u64);
+                    for c in 0..3 {
+                        for j in 0..N {
+                            chosen[c][j] |= this & tables[n][k][c][j];
+                        }
+                    }
+                }
+                out = self.plus(&out, &chosen);
+            }
+        }
+        out
+    }
+
+    /// x and y.
+    fn affine(&self, [x, y, z]: &Point<N>) -> ([u64; N], [u64; N]) {
+        let p = &self.p;
+        let inverse = p.invert(z);
+        (p.leave(&p.mul(x, &inverse)), p.leave(&p.mul(y, &inverse)))
+    }
+
+    /// A public key. The time depends on it.
+    fn point(&self, public: &[u8]) -> Option<Point<N>> {
+        let p = &self.p;
+        if public.len() != 1 + 2 * self.len || public[0] != 4 {
+            return None;
+        }
+        let x = from_bytes(&public[1..1 + self.len])?;
+        let y = from_bytes(&public[1 + self.len..])?;
+        if minus(&x, &p.m).1 == 0 || minus(&y, &p.m).1 == 0 {
+            return None;
+        }
+        let (x, y) = (p.enter(&x), p.enter(&y));
+        let right = p.add(&p.mul(&x, &p.sub(&p.mul(&x, &x), &self.triple(&p.one))), &self.b);
+        if p.mul(&y, &y) != right {
+            return None;
+        }
+        Some([x, y, p.one])
+    }
+
+    /// A number from 1 to `order - 1`, and `None` for all others. Only that may show.
+    fn scalar(&self, bytes: &[u8]) -> Option<[u64; N]> {
+        let x = from_bytes(bytes)?;
+        if (minus(&x, &self.order.m).1 == 1) & (is_zero(any(&x)) == 0) {
+            return Some(x);
+        }
+        None
+    }
+
+    /// The highest bits of the digest, as many as the order has. No digest has more bytes than
+    /// P-521 has, so whole bytes are left out.
+    fn digest(&self, digest: &[u8]) -> [u64; N] {
+        let len = if digest.len() < self.len { digest.len() } else { self.len };
+        self.reduce(&from_bytes(&digest[..len]).unwrap_or([0; N]))
+    }
+
+    /// `x mod order` for `x` below 2 order, such as an x coordinate.
+    fn reduce(&self, x: &[u64; N]) -> [u64; N] {
+        self.order.add(x, &[0; N])
+    }
+
+    fn public(&self, private: &[u8]) -> Option<Vec<u8>> {
+        let (x, y) = self.affine(&self.multiply(&[(self.scalar(private)?, self.base)]));
+        let mut out = vec![4];
+        out.extend_from_slice(&to_bytes(&x, self.len));
+        out.extend_from_slice(&to_bytes(&y, self.len));
+        Some(out)
+    }
+
+    fn ecdh(&self, private: &[u8], peer: &[u8]) -> Option<Vec<u8>> {
+        let shared = self.multiply(&[(self.scalar(private)?, self.point(peer)?)]);
+        Some(to_bytes(&self.affine(&shared).0, self.len))
+    }
+
+    fn sign(&self, private: &[u8], digest: &[u8], nonce: &[u8]) -> Option<Vec<u8>> {
+        let n = &self.order;
+        let private = self.scalar(private)?;
+        let nonce = self.scalar(nonce)?;
+        let r = self.reduce(&self.affine(&self.multiply(&[(nonce, self.base)])).0);
+        // One factor of each product is times R, so the results are plain numbers.
+        let sum = n.add(&self.digest(digest), &n.mul(&n.enter(&r), &private));
+        let s = n.mul(&n.invert(&n.enter(&nonce)), &sum);
+        if any(&r) == 0 || any(&s) == 0 {
+            return None;
+        }
+        let mut out = to_bytes(&r, self.len);
+        out.extend_from_slice(&to_bytes(&s, self.len));
+        Some(out)
+    }
+
+    fn verify(&self, public: &[u8], digest: &[u8], r: &[u8], s: &[u8]) -> Option<bool> {
+        let n = &self.order;
+        let public = self.point(public)?;
+        let r = self.scalar(r)?;
+        let inverse = n.invert(&n.enter(&self.scalar(s)?));
+        let u = n.mul(&inverse, &self.digest(digest));
+        let v = n.mul(&inverse, &r);
+        // The identity gives x = 0, which is no valid r.
+        let sum = self.multiply(&[(u, self.base), (v, public)]);
+        Some(self.reduce(&self.affine(&sum).0) == r)
+    }
+}
+
+/// `None` when the private key is not a number from 1 to the order of the curve - 1.
+pub fn public(curve: Curve, private: &[u8]) -> Option<Vec<u8>> {
+    match curve {
+        Curve::P256 => p256()?.public(private),
+        Curve::P384 => p384()?.public(private),
+        Curve::P521 => p521()?.public(private),
+    }
+}
+
+/// The shared secret, `None` when one of the keys is not valid.
+pub fn ecdh(curve: Curve, private: &[u8], peer: &[u8]) -> Option<Vec<u8>> {
+    match curve {
+        Curve::P256 => p256()?.ecdh(private, peer),
+        Curve::P384 => p384()?.ecdh(private, peer),
+        Curve::P521 => p521()?.ecdh(private, peer),
+    }
+}
+
+/// r || s for a digest of at most 64 bytes. Every signature needs a new nonce that nobody can
+/// guess. `None` when the nonce is out of range, or in the end gives a zero.
+pub fn ecdsa_sign(curve: Curve, private: &[u8], digest: &[u8], nonce: &[u8]) -> Option<Vec<u8>> {
+    match curve {
+        Curve::P256 => p256()?.sign(private, digest, nonce),
+        Curve::P384 => p384()?.sign(private, digest, nonce),
+        Curve::P521 => p521()?.sign(private, digest, nonce),
+    }
+}
+
+pub fn ecdsa_verify(curve: Curve, public: &[u8], digest: &[u8], r: &[u8], s: &[u8]) -> bool {
+    let verified = match curve {
+        Curve::P256 => p256().and_then(|group| group.verify(public, digest, r, s)),
+        Curve::P384 => p384().and_then(|group| group.verify(public, digest, r, s)),
+        Curve::P521 => p521().and_then(|group| group.verify(public, digest, r, s)),
+    };
+    verified == Some(true)
+}

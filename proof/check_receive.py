@@ -4,7 +4,7 @@ The AnTT model in proof/src/Receive.antt keeps a finite list of seen numbers.
 This script transcribes its `receive` directly in Python, generates a
 deterministic pseudo-random history of receive operations over small numbers on
 two interleaved paths, and compares the model with RangeSet::insert(n, n + 1)
-and RangeSet::contains from rattle/ranges.rt, compiled with Rattle.
+and RangeSet::contains from rattle/engine/ranges.rt, compiled with Rattle.
 
 NOT PROVED: the Rattle code is only tested against the model; it is not proved
 equal to the model or to the AnTT definitions.
@@ -22,7 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / ".work"
 RATTLE = ROOT / ".tools" / "rattle-x86_64-windows" / "build.cmd"
-RANGES = ROOT / "rattle" / "ranges.rt"
+RANGES = ROOT / "rattle/engine" / "ranges.rt"
 
 SIZE = 24
 STEPS = 1200

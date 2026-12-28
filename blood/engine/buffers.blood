@@ -1,0 +1,326 @@
+namespace quiqed.engine.buffers
+
+priv fn mn(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn mx(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Chunk {
+    pub offset: u64
+    pub len: u64
+    pub fin: bool
+}
+
+// Written stream bytes retained until acknowledged from the front, plus the
+// lost ranges and FIN that still need to go back on the wire.
+pub struct SendBuffer {
+    data: Vec<u8>
+    base: u64
+    final_size: Option<u64>
+    sent: u64
+    acked: quiqed.engine.ranges.RangeSet
+    acked_fin: bool
+    lost: quiqed.engine.ranges.RangeSet
+    lost_fin: bool
+    fin_sent: bool
+}
+
+pub fn SendBuffer.new() -> SendBuffer {
+    SendBuffer {
+        data: Vec.new(),
+        base: 0,
+        final_size: .None,
+        sent: 0,
+        acked: quiqed.engine.ranges.RangeSet.new(),
+        acked_fin: false,
+        lost: quiqed.engine.ranges.RangeSet.new(),
+        lost_fin: false,
+        fin_sent: false,
+    }
+}
+
+// Writing after finish is ignored so the stream stays unchanged.
+pub fn SendBuffer.write(mut s: SendBuffer, data: [u8]) {
+    if s.final_size.is_some() {
+        return
+    }
+    for byte in data {
+        s.data.push(byte)
+    }
+}
+
+pub fn SendBuffer.finish(mut s: SendBuffer) {
+    if s.final_size.is_none() {
+        s.final_size = .Some(s.end())
+    }
+}
+
+pub fn SendBuffer.poll(mut s: SendBuffer, max: u64, limit: u64) -> Option<Chunk> {
+    let first = s.lost.first()
+    if first is .Some(r) {
+        let start = r.0
+        let end = r.1
+        if max == 0 {
+            return .None
+        }
+        let len = mn(end - start, max)
+        s.lost.remove(start, start + len)
+        let stop = start + len
+        let fin = false
+        if s.lost_fin && s.final_size == .Some(stop) {
+            fin = true
+            s.lost_fin = false
+            s.fin_sent = true
+        }
+        return .Some(Chunk { offset: start, len, fin })
+    }
+    let end = s.end()
+    if max > 0 && s.sent < end && s.sent < limit {
+        let len = mn(mn(end - s.sent, limit - s.sent), max)
+        let offset = s.sent
+        s.sent += len
+        let fin = false
+        if s.final_size == .Some(s.sent) && !s.acked_fin && !s.fin_sent {
+            fin = true
+            s.fin_sent = true
+        }
+        return .Some(Chunk { offset, len, fin })
+    }
+    if s.final_size.is_some()
+        && !s.acked_fin
+        && s.sent == end
+        && s.lost.is_empty()
+        && (s.lost_fin || !s.fin_sent)
+    {
+        s.fin_sent = true
+        s.lost_fin = false
+        return .Some(Chunk { offset: end, len: 0, fin: true })
+    }
+    .None
+}
+
+// Named `copy_to` because Blood reserves `copy` as a method name.
+pub fn SendBuffer.copy_to(s: SendBuffer, offset: u64, mut out: [u8]) {
+    let at = offset - s.base
+    let i: u64 = 0
+    while i < out.len() {
+        out[i] = s.data[at + i]
+        i += 1
+    }
+}
+
+pub fn SendBuffer.acked(mut s: SendBuffer, chunk: Chunk) {
+    let total = s.end()
+    let start = mn(mx(chunk.offset, s.base), total)
+    let stop = mn(chunk.offset + chunk.len, total)
+    if start < stop {
+        s.acked.insert(start, stop)
+        s.lost.remove(start, stop)
+    }
+    if chunk.fin && s.final_size.is_some() {
+        s.acked_fin = true
+        s.lost_fin = false
+    }
+    let go = true
+    while go {
+        let first = s.acked.first()
+        match first {
+            .Some(r) => {
+                let start = r.0
+                let stop = r.1
+                if start <= s.base {
+                    let up = mn(stop, s.end())
+                    if up > s.base {
+                        s.data.drop_front(up - s.base)
+                        s.base = up
+                    }
+                    s.acked.remove(start, stop)
+                } else {
+                    go = false
+                }
+            }
+            .None => go = false,
+        }
+    }
+}
+
+pub fn SendBuffer.lost(mut s: SendBuffer, chunk: Chunk) {
+    let total = s.end()
+    let start = mn(mx(chunk.offset, s.base), total)
+    let stop = mn(chunk.offset + chunk.len, total)
+    if start < stop {
+        s.lost.insert(start, stop)
+        let i: u64 = 0
+        while s.acked.get(i) is .Some(r) {
+            let a = r.0
+            let b = r.1
+            if a >= stop {
+                break
+            }
+            if b > start {
+                s.lost.remove(mx(a, start), mn(b, stop))
+            }
+            i += 1
+        }
+    }
+    if chunk.fin && !s.acked_fin {
+        s.lost_fin = true
+    }
+}
+
+pub fn SendBuffer.pending(s: SendBuffer, limit: u64) -> bool {
+    if !s.lost.is_empty() {
+        return true
+    }
+    let end = s.end()
+    if s.sent < end && s.sent < limit {
+        return true
+    }
+    s.final_size.is_some()
+        && !s.acked_fin
+        && s.sent == end
+        && (s.lost_fin || !s.fin_sent)
+}
+
+pub fn SendBuffer.end(s: SendBuffer) -> u64 {
+    s.base + s.data.len()
+}
+
+pub fn SendBuffer.sent(s: SendBuffer) -> u64 {
+    s.sent
+}
+
+pub fn SendBuffer.buffered(s: SendBuffer) -> u64 {
+    s.data.len()
+}
+
+pub fn SendBuffer.done(s: SendBuffer) -> bool {
+    s.final_size.is_some() && s.acked_fin && s.base == s.end()
+}
+
+// Received bytes from the read offset on. `present` holds the filled offsets
+// that were not read yet, so data can arrive in any order and more than once.
+pub struct RecvBuffer {
+    data: Vec<u8>
+    present: quiqed.engine.ranges.RangeSet
+    read_pos: u64
+    high: u64
+    final_size: Option<u64>
+}
+
+pub fn RecvBuffer.new() -> RecvBuffer {
+    RecvBuffer {
+        data: Vec.new(),
+        present: quiqed.engine.ranges.RangeSet.new(),
+        read_pos: 0,
+        high: 0,
+        final_size: .None,
+    }
+}
+
+pub fn RecvBuffer.insert(
+    mut r: RecvBuffer,
+    offset: u64,
+    data: [u8],
+    fin: bool,
+) -> u64 fails { quiqed.engine.stream.StreamError } {
+    let len = data.len()
+    if offset > quiqed.engine.core.MAX_VARINT || len > quiqed.engine.core.MAX_VARINT - offset {
+        fail quiqed.engine.stream.StreamError.Offset
+    }
+    let end = offset + len
+    if r.final_size is .Some(size) {
+        if end > size || (fin && end != size) {
+            fail quiqed.engine.stream.StreamError.FinalSize
+        }
+    } else if fin && end < r.high {
+        fail quiqed.engine.stream.StreamError.FinalSize
+    }
+
+    let old_high = r.high
+    if fin {
+        r.final_size = .Some(end)
+    }
+    if end > r.high {
+        r.high = end
+    }
+    let start = mx(offset, r.read_pos)
+    if start < end {
+        let stop = end - r.read_pos
+        if r.data.len() < stop {
+            r.data.resize_u8(stop, 0)
+        }
+        let at = start - r.read_pos
+        let from = start - offset
+        let count = end - start
+        let i: u64 = 0
+        while i < count {
+            r.data[at + i] = data[from + i]
+            i += 1
+        }
+        r.present.insert(start, end)
+    }
+    r.high - old_high
+}
+
+pub fn RecvBuffer.reset(mut r: RecvBuffer, final_size: u64) -> u64 fails { quiqed.engine.stream.StreamError } {
+    if final_size > quiqed.engine.core.MAX_VARINT {
+        fail quiqed.engine.stream.StreamError.Offset
+    }
+    if r.final_size is .Some(size) {
+        if size != final_size || final_size < r.high {
+            fail quiqed.engine.stream.StreamError.FinalSize
+        }
+    } else if final_size < r.high {
+        fail quiqed.engine.stream.StreamError.FinalSize
+    }
+    let old_high = r.high
+    r.final_size = .Some(final_size)
+    if final_size > r.high {
+        r.high = final_size
+    }
+    r.high - old_high
+}
+
+pub fn RecvBuffer.read(mut r: RecvBuffer, mut out: [u8]) -> u64 {
+    let n = mn(r.readable(), out.len())
+    let i: u64 = 0
+    while i < n {
+        out[i] = r.data[i]
+        i += 1
+    }
+    r.data.drop_front(n)
+    r.present.remove(r.read_pos, r.read_pos + n)
+    r.read_pos += n
+    n
+}
+
+pub fn RecvBuffer.readable(r: RecvBuffer) -> u64 {
+    let first = r.present.first()
+    match first {
+        .Some(seg) => {
+            if seg.0 == r.read_pos {
+                seg.1 - seg.0
+            } else {
+                0
+            }
+        }
+        .None => 0,
+    }
+}
+
+pub fn RecvBuffer.offset(r: RecvBuffer) -> u64 {
+    r.read_pos
+}
+
+pub fn RecvBuffer.highest(r: RecvBuffer) -> u64 {
+    r.high
+}
+
+pub fn RecvBuffer.finished(r: RecvBuffer) -> bool {
+    r.final_size == .Some(r.read_pos) && r.high == r.read_pos
+}

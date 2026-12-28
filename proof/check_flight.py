@@ -12,7 +12,7 @@ RFC 9002 section 7 (slow start, congestion avoidance, recovery period, minimum
 window 2 * mtu, persistent congestion). It runs at least 20,000 deterministic
 pseudo-random events across many short runs starting from a fresh state against
 both the Python model and `SentPackets<u64>` + `NewReno` from
-rattle/recovery.rt compiled with Rattle, driven the way connection_send.rt,
+rattle/engine/recovery.rt compiled with Rattle, driven the way connection_send.rt,
 connection_receive.rt, and connection.rt drive them:
 - `send`: gated on `in_flight < window`, records in SentPackets and calls on_sent;
 - `probe`: ignores window (RFC 9002 section 7.5);
@@ -41,13 +41,13 @@ PROVED in proof/src/Flight.antt (for every start and every finite event list):
 - send tracks a packet only when inFlight < window, leaving inFlight < window + b.
 
 ONLY TESTED here (NOT proved):
-- that rattle/recovery.rt's NewReno and SentPackets<u64> match the model;
+- that rattle/engine/recovery.rt's NewReno and SentPackets<u64> match the model;
 - the exact RFC 9002 section 7 slow-start/congestion-avoidance growth `g` and
   recovery-start gating;
 - RangeSet multi-range decoding, Rtt::loss_delay arithmetic, and u64
   saturation / MAX_PN bounds.
 
-`--mutate` breaks a temporary copy of rattle/recovery.rt in four ways, one
+`--mutate` breaks a temporary copy of rattle/engine/recovery.rt in four ways, one
 after the other, and succeeds only if every mutation is detected:
   (a) on_lost does not reduce in_flight;
   (b) on_congestion forgets the 2 * mtu floor;
@@ -67,8 +67,8 @@ WORK = ROOT / ".work"
 sys.path.insert(0, str(ROOT))
 from toolchain import LIBS, RATTLE, TOOLS  # noqa: E402
 
-RECOVERY = ROOT / "rattle" / "recovery.rt"
-RANGES = ROOT / "rattle" / "ranges.rt"
+RECOVERY = ROOT / "rattle/engine" / "recovery.rt"
+RANGES = ROOT / "rattle/engine" / "ranges.rt"
 RATTLE_EXE = RATTLE / "rattle.exe"
 
 SEED = 0x2026_122B

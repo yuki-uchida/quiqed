@@ -1,0 +1,2358 @@
+namespace quiqed.engine.connection
+
+// Sending side of the connection engine: packet assembly, timers, close and
+// the public driver API. Port of rattle/connection_send.rt.
+
+// A header, the longest ACK header and the tag; less room is not worth a packet.
+const MIN_ROOM: u64 = 48
+
+// The longest pause between two probes of a silent path next to others, unless its PTO is
+// longer.
+const PATH_PROBE: u64 = 1_000_000
+
+priv struct PacketStart {
+    pn: u64
+    pn_len: u64
+    start: u64
+    header_len: u64
+    pn_offset: u64
+    len_at: u64
+    length_width: u64
+}
+
+// ---------------------------------------------------------------------------
+// Read-only views of the packet number spaces. The Rattle code returns
+// references from space() and space_mut(); Blood has no references, so these
+// return the few values the engine looks at.
+// ---------------------------------------------------------------------------
+
+pub fn Connection.space_probes(c: Connection, id: SpaceId) -> u32 {
+    match id {
+        .Initial => if c.has_initial { c.initial.probes.to_u32() } else { 0 },
+        .Handshake => if c.has_handshake { c.handshake.probes.to_u32() } else { 0 },
+        .Path(path) => match c.path_index(path) {
+            .Some(i) => c.paths[i].space.probes.to_u32(),
+            .None => 0,
+        },
+    }
+}
+
+pub fn Connection.space_ack_deadline(c: Connection, id: SpaceId) -> Option<u64> {
+    match id {
+        .Initial => if c.has_initial { c.initial.received.deadline() } else { .None },
+        .Handshake => if c.has_handshake { c.handshake.received.deadline() } else { .None },
+        .Path(path) => match c.path_index(path) {
+            .Some(i) => c.paths[i].space.received.deadline(),
+            .None => .None,
+        },
+    }
+}
+
+pub fn Connection.space_loss_time(c: Connection, id: SpaceId) -> Option<u64> {
+    match id {
+        .Initial => if c.has_initial { c.initial.sent.loss_time() } else { .None },
+        .Handshake => if c.has_handshake { c.handshake.sent.loss_time() } else { .None },
+        .Path(path) => match c.path_index(path) {
+            .Some(i) => c.paths[i].space.sent.loss_time(),
+            .None => .None,
+        },
+    }
+}
+
+pub fn Connection.space_first_eliciting(c: Connection, id: SpaceId) -> Option<u64> {
+    match id {
+        .Initial => if c.has_initial { c.initial.sent.first_eliciting() } else { .None },
+        .Handshake => if c.has_handshake { c.handshake.sent.first_eliciting() } else { .None },
+        .Path(path) => match c.path_index(path) {
+            .Some(i) => c.paths[i].space.sent.first_eliciting(),
+            .None => .None,
+        },
+    }
+}
+
+pub fn Connection.space_last_eliciting(c: Connection, id: SpaceId) -> Option<u64> {
+    match id {
+        .Initial => if c.has_initial { c.initial.sent.last_eliciting() } else { .None },
+        .Handshake => if c.has_handshake { c.handshake.sent.last_eliciting() } else { .None },
+        .Path(path) => match c.path_index(path) {
+            .Some(i) => c.paths[i].space.sent.last_eliciting(),
+            .None => .None,
+        },
+    }
+}
+
+pub fn Connection.space_pto_count(c: Connection, id: SpaceId) -> u32 {
+    match id {
+        .Initial => if c.has_initial { c.initial.pto_count } else { 0 },
+        .Handshake => if c.has_handshake { c.handshake.pto_count } else { 0 },
+        .Path(path) => match c.path_index(path) {
+            .Some(i) => c.paths[i].space.pto_count,
+            .None => 0,
+        },
+    }
+}
+
+pub fn Connection.space_base(c: Connection, id: SpaceId) -> u64 {
+    match id {
+        .Initial => if c.has_initial { c.initial.base } else { 0 },
+        .Handshake => if c.has_handshake { c.handshake.base } else { 0 },
+        .Path(path) => match c.path_index(path) {
+            .Some(i) => c.paths[i].space.base,
+            .None => 0,
+        },
+    }
+}
+
+pub fn Connection.space_tracked(c: Connection, id: SpaceId) -> u64 {
+    match id {
+        .Initial => if c.has_initial { c.initial.tracked } else { 0 },
+        .Handshake => if c.has_handshake { c.handshake.tracked } else { 0 },
+        .Path(path) => match c.path_index(path) {
+            .Some(i) => c.paths[i].space.tracked,
+            .None => 0,
+        },
+    }
+}
+
+pub fn Connection.space_next_pn(c: Connection, id: SpaceId) -> Option<u64> {
+    match id {
+        .Initial => if c.has_initial { c.initial.sent.next_pn() } else { .None },
+        .Handshake => if c.has_handshake { c.handshake.sent.next_pn() } else { .None },
+        .Path(path) => match c.path_index(path) {
+            .Some(i) => c.paths[i].space.sent.next_pn(),
+            .None => .None,
+        },
+    }
+}
+
+pub fn Connection.space_largest_acked(c: Connection, id: SpaceId) -> Option<u64> {
+    match id {
+        .Initial => if c.has_initial { c.initial.sent.largest_acked() } else { .None },
+        .Handshake => if c.has_handshake { c.handshake.sent.largest_acked() } else { .None },
+        .Path(path) => match c.path_index(path) {
+            .Some(i) => c.paths[i].space.sent.largest_acked(),
+            .None => .None,
+        },
+    }
+}
+
+pub fn Connection.transmit(mut c: Connection, now: u64, mut out: Vec<u8>) -> Option<u32> {
+    out.clear()
+    match c.state {
+        .Closed | .Draining { .. } => return .None,
+        .Closing { .. } => return c.transmit_close(mut out),
+        _ => {}
+    }
+    c.keep_alive(now)
+    let pacer_i: u64 = 0
+    while pacer_i < c.paths.len() {
+        c.paths[pacer_i].paced_until = .None
+        pacer_i += 1
+    }
+    let response_route = c.transmit_response(now, mut out)
+    if response_route is .Some(r) {
+        return .Some(r)
+    }
+    let handshake_alive = c.has_handshake && c.tls.ready(.Handshake)
+    // A client discards Initial keys when it first sends a Handshake packet.
+    let skip_initial = c.side == .Client && handshake_alive && c.level_due(.Handshake, now)
+    let coalesce_handshake = c.side == .Server && handshake_alive && c.level_due(.Handshake, now)
+    let route: Option<u32> = .None
+    let initial_elicited = false
+    // One datagram coalesces the handshake spaces and path 0 only.
+    if c.has_initial || c.has_handshake {
+        let ids: [SpaceId; 3] = [.Initial, .Handshake, .Path(0)]
+        let n: u64 = 0
+        while n < 3 {
+            let id = ids[n]
+            if !(id == .Initial && skip_initial) {
+                let sent = c.try_send_space(id, now, mut out, coalesce_handshake, mut initial_elicited)
+                if route is .None && sent is .Some(r) {
+                    route = .Some(r)
+                }
+            }
+            n += 1
+        }
+    }
+    if route is .None {
+        // The path with the lowest RTT first.
+        let order: Vec<(u64, u32)> = Vec.new()
+        for p in c.paths {
+            if c.level_due(.Path(p.id), now) {
+                order.push((p.rtt.smoothed, p.id))
+            }
+        }
+        // Insertion sort by (smoothed, id), as sort_unstable does for tuples.
+        let i: u64 = 1
+        while i < order.len() {
+            let v = order[i]
+            let j = i
+            while j > 0 && (order[j - 1].0 > v.0 || (order[j - 1].0 == v.0 && order[j - 1].1 > v.1)) {
+                order[j] = order[j - 1]
+                j -= 1
+            }
+            order[j] = v
+            i += 1
+        }
+        let k: u64 = 0
+        while k < order.len() {
+            let id = SpaceId.Path(order[k].1)
+            let sent = c.try_send_space(id, now, mut out, false, mut initial_elicited)
+            if sent is .Some(r) {
+                route = .Some(r)
+                break
+            }
+            k += 1
+        }
+    }
+    if route is .None {
+        out.clear()
+        c.wait_for_pacer(now)
+        return .None
+    }
+    c.stats.sent_bytes = c.stats.sent_bytes.saturating_add(out.len())
+    route
+}
+
+// RFC 9000 section 8.2.2: the answer goes where the PATH_CHALLENGE came from, even
+// when the path uses another route.
+priv fn Connection.transmit_response(mut c: Connection, now: u64, mut out: Vec<u8>) -> Option<u32> {
+    let found_path: u32 = 0
+    let found_response: Option<Response> = .None
+    let i: u64 = 0
+    while i < c.paths.len() && found_response.is_none() {
+        match c.paths[i].response {
+            .Some(r) => {
+                if r.route != c.paths[i].route {
+                    found_path = c.paths[i].id
+                    found_response = .Some(r)
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    let response = match found_response {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    if c.path_index(found_path) is .Some(pi) {
+        c.paths[pi].response = .None
+    }
+    let id = SpaceId.Path(found_path)
+    let room = lo(lo(c.config.mtu, 1200), response.budget)
+    if room < MIN_ROOM || !c.handshake_complete {
+        return .None
+    }
+    let pkt = match c.start_packet(id, mut out, true) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let limit = room - 16
+    if !quiqed.engine.encode.path_response(mut out, limit, response.token) {
+        out.clear()
+        return .None
+    }
+    out.resize_u8(limit, 0)
+    let crypto_path: Option<u32> = if c.multipath { .Some(found_path) } else { .None }
+    if !c.seal_packet(.OneRtt, pkt, limit, mut out, crypto_path) {
+        out.clear()
+        return .None
+    }
+    c.stats.sent_bytes = c.stats.sent_bytes.saturating_add(out.len())
+    let records: Vec<Record> = Vec.new()
+    let built = Built {
+        pn: pkt.pn,
+        len: out.len(),
+        eliciting: true,
+        off_route: true,
+        records,
+    }
+    c.record_sent(id, now, built)
+    .Some(response.route)
+}
+
+priv fn Connection.try_send_space(
+    mut c: Connection,
+    id: SpaceId,
+    now: u64,
+    mut out: Vec<u8>,
+    coalesce_handshake: bool,
+    mut initial_elicited: bool,
+) -> Option<u32> {
+    let level = id.level()
+    if !c.tls.ready(level) {
+        return .None
+    }
+    if level == .OneRtt && (!c.handshake_complete || c.tls.handshaking()) {
+        return .None
+    }
+    if !c.level_due(id, now) {
+        return .None
+    }
+    let start = out.len()
+    let room = c.config.mtu.saturating_sub(start)
+    let budget = c.anti_amplification_room(id)
+    let elicits = level == .Initial
+        && (c.crypto_streams[0].send.pending(quiqed.engine.core.MAX_VARINT)
+            || c.space_probes(id) > 0)
+    // RFC 9000 section 14.1: datagrams with an Initial packet have full size when the
+    // client sends them or when they elicit an acknowledgement.
+    let pad = match level {
+        .Initial => elicits || c.side == .Client,
+        .Handshake => initial_elicited,
+        .OneRtt => false,
+    }
+    let mut_room = room
+    let mut_pad = pad
+    if elicits && coalesce_handshake && c.window_open(.Handshake, 2, now) && budget >= room {
+        // The Handshake packet behind this one fills the datagram.
+        mut_room = lo(room, 320)
+        mut_pad = false
+    }
+    if lo(mut_room, budget) < MIN_ROOM || (mut_pad && budget < mut_room) {
+        return .None
+    }
+    let open = c.window_open(id, 1, now)
+    let built = match c.build(now, id, lo(mut_room, budget), mut_pad, open, mut out) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if id == .Initial && built.eliciting {
+        initial_elicited = true
+    }
+    let route: Option<u32> = match c.path_space_index(id) {
+        .Some(i) => .Some(c.paths[i].route),
+        .None => .None,
+    }
+    c.record_sent(id, now, built)
+    if id == .Handshake && c.side == .Client {
+        c.discard(.Initial)
+    }
+    route
+}
+
+// Whether congestion window and pacer let this many full packets go. Probes ignore them, and
+// so does a packet that starts or continues the handshake when none is under way in its
+// space: the window may be full of probes that the peer cannot read before it has this one.
+priv fn Connection.window_open(c: Connection, id: SpaceId, packets: u64, now: u64) -> bool {
+    let need = packets * c.config.mtu
+    let alone = match id {
+        .Initial => c.has_initial && c.initial.sent.last_eliciting().is_none(),
+        .Handshake => c.has_handshake && c.handshake.sent.last_eliciting().is_none(),
+        .Path(_) => false,
+    }
+    if c.space_probes(id) > 0 || alone {
+        return true
+    }
+    match c.path_space_index(id) {
+        .Some(i) => c.paths[i].congestion.available() >= need && c.paths[i].credit(now) >= need,
+        .None => false,
+    }
+}
+
+priv fn Connection.held_by_pacer(c: Connection, p: Path, now: u64) -> bool {
+    let need = c.config.mtu
+    p.congestion.available() >= need && p.credit(now) < need
+}
+
+// Nothing can be sent at this time. Notes when paths can go on that only their pacer stops.
+priv fn Connection.wait_for_pacer(mut c: Connection, now: u64) {
+    let spaces: Vec<SpaceId> = Vec.new()
+    spaces.push(.Initial)
+    spaces.push(.Handshake)
+    let i: u64 = 0
+    while i < c.paths.len() {
+        spaces.push(SpaceId.Path(c.paths[i].id))
+        i += 1
+    }
+    let k: u64 = 0
+    while k < spaces.len() {
+        let id = spaces[k]
+        let pi = c.path_space_index(id)
+        let held = match pi {
+            .Some(v) => c.held_by_pacer(c.paths[v], now),
+            .None => false,
+        }
+        if held && c.space_existing(id) {
+            if c.other_content(id, now) || c.ping_due(id) {
+                match pi {
+                    .Some(v) => {
+                        let window = c.paths[v].congestion.window
+                        let rtt = c.paths[v].rtt.smoothed
+                        let ready = c.paths[v].pacer.ready_at(window, rtt)
+                        c.paths[v].paced_until = .Some(ready)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        k += 1
+    }
+}
+
+priv fn Connection.anti_amplification_room(c: Connection, id: SpaceId) -> u64 {
+    let pi = match c.path_space_index(id) {
+        .Some(i) => i,
+        .None => return 0,
+    }
+    if c.side == .Client || c.paths[pi].validated {
+        return std.u64.MAX / 4
+    }
+    c.paths[pi].bytes_received.saturating_mul(3).saturating_sub(c.paths[pi].bytes_sent)
+}
+
+// Whether another path can take over what this one has to send.
+priv fn Connection.replaceable(c: Connection, path: u32) -> bool {
+    let found = false
+    let i: u64 = 0
+    while i < c.paths.len() {
+        if c.paths[i].id != path && c.paths[i].usable() {
+            found = true
+            break
+        }
+        i += 1
+    }
+    found
+}
+
+// Whether stream data, datagrams and frames about the whole connection may use the path.
+// A backup path takes them only when nothing else can.
+priv fn Connection.carries_data(c: Connection, path: u32) -> bool {
+    let pi = match c.path_index(path) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    let p_abandon = c.paths[pi].abandon_code
+    let p_suspect = c.paths[pi].suspect
+    let p_validated = c.paths[pi].validated
+    let p_backup = c.paths[pi].backup()
+    if !(p_abandon.is_none() && !p_suspect && (path == 0 || p_validated)) {
+        return false
+    }
+    if p_backup {
+        let other = false
+        let i: u64 = 0
+        while i < c.paths.len() {
+            if c.paths[i].usable() && !c.paths[i].backup() {
+                other = true
+                break
+            }
+            i += 1
+        }
+        if other {
+            return false
+        }
+    }
+    true
+}
+
+// Whether the path gets such content now. While a faster path only waits for its pacer,
+// that one will send it sooner.
+priv fn Connection.takes_data(c: Connection, path: u32, now: u64) -> bool {
+    let pi = match c.path_index(path) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    let rtt = c.paths[pi].rtt.smoothed
+    if !c.carries_data(path) {
+        return false
+    }
+    let i: u64 = 0
+    while i < c.paths.len() {
+        let other_rtt = c.paths[i].rtt.smoothed
+        let other_id = c.paths[i].id
+        let earlier = other_rtt < rtt || (other_rtt == rtt && other_id < path)
+        if earlier && c.held_by_pacer(c.paths[i], now) && c.carries_data(other_id) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// Whether another path has to send the ACKs of this one.
+priv fn acks_elsewhere(p: Path) -> bool {
+    if p.suspect {
+        p.ack_again
+    } else {
+        p.abandon_code.is_some() && p.space.received.pending()
+    }
+}
+
+priv fn Connection.other_content(c: Connection, id: SpaceId, now: u64) -> bool {
+    let crypto = c.crypto_streams[level_index(id.level())].send.pending(quiqed.engine.core.MAX_VARINT)
+    let path = match id {
+        .Path(v) => v,
+        _ => return crypto,
+    }
+    let pi = match c.path_index(path) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    if c.paths[pi].abandon_code.is_none() && !c.paths[pi].suspect {
+        if c.paths[pi].response.is_some()
+            || c.paths[pi].challenge_due
+            || c.paths[pi].local_ids.missing() > 0
+            || c.paths[pi].local_ids.unsent()
+            || c.paths[pi].remote_ids.retiring()
+        {
+            return true
+        }
+    } else {
+        return false
+    }
+    if !c.takes_data(path, now) {
+        return false
+    }
+    if crypto || c.handshake_done_due || c.datagrams_out.len() > 0 || c.streams.pending() || c.max_path_due {
+        return true
+    }
+    let i: u64 = 0
+    while i < c.pending.len() {
+        if c.pending[i].unused.local_ids.unsent() {
+            return true
+        }
+        i += 1
+    }
+    i = 0
+    while i < c.paths.len() {
+        if c.paths[i].status_due || c.paths[i].abandon_due || (c.paths[i].id != path && acks_elsewhere(c.paths[i])) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn Connection.level_due(c: Connection, id: SpaceId, now: u64) -> bool {
+    if !c.space_existing(id) {
+        return false
+    }
+    let ack_due = match c.space_ack_deadline(id) {
+        .Some(d) => d <= now,
+        .None => false,
+    }
+    if id is .Path(path) {
+        let pi = match c.path_index(path) {
+            .Some(i) => i,
+            .None => 0,
+        }
+        if c.paths[pi].abandon_code.is_some() {
+            return false
+        }
+    }
+    if c.space_probes(id) > 0 || ack_due {
+        return true
+    }
+    if id is .Path(path) {
+        let others_due = false
+        let i: u64 = 0
+        while i < c.paths.len() {
+            if c.paths[i].id != path && acks_elsewhere(c.paths[i]) {
+                let d = match c.paths[i].space.received.deadline() {
+                    .Some(v) => v <= now,
+                    .None => false,
+                }
+                if d {
+                    others_due = true
+                    break
+                }
+            }
+            i += 1
+        }
+        if others_due && c.carries_data(path) {
+            return true
+        }
+    }
+    // While the window is closed, ACKs wait for their own deadline.
+    c.window_open(id, 1, now) && (c.other_content(id, now) || c.ping_due(id))
+}
+
+priv fn Connection.record_sent(mut c: Connection, id: SpaceId, now: u64, move b: Built) {
+    let eliciting = b.eliciting
+    if eliciting && !c.sent_since_recv {
+        c.last_activity = now
+        c.sent_since_recv = true
+    }
+    let off_route = b.off_route
+    let len: u64 = if b.off_route { 0 } else { b.len }
+    let bytes: u64 = if eliciting { len } else { 0 }
+    let pn = b.pn
+    let records = b.records
+    c.stats.sent_packets = c.stats.sent_packets.saturating_add(1)
+    match id {
+        .Initial => {
+            if c.has_initial {
+                if eliciting {
+                    let order = c.initial.tracked
+                    let packet = quiqed.engine.recovery.Sent {
+                        pn,
+                        time: now,
+                        bytes,
+                        eliciting: true,
+                        payload: Payload { records, requeued: false, order },
+                    }
+                    c.initial.sent.record(move packet)
+                    c.initial.tracked += 1
+                    c.initial.non_eliciting = 0
+                    if c.initial.probes > 0 {
+                        c.initial.probes -= 1
+                    }
+                } else {
+                    c.initial.sent.skip()
+                    c.initial.non_eliciting = c.initial.non_eliciting.saturating_add(1)
+                }
+            }
+        }
+        .Handshake => {
+            if c.has_handshake {
+                if eliciting {
+                    let order = c.handshake.tracked
+                    let packet = quiqed.engine.recovery.Sent {
+                        pn,
+                        time: now,
+                        bytes,
+                        eliciting: true,
+                        payload: Payload { records, requeued: false, order },
+                    }
+                    c.handshake.sent.record(move packet)
+                    c.handshake.tracked += 1
+                    c.handshake.non_eliciting = 0
+                    if c.handshake.probes > 0 {
+                        c.handshake.probes -= 1
+                    }
+                } else {
+                    c.handshake.sent.skip()
+                    c.handshake.non_eliciting = c.handshake.non_eliciting.saturating_add(1)
+                }
+            }
+        }
+        .Path(path) => match c.path_index(path) {
+            .Some(pi) => {
+                if eliciting {
+                    let order = c.paths[pi].space.tracked
+                    let packet = quiqed.engine.recovery.Sent {
+                        pn,
+                        time: now,
+                        bytes,
+                        eliciting: true,
+                        payload: Payload { records, requeued: false, order },
+                    }
+                    c.paths[pi].space.sent.record(move packet)
+                    c.paths[pi].space.tracked += 1
+                    c.paths[pi].space.non_eliciting = 0
+                    if c.paths[pi].space.probes > 0 {
+                        c.paths[pi].space.probes -= 1
+                    }
+                } else {
+                    c.paths[pi].space.sent.skip()
+                    c.paths[pi].space.non_eliciting = c.paths[pi].space.non_eliciting.saturating_add(1)
+                }
+            }
+            .None => {}
+        },
+    }
+    match c.path_space_index(id) {
+        .Some(pi) => {
+            c.paths[pi].bytes_sent = c.paths[pi].bytes_sent.saturating_add(len)
+            c.paths[pi].congestion.on_sent(bytes)
+            let window = c.paths[pi].congestion.window
+            let rtt = c.paths[pi].rtt.smoothed
+            c.paths[pi].pacer.on_sent(bytes, now, window, rtt)
+        }
+        .None => {}
+    }
+    if id is .Path(path) {
+        c.phase.packets = c.phase.packets.saturating_add(1)
+        c.phase.note_start(path, pn)
+        match c.path_index(path) {
+            .Some(pi) => {
+                if eliciting {
+                    c.paths[pi].ping_due = false
+                }
+                if !off_route {
+                    c.paths[pi].keep_alive_at = match c.config.keep_alive {
+                        .Some(i) => .Some(now.saturating_add(i)),
+                        .None => .None,
+                    }
+                }
+            }
+            .None => {}
+        }
+        if bytes > 0 && c.multipath {
+            c.measure_idle_paths(path, now)
+        }
+    }
+}
+
+// A path that filled its queue and then lost all traffic to another one would keep the RTT
+// of that moment and never be chosen again. While there is something to send, a PING asks
+// how it does now.
+priv fn Connection.measure_idle_paths(mut c: Connection, busy: u32, now: u64) {
+    let i: u64 = 0
+    while i < c.paths.len() {
+        if c.paths[i].id != busy
+            && c.paths[i].usable()
+            && !c.paths[i].backup()
+            && now.saturating_sub(c.paths[i].last_rtt_sample) >= RTT_AGE
+            && c.paths[i].space.sent.first_eliciting().is_none()
+        {
+            c.paths[i].ping_due = true
+        }
+        i += 1
+    }
+}
+
+// Appends a packet header at the current end of `out` and prepares to write frames.
+priv fn Connection.start_packet(
+    mut c: Connection,
+    id: SpaceId,
+    mut out: Vec<u8>,
+    allow_update: bool,
+) -> Option<PacketStart> {
+    let start = out.len()
+    let level = id.level()
+    let length_width: u64 = if c.config.mtu < 16384 { 2 } else { 4 }
+    let key_phase = false
+    if level == .OneRtt {
+        if allow_update {
+            let current = c.tls.key_phase()
+            if c.handshake_confirmed
+                && c.phase.current == current
+                && c.phase.acked
+                && c.phase.packets >= c.config.key_update_after
+                && c.tls.ready(.OneRtt)
+            {
+                c.tls.update_keys()
+            }
+            let changed = c.tls.key_phase()
+            if c.phase.current != changed {
+                c.phase.current = changed
+                c.phase.packets = 0
+                c.phase.acked = false
+                c.phase.start = Vec.new()
+                c.stats.key_updates = c.stats.key_updates.saturating_add(1)
+            }
+        }
+        key_phase = c.tls.key_phase()
+    }
+    let pn = match c.space_next_pn(id) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let largest_acked = c.space_largest_acked(id)
+    let pn_len = pn_len_for(pn, largest_acked)
+    let dcid: Vec<u8> = if level == .Initial {
+        match c.path_index(0) {
+            .Some(pi) => match c.paths[pi].remote_ids.current() {
+                .Some(cid) => cid,
+                .None => c.ids.original.clone(),
+            },
+            .None => c.ids.original.clone(),
+        }
+    } else {
+        match c.path_space_index(id) {
+            .Some(pi) => match c.paths[pi].remote_ids.current() {
+                .Some(cid) => cid,
+                .None => return .None,
+            },
+            .None => return .None,
+        }
+    }
+    let header = cut_header(
+        mut out,
+        level,
+        pn,
+        pn_len,
+        dcid.view_of(),
+        c.ids.local.view_of(),
+        length_width,
+        key_phase,
+    )
+    let cut = match header {
+        .Some(h) => h,
+        .None => {
+            out.truncate(start)
+            return .None
+        }
+    }
+    .Some(PacketStart {
+        pn,
+        pn_len,
+        start,
+        header_len: cut.0,
+        pn_offset: cut.1,
+        len_at: cut.2,
+        length_width,
+    })
+}
+
+// Pads the packet to the header protection sample, fixes the Length field and seals in place.
+priv fn Connection.seal_packet(
+    mut c: Connection,
+    level: quiqed.engine.crypto.Level,
+    pkt: PacketStart,
+    limit: u64,
+    mut out: Vec<u8>,
+    path: Option<u32>,
+) -> bool {
+    let need = pkt.start + pkt.header_len + 4u64.saturating_sub(pkt.pn_len)
+    if out.len() < need {
+        if need > limit {
+            out.truncate(pkt.start)
+            return false
+        }
+        out.resize_u8(need, 0)
+    }
+    if !finish_header(
+        mut out,
+        level,
+        pkt.start + pkt.header_len,
+        pkt.start + pkt.len_at,
+        pkt.length_width,
+        pkt.pn_len,
+    ) {
+        out.truncate(pkt.start)
+        return false
+    }
+    if !c.seal_at(level, path, pkt.pn, pkt.start, pkt.pn_offset, mut out) {
+        out.truncate(pkt.start)
+        return false
+    }
+    true
+}
+
+// Appends one packet for `id` at the current end of `out` and seals it in place.
+priv fn Connection.build(
+    mut c: Connection,
+    now: u64,
+    id: SpaceId,
+    room: u64,
+    pad: bool,
+    window_open: bool,
+    mut out: Vec<u8>,
+) -> Option<Built> {
+    let pkt = match c.start_packet(id, mut out, true) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let level = id.level()
+    let start = pkt.start
+    let limit = start + room - 16
+    // Only an ACK may leave while the congestion window is closed.
+    let data_limit: u64 = if window_open { limit } else { start }
+    let records: Vec<Record> = Vec.new()
+    let eliciting = false
+    let wrote = false
+    let validation_frame = false
+    let other = c.other_content(id, now)
+    let sending_other = other
+        || c.space_probes(id) > 0
+        || c.space_non_eliciting(id) >= 32
+        || c.ping_due(id)
+    let exp = c.local_params.ack_delay_exponent
+    let ack_path: Option<u32> = if level == .OneRtt && c.multipath {
+        .Some(SpaceId.path_id(id))
+    } else {
+        .None
+    }
+    let ack_due = match c.space_ack_deadline(id) {
+        .Some(d) => d <= now,
+        .None => false,
+    }
+    let ack_largest: Option<u64> = if c.space_ack_pending(id) && (sending_other || ack_due) {
+        match id {
+            .Initial => if c.has_initial {
+                c.initial.received.write(mut out, limit, ack_path, now, exp)
+            } else {
+                .None
+            },
+            .Handshake => if c.has_handshake {
+                c.handshake.received.write(mut out, limit, ack_path, now, exp)
+            } else {
+                .None
+            },
+            .Path(path) => match c.path_index(path) {
+                .Some(pi) => c.paths[pi].space.received.write(mut out, limit, ack_path, now, exp),
+                .None => .None,
+            },
+        }
+    } else {
+        .None
+    }
+    if ack_largest is .Some(largest) {
+        records.push(Record.Ack { space: id, largest })
+        wrote = true
+        match c.path_space_index(id) {
+            .Some(pi) => {
+                c.paths[pi].ack_again = c.paths[pi].suspect
+            }
+            .None => {}
+        }
+    }
+    // A suspect path carries nothing but its own ACK and PING.
+    let own: Option<u32> = match id {
+        .Path(path) => match c.path_index(path) {
+            .Some(pi) => if !c.paths[pi].suspect { .Some(path) } else { .None },
+            .None => .None,
+        },
+        _ => .None,
+    }
+    let data_ok = match id {
+        .Path(path) => c.takes_data(path, now),
+        _ => true,
+    }
+    if own is .Some(path) {
+        if data_ok {
+            let i: u64 = 0
+            while i < c.paths.len() {
+                let other_path = c.paths[i].id
+                if other_path != path && acks_elsewhere(c.paths[i]) {
+                    let r = c.paths[i].space.received.write(mut out, limit, .Some(other_path), now, exp)
+                    if r is .Some(largest) {
+                        c.paths[i].ack_again = false
+                        records.push(Record.Ack { space: SpaceId.Path(other_path), largest })
+                        wrote = true
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    let before_frames = records.len()
+    let idx = level_index(level)
+    loop {
+        if !data_ok || !c.crypto_streams[idx].send.pending(quiqed.engine.core.MAX_VARINT) {
+            break
+        }
+        if !write_crypto_frame(mut out, data_limit, mut c.crypto_streams[idx].send, level, mut records) {
+            break
+        }
+    }
+    if own is .Some(path) {
+        validation_frame = c.write_path_frames(path, mut out, data_limit, mut records)
+    }
+    if own.is_some() && data_ok {
+        c.write_connection_frames(mut out, data_limit, mut records)
+    }
+    // A PATH_RESPONSE is never repeated, so it has no record.
+    if records.len() > before_frames || validation_frame {
+        eliciting = true
+    }
+    if eliciting {
+        wrote = true
+    }
+    if own.is_some() && data_ok {
+        // Longer than a packet can hold since the peer chose a longer connection ID.
+        let whole = !wrote && window_open && room == c.config.mtu
+        if c.write_datagrams(mut out, data_limit, whole) {
+            eliciting = true
+            wrote = true
+        }
+        if out.len() < data_limit && c.streams.pending() {
+            let before = out.len()
+            let scratch: Vec<quiqed.engine.streams.StreamRecord> = Vec.new()
+            c.streams.fill(mut out, data_limit, mut scratch)
+            if out.len() > before {
+                eliciting = true
+                wrote = true
+                for r in scratch {
+                    records.push(Record.Stream(r))
+                }
+            }
+        }
+    }
+    if !eliciting {
+        let probes = c.space_probes(id)
+        let force_ping = c.space_non_eliciting(id) >= 32
+        if probes > 0 || force_ping || c.ping_due(id) {
+            let vals: [u64; 1] = [0x01]
+            if quiqed.engine.encode.numbers(mut out, data_limit, vals) {
+                eliciting = true
+                wrote = true
+            }
+        }
+    }
+    if !wrote {
+        out.truncate(start)
+        return .None
+    }
+    // RFC 9000 sections 8.2.1 and 8.2.2: path validation shows that full datagrams get through.
+    let full: u64 = if pad {
+        limit
+    } else if validation_frame {
+        lo(limit, 1200 - 16)
+    } else {
+        0
+    }
+    if out.len() < full {
+        out.resize_u8(full, 0)
+    }
+    let crypto_path: Option<u32> = if level == .OneRtt && c.multipath {
+        .Some(SpaceId.path_id(id))
+    } else {
+        .None
+    }
+    if !c.seal_packet(level, pkt, limit, mut out, crypto_path) {
+        out.truncate(start)
+        return .None
+    }
+    .Some(Built {
+        pn: pkt.pn,
+        len: out.len() - start,
+        eliciting,
+        off_route: false,
+        records,
+    })
+}
+
+// Validation, connection IDs and address changes of one path, sent on that path.
+// Returns whether the packet takes part in path validation.
+priv fn Connection.write_path_frames(
+    mut c: Connection,
+    path: u32,
+    mut out: Vec<u8>,
+    limit: u64,
+    mut records: Vec<Record>,
+) -> bool {
+    let frame_path: Option<u32> = if c.multipath { .Some(path) } else { .None }
+    let pi = match c.path_index(path) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    let validation = false
+    if c.paths[pi].response is .Some(response) {
+        if quiqed.engine.encode.path_response(mut out, limit, response.token) {
+            c.paths[pi].response = .None
+            validation = true
+        }
+    }
+    if c.paths[pi].challenge_due {
+        if c.paths[pi].challenge is .Some(token) {
+            if quiqed.engine.encode.path_challenge(mut out, limit, token) {
+                c.paths[pi].challenge_due = false
+                records.push(Record.PathChallenge { path })
+                validation = true
+            }
+        }
+    }
+    loop {
+        let seq = c.paths[pi].local_ids.write(mut out, limit, frame_path)
+        if seq is .Some(sequence) {
+            records.push(Record.NewConnectionId { path, sequence })
+        } else {
+            break
+        }
+    }
+    loop {
+        let seq = c.paths[pi].remote_ids.write_retire(mut out, limit, frame_path)
+        if seq is .Some(sequence) {
+            records.push(Record.RetireConnectionId { path, sequence })
+        } else {
+            break
+        }
+    }
+    validation
+}
+
+// Frames about the connection or about other paths, on whichever path sends next.
+// They go before stream data, which would leave them no room during a long transfer.
+priv fn Connection.write_connection_frames(
+    mut c: Connection,
+    mut out: Vec<u8>,
+    limit: u64,
+    mut records: Vec<Record>,
+) {
+    if c.handshake_done_due {
+        let vals: [u64; 1] = [0x1e]
+        if quiqed.engine.encode.numbers(mut out, limit, vals) {
+            c.handshake_done_due = false
+            records.push(Record.HandshakeDone)
+        }
+    }
+    let i: u64 = 0
+    while i < c.paths.len() {
+        let path = c.paths[i].id
+        if c.paths[i].abandon_due {
+            if c.paths[i].abandon_code is .Some(code) {
+                let vals: [u64; 3] = [0x3e75, path.to_u64(), code]
+                if quiqed.engine.encode.numbers(mut out, limit, vals) {
+                    c.paths[i].abandon_due = false
+                    records.push(Record.PathAbandon { path, code })
+                }
+            }
+        }
+        let kind: u64 = if c.paths[i].local_backup { 0x3e76 } else { 0x3e77 }
+        if c.paths[i].status_due {
+            let sequence = c.paths[i].status_seq
+            let vals: [u64; 3] = [kind, path.to_u64(), sequence]
+            if quiqed.engine.encode.numbers(mut out, limit, vals) {
+                c.paths[i].status_due = false
+                records.push(Record.PathStatus { path, sequence })
+            }
+        }
+        i += 1
+    }
+    let value = c.local_max_path_id
+    if c.max_path_due {
+        let vals: [u64; 2] = [0x3e7a, value.to_u64()]
+        if quiqed.engine.encode.numbers(mut out, limit, vals) {
+            c.max_path_due = false
+            records.push(Record.MaxPathId { value })
+        }
+    }
+    let k: u64 = 0
+    while k < c.pending.len() {
+        let path = c.pending[k].path
+        loop {
+            let seq = c.pending[k].unused.local_ids.write(mut out, limit, .Some(path))
+            if seq is .Some(sequence) {
+                records.push(Record.NewConnectionId { path, sequence })
+            } else {
+                break
+            }
+        }
+        k += 1
+    }
+}
+
+// `whole` says that the packet is empty and as large as any: what does not fit now never will.
+priv fn Connection.write_datagrams(mut c: Connection, mut out: Vec<u8>, limit: u64, whole: bool) -> bool {
+    let wrote = false
+    let popped = false
+    loop {
+        let d = match c.datagrams_out.pop_front() {
+            .Some(v) => v,
+            .None => break,
+        }
+        let len = d.len()
+        let fits = out.len() + 1 + quiqed.engine.encode.varint_len(len) + len <= limit
+            && quiqed.engine.encode.numbers(mut out, limit, [0x31, len])
+        if fits {
+            out.push_bytes(d.view_of())
+            wrote = true
+        } else if !whole || wrote {
+            c.datagrams_out.push_front(d)
+            break
+        }
+        c.datagram_bytes_out = c.datagram_bytes_out.saturating_sub(len)
+        popped = true
+    }
+    if popped && c.datagrams_blocked && c.datagram_bytes_out < c.config.datagram_buffer {
+        c.datagrams_blocked = false
+        c.events.push_back(Event.DatagramsUnblocked)
+    }
+    wrote
+}
+
+// Seals the packet at out[start..] in place. Crypto::seal takes a whole packet
+// as a Vec, so only a coalesced packet is staged; a lone packet is sealed as is.
+priv fn Connection.seal_at(
+    mut c: Connection,
+    level: quiqed.engine.crypto.Level,
+    path: Option<u32>,
+    pn: u64,
+    start: u64,
+    pn_offset: u64,
+    mut out: Vec<u8>,
+) -> bool {
+    if start == 0 {
+        return c.tls.seal(level, path, pn, pn_offset, mut out)
+    }
+    let stage: Vec<u8> = Vec.new()
+    stage.push_bytes(out[start..])
+    let ok = c.tls.seal(level, path, pn, pn_offset, mut stage)
+    if ok {
+        out.truncate(start)
+        out.push_bytes(stage.view_of())
+    }
+    ok
+}
+
+priv fn Connection.pto_deadline(c: Connection, id: SpaceId) -> Option<u64> {
+    if !c.tls.ready(id.level()) {
+        return .None
+    }
+    // RFC 9002 section 6.2.1: the server may not be able to read 1-RTT packets yet.
+    if id.level() == .OneRtt && !c.handshake_confirmed {
+        return .None
+    }
+    let pi = match c.path_space_index(id) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    if c.paths[pi].abandon_code.is_some() && c.space_pto_count(id) > 0 {
+        // Everything was handed over already.
+        return .None
+    }
+    let extra: u64 = if id.level() == .OneRtt {
+        c.peer_max_ack_delay()
+    } else {
+        0
+    }
+    let pto = c.paths[pi].rtt.pto(extra)
+    let count = c.space_pto_count(id)
+    let shift: u64 = if count < 16 { count.to_u64() } else { 16 }
+    let mut_full = pto.saturating_mul(1u64 << shift)
+    if c.paths.len() > 1 {
+        // Look often which of them is back.
+        let probe = if pto > PATH_PROBE { pto } else { PATH_PROBE }
+        mut_full = lo(mut_full, probe)
+    }
+    let full = mut_full
+    // RFC 9002 counts from the last packet, so that steady traffic puts the PTO off until
+    // the window is full. With another path at hand that is too long to stay on a dead one:
+    // there the PTO counts from when nothing but silence followed.
+    let since0 = c.space_last_eliciting(id)
+    let since: Option<u64> = if id is .Path(own) {
+        let first = c.space_first_eliciting(id)
+        if first is .Some(f) {
+            if c.paths[pi].usable() && c.multipath && c.replaceable(own) {
+                match since0 {
+                    .Some(last) => {
+                        let lr = c.paths[pi].last_received
+                        let floor = if f > lr { f } else { lr }
+                        let v = if last < floor { last } else { floor }
+                        .Some(v)
+                    }
+                    .None => since0,
+                }
+            } else {
+                since0
+            }
+        } else {
+            since0
+        }
+    } else {
+        since0
+    }
+    match since {
+        .Some(t) => .Some(t.saturating_add(full)),
+        .None => {
+            if c.side == .Client && !c.handshake_complete {
+                let chosen: SpaceId = if c.has_handshake && c.tls.ready(.Handshake) {
+                    .Handshake
+                } else {
+                    .Initial
+                }
+                if id == chosen {
+                    let base = c.space_base(id)
+                    let from = if base > c.created_at { base } else { c.created_at }
+                    .Some(from.saturating_add(full))
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn Connection.ping_due(c: Connection, id: SpaceId) -> bool {
+    match id {
+        .Path(path) => match c.path_index(path) {
+            .Some(pi) => c.paths[pi].ping_due,
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+// draft-21 section 5.9: every path is kept alive for itself, so that one that waits to
+// take over keeps its place in middleboxes, and is known to be dead before it is needed.
+// A suspect path has its own probes.
+priv fn Connection.keep_alive(mut c: Connection, now: u64) {
+    if !c.handshake_complete || !c.tls.ready(.OneRtt) {
+        return
+    }
+    let interval = match c.config.keep_alive {
+        .Some(v) => v,
+        .None => return,
+    }
+    let i: u64 = 0
+    while i < c.paths.len() {
+        let due = match c.paths[i].keep_alive_at {
+            .Some(at) => at <= now,
+            .None => false,
+        }
+        if c.paths[i].usable() && due {
+            c.paths[i].ping_due = true
+            c.paths[i].keep_alive_at = .Some(now.saturating_add(interval))
+        }
+        i += 1
+    }
+}
+
+// RFC 9000 section 10.1: the idle period is at least three PTOs.
+priv fn Connection.idle_period(c: Connection) -> u64 {
+    if c.idle_timeout == 0 {
+        return 0
+    }
+    let pto3 = c.largest_pto().saturating_mul(3)
+    if c.idle_timeout > pto3 { c.idle_timeout } else { pto3 }
+}
+
+pub fn Connection.timeout(c: Connection) -> Option<u64> {
+    match c.state {
+        .Closed => return .None,
+        .Closing { until, .. } => return .Some(until),
+        .Draining { until } => return .Some(until),
+        _ => {}
+    }
+    let best: Option<u64> = .None
+    let period = c.idle_period()
+    if period > 0 {
+        best = include_min(best, .Some(c.last_activity.saturating_add(period)))
+    }
+    if c.handshake_complete && c.tls.ready(.OneRtt) {
+        let ka_i: u64 = 0
+        while ka_i < c.paths.len() {
+            if c.paths[ka_i].usable() {
+                best = include_min(best, c.paths[ka_i].keep_alive_at)
+            }
+            ka_i += 1
+        }
+    }
+    let pd_i: u64 = 0
+    while pd_i < c.paths.len() {
+        best = include_min(best, c.paths[pd_i].paced_until)
+        pd_i += 1
+    }
+    let hs: [SpaceId; 2] = [.Initial, .Handshake]
+    let h: u64 = 0
+    while h < 2 {
+        best = include_min(best, c.space_deadline(hs[h]))
+        h += 1
+    }
+    let carried = false
+    let i: u64 = 0
+    while i < c.paths.len() {
+        if c.carries_data(c.paths[i].id) {
+            carried = true
+            break
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < c.paths.len() {
+        // Others answer for a closed path, and get what was lost on it.
+        let open = c.paths[j].abandon_code.is_none() && c.paths[j].remote_ids.current().is_some()
+        if open || (c.paths[j].abandon_code.is_some() && carried) {
+            best = include_min(best, c.space_deadline(SpaceId.Path(c.paths[j].id)))
+            best = include_min(best, c.paths[j].challenge_deadline)
+        }
+        best = include_min(best, c.paths[j].abandon_deadline)
+        j += 1
+    }
+    best
+}
+
+priv fn Connection.space_deadline(c: Connection, id: SpaceId) -> Option<u64> {
+    if !c.space_existing(id) {
+        return .None
+    }
+    if c.held_by_peer(id) {
+        return c.space_loss_time(id)
+    }
+    let best = include_min(c.space_loss_time(id), c.pto_deadline(id))
+    include_min(best, c.space_ack_deadline(id))
+}
+
+// Whether the server must hear more from an address that is not validated yet before it
+// can send again (RFC 9002 section 6.2.2.1).
+priv fn Connection.held_by_peer(c: Connection, id: SpaceId) -> bool {
+    c.anti_amplification_room(id) < MIN_ROOM
+}
+
+priv fn Connection.expire_pto(mut c: Connection, id: SpaceId, now: u64) {
+    match c.pto_deadline(id) {
+        .Some(d) => if d > now { return },
+        .None => return,
+    }
+    let closed = false
+    let suspect = false
+    if id is .Path(path) {
+        let pi = match c.path_index(path) {
+            .Some(i) => i,
+            .None => 0,
+        }
+        closed = c.paths[pi].abandon_code.is_some()
+        let replaceable = c.paths[pi].validated && c.multipath && c.replaceable(path)
+        suspect = replaceable && !closed
+    }
+    let most: u64 = if closed || suspect { std.u64.MAX } else { 2 }
+    c.requeue_unanswered(id, most)
+    match id {
+        .Initial => if c.has_initial {
+            c.initial.pto_count = c.initial.pto_count.saturating_add(1)
+            c.initial.probes = 2
+        },
+        .Handshake => if c.has_handshake {
+            c.handshake.pto_count = c.handshake.pto_count.saturating_add(1)
+            c.handshake.probes = 2
+        },
+        .Path(path) => match c.path_index(path) {
+            .Some(pi) => {
+                c.paths[pi].space.pto_count = c.paths[pi].space.pto_count.saturating_add(1)
+                c.paths[pi].space.probes = 2
+            }
+            .None => {}
+        },
+    }
+    if id is .Path(path) {
+        match c.path_index(path) {
+            .Some(pi) => {
+                if suspect && !c.paths[pi].suspect {
+                    c.paths[pi].suspect_since = now
+                }
+                c.paths[pi].suspect = suspect
+                if c.paths[pi].challenge.is_some() && !c.paths[pi].validated {
+                    c.paths[pi].challenge_due = true
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+// Hands the content of the oldest unanswered packets back for sending. They stay tracked,
+// so that a late ACK still counts.
+pub fn Connection.requeue_unanswered(mut c: Connection, id: SpaceId, most: u64) {
+    let records: Vec<Record> = Vec.new()
+    match id {
+        .Initial => if c.has_initial {
+            records = c.initial.sent.requeue_payloads(most, move records)
+        },
+        .Handshake => if c.has_handshake {
+            records = c.handshake.sent.requeue_payloads(most, move records)
+        },
+        .Path(path) => match c.path_index(path) {
+            .Some(pi) => {
+                records = c.paths[pi].space.sent.requeue_payloads(most, move records)
+            }
+            .None => {}
+        },
+    }
+    c.requeue_records(records.view_of())
+}
+
+// A path answers again: what waits on silent ones need not wait for their next PTO.
+pub fn Connection.path_returned(mut c: Connection, now: u64, path: u32) {
+    let silent: Vec<u32> = Vec.new()
+    let i: u64 = 0
+    while i < c.paths.len() {
+        if c.paths[i].id != path && c.paths[i].usable() && c.paths[i].space.pto_count > 0 {
+            silent.push(c.paths[i].id)
+        }
+        i += 1
+    }
+    for id in silent {
+        c.requeue_unanswered(SpaceId.Path(id), std.u64.MAX)
+        if c.path_index(id) is .Some(pi) {
+            c.paths[pi].suspect = true
+            c.paths[pi].suspect_since = now
+            c.paths[pi].space.probes = 2
+        }
+    }
+}
+
+pub fn Connection.on_timeout(mut c: Connection, now: u64) {
+    let until: Option<u64> = match c.state {
+        .Closed => return,
+        .Closing { until, .. } => .Some(until),
+        .Draining { until } => .Some(until),
+        _ => .None,
+    }
+    if until is .Some(end) {
+        if now >= end {
+            c.state = .Closed
+            c.events.push_back(Event.Drained)
+        }
+        return
+    }
+    let period = c.idle_period()
+    if period > 0 && now >= c.last_activity.saturating_add(period) {
+        c.state = .Closed
+        c.events.push_back(Event.Closed(Reason.TimedOut))
+        c.events.push_back(Event.Drained)
+        return
+    }
+    let due_paths: Vec<u32> = Vec.new()
+    let i: u64 = 0
+    while i < c.paths.len() {
+        if c.paths[i].abandon_deadline is .Some(d) {
+            if now >= d {
+                due_paths.push(c.paths[i].id)
+            }
+        }
+        i += 1
+    }
+    for path in due_paths {
+        c.finalize_path(path)
+    }
+    let failed: Vec<u32> = Vec.new()
+    i = 0
+    while i < c.paths.len() {
+        if c.paths[i].challenge_deadline is .Some(d) {
+            if now >= d {
+                failed.push(c.paths[i].id)
+            }
+        }
+        i += 1
+    }
+    for path in failed {
+        c.path_validation_failed(path, now)
+    }
+    if c.idle_timeout > 0 {
+        let silent: Vec<u32> = Vec.new()
+        i = 0
+        while i < c.paths.len() {
+            if c.paths[i].suspect && now >= c.paths[i].last_received.saturating_add(c.idle_timeout) {
+                silent.push(c.paths[i].id)
+            }
+            i += 1
+        }
+        for path in silent {
+            if c.replaceable(path) {
+                c.start_abandon(now, path, PATH_UNSTABLE_OR_POOR, false)
+            }
+        }
+    }
+    match c.state {
+        .Closing { .. } => return,
+        _ => {}
+    }
+    let spaces: Vec<SpaceId> = Vec.new()
+    spaces.push(.Initial)
+    spaces.push(.Handshake)
+    i = 0
+    while i < c.paths.len() {
+        spaces.push(SpaceId.Path(c.paths[i].id))
+        i += 1
+    }
+    // Loss detection first in every space, as the loss timer has priority over PTO.
+    for id in spaces {
+        c.detect_lost(id, now)
+    }
+    for id in spaces {
+        c.expire_pto(id, now)
+    }
+    c.pump_stream_events()
+}
+
+pub fn Connection.migrate(mut c: Connection, now: u64, path: u32, route: u32, received: u64) {
+    let initial_rtt = c.config.initial_rtt
+    let mtu = c.config.mtu
+    let max_ack = c.peer_max_ack_delay()
+    let token = [0u8; 8]
+    c.tls.random(mut token)
+    match c.path_index(path) {
+        .Some(pi) => {
+            if c.paths[pi].route == route || c.paths[pi].abandon_code.is_some() {
+                return
+            }
+            if c.paths[pi].validated {
+                c.paths[pi].prev_route = .Some(c.paths[pi].route)
+            }
+            c.paths[pi].reset_route(route, initial_rtt, mtu)
+            c.paths[pi].validated = false
+            c.paths[pi].suspect = false
+            c.paths[pi].bytes_received = received
+            c.paths[pi].challenge(now, token, max_ack)
+            let switched = c.paths[pi].remote_ids.switch()
+        }
+        .None => {}
+    }
+}
+
+priv fn Connection.path_validation_failed(mut c: Connection, path: u32, now: u64) {
+    let initial_rtt = c.config.initial_rtt
+    let mtu = c.config.mtu
+    let others = false
+    let i: u64 = 0
+    while i < c.paths.len() {
+        if c.paths[i].id != path && c.paths[i].abandon_code.is_none() {
+            others = true
+            break
+        }
+        i += 1
+    }
+    let pi = match c.path_index(path) {
+        .Some(v) => v,
+        .None => return,
+    }
+    c.paths[pi].challenge = .None
+    c.paths[pi].challenge_due = false
+    c.paths[pi].challenge_deadline = .None
+    match c.paths[pi].prev_route {
+        .Some(prev) => {
+            c.paths[pi].reset_route(prev, initial_rtt, mtu)
+            c.paths[pi].validated = true
+            c.paths[pi].prev_route = .None
+        }
+        .None => {
+            if others {
+                c.start_abandon(now, path, PATH_UNSTABLE_OR_POOR, false)
+            } else if path != 0 {
+                // The others were closed while this one was being validated.
+                c.begin_close(now, Close {
+                    application: false,
+                    code: NO_VIABLE_PATH,
+                    frame_type: .None,
+                    reason: Vec.new(),
+                })
+            }
+        }
+    }
+}
+
+pub fn Connection.close(mut c: Connection, now: u64, code: u64, reason: [u8]) {
+    match c.state {
+        .Closed | .Closing { .. } | .Draining { .. } => return,
+        _ => {}
+    }
+    c.begin_close(now, Close {
+        application: true,
+        code,
+        frame_type: .None,
+        reason: copy_bytes(reason),
+    })
+}
+
+pub fn Connection.begin_close(mut c: Connection, now: u64, move close: Close) {
+    let until = now.saturating_add(c.close_duration())
+    c.events.push_back(Event.Closed(Reason.Local(close.clone())))
+    c.state = State.Closing { until, close }
+    // The close goes out on every path, as nobody will notice if one of them is dead.
+    let list: Vec<u32> = Vec.new()
+    let i: u64 = 0
+    while i < c.paths.len() {
+        if c.paths[i].abandon_code.is_none() && (c.paths[i].id == 0 || c.paths[i].validated) {
+            list.push(c.paths[i].id)
+        }
+        i += 1
+    }
+    c.close_paths = list
+    c.close_seen = 0
+    c.close_replies = 0
+}
+
+priv fn Connection.transmit_close(mut c: Connection, mut out: Vec<u8>) -> Option<u32> {
+    let close = match c.state {
+        .Closing { close, .. } => close.clone(),
+        _ => return .None,
+    }
+    loop {
+        let path = match c.close_paths.try_pop() {
+            .Some(v) => v,
+            .None => break,
+        }
+        // RFC 9000 section 10.2.3: until the handshake is confirmed the peer may lack the
+        // newest keys, so every level that it may be able to read gets the close.
+        let handshake = c.has_handshake && c.tls.ready(.Handshake)
+        let initial = c.has_initial && !(c.side == .Client && handshake)
+        let ids: [SpaceId; 3] = [.Initial, .Handshake, .Path(path)]
+        let wanted: [bool; 3] = [initial && path == 0, handshake && path == 0, c.handshake_complete]
+        let k: u64 = 0
+        while k < 3 {
+            if wanted[k] && c.tls.ready(ids[k].level()) {
+                c.build_close_packet(ids[k], close, mut out)
+            }
+            k += 1
+        }
+        if out.len() > 0 {
+            c.stats.sent_bytes = c.stats.sent_bytes.saturating_add(out.len())
+            c.close_replies = c.close_replies.saturating_add(1)
+            return c.route(path)
+        }
+    }
+    .None
+}
+
+priv fn Connection.build_close_packet(mut c: Connection, id: SpaceId, close: Close, mut out: Vec<u8>) {
+    let start = out.len()
+    let budget = c.anti_amplification_room(id)
+    let room = lo(c.config.mtu.saturating_sub(start), budget)
+    if room < MIN_ROOM {
+        return
+    }
+    let pkt = match c.start_packet(id, mut out, false) {
+        .Some(p) => p,
+        .None => return,
+    }
+    let limit = start + room - 16
+    // Application closes are not allowed at the handshake levels, nor is their reason.
+    let hidden = close.application && id.level() != .OneRtt
+    let written = if hidden {
+        quiqed.engine.encode.close(mut out, limit, false, APPLICATION_ERROR, 0, b"")
+    } else {
+        // Leave room for the packets of the other levels.
+        let short = if id.level() == .OneRtt {
+            limit
+        } else {
+            lo(limit, start + 400)
+        }
+        let ft = match close.frame_type {
+            .Some(v) => v,
+            .None => 0,
+        }
+        quiqed.engine.encode.close(mut out, short, close.application, close.code, ft, close.reason.view_of())
+    }
+    if id == .Initial && c.side == .Client {
+        out.resize_u8(limit, 0)
+    }
+    let crypto_path: Option<u32> = if id.level() == .OneRtt && c.multipath {
+        .Some(SpaceId.path_id(id))
+    } else {
+        .None
+    }
+    if !written || !c.seal_packet(id.level(), pkt, limit, mut out, crypto_path) {
+        out.truncate(start)
+        return
+    }
+    let len = out.len() - start
+    match id {
+        .Initial => if c.has_initial {
+            c.initial.sent.skip()
+        },
+        .Handshake => if c.has_handshake {
+            c.handshake.sent.skip()
+        },
+        .Path(path) => match c.path_index(path) {
+            .Some(pi) => c.paths[pi].space.sent.skip(),
+            .None => {}
+        },
+    }
+    match c.path_space_index(id) {
+        .Some(pi) => {
+            c.paths[pi].bytes_sent = c.paths[pi].bytes_sent.saturating_add(len)
+        }
+        .None => {}
+    }
+    c.stats.sent_packets = c.stats.sent_packets.saturating_add(1)
+}
+
+pub fn Connection.event(mut c: Connection) -> Option<Event> {
+    c.pump_stream_events()
+    c.events.pop_front()
+}
+
+pub fn Connection.max_datagram(c: Connection) -> Option<u64> {
+    let advertised = match c.peer_params {
+        .Some(p) => p.max_datagram_frame_size,
+        .None => return .None,
+    }
+    if advertised == 0 || c.local_params.max_datagram_frame_size == 0 {
+        return .None
+    }
+    let payload = advertised.saturating_sub(1)
+    let width = quiqed.engine.encode.varint_len(payload)
+    let w = width
+    let p = payload
+    while 1 + w + p > advertised && p > 0 {
+        p = advertised.saturating_sub(1 + w)
+        w = quiqed.engine.encode.varint_len(p)
+    }
+    let remote_cid: u64 = 0
+    let i: u64 = 0
+    while i < c.paths.len() {
+        match c.paths[i].remote_ids.current() {
+            .Some(id) => {
+                if id.len() >= remote_cid {
+                    remote_cid = id.len()
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    // Short header with the longest packet number, tag, and a 4-byte length.
+    let overhead = 1 + remote_cid + 4 + 16 + 1 + 4
+    let cap = lo(p, c.config.mtu.saturating_sub(overhead))
+    if cap == 0 {
+        .None
+    } else {
+        .Some(cap)
+    }
+}
+
+// A full queue drops its oldest datagrams for this one, or refuses it.
+pub fn Connection.send_datagram(mut c: Connection, move data: Vec<u8>, drop_oldest: bool) -> () fails { DatagramError } {
+    match c.state {
+        .Closed | .Closing { .. } | .Draining { .. } => fail .Closed,
+        _ => {}
+    }
+    let cap = match c.max_datagram() {
+        .Some(v) => v,
+        .None => fail .Unsupported,
+    }
+    if data.len() > cap {
+        fail .TooLarge
+    }
+    while drop_oldest && c.datagram_bytes_out.saturating_add(data.len()) > c.config.datagram_buffer {
+        match c.datagrams_out.pop_front() {
+            .Some(old) => {
+                c.datagram_bytes_out = c.datagram_bytes_out.saturating_sub(old.len())
+            }
+            .None => break,
+        }
+    }
+    if c.datagram_bytes_out.saturating_add(data.len()) > c.config.datagram_buffer {
+        c.datagrams_blocked = true
+        fail .Full
+    }
+    c.datagram_bytes_out = c.datagram_bytes_out.saturating_add(data.len())
+    c.datagrams_out.push_back(data)
+}
+
+pub fn Connection.receive_datagram(mut c: Connection) -> Option<Vec<u8>> {
+    let d = match c.datagrams_in.pop_front() {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    c.datagram_bytes_in = c.datagram_bytes_in.saturating_sub(d.len())
+    .Some(d)
+}
+
+pub fn Connection.random_cid(mut c: Connection, len: u64) -> (Vec<u8>, [u8; 16]) {
+    let id = Vec.filled(len, 0u8)
+    let token = [0u8; 16]
+    c.tls.random(mut id.view_of_mut())
+    c.tls.random(mut token)
+    (id, token)
+}
+
+// Prepares the path IDs that both sides allow and gives every path its connection IDs.
+pub fn Connection.issue_ids(mut c: Connection) {
+    let len = c.ids.local.len()
+    if c.peer_params.is_none() || len == 0 || len > MAX_CID_LEN {
+        return
+    }
+    while c.multipath && c.prepared.to_u64() < lo(c.local_max_path_id.to_u64(), c.peer_max_path_id.to_u64()) {
+        let next_path = c.prepared + 1
+        c.unused_path(next_path)
+        c.prepared += 1
+    }
+    loop {
+        let path = match c.path_short_of_ids() {
+            .Some(v) => v,
+            .None => break,
+        }
+        let pair = c.random_cid(len)
+        let id = pair.0
+        let token = pair.1
+        match c.path_index(path) {
+            .Some(pi) => {
+                c.paths[pi].local_ids.issue(id.clone(), token)
+            }
+            .None => match c.pending_position(path) {
+                .Some(ui) => {
+                    c.pending[ui].unused.local_ids.issue(id.clone(), token)
+                }
+                .None => {}
+            },
+        }
+        c.cid_insert(id.clone(), path)
+        c.events.push_back(Event.CidIssued(id))
+    }
+    c.notify_available()
+}
+
+priv fn Connection.path_short_of_ids(c: Connection) -> Option<u32> {
+    let i: u64 = 0
+    while i < c.paths.len() {
+        if c.paths[i].abandon_code.is_none() && c.paths[i].local_ids.missing() > 0 {
+            return .Some(c.paths[i].id)
+        }
+        i += 1
+    }
+    let k: u64 = 0
+    while k < c.pending.len() {
+        if c.pending[k].path <= c.prepared && c.pending[k].unused.local_ids.missing() > 0 {
+            return .Some(c.pending[k].path)
+        }
+        k += 1
+    }
+    .None
+}
+
+// The state of a path ID that is not open, or None when it is closed. The peer may
+// send connection IDs before its MAX_PATH_ID lets us prepare the path.
+pub fn Connection.unused_path(mut c: Connection, path: u32) {
+    if path > c.prepared && c.pending_position(path).is_none() {
+        let ignored = c.pending_ensure(path)
+    }
+}
+
+// Tells the client once both sides have given connection IDs for an unused path ID.
+pub fn Connection.notify_available(mut c: Connection) {
+    if c.side != .Client {
+        return
+    }
+    let i: u64 = 0
+    while i < c.pending.len() {
+        if !c.pending[i].unused.notified
+            && c.pending[i].path <= c.prepared
+            && c.pending[i].unused.remote_ids.current().is_some()
+        {
+            c.pending[i].unused.notified = true
+            c.events.push_back(Event.PathAvailable)
+        }
+        i += 1
+    }
+}
+
+pub fn Connection.open_path(mut c: Connection, now: u64, route: u32) -> u32 fails { PathError } {
+    let connected = match c.state {
+        .Connected => c.handshake_complete && c.tls.ready(.OneRtt),
+        _ => false,
+    }
+    if c.side != .Client || !connected {
+        fail .Unavailable
+    }
+    let path = c.pending_first_notified()
+    let path = match path {
+        .Some(v) => v,
+        .None => fail .Unavailable,
+    }
+    c.start_path(now, route, path)
+    if c.path_index(path) is .Some(pi) {
+        c.paths[pi].requested = true
+    }
+    path
+}
+
+priv fn Connection.pending_first_notified(c: Connection) -> Option<u32> {
+    let i: u64 = 0
+    while i < c.pending.len() {
+        if c.pending[i].unused.notified {
+            return .Some(c.pending[i].path)
+        }
+        i += 1
+    }
+    .None
+}
+
+// Turns an unused path ID into an open path that is being validated.
+pub fn Connection.start_path(mut c: Connection, now: u64, route: u32, path: u32) -> bool {
+    let unused = match c.pending_remove(path) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let token = [0u8; 8]
+    c.tls.random(mut token)
+    let p = Path.new(path, route, unused, now, c.config)
+    p.challenge(now, token, c.peer_max_ack_delay())
+    c.path_insert(p)
+    true
+}
+
+pub fn Connection.abandon_path(mut c: Connection, now: u64, path: u32, code: u64) -> () fails { PathError } {
+    if !c.multipath {
+        fail .Unavailable
+    }
+    match c.state {
+        .Connected => {}
+        _ => fail .Unavailable,
+    }
+    let pi = match c.path_index(path) {
+        .Some(i) => i,
+        .None => fail .Unknown,
+    }
+    if c.paths[pi].abandon_code.is_some() {
+        return
+    }
+    let others = false
+    let i: u64 = 0
+    while i < c.paths.len() {
+        if c.paths[i].id != path && c.paths[i].validated && c.paths[i].abandon_code.is_none() {
+            others = true
+            break
+        }
+        i += 1
+    }
+    if !others {
+        fail .LastPath
+    }
+    c.start_abandon(now, path, code, false)
+}
+
+// A backup path carries data only while no other path can. The peer is asked to do the same.
+pub fn Connection.set_path_status(mut c: Connection, path: u32, backup: bool) -> () fails { PathError } {
+    if !c.multipath {
+        fail .Unavailable
+    }
+    let pi = match c.path_index(path) {
+        .Some(i) => i,
+        .None => fail .Unknown,
+    }
+    if c.paths[pi].abandon_code.is_some() {
+        return
+    }
+    c.paths[pi].local_backup = backup
+    c.paths[pi].status_seq = c.paths[pi].status_seq.saturating_add(1)
+    c.paths[pi].status_due = true
+}
+
+pub fn Connection.paths(c: Connection) -> Vec<PathStats> {
+    let out: Vec<PathStats> = Vec.new()
+    for p in c.paths {
+        out.push(PathStats {
+            id: p.id,
+            route: p.route,
+            validated: p.validated,
+            suspect: p.suspect,
+            backup: p.backup(),
+            rtt: p.rtt.smoothed,
+            window: p.congestion.window,
+            bytes_sent: p.bytes_sent,
+            bytes_received: p.bytes_received,
+            lost_packets: p.lost_packets,
+        })
+    }
+    out
+}
+
+// Nothing leaves on the path any more. Its state stays for packets that are under way until
+// some time after the peer has closed it too.
+pub fn Connection.start_abandon(mut c: Connection, now: u64, path: u32, code: u64, by_peer: bool) {
+    let limit = c.local_params.active_connection_id_limit
+    match c.path_index(path) {
+        .Some(pi) => {
+            if c.paths[pi].abandon_code.is_none() {
+                c.paths[pi].abandon_code = .Some(code)
+                c.paths[pi].abandon_due = true
+                c.paths[pi].remote_ids = quiqed.engine.cids.RemoteIds.new(.None, limit)
+                c.paths[pi].suspect = false
+                c.paths[pi].space.probes = 0
+                c.paths[pi].response = .None
+                c.paths[pi].challenge = .None
+                c.paths[pi].challenge_due = false
+                c.paths[pi].challenge_deadline = .None
+                c.paths[pi].status_due = false
+            }
+        }
+        .None => {}
+    }
+    // Silent paths may have to carry the data now, and do not wait out their backoff.
+    let i: u64 = 0
+    while i < c.paths.len() {
+        c.paths[i].space.pto_count = 0
+        i += 1
+    }
+    if by_peer {
+        c.expire_path(now, path)
+    }
+}
+
+// Drops the state of a closed path three PTOs from now.
+pub fn Connection.expire_path(mut c: Connection, now: u64, path: u32) {
+    let max_ack = c.peer_max_ack_delay()
+    match c.path_index(path) {
+        .Some(pi) => {
+            if c.paths[pi].abandon_code.is_some() {
+                let period = c.paths[pi].rtt.pto(max_ack).saturating_mul(3)
+                c.paths[pi].abandon_deadline = .Some(now.saturating_add(period))
+            }
+        }
+        .None => {}
+    }
+}
+
+// Removes a closed path and hands what is still unanswered to the others.
+priv fn Connection.finalize_path(mut c: Connection, path: u32) {
+    let p = match c.path_remove(path) {
+        .Some(v) => v,
+        .None => return,
+    }
+    for pkt in p.space.sent.take_all() {
+        c.stats.lost_packets = c.stats.lost_packets.saturating_add(1)
+        c.stats.lost_bytes = c.stats.lost_bytes.saturating_add(pkt.bytes)
+        if !pkt.payload.requeued {
+            c.requeue_records(pkt.payload.records.view_of())
+        }
+    }
+    let ids: Vec<Vec<u8>> = Vec.new()
+    let i: u64 = 0
+    while i < c.local_cids.len() {
+        if c.local_cids[i].path == path {
+            ids.push(c.local_cids[i].id.clone())
+        }
+        i += 1
+    }
+    for id in move ids {
+        c.cid_remove(id.view_of())
+        c.events.push_back(Event.CidRetired(id))
+    }
+    c.phase.remove_start(path)
+    if p.opened || p.requested {
+        let code = match p.abandon_code {
+            .Some(v) => v,
+            .None => 0,
+        }
+        c.events.push_back(Event.PathClosed { path, code })
+    }
+    if c.local_max_path_id < 4294967295 {
+        c.local_max_path_id += 1
+        c.max_path_due = true
+        c.issue_ids()
+    }
+}
+
+pub fn Connection.route(c: Connection, path: u32) -> Option<u32> {
+    match c.path_index(path) {
+        .Some(i) => .Some(c.paths[i].route),
+        .None => .None,
+    }
+}
+
+// Whether the connection may still send to the route. The number of any other route is free
+// for a new address.
+pub fn Connection.uses_route(c: Connection, route: u32) -> bool {
+    let i: u64 = 0
+    while i < c.paths.len() {
+        let p = c.paths[i]
+        if p.route == route || p.prev_route == .Some(route) {
+            return true
+        }
+        match p.response {
+            .Some(r) => {
+                if r.route == route {
+                    return true
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    false
+}
+
+// Number of sent packets still tracked in every space (for tests and diagnostics).
+pub fn Connection.sent_queued(mut c: Connection) -> u64 {
+    let total: u64 = 0
+    if c.has_initial {
+        total += c.initial.sent.in_flight_count()
+    }
+    if c.has_handshake {
+        total += c.handshake.sent.in_flight_count()
+    }
+    let i: u64 = 0
+    while i < c.paths.len() {
+        total += c.paths[i].space.sent.in_flight_count()
+        i += 1
+    }
+    total
+}
+
+pub fn Connection.stats(c: Connection) -> Stats {
+    let st = c.stats
+    // The oldest open path stands for the connection.
+    let i: u64 = 0
+    while i < c.paths.len() {
+        if c.paths[i].abandon_code.is_none() {
+            st.rtt = c.paths[i].rtt.smoothed
+            st.min_rtt = c.paths[i].rtt.min
+            st.cwnd = c.paths[i].congestion.window
+            st.in_flight = c.paths[i].congestion.in_flight
+            break
+        }
+        i += 1
+    }
+    st.sent_data_blocked = c.streams.blocked_connection
+    st.sent_stream_data_blocked = c.streams.blocked_stream
+    st
+}
+
+priv fn copy_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for b in data {
+        out.push(b)
+    }
+    out
+}
+
+// Moves a path to another route, whose congestion control and RTT start afresh. Packets
+// already sent on the old route no longer count (RFC 9000 section 9.4).
+priv fn Path.reset_route(mut p: Path, route: u32, initial_rtt: u64, mtu: u64) {
+    p.route = route
+    p.bytes_received = 0
+    p.bytes_sent = 0
+    p.rtt = quiqed.engine.recovery.Rtt.new(initial_rtt)
+    p.first_rtt_sample = .None
+    p.congestion = quiqed.engine.recovery.NewReno.new(mtu)
+    p.pacer = quiqed.engine.recovery.Pacer.new(mtu)
+    p.space.pto_count = 0
+    p.space.probes = 0
+    p.space.sent.clear_bytes()
+}
+
+priv fn include_min(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.None, .None) => .None,
+        (.Some(x), .None) => .Some(x),
+        (.None, .Some(y)) => .Some(y),
+        (.Some(x), .Some(y)) => .Some(if x < y { x } else { y }),
+    }
+}
+
+// Writes `value` as a fixed-width QUIC varint (RFC 9000 section 16).
+priv fn put_fixed(mut buf: [u8], at: u64, value: u64, width: u64) {
+    let tag: u64 = match width {
+        1 => 0
+        2 => 0x4000
+        4 => 0x80000000
+        _ => 0xc000000000000000
+    }
+    let v = value | tag
+    let i: u64 = 0
+    while i < width {
+        buf[at + i] = (v >> (8 * (width - 1 - i))).to_u8()
+        i += 1
+    }
+}
+
+priv fn pn_len_for(pn: u64, largest: Option<u64>) -> u64 {
+    match quiqed.engine.packet.choose_pn_len(pn, largest) {
+        .Some(v) => v,
+        .None => 4,
+    }
+}
+
+// Appends an unprotected header to `out` and returns
+// (header length, packet number offset, Length field offset), relative to
+// the start of the packet. Long headers carry no token and a fixed-width Length.
+priv fn cut_header(
+    mut out: Vec<u8>,
+    level: quiqed.engine.crypto.Level,
+    pn: u64,
+    pn_len: u64,
+    dcid: [u8],
+    scid: [u8],
+    length_width: u64,
+    key_phase: bool,
+) -> Option<(u64, u64, u64)> {
+    let start = out.len()
+    let low = (pn_len - 1).to_u8()
+    let header_len: u64 = 0
+    let len_at: u64 = 0
+    if level == .OneRtt {
+        header_len = 1 + dcid.len() + pn_len
+        len_at = 0
+        out.resize_u8(start + header_len, 0)
+        let first: u8 = 0x40 | low
+        if key_phase {
+            first |= 0x04
+        }
+        out[start] = first
+        let j: u64 = 0
+        while j < dcid.len() {
+            out[start + 1 + j] = dcid[j]
+            j += 1
+        }
+    } else {
+        let token = level == .Initial
+        header_len = 1 + 4 + 1 + dcid.len() + 1 + scid.len() + (if token { 1 } else { 0 }) + length_width + pn_len
+        out.resize_u8(start + header_len, 0)
+        let kind: u8 = if level == .Initial { 0xc0 } else { 0xe0 }
+        out[start] = kind | low
+        out[start + 1] = 0
+        out[start + 2] = 0
+        out[start + 3] = 0
+        out[start + 4] = 1
+        let at = start + 5
+        out[at] = dcid.len().to_u8()
+        at += 1
+        let j: u64 = 0
+        while j < dcid.len() {
+            out[at + j] = dcid[j]
+            j += 1
+        }
+        at += dcid.len()
+        out[at] = scid.len().to_u8()
+        at += 1
+        let k: u64 = 0
+        while k < scid.len() {
+            out[at + k] = scid[k]
+            k += 1
+        }
+        at += scid.len()
+        if token {
+            out[at] = 0
+            at += 1
+        }
+        len_at = at - start
+    }
+    let pn_offset = header_len - pn_len
+    let i: u64 = 0
+    while i < pn_len {
+        let shift = 8 * (pn_len - 1 - i)
+        out[start + pn_offset + i] = ((pn >> shift) & 0xff).to_u8()
+        i += 1
+    }
+    .Some((header_len, pn_offset, len_at))
+}
+
+priv fn finish_header(
+    mut out: Vec<u8>,
+    level: quiqed.engine.crypto.Level,
+    header_abs: u64,
+    len_at_abs: u64,
+    length_width: u64,
+    pn_len: u64,
+) -> bool {
+    if level == .OneRtt {
+        return true
+    }
+    let payload_len = out.len().saturating_sub(header_abs)
+    let value = payload_len + pn_len + 16
+    let limit: u64 = match length_width {
+        1 => 1 << 6
+        2 => 1 << 14
+        4 => 1 << 30
+        _ => 1 << 62
+    }
+    if value >= limit {
+        return false
+    }
+    put_fixed(mut out, len_at_abs, value, length_width)
+    true
+}
+
+// Appends one CRYPTO frame, writing the bytes straight into `out`.
+priv fn write_crypto_frame(
+    mut out: Vec<u8>,
+    limit: u64,
+    mut buf: quiqed.engine.buffers.SendBuffer,
+    level: quiqed.engine.crypto.Level,
+    mut records: Vec<Record>,
+) -> bool {
+    let room = limit.saturating_sub(out.len())
+    // Longest header: type (1) + two 8-byte varints.
+    if room < 12 {
+        return false
+    }
+    let max = room - 11
+    let chunk = match buf.poll(max, quiqed.engine.core.MAX_VARINT) {
+        .Some(c) => c,
+        .None => return false,
+    }
+    let len = chunk.len
+    let at = out.len()
+    if !quiqed.engine.encode.numbers(mut out, at + room - chunk.len, [0x06, chunk.offset, len]) {
+        buf.lost(chunk)
+        return false
+    }
+    let data_at = out.len()
+    out.resize_u8(data_at + chunk.len, 0)
+    buf.copy_to(chunk.offset, mut out[data_at..data_at + chunk.len])
+    records.push(Record.Crypto { level, chunk })
+    true
+}
+
+priv fn lo(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+

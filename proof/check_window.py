@@ -11,7 +11,7 @@ range limit of its own: after a fresh receive the transcription counts the
 contiguous runs of remembered numbers and, when there are more than 64, calls
 `forget` with the bound that follows from keeping the 64 highest runs. It runs
 the same deterministic pseudo-random events against this model and against
-`Received` from rattle/acks.rt compiled with Rattle. After every event it
+`Received` from rattle/engine/acks.rt compiled with Rattle. After every event it
 compares is_new for the number and its neighbours, and the ranges in the ACK
 frame that `write` produces (parsed in the driver and printed as a list).
 
@@ -35,7 +35,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / ".work"
 RATTLE = ROOT / ".tools" / "rattle-x86_64-windows" / "build.cmd"
-ACKS = ROOT / "rattle" / "acks.rt"
+ACKS = ROOT / "rattle/engine" / "acks.rt"
 MODULES = ("acks.rt", "core.rt", "encode.rt", "frames.rt", "ranges.rt", "stream.rt")
 
 MAX_RANGES = 64
@@ -430,7 +430,7 @@ def run_check(mutate: int = 0) -> Counter:
         for name in MODULES:
             if name == "acks.rt":
                 continue
-            (root / name).write_text((ROOT / "rattle" / name).read_text(encoding="utf-8"),
+            (root / name).write_text((ROOT / "rattle/engine" / name).read_text(encoding="utf-8"),
                                      encoding="utf-8")
         (root / "driver.rt").write_text(driver_source(ops), encoding="utf-8")
         try:

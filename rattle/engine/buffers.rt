@@ -1,0 +1,325 @@
+use std::collections::VecDeque;
+
+use super::core::MAX_VARINT;
+use super::ranges::RangeSet;
+use super::stream::StreamError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Chunk {
+    pub offset: u64,
+    pub len: usize,
+    pub fin: bool,
+}
+
+// Written stream bytes retained until acknowledged from the front, plus the
+// lost ranges and FIN that still need to go back on the wire.
+pub struct SendBuffer {
+    data: VecDeque<u8>,
+    base: u64,
+    final_size: Option<u64>,
+    sent: u64,
+    acked: RangeSet,
+    acked_fin: bool,
+    lost: RangeSet,
+    lost_fin: bool,
+    fin_sent: bool,
+}
+
+impl SendBuffer {
+    pub fn new() -> Self {
+        Self {
+            data: VecDeque::new(),
+            base: 0,
+            final_size: None,
+            sent: 0,
+            acked: RangeSet::new(),
+            acked_fin: false,
+            lost: RangeSet::new(),
+            lost_fin: false,
+            fin_sent: false,
+        }
+    }
+
+    // Writing after finish is ignored so the stream stays unchanged.
+    pub fn write(&mut self, data: &[u8]) {
+        if self.final_size.is_some() {
+            return;
+        }
+        self.data.extend(data);
+    }
+
+    pub fn finish(&mut self) {
+        if self.final_size.is_none() {
+            self.final_size = Some(self.end());
+        }
+    }
+
+    pub fn poll(&mut self, max: usize, limit: u64) -> Option<Chunk> {
+        if let Some((start, end)) = self.lost.first() {
+            if max == 0 {
+                return None;
+            }
+            let len = (end - start).min(max as u64);
+            self.lost.remove(start, start + len);
+            let stop = start + len;
+            let mut fin = false;
+            if self.lost_fin && self.final_size == Some(stop) {
+                fin = true;
+                self.lost_fin = false;
+                self.fin_sent = true;
+            }
+            return Some(Chunk {
+                offset: start,
+                len: len as usize,
+                fin,
+            });
+        }
+        let end = self.end();
+        if max > 0 && self.sent < end && self.sent < limit {
+            let len = (end - self.sent).min(limit - self.sent).min(max as u64);
+            let offset = self.sent;
+            self.sent += len;
+            let mut fin = false;
+            if self.final_size == Some(self.sent) && !self.acked_fin && !self.fin_sent {
+                fin = true;
+                self.fin_sent = true;
+            }
+            return Some(Chunk {
+                offset,
+                len: len as usize,
+                fin,
+            });
+        }
+        if self.final_size.is_some()
+            && !self.acked_fin
+            && self.sent == end
+            && self.lost.is_empty()
+            && (self.lost_fin || !self.fin_sent)
+        {
+            self.fin_sent = true;
+            self.lost_fin = false;
+            return Some(Chunk {
+                offset: end,
+                len: 0,
+                fin: true,
+            });
+        }
+        None
+    }
+
+    pub fn copy(&self, offset: u64, out: &mut [u8]) {
+        copy_out(&self.data, (offset - self.base) as usize, out);
+    }
+
+    pub fn acked(&mut self, chunk: &Chunk) {
+        let total = self.end();
+        let start = chunk.offset.max(self.base).min(total);
+        let stop = (chunk.offset + chunk.len as u64).min(total);
+        if start < stop {
+            self.acked.insert(start, stop);
+            self.lost.remove(start, stop);
+        }
+        if chunk.fin && self.final_size.is_some() {
+            self.acked_fin = true;
+            self.lost_fin = false;
+        }
+        loop {
+            match self.acked.first() {
+                Some((start, stop)) if start <= self.base => {
+                    let up = stop.min(self.end());
+                    if up > self.base {
+                        self.data.drain(..(up - self.base) as usize);
+                        self.base = up;
+                    }
+                    self.acked.remove(start, stop);
+                }
+                _ => break,
+            }
+        }
+    }
+
+    pub fn lost(&mut self, chunk: &Chunk) {
+        let total = self.end();
+        let start = chunk.offset.max(self.base).min(total);
+        let stop = (chunk.offset + chunk.len as u64).min(total);
+        if start < stop {
+            self.lost.insert(start, stop);
+            let mut i = 0;
+            while let Some((a, b)) = self.acked.get(i) {
+                if a >= stop {
+                    break;
+                }
+                if b > start {
+                    self.lost.remove(a.max(start), b.min(stop));
+                }
+                i += 1;
+            }
+        }
+        if chunk.fin && !self.acked_fin {
+            self.lost_fin = true;
+        }
+    }
+
+    pub fn pending(&self, limit: u64) -> bool {
+        if !self.lost.is_empty() {
+            return true;
+        }
+        let end = self.end();
+        if self.sent < end && self.sent < limit {
+            return true;
+        }
+        self.final_size.is_some()
+            && !self.acked_fin
+            && self.sent == end
+            && (self.lost_fin || !self.fin_sent)
+    }
+
+    pub fn end(&self) -> u64 {
+        self.base + self.data.len() as u64
+    }
+
+    pub fn sent(&self) -> u64 {
+        self.sent
+    }
+
+    pub fn buffered(&self) -> usize {
+        self.data.len()
+    }
+
+    pub fn done(&self) -> bool {
+        self.final_size.is_some() && self.acked_fin && self.base == self.end()
+    }
+}
+
+// Received bytes from the read offset on. `present` holds the filled offsets that
+// were not read yet, so data can arrive in any order and more than once.
+pub struct RecvBuffer {
+    data: VecDeque<u8>,
+    present: RangeSet,
+    read: u64,
+    high: u64,
+    final_size: Option<u64>,
+}
+
+impl RecvBuffer {
+    pub fn new() -> Self {
+        Self {
+            data: VecDeque::new(),
+            present: RangeSet::new(),
+            read: 0,
+            high: 0,
+            final_size: None,
+        }
+    }
+
+    pub fn insert(
+        &mut self,
+        offset: u64,
+        data: &[u8],
+        fin: bool,
+    ) -> Result<u64, StreamError> {
+        let len = data.len() as u64;
+        if offset > MAX_VARINT || len > MAX_VARINT - offset {
+            return Err(StreamError::Offset);
+        }
+        let end = offset + len;
+        if let Some(size) = self.final_size {
+            if end > size || (fin && end != size) {
+                return Err(StreamError::FinalSize);
+            }
+        } else if fin && end < self.high {
+            return Err(StreamError::FinalSize);
+        }
+
+        let old_high = self.high;
+        if fin {
+            self.final_size = Some(end);
+        }
+        if end > self.high {
+            self.high = end;
+        }
+        let start = offset.max(self.read);
+        if start < end {
+            let stop = (end - self.read) as usize;
+            if self.data.len() < stop {
+                self.data.resize(stop, 0);
+            }
+            copy_in(&mut self.data, (start - self.read) as usize, &data[(start - offset) as usize..]);
+            self.present.insert(start, end);
+        }
+        Ok(self.high - old_high)
+    }
+
+    pub fn reset(&mut self, final_size: u64) -> Result<u64, StreamError> {
+        if final_size > MAX_VARINT {
+            return Err(StreamError::Offset);
+        }
+        if let Some(size) = self.final_size {
+            if size != final_size || final_size < self.high {
+                return Err(StreamError::FinalSize);
+            }
+        } else if final_size < self.high {
+            return Err(StreamError::FinalSize);
+        }
+        let old_high = self.high;
+        self.final_size = Some(final_size);
+        if final_size > self.high {
+            self.high = final_size;
+        }
+        Ok(self.high - old_high)
+    }
+
+    pub fn read(&mut self, out: &mut [u8]) -> usize {
+        let n = self.readable().min(out.len());
+        copy_out(&self.data, 0, &mut out[..n]);
+        self.data.drain(..n);
+        self.present.remove(self.read, self.read + n as u64);
+        self.read += n as u64;
+        n
+    }
+
+    pub fn readable(&self) -> usize {
+        match self.present.first() {
+            Some((start, end)) if start == self.read => (end - start) as usize,
+            _ => 0,
+        }
+    }
+
+    pub fn offset(&self) -> u64 {
+        self.read
+    }
+
+    pub fn highest(&self) -> u64 {
+        self.high
+    }
+
+    pub fn finished(&self) -> bool {
+        self.final_size == Some(self.read) && self.high == self.read
+    }
+}
+
+fn copy_out(data: &VecDeque<u8>, at: usize, out: &mut [u8]) {
+    let (front, back) = data.as_slices();
+    let split = front.len().saturating_sub(at).min(out.len());
+    if split > 0 {
+        out[..split].copy_from_slice(&front[at..at + split]);
+    }
+    if split < out.len() {
+        let from = at + split - front.len();
+        let len = out.len() - split;
+        out[split..].copy_from_slice(&back[from..from + len]);
+    }
+}
+
+fn copy_in(data: &mut VecDeque<u8>, at: usize, bytes: &[u8]) {
+    let (front, back) = data.as_mut_slices();
+    let split = front.len().saturating_sub(at).min(bytes.len());
+    if split > 0 {
+        front[at..at + split].copy_from_slice(&bytes[..split]);
+    }
+    if split < bytes.len() {
+        let from = at + split - front.len();
+        let len = bytes.len() - split;
+        back[from..from + len].copy_from_slice(&bytes[split..]);
+    }
+}

@@ -16,7 +16,7 @@ def run(*command, cwd=ROOT, **env):
 
 
 CHECKS = {
-    "Rattle modules": lambda: run(sys.executable, "check.py"),
+    "Rattle modules": lambda: run(sys.executable, "rattle/check.py"),
     "AnTT proofs": lambda: run(TOOLS / "antt-x86_64-windows/antt.exe", "check", "proof", "--no-cache"),
     "receive model matches Rattle": lambda: run(sys.executable, "proof/check_receive.py"),
     "receive check finds a broken set": lambda: run(sys.executable, "proof/check_receive.py", "--mutate"),
@@ -30,8 +30,8 @@ CHECKS = {
     "congestion check finds a broken count": lambda: run(sys.executable, "proof/check_flight.py", "--mutate"),
     "nonces match Rattle": lambda: run(sys.executable, "proof/check_nonce.py"),
     "nonce check finds a reused number": lambda: run(sys.executable, "proof/check_nonce.py", "--mutate"),
-    "Blood port matches Rattle": lambda: run(sys.executable, "compare_blood.py"),
-    "Blood comparison finds a broken set": lambda: run(sys.executable, "compare_blood.py", "--mutate"),
+    "Blood port matches Rattle": lambda: run(sys.executable, "interop/compare_engines.py"),
+    "Blood comparison finds a broken set": lambda: run(sys.executable, "interop/compare_engines.py", "--mutate"),
 }
 
 
@@ -47,7 +47,7 @@ def timed(check):
 def main():
     WORK.mkdir(exist_ok=True)
     failed = False
-    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
         for name, (error, seconds) in zip(CHECKS, pool.map(timed, CHECKS.values())):
             print(f"{'FAIL' if error else 'ok':4} {seconds:5.1f}s  {name}")
             if error:

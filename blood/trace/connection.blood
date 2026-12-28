@@ -1,0 +1,2016 @@
+namespace quiqed.trace
+
+// Connection engine trace: a small two-link virtual network driven by the
+// same seeded LCG as the other trace groups. Line-for-line port of
+// rattle/engine/trace_connection.rt.
+
+const APP_STEPS: u64 = 13
+
+priv fn conn_fnv_init() -> u64 {
+    0xcbf29ce484222325
+}
+
+priv fn conn_fnv_update(h: u64, data: [u8]) -> u64 {
+    let x = h
+    let i: u64 = 0
+    while i < data.len() {
+        x ^= data[i].to_u64()
+        x = x.wrapping_mul(0x00000100000001b3)
+        i += 1
+    }
+    x
+}
+
+priv fn conn_payload_byte(tag: u64, i: u64) -> u8 {
+    let x = tag
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(i.wrapping_mul(1442695040888963407))
+    ((x >> 33) & 0xff).to_u8()
+}
+
+priv fn conn_make_payload(tag: u64, len: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < len {
+        v.push(conn_payload_byte(tag, i))
+        i += 1
+    }
+    v
+}
+
+priv fn conn_side_name(is_server: bool) -> str {
+    if is_server { "server" } else { "client" }
+}
+
+priv fn conn_dir_name(d: quiqed.engine.streams.Dir) -> str {
+    match d {
+        .Bi => "Bi"
+        .Uni => "Uni"
+    }
+}
+
+priv fn conn_put_close(mut t: Trace, c: quiqed.engine.connection.Close) {
+    t.text("app=")
+    t.boolean(c.application)
+    t.text(" code=")
+    t.num(c.code)
+    t.text(" frame=")
+    t.opt_u64(c.frame_type)
+    t.text(" reason=")
+    t.hex(c.reason.view_of())
+}
+
+priv fn conn_put_stream_event(mut t: Trace, ev: quiqed.engine.streams.StreamEvent) {
+    match ev {
+        .Opened(d) => {
+            t.text(" streamkind=Opened dir=")
+            t.text(conn_dir_name(d))
+        }
+        .Available(d) => {
+            t.text(" streamkind=Available dir=")
+            t.text(conn_dir_name(d))
+        }
+        .Readable(id) => {
+            t.text(" streamkind=Readable id=")
+            t.num(id)
+        }
+        .Writable(id) => {
+            t.text(" streamkind=Writable id=")
+            t.num(id)
+        }
+        .Stopped { id, code } => {
+            t.text(" streamkind=Stopped id=")
+            t.num(id)
+            t.text(" code=")
+            t.num(code)
+        }
+        .Finished(id) => {
+            t.text(" streamkind=Finished id=")
+            t.num(id)
+        }
+    }
+}
+
+priv fn conn_put_event(mut t: Trace, now: u64, is_server: bool, ev: quiqed.engine.connection.Event) {
+    t.text("connection event t=")
+    t.num(now)
+    t.text(" side=")
+    t.text(conn_side_name(is_server))
+    match ev {
+        .Connected => t.text(" kind=Connected"),
+        .Closed(reason) => {
+            t.text(" kind=Closed reason=")
+            match reason {
+                .Local(c) => {
+                    t.text("local ")
+                    conn_put_close(mut t, c)
+                }
+                .Peer(c) => {
+                    t.text("peer ")
+                    conn_put_close(mut t, c)
+                }
+                .TimedOut => t.text("timedout"),
+                .Reset => t.text("reset"),
+            }
+        }
+        .Drained => t.text(" kind=Drained"),
+        .Stream(ev) => {
+            t.text(" kind=Stream")
+            conn_put_stream_event(mut t, ev)
+        }
+        .DatagramReceived => t.text(" kind=DatagramReceived"),
+        .DatagramsUnblocked => t.text(" kind=DatagramsUnblocked"),
+        .CidIssued(id) => {
+            t.text(" kind=CidIssued id=")
+            t.hex(id.view_of())
+        }
+        .CidRetired(id) => {
+            t.text(" kind=CidRetired id=")
+            t.hex(id.view_of())
+        }
+        .PathAvailable => t.text(" kind=PathAvailable"),
+        .PathOpened(p) => {
+            t.text(" kind=PathOpened path=")
+            t.num(p.to_u64())
+        }
+        .PathClosed { path, code } => {
+            t.text(" kind=PathClosed path=")
+            t.num(path.to_u64())
+            t.text(" code=")
+            t.num(code)
+        }
+    }
+    t.nl()
+}
+
+priv struct ConnTimeoutLog {
+    seen: bool
+    last: Option<u64>
+}
+
+priv fn conn_timeout_log_new() -> ConnTimeoutLog {
+    ConnTimeoutLog { seen: false, last: .None }
+}
+
+priv fn conn_log_timeout(
+    mut t: Trace,
+    now: u64,
+    is_server: bool,
+    conn: quiqed.engine.connection.Connection,
+    mut log: ConnTimeoutLog,
+) {
+    let cur = conn.timeout()
+    if !log.seen || cur != log.last {
+        log.seen = true
+        log.last = cur
+        t.text("connection timeout t=")
+        t.num(now)
+        t.text(" side=")
+        t.text(conn_side_name(is_server))
+        t.text(" value=")
+        t.opt_u64(cur)
+        t.nl()
+    }
+}
+
+@derive(Copy, Eq)
+priv struct ConnFingerprint {
+    received_packets: u64
+    lost_packets: u64
+    key_updates: u64
+    congestion_events: u64
+    stream_signals: u64
+    path_count: u64
+    stream_blocked: u64
+    timeout: Option<u64>
+}
+
+// A cheap summary of observable connection state, used to decide whether a
+// received datagram changed something.
+priv fn conn_fingerprint(c: quiqed.engine.connection.Connection) -> ConnFingerprint {
+    let s = c.stats()
+    ConnFingerprint {
+        received_packets: s.received_packets,
+        lost_packets: s.lost_packets,
+        key_updates: s.key_updates,
+        congestion_events: s.congestion_events,
+        stream_signals: s.received_max_stream_data + s.received_reset_stream + s.received_stop_sending + s.received_data_blocked,
+        path_count: c.paths().len(),
+        stream_blocked: s.received_stream_data_blocked,
+        timeout: c.timeout(),
+    }
+}
+
+priv fn conn_drain_events(
+    mut t: Trace,
+    now: u64,
+    is_server: bool,
+    mut conn: quiqed.engine.connection.Connection,
+    mut connected: bool,
+) -> u64 {
+    let count: u64 = 0
+    loop {
+        let ev = match conn.event() {
+            .Some(v) => v,
+            .None => break,
+        }
+        match ev {
+            .Connected => {
+                connected = true
+            }
+            _ => {}
+        }
+        conn_put_event(mut t, now, is_server, ev)
+        count += 1
+    }
+    count
+}
+
+priv fn conn_put_stats(mut t: Trace, now: u64, is_server: bool, s: quiqed.engine.connection.Stats) {
+    t.text("connection stats t=")
+    t.num(now)
+    t.text(" side=")
+    t.text(conn_side_name(is_server))
+    t.text(" rtt=")
+    t.num(s.rtt)
+    t.text(" min_rtt=")
+    t.num(s.min_rtt)
+    t.text(" cwnd=")
+    t.num(s.cwnd)
+    t.text(" mtu=")
+    t.num(s.mtu)
+    t.text(" sent_bytes=")
+    t.num(s.sent_bytes)
+    t.text(" sent_packets=")
+    t.num(s.sent_packets)
+    t.text(" received_bytes=")
+    t.num(s.received_bytes)
+    t.text(" received_packets=")
+    t.num(s.received_packets)
+    t.text(" lost_packets=")
+    t.num(s.lost_packets)
+    t.text(" lost_bytes=")
+    t.num(s.lost_bytes)
+    t.text(" congestion_events=")
+    t.num(s.congestion_events)
+    t.text(" sent_stream_data_blocked=")
+    t.num(s.sent_stream_data_blocked)
+    t.text(" sent_data_blocked=")
+    t.num(s.sent_data_blocked)
+    t.text(" received_max_stream_data=")
+    t.num(s.received_max_stream_data)
+    t.text(" received_stream_data_blocked=")
+    t.num(s.received_stream_data_blocked)
+    t.text(" received_data_blocked=")
+    t.num(s.received_data_blocked)
+    t.text(" received_reset_stream=")
+    t.num(s.received_reset_stream)
+    t.text(" received_stop_sending=")
+    t.num(s.received_stop_sending)
+    t.text(" key_updates=")
+    t.num(s.key_updates)
+    t.text(" in_flight=")
+    t.num(s.in_flight)
+    t.nl()
+}
+
+priv fn conn_put_paths(mut t: Trace, now: u64, is_server: bool, conn: quiqed.engine.connection.Connection) {
+    t.text("connection paths t=")
+    t.num(now)
+    t.text(" side=")
+    t.text(conn_side_name(is_server))
+    t.text(" count=")
+    t.num(conn.paths.len())
+    let i: u64 = 0
+    while i < conn.paths.len() {
+        let pid = conn.paths[i].id
+        let route = conn.paths[i].route
+        let validated = conn.paths[i].validated
+        let suspect = conn.paths[i].suspect
+        let backup = conn.paths[i].backup()
+        let rtt = conn.paths[i].rtt.smoothed
+        let window = conn.paths[i].congestion.window
+        let bytes_sent = conn.paths[i].bytes_sent
+        let bytes_received = conn.paths[i].bytes_received
+        let lost_packets = conn.paths[i].lost_packets
+        let credit = conn.paths[i].credit(now)
+        let paced_until = conn.paths[i].paced_until
+        let ping_due = conn.paths[i].ping_due
+        let keep_alive_at = conn.paths[i].keep_alive_at
+        let last_rtt_sample = conn.paths[i].last_rtt_sample
+        t.text(" path[")
+        t.num(pid.to_u64())
+        t.text("]=route:")
+        t.num(route.to_u64())
+        t.text(",validated:")
+        t.boolean(validated)
+        t.text(",suspect:")
+        t.boolean(suspect)
+        t.text(",backup:")
+        t.boolean(backup)
+        t.text(",rtt:")
+        t.num(rtt)
+        t.text(",smoothed:")
+        t.num(rtt)
+        t.text(",window:")
+        t.num(window)
+        t.text(",bytes_sent:")
+        t.num(bytes_sent)
+        t.text(",bytes_received:")
+        t.num(bytes_received)
+        t.text(",lost_packets:")
+        t.num(lost_packets)
+        t.text(",credit:")
+        t.num(credit)
+        t.text(",paced_until:")
+        t.opt_u64(paced_until)
+        t.text(",ping_due:")
+        t.boolean(ping_due)
+        t.text(",keep_alive_at:")
+        t.opt_u64(keep_alive_at)
+        t.text(",last_rtt_sample:")
+        t.num(last_rtt_sample)
+        i += 1
+    }
+    t.text(" uses(0):")
+    t.boolean(conn.uses_route(0))
+    t.text(",uses(1):")
+    t.boolean(conn.uses_route(1))
+    t.text(",uses(2):")
+    t.boolean(conn.uses_route(2))
+    t.text(",uses(9):")
+    t.boolean(conn.uses_route(9))
+    t.nl()
+}
+
+// Everything the engine watches on its paths and streams at one moment.
+priv fn conn_put_state(
+    mut t: Trace,
+    now: u64,
+    is_server: bool,
+    conn: quiqed.engine.connection.Connection,
+    app: ConnApp,
+) {
+    t.text("connection state t=")
+    t.num(now)
+    t.text(" side=")
+    t.text(conn_side_name(is_server))
+    t.text(" paths=")
+    t.num(conn.paths.len())
+    let i: u64 = 0
+    while i < conn.paths.len() {
+        let pid = conn.paths[i].id
+        let credit = conn.paths[i].credit(now)
+        let paced_until = conn.paths[i].paced_until
+        let ping_due = conn.paths[i].ping_due
+        let keep_alive_at = conn.paths[i].keep_alive_at
+        let last_rtt_sample = conn.paths[i].last_rtt_sample
+        let smoothed = conn.paths[i].rtt.smoothed
+        t.text(" p")
+        t.num(pid.to_u64())
+        t.text("{credit:")
+        t.num(credit)
+        t.text(",paced_until:")
+        t.opt_u64(paced_until)
+        t.text(",ping_due:")
+        t.boolean(ping_due)
+        t.text(",keep_alive_at:")
+        t.opt_u64(keep_alive_at)
+        t.text(",last_rtt_sample:")
+        t.num(last_rtt_sample)
+        t.text(",smoothed:")
+        t.num(smoothed)
+        t.text("}")
+        i += 1
+    }
+    t.text(" uses=0:")
+    t.boolean(conn.uses_route(0))
+    t.text(",1:")
+    t.boolean(conn.uses_route(1))
+    t.text(",2:")
+    t.boolean(conn.uses_route(2))
+    t.text(",9:")
+    t.boolean(conn.uses_route(9))
+    t.text(" streams=")
+    t.num(app.recv.len())
+    let k: u64 = 0
+    while k < app.recv.len() {
+        let id = app.recv[k]
+        t.text(" s")
+        t.num(id)
+        t.text("{stop_code:")
+        t.opt_u64(conn.streams.stop_code(id))
+        t.text(",readable:")
+        t.num(conn.streams.readable(id))
+        t.text("}")
+        k += 1
+    }
+    t.nl()
+}
+
+priv fn conn_bytes_copy(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for b in data {
+        out.push(b)
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv struct ConnRunSpec {
+    kind: u64
+    round: u64
+    max_paths: u32
+    window: u64
+    key_update_after: u64
+    keep_alive: Option<u64>
+    idle_ms: u64
+    datagram_size: u64
+    datagram_buffer: u64
+    bidi_streams: u64
+    uni_streams: u64
+    initial_rtt: u64
+    delay0: u64
+    bw0: u64
+    loss0: u64
+    dup0: u64
+    jitter0: u64
+    delay1: u64
+    bw1: u64
+    loss1: u64
+    dup1: u64
+    jitter1: u64
+    link0_down: Option<u64>
+    link0_up: Option<u64>
+    link1_down: Option<u64>
+    link1_up: Option<u64>
+    route_change: Option<(u64, u32)>
+    vanish_at: Option<u64>
+    vanish_server: bool
+    until: u64
+    bidi_len: u64
+    uni_len: u64
+    close_side_server: bool
+    abandon: bool
+    inject: bool
+    packet_threshold: u64
+    app_interval: u64
+    write_chunk: u64
+    client_small: bool
+    backup_path: bool
+    open_early: bool
+    first_burst: u64
+    pause_until: u64
+    stall_from: u64
+    stall_to: u64
+    late: Option<(u64, u64, u64)>
+}
+
+priv fn conn_spec_for(index: u64) -> ConnRunSpec {
+    let kind: u64 = 0
+    let round: u64 = 0
+    if index < 44 {
+        kind = index % 11
+        round = index / 11
+    } else {
+        kind = 11 + (index - 44)
+        round = 0
+    }
+    let s = ConnRunSpec {
+        kind,
+        round,
+        max_paths: 1,
+        window: 1 << 20,
+        key_update_after: 1 << 23,
+        keep_alive: .None,
+        idle_ms: 10_000,
+        datagram_size: 0,
+        datagram_buffer: 65536,
+        bidi_streams: 64,
+        uni_streams: 64,
+        initial_rtt: 120_000 + round * 40_000,
+        delay0: 12_000 + round * 4_000,
+        bw0: 1_000_000 + round * 100_000,
+        loss0: 0,
+        dup0: 0,
+        jitter0: 0,
+        delay1: 34_000 + round * 6_000,
+        bw1: 600_000 + round * 50_000,
+        loss1: 0,
+        dup1: 0,
+        jitter1: 0,
+        link0_down: .None,
+        link0_up: .None,
+        link1_down: .None,
+        link1_up: .None,
+        route_change: .None,
+        vanish_at: .None,
+        vanish_server: false,
+        until: 1_800_000 + round * 150_000,
+        bidi_len: 700 + round * 120,
+        uni_len: 360 + round * 50,
+        close_side_server: round % 2 == 1,
+        abandon: false,
+        inject: false,
+        packet_threshold: 3,
+        app_interval: 70_000,
+        write_chunk: 420,
+        client_small: false,
+        backup_path: true,
+        open_early: false,
+        first_burst: 0,
+        pause_until: 0,
+        stall_from: 0,
+        stall_to: 0,
+        late: .None,
+    }
+    if kind == 0 {
+        s.window = if round % 2 == 0 { 1024 } else { 1 << 20 }
+        s.bidi_len = 900 + round * 150
+        s.uni_len = 480 + round * 80
+        if round >= 2 {
+            s.jitter0 = 4_000
+        }
+        s.bw0 = 400_000
+    } else if kind == 1 {
+        s.datagram_size = 1200
+        s.datagram_buffer = 260 + round * 160
+        s.bidi_len = 260
+        s.uni_len = 140
+        s.delay0 = 8_000
+        s.bw0 = 600_000
+        s.until = 2_000_000 + round * 150_000
+        if round == 3 {
+            s.link0_down = .Some(700_000)
+            s.link0_up = .Some(1_050_000)
+        }
+    } else if kind == 2 {
+        s.max_paths = (3 + (round % 2)).to_u32()
+        s.datagram_size = 1200
+        s.window = if round % 2 == 0 { 1536 } else { 1 << 20 }
+        s.bidi_len = 800 + round * 100
+        s.uni_len = 400
+        s.abandon = round > 0
+        s.delay0 = 10_000
+        s.bw0 = 800_000
+        s.delay1 = 22_000
+        s.bw1 = 400_000
+        s.until = 2_600_000 + round * 200_000
+        if round >= 2 {
+            s.loss0 = 15
+            s.dup0 = 30
+            s.jitter0 = 3_000
+        }
+    } else if kind == 3 {
+        s.max_paths = (2 + (round % 2)).to_u32()
+        s.datagram_size = 1200
+        s.window = if round % 2 == 0 { 1536 } else { 1 << 20 }
+        s.bidi_len = 1000 + round * 100
+        s.uni_len = 500
+        s.abandon = true
+        s.initial_rtt = 100_000 + round * 30_000
+        s.delay0 = 18_000 + round * 3_000
+        s.bw0 = 180_000 + round * 30_000
+        s.loss0 = 25 + round * 10
+        s.dup0 = 40 + round * 10
+        s.jitter0 = 8_000 + round * 1_000
+        s.delay1 = 30_000
+        s.bw1 = 150_000
+        s.loss1 = 50
+        s.dup1 = 50
+        s.jitter1 = 15_000
+        s.link0_down = .Some(1_000_000 + round * 100_000)
+        s.link0_up = .Some(1_500_000 + round * 100_000)
+        if round >= 1 {
+            s.link1_down = .Some(2_000_000)
+            s.link1_up = .Some(2_300_000)
+        }
+        s.until = 4_200_000 + round * 200_000
+    } else if kind == 4 {
+        s.key_update_after = 2 + round
+        s.bidi_len = 1200 + round * 100
+        s.uni_len = 600
+        s.datagram_size = 1200
+        s.delay0 = 10_000
+        s.bw0 = 500_000
+        if round >= 1 {
+            s.loss0 = 30
+            s.jitter0 = 5_000
+            if round >= 2 {
+                s.dup0 = 40
+            }
+        }
+        s.until = 3_200_000 + round * 200_000
+    } else if kind == 5 {
+        s.keep_alive = .Some(60_000 + round * 15_000)
+        s.idle_ms = 160 + round * 40
+        s.vanish_at = .Some(650_000 + round * 50_000)
+        s.vanish_server = round % 2 == 0
+        s.bidi_len = 220
+        s.uni_len = 120
+        s.delay0 = 10_000
+        s.bw0 = 800_000
+        s.until = 2_400_000 + round * 200_000
+    } else if kind == 6 {
+        s.close_side_server = round % 2 == 1
+        s.bidi_len = 600 + round * 80
+        s.uni_len = 300
+        s.window = if round % 2 == 0 { 1536 } else { 1 << 20 }
+        s.datagram_size = 1200
+        s.delay0 = 12_000
+        s.bw0 = 500_000
+        if round >= 2 {
+            s.loss0 = 20
+            s.dup0 = 30
+        }
+        s.until = 2_200_000 + round * 150_000
+    } else if kind == 7 {
+        s.bidi_len = 500 + round * 80
+        s.uni_len = 260
+        s.delay0 = 12_000
+        s.bw0 = 600_000
+        s.until = 2_000_000 + round * 150_000
+    } else if kind == 8 {
+        let change = 700_000 + round * 80_000
+        s.route_change = .Some((change, 1))
+        s.bidi_len = 900 + round * 100
+        s.uni_len = 450
+        s.window = if round % 2 == 0 { 1536 } else { 1 << 20 }
+        s.datagram_size = 1200
+        s.delay0 = 14_000
+        s.bw0 = 500_000
+        s.delay1 = 20_000 + round * 4_000
+        s.bw1 = 200_000 + round * 30_000
+        if round >= 2 {
+            s.loss1 = 20
+        }
+        if round >= 1 {
+            s.jitter1 = 5_000
+        }
+        s.link0_down = .Some(change)
+        s.link0_up = .None
+        s.until = 3_200_000 + round * 200_000
+    } else if kind == 9 {
+        s.inject = true
+        s.max_paths = if round % 2 == 1 { 2 } else { 1 }
+        s.datagram_size = 1200
+        s.window = if round % 2 == 0 { 1536 } else { 1 << 20 }
+        s.bidi_len = 800 + round * 100
+        s.uni_len = 400
+        s.delay0 = 12_000
+        s.bw0 = 500_000
+        s.loss0 = 8 + round * 4
+        s.dup0 = 25
+        s.jitter0 = 4_000
+        s.delay1 = 25_000
+        s.bw1 = 300_000
+        s.loss1 = 10
+        s.dup1 = 20
+        s.jitter1 = 6_000
+        s.until = 2_800_000 + round * 200_000
+    } else if kind == 10 {
+        s.bidi_streams = 1
+        s.uni_streams = 1
+        s.bidi_len = 140 + round * 20
+        s.uni_len = 90 + round * 10
+        s.delay0 = 10_000
+        s.bw0 = 800_000
+        s.until = 2_200_000 + round * 150_000
+    } else if kind == 11 {
+        // Keep-alive on with two paths, one of them idle.
+        s.max_paths = 2
+        s.keep_alive = .Some(60_000)
+        s.backup_path = true
+        s.app_interval = 30_000
+        s.bidi_len = 6000
+        s.uni_len = 3000
+        s.delay0 = 10_000
+        s.bw0 = 800_000
+        s.delay1 = 25_000
+        s.bw1 = 400_000
+        s.until = 2_500_000
+    } else if kind == 12 || kind == 13 {
+        // A packet threshold other than 3 under reordering.
+        s.packet_threshold = if kind == 12 { 1000 } else { 1 }
+        s.app_interval = 50_000
+        s.write_chunk = 20_000
+        s.bidi_len = 100_000
+        s.uni_len = 50_000
+        s.delay0 = 30_000
+        s.bw0 = 2_000_000
+        s.jitter0 = 12_000
+        s.loss0 = 0
+        s.dup0 = 0
+        s.until = 2_500_000
+    } else if kind == 14 {
+        // A congestion window larger than one pacer burst, so packets are held back.
+        s.app_interval = 70_000
+        s.write_chunk = 500_000
+        s.bidi_len = 300_000
+        s.uni_len = 150_000
+        s.delay0 = 20_000
+        s.bw0 = 2_000_000
+        s.until = 3_000_000
+    } else if kind == 15 {
+        // A path cut while small writes go on every 5 ms.
+        s.max_paths = 2
+        s.backup_path = false
+        s.app_interval = 5_000
+        s.write_chunk = 50
+        s.bidi_len = 20_000
+        s.uni_len = 15_000
+        s.delay0 = 5_000
+        s.bw0 = 1_000_000
+        s.delay1 = 8_000
+        s.bw1 = 1_000_000
+        s.link0_down = .Some(600_000)
+        s.link0_up = .None
+        s.until = 2_000_000
+    } else if kind == 16 {
+        // One path idle for more than a second while the other sends.
+        s.max_paths = 2
+        s.backup_path = false
+        s.app_interval = 5_000
+        s.write_chunk = 50
+        s.bidi_len = 25_000
+        s.uni_len = 25_000
+        s.delay0 = 5_000
+        s.bw0 = 2_000_000
+        s.delay1 = 120_000
+        s.bw1 = 2_000_000
+        s.until = 3_000_000
+    } else if kind == 17 {
+        // A peer whose address is not validated yet and has an ACK due.
+        s.client_small = true
+        s.keep_alive = .Some(40_000)
+        s.app_interval = 5_000
+        s.write_chunk = 200_000
+        s.bidi_len = 200_000
+        s.uni_len = 200_000
+        s.delay0 = 5_000
+        s.bw0 = 2_000_000
+        s.delay1 = 5_000
+        s.bw1 = 2_000_000
+        s.link0_down = .Some(700_000)
+        s.route_change = .Some((700_000, 1))
+        s.until = 2_000_000
+    } else if kind == 18 {
+        // The slow path does not fill in for the pacer of the fast one.
+        s.max_paths = 2
+        s.backup_path = false
+        s.open_early = true
+        s.app_interval = 70_000
+        s.write_chunk = 500_000
+        s.bidi_len = 300_000
+        s.uni_len = 150_000
+        s.delay0 = 10_000
+        s.bw0 = 2_000_000
+        s.delay1 = 15_000
+        s.bw1 = 2_000_000
+        s.until = 3_000_000
+    } else if kind == 20 {
+        // The faster path is the backup, and stays unused although the other one is full.
+        s.max_paths = 2
+        s.app_interval = 60_000
+        s.write_chunk = 60_000
+        s.bidi_len = 300_000
+        s.uni_len = 200_000
+        s.delay0 = 20_000
+        s.delay1 = 5_000
+        s.bw1 = 1_000_000
+        s.until = 1_500_000
+    } else if kind == 21 {
+        // The server is not heard until its window is full, and then its first packet is lost.
+        s.late = .Some((0, 11_175_000, 100_000_000))
+        s.idle_ms = 60_000
+        s.app_interval = 500_000
+        s.until = 14_000_000
+    } else if kind == 22 {
+        // Answers that come after the path was given up.
+        s.max_paths = 2
+        s.backup_path = false
+        s.app_interval = 5_000
+        s.write_chunk = 50
+        s.bidi_len = 20_000
+        s.uni_len = 15_000
+        s.delay0 = 5_000
+        s.bw0 = 1_000_000
+        s.delay1 = 8_000
+        s.bw1 = 1_000_000
+        s.late = .Some((600_000, 900_000, 60_000))
+        s.until = 2_000_000
+    } else {
+        // The window grows while ACKs arrive with the pacer holding the rest.
+        s.app_interval = 70_000
+        s.write_chunk = 500_000
+        s.bidi_len = 310_000
+        s.uni_len = 0
+        s.first_burst = 250_000
+        s.pause_until = 500_000
+        s.stall_from = 560_001
+        s.stall_to = 640_000
+        s.delay0 = 25_000
+        s.bw0 = 10_000_000
+        s.until = 1_500_000
+    }
+    s
+}
+
+priv fn conn_cid_of(seed: u8, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < len {
+        out.push(seed.wrapping_mul(31).wrapping_add(i.to_u8()).wrapping_add(1))
+        i += 1
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+priv struct ConnLink {
+    delay: u64
+    bandwidth: u64
+    loss: u64
+    dup: u64
+    jitter: u64
+    up: bool
+    free_to_server: u64
+    free_to_client: u64
+    down_at: Option<u64>
+    up_at: Option<u64>
+}
+
+priv struct ConnFlight {
+    at: u64
+    seq: u64
+    to_server: bool
+    route: u32
+    data: Vec<u8>
+}
+
+priv struct ConnNet {
+    links: [ConnLink; 2]
+    // What the server sends on the first link from one time to another takes so much longer.
+    late: Option<(u64, u64, u64)>
+    flights: Vec<ConnFlight>
+    seq: u64
+    remapped: bool
+    remap_old: u32
+    remap_new: u32
+    route_change_at: Option<(u64, u32)>
+    vanish_at: Option<u64>
+    vanish_server: bool
+    captured: Vec<Vec<u8>>
+    inject_at: Option<u64>
+    inject_step: u64
+}
+
+priv fn conn_net_new(spec: ConnRunSpec) -> ConnNet {
+    ConnNet {
+        links: [
+            ConnLink {
+                delay: spec.delay0,
+                bandwidth: spec.bw0,
+                loss: spec.loss0,
+                dup: spec.dup0,
+                jitter: spec.jitter0,
+                up: true,
+                free_to_server: 0,
+                free_to_client: 0,
+                down_at: spec.link0_down,
+                up_at: spec.link0_up,
+            },
+            ConnLink {
+                delay: spec.delay1,
+                bandwidth: spec.bw1,
+                loss: spec.loss1,
+                dup: spec.dup1,
+                jitter: spec.jitter1,
+                up: true,
+                free_to_server: 0,
+                free_to_client: 0,
+                down_at: spec.link1_down,
+                up_at: spec.link1_up,
+            },
+        ],
+        late: spec.late,
+        flights: Vec.new(),
+        seq: 0,
+        remapped: false,
+        remap_old: 0,
+        remap_new: 0,
+        route_change_at: spec.route_change,
+        vanish_at: spec.vanish_at,
+        vanish_server: spec.vanish_server,
+        captured: Vec.new(),
+        inject_at: if spec.inject { .Some(420_000) } else { .None },
+        inject_step: 0,
+    }
+}
+
+priv fn conn_net_emit(
+    mut t: Trace,
+    mut net: ConnNet,
+    now: u64,
+    from_server: bool,
+    engine_route: u32,
+    data: [u8],
+) {
+    let vanished = match net.vanish_at {
+        .Some(v) => now >= v && ((from_server && net.vanish_server) || (!from_server && !net.vanish_server)),
+        .None => false,
+    }
+    if vanished {
+        return
+    }
+    let wire = if !from_server && net.remapped && engine_route == net.remap_old {
+        net.remap_new
+    } else {
+        engine_route
+    }
+    if wire > 2 {
+        return
+    }
+    let idx: u64 = if wire == 0 { 0 } else { 1 }
+    if !net.links[idx].up {
+        return
+    }
+    let loss = net.links[idx].loss
+    if loss > 0 && t.lcg.next(1000) < loss {
+        return
+    }
+    let len = data.len()
+    let bw = net.links[idx].bandwidth
+    let serial = if bw > 0 { (len * 1_000_000 + bw - 1) / bw } else { 0 }
+    let free = if from_server {
+        net.links[idx].free_to_client
+    } else {
+        net.links[idx].free_to_server
+    }
+    let begin = if free > now { free } else { now }
+    let depart = begin + serial
+    if from_server {
+        net.links[idx].free_to_client = depart
+    } else {
+        net.links[idx].free_to_server = depart
+    }
+    let jitter = net.links[idx].jitter
+    let extra = if jitter > 0 { t.lcg.next(jitter + 1) } else { 0 }
+    let at = depart.saturating_add(net.links[idx].delay).saturating_add(extra)
+    if net.late is .Some((from, to, longer)) {
+        if from_server && idx == 0 && depart >= from && depart < to {
+            at = at.saturating_add(longer)
+        }
+    }
+    let to_server = !from_server
+    net.seq += 1
+    net.flights.push(ConnFlight {
+        at,
+        seq: net.seq,
+        to_server,
+        route: wire,
+        data: conn_bytes_copy(data),
+    })
+    let dup = net.links[idx].dup
+    if dup > 0 && t.lcg.next(1000) < dup {
+        let late = 1 + t.lcg.next(20_000)
+        net.seq += 1
+        net.flights.push(ConnFlight {
+            at: at.saturating_add(late),
+            seq: net.seq,
+            to_server,
+            route: wire,
+            data: conn_bytes_copy(data),
+        })
+    }
+    if net.inject_at.is_some() {
+        net.captured.push(conn_bytes_copy(data))
+        if net.captured.len() > 8 {
+            let gone = net.captured.try_remove(0)
+        }
+    }
+    let inject_due = match net.inject_at {
+        .Some(tt) => now >= tt,
+        .None => false,
+    }
+    if inject_due {
+        net.inject_at = .Some(now + 180_000)
+        if net.captured.len() > 0 {
+            let pick = t.lcg.next(net.captured.len())
+            let bad = net.captured[pick].clone()
+            let bad_kind = net.inject_step % 3
+            net.inject_step += 1
+            if bad.len() == 0 {
+                bad.push(t.lcg.next(256).to_u8())
+            }
+            if bad_kind == 0 {
+                let keep = t.lcg.next(bad.len() + 1)
+                bad.truncate(keep)
+            } else if bad_kind == 1 {
+                let flips = 1 + t.lcg.next(4)
+                let j: u64 = 0
+                while j < flips {
+                    let pos = t.lcg.next(bad.len())
+                    let bit = t.lcg.next(8)
+                    bad[pos] ^= (1u64 << bit).to_u8()
+                    j += 1
+                }
+            } else {
+                let blen = 1 + t.lcg.next(1200)
+                bad.clear()
+                let j: u64 = 0
+                while j < blen {
+                    bad.push(t.lcg.next(256).to_u8())
+                    j += 1
+                }
+            }
+            let to_bad_server = t.lcg.next(2) == 0
+            let bad_route: u32 = if to_bad_server { 0 } else { wire }
+            let delay = 1 + t.lcg.next(25_000)
+            net.seq += 1
+            net.flights.push(ConnFlight {
+                at: at.saturating_add(delay),
+                seq: net.seq,
+                to_server: to_bad_server,
+                route: bad_route,
+                data: bad,
+            })
+        }
+    }
+}
+
+priv fn conn_process_net_changes(mut t: Trace, now: u64, mut net: ConnNet) {
+    let i: u64 = 0
+    while i < 2 {
+        if net.links[i].up {
+            let down_at = net.links[i].down_at
+            if down_at is .Some(d) {
+                if now >= d {
+                    net.links[i].up = false
+                    net.links[i].down_at = .None
+                    t.text("connection net t=")
+                    t.num(now)
+                    t.text(" route=")
+                    t.num(i)
+                    t.text(" up=false")
+                    t.nl()
+                }
+            }
+        } else {
+            let up_at = net.links[i].up_at
+            if up_at is .Some(u) {
+                if now >= u {
+                    net.links[i].up = true
+                    net.links[i].up_at = .None
+                    t.text("connection net t=")
+                    t.num(now)
+                    t.text(" route=")
+                    t.num(i)
+                    t.text(" up=true")
+                    t.nl()
+                }
+            }
+        }
+        i += 1
+    }
+    match net.route_change_at {
+        .Some(change) => {
+            if now >= change.0 {
+                net.remapped = true
+                net.remap_old = 0
+                net.remap_new = change.1
+                net.route_change_at = .None
+                t.text("connection net t=")
+                t.num(now)
+                t.text(" route_change=old:")
+                t.num(0)
+                t.text(",new:")
+                t.num(change.1.to_u64())
+                t.nl()
+            }
+        }
+        .None => {}
+    }
+}
+
+// Pops the earliest flight due at `now` (ties by insertion order).
+priv fn conn_pop_due(mut net: ConnNet, now: u64) -> Option<ConnFlight> {
+    let best: Option<u64> = .None
+    let i: u64 = 0
+    while i < net.flights.len() {
+        let f_at = net.flights[i].at
+        if f_at <= now {
+            match best {
+                .None => best = .Some(i),
+                .Some(b) => {
+                    let cur_at = net.flights[b].at
+                    let cur_seq = net.flights[b].seq
+                    if f_at < cur_at || (f_at == cur_at && net.flights[i].seq < cur_seq) {
+                        best = .Some(i)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    match best {
+        .Some(b) => net.flights.try_remove(b),
+        .None => .None,
+    }
+}
+
+priv fn conn_next_flight_time(net: ConnNet) -> Option<u64> {
+    let best: Option<u64> = .None
+    let i: u64 = 0
+    while i < net.flights.len() {
+        let at = net.flights[i].at
+        best = match best {
+            .None => .Some(at),
+            .Some(b) => .Some(if at < b { at } else { b }),
+        }
+        i += 1
+    }
+    best
+}
+
+priv fn conn_datagram_error_name(e: quiqed.engine.connection.DatagramError) -> str {
+    match e {
+        .Unsupported => "Unsupported"
+        .TooLarge => "TooLarge"
+        .Full => "Full"
+        .Closed => "Closed"
+    }
+}
+
+priv fn conn_path_error_name(e: quiqed.engine.connection.PathError) -> str {
+    match e {
+        .Unavailable => "Unavailable"
+        .LastPath => "LastPath"
+        .Unknown => "Unknown"
+    }
+}
+
+priv struct ConnApp {
+    is_server: bool
+    connected: bool
+    bidi: Option<u64>
+    uni: Option<u64>
+    extra_path: Option<u32>
+    recv: Vec<u64>
+    out_bidi: Vec<u8>
+    bidi_off: u64
+    out_uni: Vec<u8>
+    uni_off: u64
+    finish_bidi: bool
+    finish_uni: bool
+    bidi_fin_sent: bool
+    uni_fin_sent: bool
+    step: u64
+    hash: u64
+    total_read: u64
+    dgrams_sent: u64
+    dgrams_got: u64
+    dgram_seq: u64
+    tag: u64
+    extra_opens: u64
+}
+
+priv fn conn_app_new(is_server: bool, spec: ConnRunSpec, seed: u64) -> ConnApp {
+    let side_tag: u64 = if is_server { 0x2222000000000000 } else { 0x1111000000000000 }
+    let bidi_len = if is_server || !spec.client_small { spec.bidi_len } else { 0 }
+    let uni_len = if is_server || !spec.client_small { spec.uni_len } else { 0 }
+    ConnApp {
+        is_server,
+        connected: false,
+        bidi: .None,
+        uni: .None,
+        extra_path: .None,
+        recv: Vec.new(),
+        out_bidi: conn_make_payload(seed ^ side_tag ^ 0x0b1d0001, bidi_len),
+        bidi_off: 0,
+        out_uni: conn_make_payload(seed ^ side_tag ^ 0x0a110002, uni_len),
+        uni_off: 0,
+        finish_bidi: false,
+        finish_uni: false,
+        bidi_fin_sent: false,
+        uni_fin_sent: false,
+        step: 0,
+        hash: conn_fnv_init(),
+        total_read: 0,
+        dgrams_sent: 0,
+        dgrams_got: 0,
+        dgram_seq: 0,
+        tag: seed ^ side_tag ^ 0x0d000003,
+        extra_opens: 0,
+    }
+}
+
+priv fn conn_app_drain_writes(
+    mut conn: quiqed.engine.connection.Connection,
+    mut app: ConnApp,
+    spec: ConnRunSpec,
+    now: u64,
+) {
+    let chunk = spec.write_chunk
+    match app.bidi {
+        .Some(id) => {
+            let len = app.out_bidi.len()
+            let cap = if spec.first_burst > 0 && now < spec.pause_until {
+                if len < spec.first_burst { len } else { spec.first_burst }
+            } else {
+                len
+            }
+            if app.bidi_off < cap {
+                let left = cap - app.bidi_off
+                let n = if left < chunk { left } else { chunk }
+                let ok = true
+                let w: u64 = 0
+                try {
+                    w = conn.streams.write(id, app.out_bidi[app.bidi_off..app.bidi_off + n])?
+                } catch {
+                    _ => { ok = false }
+                }
+                if ok {
+                    app.bidi_off += w
+                } else {
+                    app.bidi_off = len
+                }
+            }
+            if app.bidi_off == len && app.finish_bidi && !app.bidi_fin_sent {
+                try {
+                    conn.streams.finish(id)?
+                } catch {
+                    _ => {}
+                }
+                app.bidi_fin_sent = true
+            }
+        }
+        .None => {}
+    }
+    match app.uni {
+        .Some(id) => {
+            let len = app.out_uni.len()
+            let cap = if spec.first_burst > 0 && now < spec.pause_until {
+                if len < spec.first_burst { len } else { spec.first_burst }
+            } else {
+                len
+            }
+            if app.uni_off < cap {
+                let left = cap - app.uni_off
+                let n = if left < chunk { left } else { chunk }
+                let ok = true
+                let w: u64 = 0
+                try {
+                    w = conn.streams.write(id, app.out_uni[app.uni_off..app.uni_off + n])?
+                } catch {
+                    _ => { ok = false }
+                }
+                if ok {
+                    app.uni_off += w
+                } else {
+                    app.uni_off = len
+                }
+            }
+            if app.uni_off == len && app.finish_uni && !app.uni_fin_sent {
+                try {
+                    conn.streams.finish(id)?
+                } catch {
+                    _ => {}
+                }
+                app.uni_fin_sent = true
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn conn_app_drain_reads(
+    mut conn: quiqed.engine.connection.Connection,
+    mut app: ConnApp,
+    spec: ConnRunSpec,
+) {
+    loop {
+        match conn.streams.accept(.Bi) {
+            .Some(id) => app.recv.push(id),
+            .None => break,
+        }
+    }
+    loop {
+        match conn.streams.accept(.Uni) {
+            .Some(id) => app.recv.push(id),
+            .None => break,
+        }
+    }
+    let i: u64 = 0
+    while i < app.recv.len() {
+        let id = app.recv[i]
+        loop {
+            let buf = [0u8; 160]
+            let outcome: u64 = try {
+                let rd = conn.streams.read(id, mut buf)?
+                match rd {
+                    .Data(n) => {
+                        app.hash = conn_fnv_update(app.hash, buf[..n])
+                        app.total_read += n
+                        1
+                    }
+                    .Blocked => 0,
+                    .Finished => 2,
+                }
+            } catch {
+                _ => 3
+            }
+            if outcome == 0 || outcome == 3 {
+                break
+            }
+            if outcome == 2 {
+                if spec.kind == 10 {
+                    try {
+                        conn.streams.finish(id)?
+                    } catch {
+                        _ => {}
+                    }
+                }
+                break
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn conn_app_drain_datagrams(mut conn: quiqed.engine.connection.Connection, mut app: ConnApp) {
+    loop {
+        let d = match conn.receive_datagram() {
+            .Some(v) => v,
+            .None => break,
+        }
+        app.dgrams_got += 1
+        let ignored = d.len()
+    }
+}
+
+priv fn conn_app_send_dgram(
+    mut t: Trace,
+    now: u64,
+    mut conn: quiqed.engine.connection.Connection,
+    mut app: ConnApp,
+    drop_oldest: bool,
+) {
+    let size = 24 + ((app.dgram_seq * 37) % 5) * 19
+    let tag = app.tag ^ app.dgram_seq.wrapping_mul(0x9e3779b9)
+    let data = conn_make_payload(tag, size)
+    let ok = true
+    let ename = ""
+    try {
+        conn.send_datagram(move data, drop_oldest)?
+    } catch {
+        e => {
+            ok = false
+            ename = conn_datagram_error_name(e)
+        }
+    }
+    t.text("connection dgram t=")
+    t.num(now)
+    t.text(" side=")
+    t.text(conn_side_name(app.is_server))
+    t.text(" seq=")
+    t.num(app.dgram_seq)
+    t.text(" size=")
+    t.num(size)
+    t.text(" drop=")
+    t.boolean(drop_oldest)
+    t.text(" -> ")
+    if ok {
+        app.dgrams_sent += 1
+        t.text("ok")
+    } else {
+        t.text("err ")
+        t.text(ename)
+    }
+    t.nl()
+    app.dgram_seq += 1
+}
+
+priv fn conn_app_send_batch(
+    mut t: Trace,
+    now: u64,
+    mut conn: quiqed.engine.connection.Connection,
+    mut app: ConnApp,
+    count: u64,
+    keep_first: bool,
+) {
+    let i: u64 = 0
+    while i < count {
+        let drop_oldest = !keep_first || (i % 2 == 1)
+        conn_app_send_dgram(mut t, now, mut conn, mut app, drop_oldest)
+        i += 1
+    }
+}
+
+priv fn conn_path_exists(conn: quiqed.engine.connection.Connection, id: u32) -> bool {
+    let paths = conn.paths()
+    let i: u64 = 0
+    while i < paths.len() {
+        if paths[i].id == id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn conn_app_open_path(
+    mut t: Trace,
+    now: u64,
+    is_server: bool,
+    mut conn: quiqed.engine.connection.Connection,
+    route: u32,
+) {
+    let ok = true
+    let path: u32 = 0
+    let ename = ""
+    try {
+        path = conn.open_path(now, route)?
+    } catch {
+        e => {
+            ok = false
+            ename = conn_path_error_name(e)
+        }
+    }
+    t.text("connection path t=")
+    t.num(now)
+    t.text(" side=")
+    t.text(conn_side_name(is_server))
+    t.text(" action=open route=")
+    t.num(route.to_u64())
+    t.text(" -> ")
+    if ok {
+        t.text("ok path=")
+        t.num(path.to_u64())
+    } else {
+        t.text("err ")
+        t.text(ename)
+    }
+    t.nl()
+}
+
+priv fn conn_app_set_backup(
+    mut t: Trace,
+    now: u64,
+    is_server: bool,
+    mut conn: quiqed.engine.connection.Connection,
+    path: u32,
+) {
+    let ok = true
+    let ename = ""
+    try {
+        conn.set_path_status(path, true)?
+    } catch {
+        e => {
+            ok = false
+            ename = conn_path_error_name(e)
+        }
+    }
+    t.text("connection path t=")
+    t.num(now)
+    t.text(" side=")
+    t.text(conn_side_name(is_server))
+    t.text(" action=backup path=")
+    t.num(path.to_u64())
+    t.text(" -> ")
+    if ok {
+        t.text("ok")
+    } else {
+        t.text("err ")
+        t.text(ename)
+    }
+    t.nl()
+}
+
+priv fn conn_app_abandon(
+    mut t: Trace,
+    now: u64,
+    is_server: bool,
+    mut conn: quiqed.engine.connection.Connection,
+    path: u32,
+    code: u64,
+) {
+    let ok = true
+    let ename = ""
+    try {
+        conn.abandon_path(now, path, code)?
+    } catch {
+        e => {
+            ok = false
+            ename = conn_path_error_name(e)
+        }
+    }
+    t.text("connection path t=")
+    t.num(now)
+    t.text(" side=")
+    t.text(conn_side_name(is_server))
+    t.text(" action=abandon path=")
+    t.num(path.to_u64())
+    t.text(" -> ")
+    if ok {
+        t.text("ok")
+    } else {
+        t.text("err ")
+        t.text(ename)
+    }
+    t.nl()
+}
+
+priv fn conn_app_step_action(
+    mut t: Trace,
+    now: u64,
+    mut conn: quiqed.engine.connection.Connection,
+    mut app: ConnApp,
+    spec: ConnRunSpec,
+) {
+    let step = app.step
+    if step >= APP_STEPS {
+        return
+    }
+    app.step += 1
+    if spec.kind == 10 && step >= 3 {
+        // Retry opening streams while the peer's limit blocks them; once the
+        // peer's MAX_STREAMS arrives the blocked open wakes with Available.
+        match conn.streams.open(.Bi) {
+            .Some(id) => {
+                app.recv.push(id)
+                try {
+                    conn.streams.finish(id)?
+                } catch {
+                    _ => {}
+                }
+                app.extra_opens += 1
+            }
+            .None => {}
+        }
+        match conn.streams.open(.Uni) {
+            .Some(id) => {
+                try {
+                    conn.streams.finish(id)?
+                } catch {
+                    _ => {}
+                }
+                app.extra_opens += 1
+            }
+            .None => {}
+        }
+    }
+    if step == 0 {
+        match conn.streams.open(.Bi) {
+            .Some(id) => {
+                app.bidi = .Some(id)
+                app.recv.push(id)
+            }
+            .None => {}
+        }
+    } else if step == 1 {
+        match conn.streams.open(.Uni) {
+            .Some(id) => app.uni = .Some(id),
+            .None => {}
+        }
+        if spec.kind == 10 {
+            app.finish_bidi = true
+            app.finish_uni = true
+        }
+        if spec.open_early && !app.is_server && spec.max_paths >= 2 {
+            conn_app_open_path(mut t, now, false, mut conn, 1)
+            app.extra_path = .Some(1)
+        }
+    } else if step == 2 {
+        if spec.datagram_size > 0 {
+            conn_app_send_batch(mut t, now, mut conn, mut app, 5, true)
+        }
+    } else if step == 3 {
+        if spec.max_paths >= 2 && !spec.open_early && !app.is_server {
+            conn_app_open_path(mut t, now, false, mut conn, 1)
+            app.extra_path = .Some(1)
+        }
+    } else if step == 4 {
+        if spec.kind != 7 {
+            app.finish_bidi = true
+            app.finish_uni = true
+        }
+        if spec.max_paths >= 4 && !app.is_server && spec.kind != 10 {
+            conn_app_open_path(mut t, now, false, mut conn, 2)
+        }
+    } else if step == 5 {
+        if spec.kind == 7 {
+            if !app.is_server {
+                match app.bidi {
+                    .Some(id) => {
+                        try {
+                            conn.streams.reset(id, 42)?
+                        } catch {
+                            _ => {}
+                        }
+                    }
+                    .None => {}
+                }
+            } else if app.recv.len() > 0 {
+                let id = app.recv[0]
+                try {
+                    conn.streams.stop(id, 7)?
+                } catch {
+                    _ => {}
+                }
+            }
+        } else if spec.datagram_size > 0 {
+            conn_app_send_batch(mut t, now, mut conn, mut app, 4, false)
+        }
+    } else if step == 6 {
+        if spec.kind == 7 {
+            if app.is_server {
+                match app.bidi {
+                    .Some(id) => {
+                        try {
+                            conn.streams.reset(id, 43)?
+                        } catch {
+                            _ => {}
+                        }
+                    }
+                    .None => {}
+                }
+                app.finish_uni = true
+            } else if app.recv.len() > 0 {
+                let id = app.recv[0]
+                try {
+                    conn.streams.stop(id, 8)?
+                } catch {
+                    _ => {}
+                }
+            }
+        } else if spec.max_paths >= 2 && spec.backup_path && !app.is_server {
+            if app.extra_path.is_some() {
+                conn_app_set_backup(mut t, now, false, mut conn, 1)
+            }
+        }
+        if spec.kind == 7 && !app.is_server {
+            app.finish_uni = true
+        }
+    } else if step == 7 {
+        if spec.max_paths >= 2 && spec.backup_path && app.is_server && spec.kind != 10 {
+            if conn_path_exists(conn, 1) {
+                conn_app_set_backup(mut t, now, true, mut conn, 1)
+            }
+        }
+        if spec.datagram_size > 0 {
+            conn_app_send_batch(mut t, now, mut conn, mut app, 3, true)
+        }
+    } else if step == 8 {
+        if spec.abandon && spec.max_paths >= 2 && !app.is_server {
+            if app.extra_path.is_some() && conn_path_exists(conn, 1) {
+                conn_app_abandon(mut t, now, false, mut conn, 1, 9 + spec.round)
+            }
+        }
+    } else if step == 9 {
+        if spec.datagram_size > 0 {
+            conn_app_send_batch(mut t, now, mut conn, mut app, 3, false)
+        }
+    } else if step == 10 {
+        if spec.kind == 6 && app.is_server == spec.close_side_server {
+            conn.close(now, 200 + spec.round, b"bye")
+            t.text("connection close t=")
+            t.num(now)
+            t.text(" side=")
+            t.text(conn_side_name(app.is_server))
+            t.text(" code=")
+            t.num(200 + spec.round)
+            t.nl()
+        }
+    } else if step == 11 {
+        if spec.datagram_size > 0 {
+            conn_app_send_batch(mut t, now, mut conn, mut app, 3, true)
+        }
+    }
+}
+
+priv fn conn_app_tick(
+    mut t: Trace,
+    now: u64,
+    is_server: bool,
+    mut conn: quiqed.engine.connection.Connection,
+    mut app: ConnApp,
+    spec: ConnRunSpec,
+    mut tlog: ConnTimeoutLog,
+) {
+    if !app.connected {
+        return
+    }
+    conn_app_drain_writes(mut conn, mut app, spec, now)
+    conn_put_state(mut t, now, is_server, conn, app)
+    conn_app_drain_reads(mut conn, mut app, spec)
+    conn_app_drain_datagrams(mut conn, mut app)
+    conn_app_step_action(mut t, now, mut conn, mut app, spec)
+    let ec = conn_drain_events(mut t, now, is_server, mut conn, mut app.connected)
+    let ignored = ec
+    conn_log_timeout(mut t, now, is_server, conn, mut tlog)
+}
+
+priv fn conn_transmit_side(
+    mut t: Trace,
+    mut net: ConnNet,
+    now: u64,
+    is_server: bool,
+    mut conn: quiqed.engine.connection.Connection,
+    mut tlog: ConnTimeoutLog,
+    mut connected: bool,
+) {
+    let buf: Vec<u8> = Vec.new()
+    let calls: u32 = 0
+    loop {
+        let result = conn.transmit(now, mut buf)
+        match result {
+            .Some(route) => {
+                let hash = conn_fnv_update(conn_fnv_init(), buf.view_of())
+                t.text("connection tx t=")
+                t.num(now)
+                t.text(" side=")
+                t.text(conn_side_name(is_server))
+                t.text(" route=")
+                t.num(route.to_u64())
+                t.text(" len=")
+                t.num(buf.len())
+                t.text(" hash=")
+                t.num(hash)
+                t.nl()
+                conn_net_emit(mut t, mut net, now, is_server, route, buf.view_of())
+                let ec = conn_drain_events(mut t, now, is_server, mut conn, mut connected)
+                let _ignored = ec
+                conn_log_timeout(mut t, now, is_server, conn, mut tlog)
+            }
+            .None => break,
+        }
+        calls += 1
+        if calls >= 128 {
+            break
+        }
+    }
+}
+
+priv fn conn_make_config(spec: ConnRunSpec) -> quiqed.engine.connection.Config {
+    let c = quiqed.engine.connection.Config.new()
+    c.params.max_idle_timeout = spec.idle_ms
+    c.params.initial_max_data = spec.window
+    c.params.initial_max_stream_data_bidi_local = spec.window
+    c.params.initial_max_stream_data_bidi_remote = spec.window
+    c.params.initial_max_stream_data_uni = spec.window
+    c.params.initial_max_streams_bidi = spec.bidi_streams
+    c.params.initial_max_streams_uni = spec.uni_streams
+    c.params.max_datagram_frame_size = spec.datagram_size
+    c.params.active_connection_id_limit = 4
+    c.mtu = 1200
+    c.keep_alive = spec.keep_alive
+    c.send_window = if spec.window < 8192 { spec.window * 2 } else { spec.window }
+    c.datagram_buffer = spec.datagram_buffer
+    c.initial_rtt = spec.initial_rtt
+    c.packet_threshold = spec.packet_threshold
+    c.key_update_after = spec.key_update_after
+    c.max_paths = spec.max_paths
+    c
+}
+
+priv fn conn_print_recv(
+    mut t: Trace,
+    now: u64,
+    is_server: bool,
+    route: u32,
+    len: u64,
+    hash: u64,
+) {
+    t.text("connection recv t=")
+    t.num(now)
+    t.text(" side=")
+    t.text(conn_side_name(is_server))
+    t.text(" route=")
+    t.num(route.to_u64())
+    t.text(" len=")
+    t.num(len)
+    t.text(" hash=")
+    t.num(hash)
+    t.nl()
+}
+
+priv fn conn_run_one(mut t: Trace, index: u64) {
+    let spec = conn_spec_for(index)
+    t.text("connection run index=")
+    t.num(index)
+    t.text(" kind=")
+    t.num(spec.kind)
+    t.text(" round=")
+    t.num(spec.round)
+    t.text(" max_paths=")
+    t.num(spec.max_paths.to_u64())
+    t.text(" window=")
+    t.num(spec.window)
+    t.text(" threshold=")
+    t.num(spec.packet_threshold)
+    t.nl()
+    let seed = t.lcg.full()
+    let client_ids = quiqed.engine.connection.Ids {
+        local: conn_cid_of(1, 8),
+        original: conn_cid_of(2, 8),
+        peer: .None,
+    }
+    let server_ids = quiqed.engine.connection.Ids {
+        local: conn_cid_of(3, 8),
+        original: conn_cid_of(2, 8),
+        peer: .Some(conn_cid_of(1, 8)),
+    }
+    let client_config = conn_make_config(spec)
+    let server_config = conn_make_config(spec)
+    let cp = client_config.params_for(.Client, client_ids)
+    let sp = server_config.params_for(.Server, server_ids)
+    let cp_wire = quiqed.engine.params.encode(cp)
+    let sp_wire = quiqed.engine.params.encode(sp)
+    let cc = quiqed.engine.fake_crypto.FakeCrypto.new(.Client, move cp_wire, client_ids.original.view_of(), seed)
+    let sc = quiqed.engine.fake_crypto.FakeCrypto.new(.Server, move sp_wire, server_ids.original.view_of(), seed)
+    let client = quiqed.engine.connection.Connection.client(move client_config, move cc, move client_ids, 0, 0)
+    let server = quiqed.engine.connection.Connection.server(move server_config, move sc, move server_ids, 0, 0)
+    let net = conn_net_new(spec)
+    let c_app = conn_app_new(false, spec, seed)
+    let s_app = conn_app_new(true, spec, seed)
+    let c_log = conn_timeout_log_new()
+    let s_log = conn_timeout_log_new()
+    let now = 0u64
+    conn_log_timeout(mut t, now, false, client, mut c_log)
+    conn_log_timeout(mut t, now, true, server, mut s_log)
+    let next_app = 1u64
+    let guard: u64 = 0
+    while now < spec.until {
+        guard += 1
+        if guard > 50000 {
+            t.text("connection guard")
+            t.nl()
+            break
+        }
+        conn_process_net_changes(mut t, now, mut net)
+        loop {
+            let f = match conn_pop_due(mut net, now) {
+                .Some(v) => v,
+                .None => break,
+            }
+            let to_server = f.to_server
+            let route = f.route
+            let data = f.data
+            let len = data.len()
+            let hash = conn_fnv_update(conn_fnv_init(), data.view_of())
+            if to_server {
+                let before = conn_fingerprint(server)
+                server.receive(now, route, mut data)
+                let ec = conn_drain_events(mut t, now, true, mut server, mut s_app.connected)
+                let after = conn_fingerprint(server)
+                if ec > 0 || before != after {
+                    conn_print_recv(mut t, now, true, route, len, hash)
+                }
+                conn_log_timeout(mut t, now, true, server, mut s_log)
+            } else {
+                let recv_route = if net.remapped && route == net.remap_new {
+                    net.remap_old
+                } else {
+                    route
+                }
+                let before = conn_fingerprint(client)
+                client.receive(now, recv_route, mut data)
+                let ec = conn_drain_events(mut t, now, false, mut client, mut c_app.connected)
+                let after = conn_fingerprint(client)
+                if ec > 0 || before != after {
+                    conn_print_recv(mut t, now, false, recv_route, len, hash)
+                }
+                conn_log_timeout(mut t, now, false, client, mut c_log)
+            }
+        }
+        while now >= next_app {
+            conn_app_tick(mut t, now, false, mut client, mut c_app, spec, mut c_log)
+            conn_app_tick(mut t, now, true, mut server, mut s_app, spec, mut s_log)
+            next_app += spec.app_interval
+        }
+        match client.timeout() {
+            .Some(d) => {
+                if d <= now {
+                    client.on_timeout(now)
+                    let ec = conn_drain_events(mut t, now, false, mut client, mut c_app.connected)
+                    let ignored = ec
+                    conn_log_timeout(mut t, now, false, client, mut c_log)
+                }
+            }
+            .None => {}
+        }
+        match server.timeout() {
+            .Some(d) => {
+                if d <= now {
+                    server.on_timeout(now)
+                    let ec = conn_drain_events(mut t, now, true, mut server, mut s_app.connected)
+                    let ignored = ec
+                    conn_log_timeout(mut t, now, true, server, mut s_log)
+                }
+            }
+            .None => {}
+        }
+        let stalled = spec.stall_to > spec.stall_from && now > spec.stall_from && now < spec.stall_to
+        if !stalled {
+            conn_transmit_side(mut t, mut net, now, false, mut client, mut c_log, mut c_app.connected)
+        }
+        conn_transmit_side(mut t, mut net, now, true, mut server, mut s_log, mut s_app.connected)
+        let tt = spec.until
+        let at_flight = conn_next_flight_time(net)
+        if at_flight is .Some(at) {
+            if at > now && at < tt {
+                tt = at
+            }
+        }
+        match client.timeout() {
+            .Some(d) => {
+                if d > now && d < tt {
+                    tt = d
+                }
+            }
+            .None => {}
+        }
+        match server.timeout() {
+            .Some(d) => {
+                if d > now && d < tt {
+                    tt = d
+                }
+            }
+            .None => {}
+        }
+        if next_app > now && next_app < tt {
+            tt = next_app
+        }
+        let li: u64 = 0
+        while li < 2 {
+            match net.links[li].down_at {
+                .Some(d) => {
+                    if d > now && d < tt {
+                        tt = d
+                    }
+                }
+                .None => {}
+            }
+            match net.links[li].up_at {
+                .Some(u) => {
+                    if u > now && u < tt {
+                        tt = u
+                    }
+                }
+                .None => {}
+            }
+            li += 1
+        }
+        match net.route_change_at {
+            .Some(change) => {
+                if change.0 > now && change.0 < tt {
+                    tt = change.0
+                }
+            }
+            .None => {}
+        }
+        if tt <= now {
+            tt = now + 1
+        }
+        now = tt
+    }
+    let cs = client.stats()
+    let ss = server.stats()
+    conn_put_stats(mut t, now, false, cs)
+    conn_put_stats(mut t, now, true, ss)
+    conn_put_paths(mut t, now, false, client)
+    conn_put_paths(mut t, now, true, server)
+    t.text("connection end run=")
+    t.num(index)
+    t.text(" side=client hash=")
+    t.num(c_app.hash)
+    t.text(" read=")
+    t.num(c_app.total_read)
+    t.text(" dgrams_sent=")
+    t.num(c_app.dgrams_sent)
+    t.text(" dgrams_got=")
+    t.num(c_app.dgrams_got)
+    t.nl()
+    t.text("connection end run=")
+    t.num(index)
+    t.text(" side=server hash=")
+    t.num(s_app.hash)
+    t.text(" read=")
+    t.num(s_app.total_read)
+    t.text(" dgrams_sent=")
+    t.num(s_app.dgrams_sent)
+    t.text(" dgrams_got=")
+    t.num(s_app.dgrams_got)
+    t.nl()
+    conn_put_state(mut t, now, false, client, c_app)
+    conn_put_state(mut t, now, true, server, s_app)
+}
+
+pub fn Trace.trace_connection(mut t: Trace) {
+    let index: u64 = 0
+    while index < 56 {
+        conn_run_one(mut t, index)
+        index += 1
+    }
+}

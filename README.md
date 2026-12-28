@@ -1,19 +1,32 @@
-# Rattleで書いたQUIC
+# quiqed
 
-- 対応しているもの: QUIC v1、ストリーム、DATAGRAM、接続の移動、複数経路。
-- まだないもの: 0-RTT、Retry、MTU探索、ECN。データグラムは1200バイトに固定。
-- 確かめた環境: Windows x86-64だけ。
+[Rattle](https://github.com/rattle-foundation/rattle)だけで書いたものと、[Blood](https://github.com/anomalyco/blood)だけで書いたもの、2つのQUICライブラリ。名前はQUIC + Q.E.D.。複数の回線を1本の接続で同時に使える（[Multipath QUIC draft-21](https://www.ietf.org/archive/id/draft-ietf-quic-multipath-21.html)）。通信中に回線が1本切れても、残りの回線で続く。
+
+2つを同じ機能で保守するのは、互いに見つけられない誤りを見つけるため。Rattleでは、コードや手順がどんな場合でも正しいことを証明する。Bloodでは、起こりうる順番をしらみつぶしに調べ、壊れた通信路を再現できる形で動かす。答え合わせには仕様書から作った同じ問題を使う。役割の分担と残りの作業は[計画](docs/plan.md)にある。
+
+開発中で、まだ本番には使えない。暗号は専門家の監査を受けていない。
+
+| | Rattle | Blood |
+|---|---|---|
+| 接続の処理（複数経路、ストリーム、損失からの回復） | ある | ある |
+| 暗号 | AES以外はある | まだ |
+| TLS 1.3 | まだ | まだ |
+| UDPとエンドポイント | まだ | まだ |
+
+どちらにもまだないもの: 0-RTT、Retry、MTU探索、ECN。データグラムは1200バイトに固定。確かめた環境はWindows x86-64だけ。
 
 ## 構成
 
 ```text
-crypto/        自作の暗号
-rattle/        接続の処理。I/Oも時計も持たない
-blood_engine/  同じ処理をBloodに移植したもの
-proof/         AnTTの証明と、実行コードとの照合
+rattle/      純Rattle版。engine/ 接続の処理（I/Oも時計も持たない）、crypto/ 暗号
+blood/       純Blood版。中のフォルダーは同じ
+spec/        仕様書と公開データから作った問題。両方に同じものを出す
+proof/       AnTTの証明と、実行コードとの照合
+interop/     2つの版を互いに比べる試験
+docs/        計画と設計
 ```
 
-`rattle/`のソースはRattleとrustcのどちらでもコンパイルできる範囲で書いてある。判断の理由は[設計](docs/design.md)、開発中の判断の記録は[decisions.tsv](decisions.tsv)にある。
+判断の理由は[設計](docs/design.md)、開発中の判断の記録は[decisions.tsv](decisions.tsv)にある。
 
 ## 証明
 
@@ -30,13 +43,13 @@ AnTTで書いたモデルについて、どの順番で何が起きても成り�
 
 証明の対象はモデルで、Rattleのコードそのものではない。両者が同じ動きをすることは、`proof/check_*.py`が同じ入力を与えて照合する。わざと誤りを入れたコードを見分けることも、その都度確かめている。パケットの読み書き、タイマー、TLSは証明の対象外で、試験だけで確かめている。
 
-コードに直接書くRattleの証明は使っていない。いまのRattleではLinuxでしか検査できず、開発したWindowsでは確かめられないため。
+コードに直接書くRattleの証明は、これから足す。いまのRattleではLinuxでしか検査できない。
 
-## Bloodへの移植
+## 2つの版の比較
 
-`rattle/`の接続処理をすべて`blood_engine/`に移植した。シミュレートした通信路で56通りの接続を両方に通し、送受信、タイマー、イベントの記録が1行も違わないことを`compare_blood.py`が確かめる。
+Blood版の接続の処理は、`rattle/engine/`を移植したもの。シミュレートした通信路で56通りの接続を両方に通し、送受信、タイマー、イベントの記録が1行も違わないことを`interop/compare_engines.py`が確かめる。
 
-編集してから実行ファイルができるまでの時間（ms、5回の中央値、`bench_engine.py`）は次のとおり。どちらも約17,000行ある。
+編集してから実行ファイルができるまでの時間（ms、5回の中央値、`interop/bench_engines.py`）は次のとおり。どちらも約17,000行ある。
 
 | | Rattle | Blood |
 |---|---:|---:|
@@ -51,7 +64,8 @@ AnTTで書いたモデルについて、どの順番で何が起きても成り�
 Windows x86-64、Python 3.10以上、Rust（MSVC）を使う。
 
 ```powershell
-.\setup.ps1                          # Rattle、AnTT、Bloodを.toolsに置く。PATHは変えない
-python verify.py                     # すべての検査。約1分半
-python check.py connection           # Rattleの1モジュールだけ
+.\setup.ps1                                       # Rattle、AnTT、Bloodを.toolsに置く。PATHは変えない
+python verify.py                                  # すべての検査。約1分
+python rattle/check.py connection                 # Rattleの1モジュールだけ
+python spec/check.py rattle                       # 仕様の問題
 ```

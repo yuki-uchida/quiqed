@@ -1,0 +1,115 @@
+use super::core::MAX_VARINT;
+use super::encode;
+use super::ranges::RangeSet;
+
+const MAX_RANGES: usize = 64;
+
+// What was received in one packet number space and when an ACK is due.
+#[derive(Debug, Clone)]
+pub struct Received {
+    seen: RangeSet,
+    floor: u64,
+    largest: Option<u64>,
+    arrived: u64,
+    eliciting: u64,
+    at_once: bool,
+    deadline: Option<u64>,
+}
+
+impl Received {
+    pub fn new(at_once: bool) -> Self {
+        Self {
+            seen: RangeSet::new(),
+            floor: 0,
+            largest: None,
+            arrived: 0,
+            eliciting: 0,
+            at_once,
+            deadline: None,
+        }
+    }
+
+    pub fn is_new(&self, pn: u64) -> bool {
+        pn >= self.floor && !self.seen.contains(pn)
+    }
+
+    pub fn largest(&self) -> Option<u64> {
+        self.largest
+    }
+
+    pub fn record(&mut self, pn: u64, eliciting: bool, now: u64, max_ack_delay: u64) {
+        if pn == u64::MAX || !self.is_new(pn) {
+            return;
+        }
+        let previous = self.largest;
+        // A new number that is not the next after the highest leaves a gap
+        // below it; anything lower than the highest arrived out of order too.
+        let out_of_order = match previous {
+            Some(highest) => pn != highest + 1,
+            None => false,
+        };
+        self.seen.insert(pn, pn + 1);
+        if previous.map_or(true, |highest| pn > highest) {
+            self.largest = Some(pn);
+            self.arrived = now;
+        }
+        if eliciting {
+            self.eliciting = self.eliciting.saturating_add(1);
+            let due = if self.at_once || self.eliciting >= 2 || out_of_order {
+                now
+            } else {
+                now.saturating_add(max_ack_delay)
+            };
+            self.deadline = Some(match self.deadline {
+                Some(held) => held.min(due),
+                None => due,
+            });
+        }
+        if let Some(floor) = self.seen.keep_highest(MAX_RANGES) {
+            if floor > self.floor {
+                self.floor = floor;
+            }
+        }
+    }
+
+    pub fn pending(&self) -> bool {
+        self.eliciting > 0
+    }
+
+    pub fn deadline(&self) -> Option<u64> {
+        self.deadline
+    }
+
+    pub fn write(
+        &mut self,
+        out: &mut Vec<u8>,
+        limit: usize,
+        path: Option<u32>,
+        now: u64,
+        exponent: u64,
+    ) -> Option<u64> {
+        let largest = match self.seen.last() {
+            Some((_, end)) => end - 1,
+            None => return None,
+        };
+        let elapsed = now.saturating_sub(self.arrived);
+        let delay = if exponent >= 64 {
+            0
+        } else {
+            (elapsed >> exponent).min(MAX_VARINT)
+        };
+        if !encode::ack(out, limit, path, &self.seen, delay, None) {
+            return None;
+        }
+        self.eliciting = 0;
+        self.deadline = None;
+        Some(largest)
+    }
+
+    pub fn confirmed(&mut self, largest: u64) {
+        self.seen.remove(0, largest);
+        if largest > self.floor {
+            self.floor = largest;
+        }
+    }
+}

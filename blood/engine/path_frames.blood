@@ -1,0 +1,165 @@
+namespace quiqed.engine.path_frames
+
+// Multipath QUIC draft-21 section 4 path frames (reader).
+
+// Path identifiers (and the maximum path identifier) stop at 2^32-1.
+const MAX_PATH: u64 = 4294967295
+
+pub enum PathFrame {
+    Ack { path: u32, ack: quiqed.engine.frames.Ack }
+    Abandon { path: u32, code: u64 }
+    Backup { path: u32, sequence: u64 }
+    Available { path: u32, sequence: u64 }
+    NewConnectionId { path: u32, sequence: u64, retire_prior_to: u64, id: [u8], token: [u8] }
+    RetireConnectionId { path: u32, sequence: u64 }
+    MaxPathId(u32)
+    PathsBlocked(u32)
+    PathCidsBlocked { path: u32, sequence: u64 }
+}
+
+priv fn is_type(kind: u64) -> bool {
+    kind == 0x3e || kind == 0x3f || (kind >= 0x3e75 && kind <= 0x3e7c)
+}
+
+/// True when the leading varint is a draft-21 path frame type in shortest form.
+pub fn is_path_frame(input: [u8]) -> bool {
+    let head = match quiqed.engine.core.decode(input) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let kind = head.0
+    let used = head.1
+    if !is_type(kind) {
+        return false
+    }
+    let shortest = [0u8; 8]
+    match quiqed.engine.core.encode(kind, mut shortest) {
+        .Some(width) => used == width,
+        .None => false,
+    }
+}
+
+priv fn path_take(input: [u8], mut at: u64) -> u64 fails { quiqed.engine.frames.Error } {
+    let parsed = match quiqed.engine.core.decode(input[at..]) {
+        .Some(value) => value,
+        .None => fail quiqed.engine.frames.Error.Truncated,
+    }
+    at += parsed.1
+    parsed.0
+}
+
+priv fn path_take_byte(input: [u8], mut at: u64) -> u8 fails { quiqed.engine.frames.Error } {
+    if at >= input.len() {
+        fail quiqed.engine.frames.Error.Truncated
+    }
+    let value = input[at]
+    at += 1
+    value
+}
+
+priv fn path_take_slice(input: [u8], mut at: u64, len: u64) -> [u8] fails { quiqed.engine.frames.Error } {
+    if len > input.len() - at {
+        fail quiqed.engine.frames.Error.Truncated
+    }
+    let end = at + len
+    let data = input[at..end]
+    at = end
+    data
+}
+
+priv fn path_id(input: [u8], mut at: u64) -> u32 fails { quiqed.engine.frames.Error } {
+    let value = path_take(input, mut at)?
+    if value > MAX_PATH {
+        fail quiqed.engine.frames.Error.InvalidFrame
+    }
+    value.to_u32()
+}
+
+pub fn parse(input: [u8]) -> (PathFrame, u64) fails { quiqed.engine.frames.Error } {
+    let head = match quiqed.engine.core.decode(input) {
+        .Some(value) => value,
+        .None => fail quiqed.engine.frames.Error.Truncated,
+    }
+    let kind = head.0
+    let at = head.1
+    if !is_type(kind) {
+        fail quiqed.engine.frames.Error.UnknownFrame
+    }
+    let shortest = [0u8; 8]
+    if at != (quiqed.engine.core.encode(kind, mut shortest) ?? 0) {
+        fail quiqed.engine.frames.Error.InvalidFrame
+    }
+    match kind {
+        0x3e | 0x3f => {
+            let path = path_id(input, mut at)?
+            let parsed = quiqed.engine.frames.parse_ack(input, kind == 0x3f, mut at)?
+            (PathFrame.Ack { path, ack: parsed.0 }, parsed.1)
+        }
+        0x3e75 => {
+            let path = path_id(input, mut at)?
+            let code = path_take(input, mut at)?
+            (PathFrame.Abandon { path, code }, at)
+        }
+        0x3e76 => {
+            let path = path_id(input, mut at)?
+            let sequence = path_take(input, mut at)?
+            (PathFrame.Backup { path, sequence }, at)
+        }
+        0x3e77 => {
+            let path = path_id(input, mut at)?
+            let sequence = path_take(input, mut at)?
+            (PathFrame.Available { path, sequence }, at)
+        }
+        0x3e78 => {
+            let path = path_id(input, mut at)?
+            let sequence = path_take(input, mut at)?
+            let retire_prior_to = path_take(input, mut at)?
+            if retire_prior_to > sequence {
+                fail quiqed.engine.frames.Error.InvalidFrame
+            }
+            let cid_len = path_take_byte(input, mut at)?
+            if cid_len < 1 || cid_len > 20 {
+                fail quiqed.engine.frames.Error.InvalidFrame
+            }
+            let id = path_take_slice(input, mut at, cid_len.to_u64())?
+            let token = path_take_slice(input, mut at, 16)?
+            (
+                PathFrame.NewConnectionId {
+                    path,
+                    sequence,
+                    retire_prior_to,
+                    id,
+                    token,
+                },
+                at,
+            )
+        }
+        0x3e79 => {
+            let path = path_id(input, mut at)?
+            let sequence = path_take(input, mut at)?
+            (PathFrame.RetireConnectionId { path, sequence }, at)
+        }
+        0x3e7a => {
+            let value = path_take(input, mut at)?
+            if value > MAX_PATH {
+                fail quiqed.engine.frames.Error.InvalidFrame
+            }
+            (PathFrame.MaxPathId(value.to_u32()), at)
+        }
+        // PATHS_BLOCKED: Maximum Path Identifier (draft-21 Figure 13).
+        0x3e7b => {
+            let value = path_take(input, mut at)?
+            if value > MAX_PATH {
+                fail quiqed.engine.frames.Error.InvalidFrame
+            }
+            (PathFrame.PathsBlocked(value.to_u32()), at)
+        }
+        // PATH_CIDS_BLOCKED: Path Identifier, Next Sequence Number (Figure 14).
+        0x3e7c => {
+            let path = path_id(input, mut at)?
+            let sequence = path_take(input, mut at)?
+            (PathFrame.PathCidsBlocked { path, sequence }, at)
+        }
+        _ => fail quiqed.engine.frames.Error.UnknownFrame,
+    }
+}

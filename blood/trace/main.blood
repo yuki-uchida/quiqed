@@ -1,0 +1,1567 @@
+namespace quiqed.trace
+
+// The Blood side of the cross-language trace. rattle/engine/trace.rt performs the
+// same steps with the same seeded LCG and prints the same lines.
+
+const BOUNDS: [u64; 8] = [
+    0,
+    63,
+    64,
+    16383,
+    16384,
+    1073741823,
+    1073741824,
+    4611686018427387903,
+]
+const LIMITS: [u64; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 20, 32, 64]
+const STREAM_CAPS: [u64; 10] = [0, 1, 2, 3, 4, 8, 16, 24, 32, 48]
+const CRYPTO_CAPS: [u64; 11] = [0, 1, 2, 3, 4, 8, 16, 24, 30, 40, 64]
+const FRAME_TYPES: [u64; 24] = [
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+    0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+]
+const HEX_DIGITS: [u8; 16] = b"0123456789abcdef"
+
+const SPECIAL_UDP: [u64; 8] = [65527, 65527, 1200, 1199, 0, 1452, 65528, 1200]
+const SPECIAL_STREAMS: [u64; 8] = [0, 0, 1, 100, 1152921504606846976, 1152921504606846977, 200, 1]
+const SPECIAL_EXP: [u64; 8] = [0, 3, 3, 20, 21, 255, 3, 10]
+const SPECIAL_ACK_DELAY: [u64; 8] = [0, 25, 25, 16383, 16384, 25, 16385, 1234]
+const SPECIAL_CID_LIMIT: [u64; 8] = [0, 1, 2, 2, 3, 8, 2, 100]
+const SPECIAL_PATH: [u64; 6] = [0, 1, 3, 300, 4294967295, 4294967295]
+
+struct Lcg {
+    seed: u64
+}
+
+@overflow(wrap)
+pub fn Lcg.next(mut lcg: Lcg, limit: u64) -> u64 {
+    lcg.seed = lcg.seed * 6364136223846793005 + 1442695040888963407
+    (lcg.seed >> 33) % limit
+}
+
+pub fn Lcg.byte(mut lcg: Lcg) -> u8 {
+    lcg.next(256).to_u8()
+}
+
+pub fn Lcg.full(mut lcg: Lcg) -> u64 {
+    let hi = lcg.next(1 << 32)
+    let lo = lcg.next(1 << 32)
+    (hi << 32) | lo
+}
+
+pub fn Lcg.pick(mut lcg: Lcg) -> u64 {
+    let which = lcg.next(4)
+    if which == 0 {
+        BOUNDS[lcg.next(8)]
+    } else if which == 1 {
+        lcg.next(1 << 62)
+    } else if which == 2 {
+        quiqed.engine.core.MAX_VARINT + lcg.next(2)
+    } else {
+        lcg.full()
+    }
+}
+
+pub fn Lcg.limit(mut lcg: Lcg) -> u64 {
+    if lcg.next(2) == 0 {
+        LIMITS[lcg.next(16)]
+    } else {
+        lcg.next(200)
+    }
+}
+
+pub fn Lcg.path(mut lcg: Lcg) -> Option<u32> {
+    if lcg.next(2) == 0 {
+        return .None
+    }
+    let which = lcg.next(5)
+    if which == 0 {
+        .Some(0)
+    } else if which == 1 {
+        .Some(1)
+    } else if which == 2 {
+        .Some(300)
+    } else if which == 3 {
+        .Some(4294967295)
+    } else {
+        .Some(lcg.next(1 << 32).to_u32())
+    }
+}
+
+struct Trace {
+    out: std.bytes.Bytes
+    samples: Vec<Vec<u8>>
+    lcg: Lcg
+}
+
+pub fn Trace.new() -> Trace {
+    Trace {
+        out: std.bytes.Bytes.new(),
+        samples: Vec.new(),
+        lcg: Lcg { seed: 2316559021336690689 },
+    }
+}
+
+pub fn Trace.text(mut t: Trace, s: str) {
+    t.out.push_str(s)
+}
+
+pub fn Trace.ch(mut t: Trace, c: u8) {
+    t.out.push_byte(c)
+}
+
+pub fn Trace.num(mut t: Trace, n: u64) {
+    t.out.push_u64(n)
+}
+
+pub fn Trace.boolean(mut t: Trace, b: bool) {
+    if b {
+        t.out.push_str("true")
+    } else {
+        t.out.push_str("false")
+    }
+}
+
+pub fn Trace.hex(mut t: Trace, data: [u8]) {
+    if data.len() == 0 {
+        t.out.push_str("-")
+        return
+    }
+    for b in data {
+        t.out.push_byte(HEX_DIGITS[(b >> 4).to_u64()])
+        t.out.push_byte(HEX_DIGITS[(b & 15).to_u64()])
+    }
+}
+
+pub fn Trace.nl(mut t: Trace) {
+    t.out.push_byte('\n')
+}
+
+pub fn Trace.opt_u64(mut t: Trace, v: Option<u64>) {
+    if v is .Some(n) {
+        t.text("some ")
+        t.num(n)
+    } else {
+        t.text("-")
+    }
+}
+
+pub fn Trace.opt_range(mut t: Trace, v: Option<(u64, u64)>) {
+    if v is .Some(r) {
+        t.text("some ")
+        t.num(r.0)
+        t.ch('-')
+        t.num(r.1)
+    } else {
+        t.text("none")
+    }
+}
+
+pub fn Trace.put_set(mut t: Trace, set: quiqed.engine.ranges.RangeSet) {
+    if set.is_empty() {
+        t.text("empty")
+        return
+    }
+    let i: u64 = 0
+    while i < set.len() {
+        if i > 0 {
+            t.ch(',')
+        }
+        let r = set.get(i) ?? (0u64, 0u64)
+        t.num(r.0)
+        t.ch('-')
+        t.num(r.1)
+        i += 1
+    }
+}
+
+pub fn Trace.opt_path(mut t: Trace, path: Option<u32>) {
+    if path is .Some(id) {
+        t.text("some:")
+        t.num(id.to_u64())
+    } else {
+        t.text("none")
+    }
+}
+
+pub fn Trace.opt_ecn(mut t: Trace, ecn: Option<quiqed.engine.frames.EcnCounts>) {
+    if ecn is .Some(c) {
+        t.text("some:")
+        t.num(c.ect0)
+        t.ch(',')
+        t.num(c.ect1)
+        t.ch(',')
+        t.num(c.ce)
+    } else {
+        t.text("none")
+    }
+}
+
+priv fn copy_bytes(data: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity(data.len())
+    for b in data {
+        out.push(b)
+    }
+    out
+}
+
+pub fn Trace.push_sample(mut t: Trace, data: [u8]) {
+    if data.len() == 0 {
+        return
+    }
+    t.samples.push(copy_bytes(data))
+}
+
+// ---------------------------------------------------------------------------
+// ranges
+// ---------------------------------------------------------------------------
+
+pub fn Trace.trace_ranges(mut t: Trace) {
+    let round: u64 = 0
+    while round < 60 {
+        let set = quiqed.engine.ranges.RangeSet.new()
+        let huge = round >= 30
+        let base = if huge { (1 << 62) - 1 - 160 } else { 0 }
+        let span = if huge { 161 } else { 40 }
+        let step: u64 = 0
+        while step < 40 {
+            let op = t.lcg.next(9)
+            let a = base + t.lcg.next(span)
+            let b = base + t.lcg.next(span)
+            t.text("ranges r=")
+            t.num(round)
+            t.text(" step=")
+            t.num(step)
+            if op == 0 {
+                t.text(" op=insert a=")
+                t.num(a)
+                t.text(" b=")
+                t.num(b)
+                t.text(" x=0 ret=")
+                let ret = set.insert(a, b)
+                t.num(ret)
+            } else if op == 1 {
+                t.text(" op=remove a=")
+                t.num(a)
+                t.text(" b=")
+                t.num(b)
+                t.text(" x=0 ret=")
+                let ret = set.remove(a, b)
+                t.num(ret)
+            } else if op == 2 {
+                let x = base + t.lcg.next(span)
+                t.text(" op=contains a=")
+                t.num(a)
+                t.text(" b=0 x=")
+                t.num(x)
+                t.text(" ret=")
+                t.boolean(set.contains(x))
+            } else if op == 3 {
+                let x = t.lcg.next(7)
+                t.text(" op=keep_highest a=0 b=0 x=")
+                t.num(x)
+                t.text(" ret=")
+                t.opt_u64(set.keep_highest(x))
+            } else if op == 4 {
+                let x = t.lcg.next(8)
+                t.text(" op=get a=0 b=0 x=")
+                t.num(x)
+                t.text(" ret=")
+                t.opt_range(set.get(x))
+            } else if op == 5 {
+                t.text(" op=first a=0 b=0 x=0 ret=")
+                t.opt_range(set.first())
+            } else if op == 6 {
+                t.text(" op=last a=0 b=0 x=0 ret=")
+                t.opt_range(set.last())
+            } else if op == 7 {
+                t.text(" op=len a=0 b=0 x=0 ret=")
+                t.num(set.len())
+            } else {
+                t.text(" op=is_empty a=0 b=0 x=0 ret=")
+                t.boolean(set.is_empty())
+            }
+            t.text(" set=")
+            t.put_set(set)
+            t.nl()
+            step += 1
+        }
+        round += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// encode
+// ---------------------------------------------------------------------------
+
+pub fn Trace.emit_varint_len(mut t: Trace, n: u64) {
+    t.text("encode varint_len n=")
+    t.num(n)
+    t.text(" -> ")
+    t.num(quiqed.engine.encode.varint_len(n))
+    t.nl()
+}
+
+pub fn Trace.do_varint(mut t: Trace, n: u64) {
+    let v = Vec.new()
+    let ok = quiqed.engine.encode.varint(mut v, n)
+    t.text("encode varint n=")
+    t.num(n)
+    t.text(" -> ok=")
+    t.boolean(ok)
+    t.text(" out=")
+    t.hex(v.view_of())
+    t.nl()
+}
+
+pub fn Trace.do_numbers(mut t: Trace, limit: u64, values: [u64]) {
+    let v = Vec.new()
+    let ok = quiqed.engine.encode.numbers(mut v, limit, values)
+    t.text("encode numbers limit=")
+    t.num(limit)
+    t.text(" values=")
+    if values.len() == 0 {
+        t.text("empty")
+    }
+    for i in 0..values.len() {
+        if i > 0 {
+            t.ch(',')
+        }
+        t.num(values[i])
+    }
+    t.text(" -> ok=")
+    t.boolean(ok)
+    t.text(" out=")
+    t.hex(v.view_of())
+    t.nl()
+    if ok {
+        t.push_sample(v.view_of())
+    }
+}
+
+pub fn Trace.do_ack(
+    mut t: Trace,
+    limit: u64,
+    path: Option<u32>,
+    set: quiqed.engine.ranges.RangeSet,
+    delay: u64,
+    ecn: Option<quiqed.engine.frames.EcnCounts>,
+    pre: Option<u8>,
+) {
+    let v = Vec.new()
+    let prefix: u64 = if pre is .Some(byte) {
+        v.push(byte)
+        1
+    } else {
+        0
+    }
+    let ok = quiqed.engine.encode.ack(mut v, limit, path, set, delay, ecn)
+    t.text("encode ack kind=")
+    if path.is_some() {
+        t.text("path_ack")
+    } else {
+        t.text("ack")
+    }
+    t.text(" path=")
+    t.opt_path(path)
+    t.text(" delay=")
+    t.num(delay)
+    t.text(" ecn=")
+    t.opt_ecn(ecn)
+    t.text(" limit=")
+    t.num(limit)
+    t.text(" ranges=")
+    t.put_set(set)
+    t.text(" prefix=")
+    t.num(prefix)
+    t.text(" -> ok=")
+    t.boolean(ok)
+    t.text(" out=")
+    t.hex(v.view_of())
+    t.nl()
+    if ok {
+        t.push_sample(v.view_of()[prefix..])
+    }
+}
+
+pub fn Trace.do_new_cid(
+    mut t: Trace,
+    limit: u64,
+    path: Option<u32>,
+    sequence: u64,
+    retire: u64,
+    id: [u8],
+    token: [u8; 16],
+    pre: Option<u8>,
+) {
+    let v = Vec.new()
+    let prefix: u64 = if pre is .Some(byte) {
+        v.push(byte)
+        1
+    } else {
+        0
+    }
+    let ok = quiqed.engine.encode.new_connection_id(mut v, limit, path, sequence, retire, id, token)
+    t.text("encode new_cid path=")
+    t.opt_path(path)
+    t.text(" seq=")
+    t.num(sequence)
+    t.text(" retire=")
+    t.num(retire)
+    t.text(" id=")
+    t.hex(id)
+    t.text(" token=")
+    t.hex(token[..])
+    t.text(" limit=")
+    t.num(limit)
+    t.text(" prefix=")
+    t.num(prefix)
+    t.text(" -> ok=")
+    t.boolean(ok)
+    t.text(" out=")
+    t.hex(v.view_of())
+    t.nl()
+    if ok {
+        t.push_sample(v.view_of()[prefix..])
+    }
+}
+
+pub fn Trace.do_path_data(
+    mut t: Trace,
+    challenge: bool,
+    limit: u64,
+    data: [u8; 8],
+    pre: Option<u8>,
+) {
+    let v = Vec.new()
+    let prefix: u64 = if pre is .Some(byte) {
+        v.push(byte)
+        1
+    } else {
+        0
+    }
+    let ok = if challenge {
+        quiqed.engine.encode.path_challenge(mut v, limit, data)
+    } else {
+        quiqed.engine.encode.path_response(mut v, limit, data)
+    }
+    t.text("encode path_data kind=")
+    if challenge {
+        t.text("challenge")
+    } else {
+        t.text("response")
+    }
+    t.text(" limit=")
+    t.num(limit)
+    t.text(" data=")
+    t.hex(data[..])
+    t.text(" prefix=")
+    t.num(prefix)
+    t.text(" -> ok=")
+    t.boolean(ok)
+    t.text(" out=")
+    t.hex(v.view_of())
+    t.nl()
+    if ok {
+        t.push_sample(v.view_of()[prefix..])
+    }
+}
+
+pub fn Trace.do_close(
+    mut t: Trace,
+    limit: u64,
+    application: bool,
+    code: u64,
+    frame_type: u64,
+    reason: [u8],
+    pre: Option<u8>,
+) {
+    let v = Vec.new()
+    let prefix: u64 = if pre is .Some(byte) {
+        v.push(byte)
+        1
+    } else {
+        0
+    }
+    let ok = quiqed.engine.encode.close(mut v, limit, application, code, frame_type, reason)
+    t.text("encode close app=")
+    t.boolean(application)
+    t.text(" code=")
+    t.num(code)
+    t.text(" frame=")
+    t.num(frame_type)
+    t.text(" reason=")
+    t.hex(reason)
+    t.text(" limit=")
+    t.num(limit)
+    t.text(" prefix=")
+    t.num(prefix)
+    t.text(" -> ok=")
+    t.boolean(ok)
+    t.text(" out=")
+    t.hex(v.view_of())
+    t.nl()
+    if ok {
+        t.push_sample(v.view_of()[prefix..])
+    }
+}
+
+pub fn Trace.do_crypto(mut t: Trace, offset: u64, data: [u8], cap: u64) {
+    let buf = Vec.filled(cap, 0u8)
+    let result = quiqed.engine.frames.crypto(offset, data, mut buf)
+    t.text("encode crypto offset=")
+    t.num(offset)
+    t.text(" cap=")
+    t.num(cap)
+    t.text(" data=")
+    t.hex(data)
+    t.text(" -> ok=")
+    t.boolean(result.is_some())
+    t.text(" len=")
+    t.num(result ?? 0)
+    t.text(" out=")
+    t.hex(buf.view_of())
+    t.nl()
+    if result is .Some(n) {
+        t.push_sample(buf.view_of()[..n])
+    }
+}
+
+pub fn Trace.do_datagram(mut t: Trace, data: [u8], cap: u64) {
+    let buf = Vec.filled(cap, 0u8)
+    let result = quiqed.engine.frames.datagram(data, mut buf)
+    t.text("encode datagram cap=")
+    t.num(cap)
+    t.text(" data=")
+    t.hex(data)
+    t.text(" -> ok=")
+    t.boolean(result.is_some())
+    t.text(" len=")
+    t.num(result ?? 0)
+    t.text(" out=")
+    t.hex(buf.view_of())
+    t.nl()
+    if result is .Some(n) {
+        t.push_sample(buf.view_of()[..n])
+    }
+}
+
+pub fn Trace.do_stream_write(
+    mut t: Trace,
+    id: u64,
+    offset: u64,
+    fin: bool,
+    data: [u8],
+    cap: u64,
+) {
+    let frame = quiqed.engine.stream.StreamFrame { id, offset, fin, data }
+    let buf = Vec.filled(cap, 0u8)
+    let result = quiqed.engine.stream.write(frame, mut buf)
+    t.text("encode stream_write id=")
+    t.num(id)
+    t.text(" offset=")
+    t.num(offset)
+    t.text(" fin=")
+    t.boolean(fin)
+    t.text(" cap=")
+    t.num(cap)
+    t.text(" data=")
+    t.hex(data)
+    t.text(" -> ok=")
+    t.boolean(result.is_some())
+    t.text(" len=")
+    t.num(result ?? 0)
+    t.text(" out=")
+    t.hex(buf.view_of())
+    t.nl()
+    if result is .Some(n) {
+        t.push_sample(buf.view_of()[..n])
+    }
+}
+
+pub fn Trace.trace_encode(mut t: Trace) {
+    // varint_len
+    let i: u64 = 0
+    while i < 8 {
+        t.emit_varint_len(BOUNDS[i])
+        i += 1
+    }
+    let over: [u64; 3] = [4611686018427387904, 4611686018427387905, 18446744073709551615]
+    i = 0
+    while i < 3 {
+        t.emit_varint_len(over[i])
+        i += 1
+    }
+    i = 0
+    while i < 30 {
+        t.emit_varint_len(t.lcg.pick())
+        i += 1
+    }
+
+    // varint
+    i = 0
+    while i < 8 {
+        t.do_varint(BOUNDS[i])
+        i += 1
+    }
+    i = 0
+    while i < 3 {
+        t.do_varint(over[i])
+        i += 1
+    }
+    i = 0
+    while i < 30 {
+        t.do_varint(t.lcg.pick())
+        i += 1
+    }
+
+    // numbers
+    i = 0
+    while i < 8 {
+        let values: [u64; 2] = [0x10, BOUNDS[i]]
+        t.do_numbers(64, values)
+        let values2: [u64; 2] = [0x12, BOUNDS[i]]
+        t.do_numbers(64, values2)
+        i += 1
+    }
+    let small_limits: [u64; 8] = [0, 1, 3, 4, 5, 8, 16, 20]
+    i = 0
+    while i < 8 {
+        let values: [u64; 2] = [0x10, 1000]
+        t.do_numbers(small_limits[i], values)
+        i += 1
+    }
+    let empty: [u64; 0] = []
+    t.do_numbers(100, empty)
+    let fixed_a: [u64; 2] = [0x10, quiqed.engine.core.MAX_VARINT]
+    t.do_numbers(100, fixed_a)
+    let fixed_b: [u64; 2] = [0x10, quiqed.engine.core.MAX_VARINT + 1]
+    t.do_numbers(100, fixed_b)
+    let fixed_c: [u64; 3] = [0x10, 1, 4611686018427387904]
+    t.do_numbers(100, fixed_c)
+    let fixed_d: [u64; 4] = [0x04, 3, 9, 100]
+    t.do_numbers(100, fixed_d)
+    i = 0
+    while i < 40 {
+        let count = t.lcg.next(5)
+        let values: Vec<u64> = Vec.new()
+        if count > 0 {
+            values.push(FRAME_TYPES[t.lcg.next(24)])
+            let j: u64 = 1
+            while j < count {
+                if t.lcg.next(2) == 0 {
+                    values.push(t.lcg.next(200))
+                } else {
+                    values.push(t.lcg.pick())
+                }
+                j += 1
+            }
+        }
+        let limit = t.lcg.limit()
+        t.do_numbers(limit, values.view_of())
+        i += 1
+    }
+
+    // ack and path_ack
+    i = 0
+    while i < 48 {
+        let set = quiqed.engine.ranges.RangeSet.new()
+        if i == 0 {
+            let k: u64 = 0
+            while k < 100 {
+                set.insert(4 * k, 4 * k + 1)
+                k += 1
+            }
+        } else if i == 1 {
+            let k: u64 = 0
+            while k < 66 {
+                set.insert(4 * k, 4 * k + 1)
+                k += 1
+            }
+        } else if i == 2 {
+            set.insert(quiqed.engine.core.MAX_VARINT, quiqed.engine.core.MAX_VARINT + 1)
+        } else if i == 3 {
+            set.insert(quiqed.engine.core.MAX_VARINT - 2, quiqed.engine.core.MAX_VARINT - 1)
+            set.insert(quiqed.engine.core.MAX_VARINT, quiqed.engine.core.MAX_VARINT + 1)
+        } else if i > 4 {
+            let huge = t.lcg.next(2) == 0
+            let base = if huge { (1 << 62) - 1 - 200 } else { 0 }
+            let count = t.lcg.next(10)
+            let k: u64 = 0
+            while k < count {
+                let start = base + t.lcg.next(64)
+                let len = 1 + t.lcg.next(12)
+                set.insert(start, start + len)
+                k += 1
+            }
+        }
+        let delay = if t.lcg.next(2) == 0 {
+            t.lcg.pick()
+        } else {
+            t.lcg.next(1 << 14)
+        }
+        let ecn: Option<quiqed.engine.frames.EcnCounts> = if t.lcg.next(2) == 0 {
+            .None
+        } else {
+            .Some(quiqed.engine.frames.EcnCounts {
+                ect0: t.lcg.pick(),
+                ect1: t.lcg.pick(),
+                ce: t.lcg.pick(),
+            })
+        }
+        let path = t.lcg.path()
+        let limit = t.lcg.limit()
+        let pre: Option<u8> = if t.lcg.next(3) == 0 {
+            .Some(t.lcg.byte())
+        } else {
+            .None
+        }
+        t.do_ack(limit, path, set, delay, ecn, pre)
+        i += 1
+    }
+
+    // new_connection_id
+    let token: [u8; 16] = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let cid2: [u8; 2] = [0xaa, 0xbb]
+    i = 0
+    while i < 8 {
+        let b = BOUNDS[i]
+        t.do_new_cid(64, .None, b, b, cid2, token, .None)
+        t.do_new_cid(64, .Some(5), b, 0, cid2, token, .None)
+        i += 1
+    }
+    let cid_cases: Vec<Vec<u8>> = Vec.new()
+    cid_cases.push(Vec.new())
+    cid_cases.push(copy_bytes([0xabu8; 20]))
+    cid_cases.push(copy_bytes([0x01u8]))
+    cid_cases.push(copy_bytes([0x01u8, 0x02]))
+    cid_cases.push(copy_bytes([
+        0x01u8, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+        0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15,
+    ]))
+    cid_cases.push(copy_bytes([0x42u8]))
+    i = 0
+    while i < cid_cases.len() {
+        let id = cid_cases[i].view_of()
+        t.do_new_cid(100, .None, 3, 2, id, token, .None)
+        t.do_new_cid(100, .Some(5), 3, 2, id, token, .None)
+        i += 1
+    }
+    t.do_new_cid(100, .None, 3, 4, cid2, token, .None)
+    t.do_new_cid(100, .Some(1), 3, 4, cid2, token, .None)
+    t.do_new_cid(100, .None, quiqed.engine.core.MAX_VARINT + 1, 0, cid2, token, .None)
+    t.do_new_cid(100, .None, quiqed.engine.core.MAX_VARINT, quiqed.engine.core.MAX_VARINT + 1, cid2, token, .None)
+    t.do_new_cid(100, .Some(1), 4611686018427387904, 0, cid2, token, .None)
+    i = 0
+    while i < 36 {
+        let path = t.lcg.path()
+        let sequence = if t.lcg.next(2) == 0 {
+            BOUNDS[t.lcg.next(8)]
+        } else {
+            t.lcg.next(1 << 62)
+        }
+        let retire = if t.lcg.next(2) == 0 {
+            if sequence == 0 { 0 } else { t.lcg.next(sequence + 1) }
+        } else {
+            t.lcg.pick()
+        }
+        let id_len = t.lcg.next(23)
+        let id = Vec.new()
+        let j: u64 = 0
+        while j < id_len {
+            id.push(t.lcg.byte())
+            j += 1
+        }
+        let rand_token = [0u8; 16]
+        let rj: u64 = 0
+        while rj < 16 {
+            rand_token[rj] = t.lcg.byte()
+            rj += 1
+        }
+        let limit = t.lcg.limit()
+        let pre: Option<u8> = if t.lcg.next(4) == 0 {
+            .Some(t.lcg.byte())
+        } else {
+            .None
+        }
+        t.do_new_cid(limit, path, sequence, retire, id.view_of(), rand_token, pre)
+        i += 1
+    }
+
+    // path_challenge and path_response
+    let data8: [u8; 8] = [1u8, 2, 3, 4, 5, 6, 7, 8]
+    let data_limits: [u64; 7] = [0, 1, 8, 9, 10, 16, 17]
+    i = 0
+    while i < 7 {
+        let limit = data_limits[i]
+        t.do_path_data(true, limit, data8, .None)
+        t.do_path_data(false, limit, data8, .None)
+        i += 1
+    }
+    i = 0
+    while i < 24 {
+        let challenge = t.lcg.next(2) == 0
+        let data = [0u8; 8]
+        let j: u64 = 0
+        while j < 8 {
+            data[j] = t.lcg.byte()
+            j += 1
+        }
+        let limit = t.lcg.limit()
+        let pre: Option<u8> = if t.lcg.next(3) == 0 {
+            .Some(t.lcg.byte())
+        } else {
+            .None
+        }
+        t.do_path_data(challenge, limit, data, pre)
+        i += 1
+    }
+
+    // close
+    let reason8: [u8; 8] = b"abcdefgh"
+    i = 0
+    while i < 8 {
+        let b = BOUNDS[i]
+        t.do_close(64, false, b, b, reason8, .None)
+        t.do_close(64, true, b, b + 1, reason8, .None)
+        i += 1
+    }
+    let reason100: [u8; 100] = [0x61u8; 100]
+    let empty_reason: [u8; 0] = []
+    t.do_close(3, true, 1, 0, empty_reason, .None)
+    t.do_close(2, true, 1, 0, empty_reason, .None)
+    t.do_close(10, true, 1, 0, reason8, .None)
+    t.do_close(6, true, 1, 0, reason8, .None)
+    t.do_close(3, true, 1, 0, reason8, .None)
+    t.do_close(11, true, 1, 0, reason8, .None)
+    t.do_close(70, true, 1, 0, reason100, .None)
+    t.do_close(67, true, 1, 0, reason100, .None)
+    t.do_close(9, false, 1, 2, reason8, .None)
+    t.do_close(8, false, 1, 2, reason8, .None)
+    t.do_close(100, false, quiqed.engine.core.MAX_VARINT, quiqed.engine.core.MAX_VARINT, empty_reason, .None)
+    t.do_close(100, false, quiqed.engine.core.MAX_VARINT + 1, 0, empty_reason, .None)
+    i = 0
+    while i < 36 {
+        let application = t.lcg.next(2) == 0
+        let code = t.lcg.pick()
+        let frame_type = t.lcg.pick()
+        let reason_len = t.lcg.next(120)
+        let reason = Vec.new()
+        let j: u64 = 0
+        while j < reason_len {
+            reason.push(t.lcg.byte())
+            j += 1
+        }
+        let limit = t.lcg.limit()
+        let pre: Option<u8> = if t.lcg.next(4) == 0 {
+            .Some(t.lcg.byte())
+        } else {
+            .None
+        }
+        t.do_close(limit, application, code, frame_type, reason.view_of(), pre)
+        i += 1
+    }
+
+    // frames::crypto
+    let offsets: [u64; 11] = [
+        0,
+        1,
+        63,
+        64,
+        16383,
+        16384,
+        quiqed.engine.core.MAX_VARINT - 1,
+        quiqed.engine.core.MAX_VARINT,
+        quiqed.engine.core.MAX_VARINT + 1,
+        4611686018427387904,
+        18446744073709551615,
+    ]
+    let base_data: [u8; 20] = [
+        3, 10, 17, 24, 31, 38, 45, 52, 59, 66, 73, 80, 87, 94, 101, 108, 115, 122, 129, 136,
+    ]
+    let d_lens: [u64; 4] = [0, 1, 5, 10]
+    i = 0
+    while i < 11 {
+        let j: u64 = 0
+        while j < 4 {
+            let dlen = d_lens[j]
+            let data = base_data[..dlen]
+            t.do_crypto(offsets[i], data, 64)
+            j += 1
+        }
+        i += 1
+    }
+    i = 0
+    while i < 28 {
+        let offset = if t.lcg.next(2) == 0 {
+            BOUNDS[t.lcg.next(8)]
+        } else {
+            t.lcg.pick()
+        }
+        let dlen = t.lcg.next(13)
+        let data = Vec.new()
+        let j: u64 = 0
+        while j < dlen {
+            data.push(t.lcg.byte())
+            j += 1
+        }
+        let cap = CRYPTO_CAPS[t.lcg.next(11)]
+        t.do_crypto(offset, data.view_of(), cap)
+        i += 1
+    }
+
+    // frames::datagram
+    let dg_lens: [u64; 8] = [0, 1, 2, 62, 63, 64, 65, 100]
+    i = 0
+    while i < 8 {
+        let dlen = dg_lens[i]
+        let data = Vec.new()
+        let j: u64 = 0
+        while j < dlen {
+            data.push(base_data[j % 20])
+            j += 1
+        }
+        t.do_datagram(data.view_of(), dlen + 2)
+        t.do_datagram(data.view_of(), dlen + 3)
+        i += 1
+    }
+    i = 0
+    while i < 24 {
+        let dlen = t.lcg.next(80)
+        let data = Vec.new()
+        let j: u64 = 0
+        while j < dlen {
+            data.push(t.lcg.byte())
+            j += 1
+        }
+        let cap = if t.lcg.next(3) == 0 {
+            t.lcg.next(10)
+        } else if t.lcg.next(2) == 0 {
+            dlen + 2
+        } else {
+            dlen + 3
+        }
+        t.do_datagram(data.view_of(), cap)
+        i += 1
+    }
+
+    // stream::write
+    let abc: [u8; 3] = b"abc"
+    let tail: [u8; 4] = b"tail"
+    i = 0
+    while i < 8 {
+        let b = BOUNDS[i]
+        t.do_stream_write(2, b, false, abc, 32)
+        t.do_stream_write(4, 5, true, tail, 16)
+        i += 1
+    }
+    i = 0
+    while i < 28 {
+        let id = t.lcg.pick()
+        let offset = t.lcg.pick()
+        let fin = t.lcg.next(2) == 0
+        let dlen = t.lcg.next(17)
+        let data = Vec.new()
+        let j: u64 = 0
+        while j < dlen {
+            data.push(t.lcg.byte())
+            j += 1
+        }
+        let cap = STREAM_CAPS[t.lcg.next(10)]
+        t.do_stream_write(id, offset, fin, data.view_of(), cap)
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// frames and path_frames
+// ---------------------------------------------------------------------------
+
+priv fn frame_error_name(e: quiqed.engine.frames.Error) -> str {
+    match e {
+        .Truncated => "Truncated"
+        .InvalidFrame => "InvalidFrame"
+        .UnknownFrame => "UnknownFrame"
+    }
+}
+
+pub fn Trace.put_ack_desc(mut t: Trace, ack: quiqed.engine.frames.Ack) {
+    t.text("Ack largest=")
+    t.num(ack.largest)
+    t.text(" delay=")
+    t.num(ack.delay)
+    t.text(" first=")
+    t.num(ack.first_range)
+    t.text(" count=")
+    t.num(ack.range_count)
+    t.text(" ecn=")
+    t.opt_ecn(ack.ecn)
+    t.text(" ranges=[")
+    let it = ack.ranges()
+    let first = true
+    loop {
+        let item = match it.next() {
+            .Some(v) => v,
+            .None => break,
+        }
+        if !first {
+            t.ch(',')
+        }
+        first = false
+        t.num(item.smallest)
+        t.ch('-')
+        t.num(item.largest)
+    }
+    t.ch(']')
+}
+
+pub fn Trace.describe_frame(mut t: Trace, frame: quiqed.engine.frames.Frame) {
+    match frame {
+        .Padding => t.text("Padding"),
+        .Ping => t.text("Ping"),
+        .Ack(ack) => t.put_ack_desc(ack),
+        .ResetStream { id, code, final_size } => {
+            t.text("ResetStream id=")
+            t.num(id)
+            t.text(" code=")
+            t.num(code)
+            t.text(" final=")
+            t.num(final_size)
+        }
+        .StopSending { id, code } => {
+            t.text("StopSending id=")
+            t.num(id)
+            t.text(" code=")
+            t.num(code)
+        }
+        .Crypto { offset, data } => {
+            t.text("Crypto offset=")
+            t.num(offset)
+            t.text(" data=")
+            t.hex(data)
+        }
+        .NewToken { token } => {
+            t.text("NewToken token=")
+            t.hex(token)
+        }
+        .Stream(f) => {
+            t.text("Stream id=")
+            t.num(f.id)
+            t.text(" offset=")
+            t.num(f.offset)
+            t.text(" fin=")
+            t.boolean(f.fin)
+            t.text(" data=")
+            t.hex(f.data)
+        }
+        .MaxData(limit) => {
+            t.text("MaxData limit=")
+            t.num(limit)
+        }
+        .MaxStreamData { id, limit } => {
+            t.text("MaxStreamData id=")
+            t.num(id)
+            t.text(" limit=")
+            t.num(limit)
+        }
+        .MaxStreams { bidi, limit } => {
+            t.text("MaxStreams bidi=")
+            t.boolean(bidi)
+            t.text(" limit=")
+            t.num(limit)
+        }
+        .DataBlocked(limit) => {
+            t.text("DataBlocked limit=")
+            t.num(limit)
+        }
+        .StreamDataBlocked { id, limit } => {
+            t.text("StreamDataBlocked id=")
+            t.num(id)
+            t.text(" limit=")
+            t.num(limit)
+        }
+        .StreamsBlocked { bidi, limit } => {
+            t.text("StreamsBlocked bidi=")
+            t.boolean(bidi)
+            t.text(" limit=")
+            t.num(limit)
+        }
+        .NewConnectionId { sequence, retire_prior, cid, reset_token } => {
+            t.text("NewConnectionId seq=")
+            t.num(sequence)
+            t.text(" retire=")
+            t.num(retire_prior)
+            t.text(" cid=")
+            t.hex(cid)
+            t.text(" token=")
+            t.hex(reset_token)
+        }
+        .RetireConnectionId(seq) => {
+            t.text("RetireConnectionId seq=")
+            t.num(seq)
+        }
+        .PathChallenge(data) => {
+            t.text("PathChallenge data=")
+            t.hex(data)
+        }
+        .PathResponse(data) => {
+            t.text("PathResponse data=")
+            t.hex(data)
+        }
+        .ConnectionClose { application, code, frame_type, reason } => {
+            t.text("ConnectionClose app=")
+            t.boolean(application)
+            t.text(" code=")
+            t.num(code)
+            t.text(" frame_type=")
+            if frame_type is .Some(v) {
+                t.text("some ")
+                t.num(v)
+            } else {
+                t.text("none")
+            }
+            t.text(" reason=")
+            t.hex(reason)
+        }
+        .HandshakeDone => t.text("HandshakeDone"),
+        .Datagram(data) => {
+            t.text("Datagram data=")
+            t.hex(data)
+        }
+    }
+}
+
+pub fn Trace.describe_path_frame(mut t: Trace, frame: quiqed.engine.path_frames.PathFrame) {
+    match frame {
+        .Ack { path, ack } => {
+            t.text("PathAck path=")
+            t.num(path.to_u64())
+            t.ch(' ')
+            t.put_ack_desc(ack)
+        }
+        .Abandon { path, code } => {
+            t.text("PathAbandon path=")
+            t.num(path.to_u64())
+            t.text(" code=")
+            t.num(code)
+        }
+        .Backup { path, sequence } => {
+            t.text("PathBackup path=")
+            t.num(path.to_u64())
+            t.text(" seq=")
+            t.num(sequence)
+        }
+        .Available { path, sequence } => {
+            t.text("PathAvailable path=")
+            t.num(path.to_u64())
+            t.text(" seq=")
+            t.num(sequence)
+        }
+        .NewConnectionId { path, sequence, retire_prior_to, id, token } => {
+            t.text("PathNewConnectionId path=")
+            t.num(path.to_u64())
+            t.text(" seq=")
+            t.num(sequence)
+            t.text(" retire=")
+            t.num(retire_prior_to)
+            t.text(" id=")
+            t.hex(id)
+            t.text(" token=")
+            t.hex(token)
+        }
+        .RetireConnectionId { path, sequence } => {
+            t.text("PathRetireConnectionId path=")
+            t.num(path.to_u64())
+            t.text(" seq=")
+            t.num(sequence)
+        }
+        .MaxPathId(value) => {
+            t.text("MaxPathId v=")
+            t.num(value.to_u64())
+        }
+        .PathsBlocked(value) => {
+            t.text("PathsBlocked v=")
+            t.num(value.to_u64())
+        }
+        .PathCidsBlocked { path, sequence } => {
+            t.text("PathCidsBlocked path=")
+            t.num(path.to_u64())
+            t.text(" seq=")
+            t.num(sequence)
+        }
+    }
+}
+
+pub fn Trace.emit_is_path(mut t: Trace, input: [u8]) {
+    t.text("frames is_path in=")
+    t.hex(input)
+    t.text(" -> ")
+    t.boolean(quiqed.engine.path_frames.is_path_frame(input))
+    t.nl()
+}
+
+pub fn Trace.emit_parse_frame(mut t: Trace, input: [u8]) {
+    t.text("frames parse_frame in=")
+    t.hex(input)
+    t.text(" -> ")
+    try {
+        let parsed = quiqed.engine.frames.parse(input)?
+        t.text("ok used=")
+        t.num(parsed.1)
+        t.ch(' ')
+        t.describe_frame(parsed.0)
+    } catch {
+        e => {
+            t.text("err ")
+            t.text(frame_error_name(e))
+        }
+    }
+    t.nl()
+}
+
+pub fn Trace.emit_parse_path(mut t: Trace, input: [u8]) {
+    t.text("frames parse_path in=")
+    t.hex(input)
+    t.text(" -> ")
+    try {
+        let parsed = quiqed.engine.path_frames.parse(input)?
+        t.text("ok used=")
+        t.num(parsed.1)
+        t.ch(' ')
+        t.describe_path_frame(parsed.0)
+    } catch {
+        e => {
+            t.text("err ")
+            t.text(frame_error_name(e))
+        }
+    }
+    t.nl()
+}
+
+pub fn Trace.trace_frames(mut t: Trace) {
+    let i: u64 = 0
+    while i < t.samples.len() {
+        let input = copy_bytes(t.samples[i].view_of())
+        t.emit_is_path(input.view_of())
+        t.emit_parse_frame(input.view_of())
+        t.emit_parse_path(input.view_of())
+        i += 1
+    }
+    i = 0
+    while i < t.samples.len() {
+        if i < 24 || i % 11 == 0 {
+            let input = copy_bytes(t.samples[i].view_of())
+            let size: u64 = 0
+            while size < input.len() {
+                t.emit_parse_frame(input.view_of()[..size])
+                t.emit_parse_path(input.view_of()[..size])
+                size += 1
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < t.samples.len() {
+        if (i < 40 || i % 13 == 0) && t.samples[i].len() > 0 {
+            let original = copy_bytes(t.samples[i].view_of())
+            let pos = t.lcg.next(original.len())
+            let mask = (1 + t.lcg.next(255)).to_u8()
+            let flipped = copy_bytes(original.view_of())
+            flipped[pos] ^= mask
+            t.emit_is_path(flipped.view_of())
+            t.emit_parse_frame(flipped.view_of())
+            t.emit_parse_path(flipped.view_of())
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// params
+// ---------------------------------------------------------------------------
+
+pub fn Trace.pick_special(mut t: Trace, values: [u64]) -> u64 {
+    if t.lcg.next(2) == 0 {
+        values[t.lcg.next(values.len())]
+    } else {
+        t.lcg.pick()
+    }
+}
+
+pub fn Trace.opt_cid(mut t: Trace) -> Option<Vec<u8>> {
+    if t.lcg.next(2) == 0 {
+        return .None
+    }
+    let len = t.lcg.next(21)
+    let v = Vec.new()
+    let i: u64 = 0
+    while i < len {
+        v.push(t.lcg.byte())
+        i += 1
+    }
+    .Some(v)
+}
+
+pub fn Trace.rand_params(mut t: Trace) -> quiqed.engine.params.Params {
+    let token: Option<[u8; 16]> = if t.lcg.next(2) == 0 {
+        .None
+    } else {
+        let tok = [0u8; 16]
+        let i: u64 = 0
+        while i < 16 {
+            tok[i] = t.lcg.byte()
+            i += 1
+        }
+        .Some(tok)
+    }
+    let max_path: Option<u32> = if t.lcg.next(2) == 0 {
+        .None
+    } else {
+        let v = if t.lcg.next(2) == 0 {
+            SPECIAL_PATH[t.lcg.next(6)]
+        } else {
+            t.lcg.next(1 << 32)
+        }
+        .Some(v.to_u32())
+    }
+    let original_dcid = t.opt_cid()
+    let max_idle_timeout = if t.lcg.next(3) == 0 { 0 } else { t.lcg.pick() }
+    let max_udp_payload_size = t.pick_special(SPECIAL_UDP)
+    let initial_max_data = if t.lcg.next(3) == 0 { 0 } else { t.lcg.pick() }
+    let initial_max_stream_data_bidi_local = if t.lcg.next(3) == 0 { 0 } else { t.lcg.pick() }
+    let initial_max_stream_data_bidi_remote = if t.lcg.next(2) == 0 { 0 } else { t.lcg.pick() }
+    let initial_max_stream_data_uni = if t.lcg.next(2) == 0 { 0 } else { t.lcg.pick() }
+    let initial_max_streams_bidi = t.pick_special(SPECIAL_STREAMS)
+    let initial_max_streams_uni = t.pick_special(SPECIAL_STREAMS)
+    let ack_delay_exponent = t.pick_special(SPECIAL_EXP)
+    let max_ack_delay = t.pick_special(SPECIAL_ACK_DELAY)
+    let disable_active_migration = t.lcg.next(2) == 0
+    let active_connection_id_limit = t.pick_special(SPECIAL_CID_LIMIT)
+    let initial_source_cid = t.opt_cid()
+    let retry_source_cid = t.opt_cid()
+    let max_datagram_frame_size = if t.lcg.next(3) == 0 { 0 } else { t.lcg.pick() }
+    quiqed.engine.params.Params {
+        original_dcid,
+        max_idle_timeout,
+        stateless_reset_token: token,
+        max_udp_payload_size,
+        initial_max_data,
+        initial_max_stream_data_bidi_local,
+        initial_max_stream_data_bidi_remote,
+        initial_max_stream_data_uni,
+        initial_max_streams_bidi,
+        initial_max_streams_uni,
+        ack_delay_exponent,
+        max_ack_delay,
+        disable_active_migration,
+        active_connection_id_limit,
+        initial_source_cid,
+        retry_source_cid,
+        max_datagram_frame_size,
+        initial_max_path_id: max_path,
+    }
+}
+
+pub fn Trace.put_params_fields(mut t: Trace, p: quiqed.engine.params.Params) {
+    t.text("original=")
+    if p.original_dcid is .Some(cid) {
+        t.hex(cid.view_of())
+    } else {
+        t.text("-")
+    }
+    t.text(" idle=")
+    t.num(p.max_idle_timeout)
+    t.text(" token=")
+    if p.stateless_reset_token is .Some(tok) {
+        t.hex(tok[..])
+    } else {
+        t.text("-")
+    }
+    t.text(" udp=")
+    t.num(p.max_udp_payload_size)
+    t.text(" data=")
+    t.num(p.initial_max_data)
+    t.text(" bidi_local=")
+    t.num(p.initial_max_stream_data_bidi_local)
+    t.text(" bidi_remote=")
+    t.num(p.initial_max_stream_data_bidi_remote)
+    t.text(" uni=")
+    t.num(p.initial_max_stream_data_uni)
+    t.text(" streams_bidi=")
+    t.num(p.initial_max_streams_bidi)
+    t.text(" streams_uni=")
+    t.num(p.initial_max_streams_uni)
+    t.text(" exp=")
+    t.num(p.ack_delay_exponent)
+    t.text(" max_ack=")
+    t.num(p.max_ack_delay)
+    t.text(" migration=")
+    t.boolean(p.disable_active_migration)
+    t.text(" cid_limit=")
+    t.num(p.active_connection_id_limit)
+    t.text(" initial_cid=")
+    if p.initial_source_cid is .Some(cid) {
+        t.hex(cid.view_of())
+    } else {
+        t.text("-")
+    }
+    t.text(" retry_cid=")
+    if p.retry_source_cid is .Some(cid) {
+        t.hex(cid.view_of())
+    } else {
+        t.text("-")
+    }
+    t.text(" datagram=")
+    t.num(p.max_datagram_frame_size)
+    t.text(" max_path=")
+    if p.initial_max_path_id is .Some(v) {
+        t.text("some ")
+        t.num(v.to_u64())
+    } else {
+        t.text("none")
+    }
+}
+
+priv fn param_error_name(e: quiqed.engine.params.ParamError) -> str {
+    match e {
+        .Truncated => "Truncated"
+        .Duplicate => "Duplicate"
+        .Invalid => "Invalid"
+        .ServerOnly => "ServerOnly"
+    }
+}
+
+pub fn Trace.emit_params_decode(mut t: Trace, side: str, from_client: bool, input: [u8]) {
+    t.text("params decode side=")
+    t.text(side)
+    t.text(" in=")
+    t.hex(input)
+    t.text(" -> ")
+    try {
+        let p = quiqed.engine.params.decode(input, from_client)?
+        t.text("ok ")
+        t.put_params_fields(p)
+    } catch {
+        e => {
+            t.text("err ")
+            t.text(param_error_name(e))
+        }
+    }
+    t.nl()
+}
+
+pub fn Trace.trace_params(mut t: Trace) {
+    let wires: Vec<Vec<u8>> = Vec.new()
+    let i: u64 = 0
+    while i < 28 {
+        let p = t.rand_params()
+        let wire = quiqed.engine.params.encode(p)
+        t.text("params encode ")
+        t.put_params_fields(p)
+        t.text(" -> out=")
+        t.hex(wire.view_of())
+        t.nl()
+        t.emit_params_decode("server", false, wire.view_of())
+        t.emit_params_decode("client", true, wire.view_of())
+        wires.push(wire)
+        i += 1
+    }
+
+    // truncated inputs
+    i = 0
+    while i < wires.len() {
+        if wires[i].len() > 0 {
+            let wire = copy_bytes(wires[i].view_of())
+            if i < 8 {
+                let size: u64 = 0
+                while size < wire.len() {
+                    t.emit_params_decode("server", false, wire.view_of()[..size])
+                    t.emit_params_decode("client", true, wire.view_of()[..size])
+                    size += 1
+                }
+            } else {
+                let sizes: [u64; 3] = [0, wire.len() / 2, wire.len() - 1]
+                let s: u64 = 0
+                while s < 3 {
+                    t.emit_params_decode("server", false, wire.view_of()[..sizes[s]])
+                    t.emit_params_decode("client", true, wire.view_of()[..sizes[s]])
+                    s += 1
+                }
+            }
+        }
+        i += 1
+    }
+
+    // oversized input
+    let huge = Vec.filled(65536, 0u8)
+    t.emit_params_decode("server", false, huge.view_of())
+    t.emit_params_decode("client", true, huge.view_of())
+    let edge = Vec.filled(65535, 0u8)
+    t.emit_params_decode("server", false, edge.view_of())
+
+    // duplicated inputs
+    i = 0
+    while i < wires.len() {
+        if wires[i].len() > 0 {
+            let wire = copy_bytes(wires[i].view_of())
+            let doubled = copy_bytes(wire.view_of())
+            doubled.push_bytes(wire.view_of())
+            t.emit_params_decode("server", false, doubled.view_of())
+            t.emit_params_decode("client", true, doubled.view_of())
+        }
+        i += 1
+    }
+    let dup1: [u8; 6] = [0x04, 0x01, 0x01, 0x04, 0x01, 0x01]
+    let dup2: [u8; 6] = [0x21, 0x01, 0x01, 0x21, 0x01, 0x01]
+    let dup3: [u8; 4] = [0x0d, 0x00, 0x0d, 0x00]
+    let dup4: [u8; 4] = [0x0c, 0x00, 0x0c, 0x00]
+    let dup5: [u8; 8] = [0x03, 0x02, 0x44, 0xb0, 0x03, 0x02, 0x44, 0xb1]
+    t.emit_params_decode("server", false, dup1)
+    t.emit_params_decode("client", true, dup1)
+    t.emit_params_decode("server", false, dup2)
+    t.emit_params_decode("client", true, dup2)
+    t.emit_params_decode("server", false, dup3)
+    t.emit_params_decode("client", true, dup3)
+    t.emit_params_decode("server", false, dup4)
+    t.emit_params_decode("client", true, dup4)
+    t.emit_params_decode("server", false, dup5)
+    t.emit_params_decode("client", true, dup5)
+
+    // flipped inputs
+    i = 0
+    while i < wires.len() {
+        if wires[i].len() > 0 {
+            let wire = copy_bytes(wires[i].view_of())
+            let pos = t.lcg.next(wire.len())
+            let mask = (1 + t.lcg.next(255)).to_u8()
+            let flipped = copy_bytes(wire.view_of())
+            flipped[pos] ^= mask
+            t.emit_params_decode("server", false, flipped.view_of())
+            t.emit_params_decode("client", true, flipped.view_of())
+            let first = copy_bytes(wire.view_of())
+            first[0] ^= 0x40
+            t.emit_params_decode("server", false, first.view_of())
+            t.emit_params_decode("client", true, first.view_of())
+            let last = copy_bytes(wire.view_of())
+            let last_pos = last.len() - 1
+            last[last_pos] ^= 0x01
+            t.emit_params_decode("server", false, last.view_of())
+            t.emit_params_decode("client", true, last.view_of())
+        }
+        i += 1
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let t = Trace.new()
+    t.trace_ranges()
+    t.trace_encode()
+    t.trace_frames()
+    t.trace_params()
+    t.trace_state()
+    t.trace_streams()
+    t.trace_packet()
+    t.trace_connection()
+    std.sys.Stdio.write_out(t.out.view_of())?
+    0
+}
