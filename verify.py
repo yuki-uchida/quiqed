@@ -45,6 +45,9 @@ CHECKS = {
     "Blood port matches Rattle": lambda: run(sys.executable, "interop/compare_engines.py"),
     "Blood comparison finds planted mistakes": lambda: run(sys.executable, "interop/compare_engines.py", "--mutate"),
     "interoperability runner finds out programs that pretend": lambda: run(sys.executable, "interop/run.py", "--mutate"),
+    "Rattle talks to Rattle": lambda: run(sys.executable, "interop/run.py", "--servers", "rattle", "--clients", "rattle"),
+    "Quinn talks to the Rattle server": lambda: run(sys.executable, "interop/run.py", "--servers", "rattle", "--clients", "quinn"),
+    "the Rattle client talks to Quinn": lambda: run(sys.executable, "interop/run.py", "--servers", "quinn", "--clients", "rattle"),
 }
 
 
