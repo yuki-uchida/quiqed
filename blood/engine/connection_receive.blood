@@ -542,7 +542,7 @@ priv fn Connection.on_path_frame<C: quiqed.engine.crypto.Crypto>(
         .Backup { path, sequence } => c.on_path_status(path, sequence, true),
         .Available { path, sequence } => c.on_path_status(path, sequence, false),
         .NewConnectionId { path, sequence, retire_prior_to, id, token } => {
-            let max_ack = c.peer_max_ack_delay()
+            let period = c.validation_period()
             if c.path_index(path) is .Some(pi) {
                 if !c.paths[pi].abandon_code.is_some() {
                     let waited = c.paths[pi].remote_ids.current().is_none()
@@ -554,7 +554,7 @@ priv fn Connection.on_path_frame<C: quiqed.engine.crypto.Crypto>(
                     if waited {
                         if c.paths[pi].challenge is .Some(tok) {
                             // Only now can the challenge leave.
-                            c.paths[pi].challenge(now, tok, max_ack)
+                            c.paths[pi].challenge(now, tok, period)
                         }
                     }
                 }
@@ -825,20 +825,19 @@ priv fn Connection.on_frame<C: quiqed.engine.crypto.Crypto>(
         .RetireConnectionId(sequence) => c.on_retire(0, sequence, dcid)?,
         .Datagram(data) => {
             let bound = c.config.datagram_buffer
+            let size = queued_size(data)
             let was_empty = c.datagrams_in.len() == 0
-            if c.datagram_bytes_in.saturating_add(data.len()) > bound {
-                // Full queue: make room by dropping the oldest datagram.
-                while c.datagram_bytes_in.saturating_add(data.len()) > bound {
-                    match c.datagrams_in.pop_front() {
-                        .Some(old) => {
-                            c.datagram_bytes_in = c.datagram_bytes_in.saturating_sub(old.len())
-                        }
-                        .None => break,
+            // Full queue: make room by dropping the oldest datagram.
+            while c.datagram_bytes_in.saturating_add(size) > bound {
+                match c.datagrams_in.pop_front() {
+                    .Some(old) => {
+                        c.datagram_bytes_in = c.datagram_bytes_in.saturating_sub(queued_size(old.view_of()))
                     }
+                    .None => break,
                 }
             }
-            if c.datagram_bytes_in.saturating_add(data.len()) <= bound {
-                c.datagram_bytes_in = c.datagram_bytes_in.saturating_add(data.len())
+            if c.datagram_bytes_in.saturating_add(size) <= bound {
+                c.datagram_bytes_in = c.datagram_bytes_in.saturating_add(size)
                 c.datagrams_in.push_back(copy_bytes(data))
                 if was_empty {
                     c.events.push_back(Event.DatagramReceived)
@@ -1340,6 +1339,13 @@ priv fn Connection.receive_close<C: quiqed.engine.crypto.Crypto>(mut c: Connecti
     c.state = .Draining { until }
     c.events.push_back(Event.Closed(Reason.Peer(close)))
     c.close_paths.clear()
+}
+
+// RFC 9000 section 8.2.4: the larger of the current PTO and that of a new path.
+pub fn Connection.validation_period<C: quiqed.engine.crypto.Crypto>(c: Connection<C>) -> u64 {
+    let new = quiqed.engine.recovery.Rtt.new(c.config.initial_rtt).pto(c.peer_max_ack_delay())
+    let current = c.largest_pto()
+    if current > new { current } else { new }
 }
 
 // Of the open paths; the last one may be closed when the connection ends with it.

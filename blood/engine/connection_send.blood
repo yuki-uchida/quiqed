@@ -3,8 +3,13 @@ namespace quiqed.engine.connection
 // Sending side of the connection engine: packet assembly, timers, close and
 // the public driver API. Port of rattle/connection_send.rt.
 
-// A header, the longest ACK header and the tag; less room is not worth a packet.
-const MIN_ROOM: u64 = 48
+// What the shortest packet with an ACK may take beside its connection IDs: a short or a long header,
+// the longest ACK of one range and the tag.
+const ROOM_SHORT: u64 = 1 + 4 + 34 + 16
+const ROOM_LONG: u64 = 1 + 4 + 1 + 1 + 1 + 4 + 4 + 26 + 16
+// RFC 9000 section 14: what every path carries, and what datagrams that have to be padded are
+// padded to.
+const FULL: u64 = 1200
 // The size of an Initial packet that leaves the datagram to a Handshake packet, and how much
 // CRYPTO it surely holds.
 const SHORT_INITIAL: u64 = 320
@@ -244,8 +249,8 @@ priv fn Connection.transmit_response<C: quiqed.engine.crypto.Crypto>(mut c: Conn
         c.paths[pi].response = .None
     }
     let id = SpaceId.Path(found_path)
-    let room = lo(lo(c.config.mtu, 1200), response.budget)
-    if room < MIN_ROOM || !c.handshake_complete {
+    let room = lo(lo(c.config.mtu, FULL), response.budget)
+    if room < c.least_room(id) || !c.handshake_complete {
         return .None
     }
     let pkt = match c.start_packet(id, mut out, true) {
@@ -268,7 +273,8 @@ priv fn Connection.transmit_response<C: quiqed.engine.crypto.Crypto>(mut c: Conn
     let built = Built {
         pn: pkt.pn,
         len: out.len(),
-        eliciting: true,
+        // It is sent only once (RFC 9000 section 13.3): nothing to keep until an ACK comes.
+        eliciting: false,
         off_route: true,
         records,
     }
@@ -297,6 +303,7 @@ priv fn Connection.try_send_space<C: quiqed.engine.crypto.Crypto>(
     let start = out.len()
     let room = c.config.mtu.saturating_sub(start)
     let budget = c.anti_amplification_room(id)
+    let full = lo(room, FULL.saturating_sub(start))
     let elicits = level == .Initial
         && (c.crypto_streams[0].send.pending(quiqed.engine.core.MAX_VARINT)
             || c.space_probes(id) > 0)
@@ -315,13 +322,13 @@ priv fn Connection.try_send_space<C: quiqed.engine.crypto.Crypto>(
         && coalesce_handshake
         && c.crypto_streams[0].send.unsent() <= SHORT_CRYPTO
         && c.window_open(.Handshake, 2, now)
-        && budget >= room
+        && budget >= full
     {
         // The Handshake packet behind this one fills the datagram.
         mut_room = lo(room, SHORT_INITIAL)
         mut_pad = false
     }
-    if lo(mut_room, budget) < MIN_ROOM || (mut_pad && budget < mut_room) {
+    if lo(mut_room, budget) < c.least_room(id) || (mut_pad && budget < full) {
         return .None
     }
     let open = c.window_open(id, 1, now)
@@ -990,10 +997,8 @@ priv fn Connection.build<C: quiqed.engine.crypto.Crypto>(
         return .None
     }
     // RFC 9000 sections 8.2.1 and 8.2.2: path validation shows that full datagrams get through.
-    let full: u64 = if pad {
-        limit
-    } else if validation_frame {
-        lo(limit, 1200 - 16)
+    let full: u64 = if pad || validation_frame {
+        lo(limit, FULL - 16)
     } else {
         0
     }
@@ -1375,7 +1380,21 @@ priv fn Connection.space_deadline<C: quiqed.engine.crypto.Crypto>(c: Connection<
 // Whether the server must hear more from an address that is not validated yet before it
 // can send again (RFC 9002 section 6.2.2.1).
 priv fn Connection.held_by_peer<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, id: SpaceId) -> bool {
-    c.anti_amplification_room(id) < MIN_ROOM
+    c.anti_amplification_room(id) < c.least_room(id)
+}
+
+// Less room starts no packet, and a server that has less left for an address that is not
+// validated waits for the peer. An ACK that is due has to fit into it: otherwise nothing could be
+// sent while its timer stays due.
+priv fn Connection.least_room<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, id: SpaceId) -> u64 {
+    let dcid = MAX_CID_LEN
+    if c.path_space_index(id) is .Some(i) {
+        if c.paths[i].remote_ids.current_len() is .Some(len) { dcid = len }
+    }
+    match id.level() {
+        .OneRtt => ROOM_SHORT + dcid,
+        _ => ROOM_LONG + dcid + c.ids.local.len(),
+    }
 }
 
 priv fn Connection.expire_pto<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, id: SpaceId, now: u64) {
@@ -1558,7 +1577,7 @@ pub fn Connection.on_timeout<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C
 pub fn Connection.migrate<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, now: u64, path: u32, route: u32, received: u64) {
     let initial_rtt = c.config.initial_rtt
     let mtu = c.config.mtu
-    let max_ack = c.peer_max_ack_delay()
+    let period = c.validation_period()
     let token = [0u8; 8]
     c.tls.random(mut token)
     match c.path_index(path) {
@@ -1573,7 +1592,7 @@ pub fn Connection.migrate<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, 
             c.paths[pi].validated = false
             c.paths[pi].suspect = false
             c.paths[pi].bytes_received = received
-            c.paths[pi].challenge(now, token, max_ack)
+            c.paths[pi].challenge(now, token, period)
             let switched = c.paths[pi].remote_ids.switch()
         }
         .None => {}
@@ -1691,7 +1710,7 @@ priv fn Connection.build_close_packet<C: quiqed.engine.crypto.Crypto>(mut c: Con
     let start = out.len()
     let budget = c.anti_amplification_room(id)
     let room = lo(c.config.mtu.saturating_sub(start), budget)
-    if room < MIN_ROOM {
+    if room < c.least_room(id) {
         return
     }
     let pkt = match c.start_packet(id, mut out, false) {
@@ -1828,7 +1847,7 @@ pub fn Connection.receive_datagram<C: quiqed.engine.crypto.Crypto>(mut c: Connec
         .Some(v) => v,
         .None => return .None,
     }
-    c.datagram_bytes_in = c.datagram_bytes_in.saturating_sub(d.len())
+    c.datagram_bytes_in = c.datagram_bytes_in.saturating_sub(queued_size(d.view_of()))
     .Some(d)
 }
 
@@ -1978,7 +1997,7 @@ pub fn Connection.start_path<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C
     let token = [0u8; 8]
     c.tls.random(mut token)
     let p = Path.new(path, route, unused, now, c.config)
-    p.challenge(now, token, c.peer_max_ack_delay())
+    p.challenge(now, token, c.validation_period())
     c.path_insert(p)
     true
 }

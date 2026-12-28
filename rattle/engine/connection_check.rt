@@ -2065,6 +2065,18 @@ fn leftover_amplification_budget() {
     assert!(client.connected == 1 && server.connected == 1);
 }
 
+// With large datagrams, three times the client's first one may be less than one of the server's.
+fn a_large_mtu_does_not_stop_the_handshake() {
+    let mut large = config(509);
+    large.mtu = 9000;
+    let mut p = pair_with(config(509), large, 509);
+    let mut net = Net::new(510);
+    net.delay = 5_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 1_000_000);
+    assert!(p.client.handshake_complete && p.server.handshake_complete);
+}
+
 // Every datagram with an Initial packet from the client is 1200 bytes long, and the server insists on it.
 fn client_initials_are_padded() {
     let mut p = pair(509);
@@ -2205,6 +2217,23 @@ fn route_change_ignores_old_rtt() {
             i
         );
     }
+}
+
+// RFC 9000 section 8.2.4: three times the larger of the current PTO and that of a new path, as the
+// new path may be as slow as the old one.
+fn a_slow_route_is_validated_in_time() {
+    let mut p = pair(517);
+    let mut net = Net::new(518);
+    net.delay = 2_000_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 20_000_000);
+    assert!(p.server.handshake_confirmed);
+    net.client_route = 5;
+    let up = p.client.streams().open(streams::Dir::Uni).unwrap();
+    assert!(p.client.streams().write(up, &[1; 600]).is_ok());
+    settle(&mut p, &mut net, &mut now, 10_000_000);
+    let path = p.server.paths.get(&0).unwrap();
+    assert!(path.route == 5 && path.validated);
 }
 
 fn lost_challenge_is_repeated() {
@@ -2512,6 +2541,78 @@ fn path_response_follows_the_challenge() {
     }
 }
 
+// RFC 9000 section 13.3: a PATH_RESPONSE is sent once, so nothing is kept of it. A peer that probes
+// for ever and acknowledges nothing would make the list grow.
+fn answered_probes_are_not_kept() {
+    let (mut p, mut now) = finished_pair(528);
+    let mut frame: Vec<u8> = Vec::new();
+    assert!(encode::path_challenge(&mut frame, 100, &[3; 8]));
+    frame.resize(30, 0);
+    let mut buf: Vec<u8> = Vec::new();
+    for _ in 0..2000 {
+        now += 1000;
+        let mut probe = crafted(&mut p.client, crypto::Level::OneRtt, &[], &frame);
+        p.server.receive(now, 6, &mut probe);
+        p.server.on_timeout(now);
+        while p.server.transmit(now, &mut buf).is_some() {}
+    }
+    assert!(p.server.sent_queued() < 300, "{} kept", p.server.sent_queued());
+}
+
+fn empty_datagrams_fill_the_queue() {
+    let mut p = pair_with(datagram_config(100_000), datagram_config(100), 529);
+    let mut net = Net::new(530);
+    net.delay = 5_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 200_000);
+    let mut packet = crafted(&mut p.client, crypto::Level::OneRtt, &[], &[0x31, 0].repeat(500));
+    p.server.receive(now, 0, &mut packet);
+    let mut kept = 0;
+    while let Some(d) = p.server.receive_datagram() {
+        assert!(d.is_empty());
+        kept += 1;
+    }
+    assert!(kept == 100 && p.server.datagram_bytes_in == 0, "{} kept", kept);
+}
+
+// Whatever is left of what an address that is not validated may be sent: no timer stays due that
+// sending does not settle, or the caller would turn in a circle.
+fn no_budget_leaves_a_timer_due() {
+    let settled = |server: &mut Connection<FakeCrypto>, budget: u64, now: u64, what: &str| {
+        let p = server.paths.get_mut(&0).unwrap();
+        p.bytes_sent = 0;
+        p.bytes_received = budget / 3;
+        p.bytes_sent = p.bytes_received * 3 - budget.min(p.bytes_received * 3);
+        let mut buf: Vec<u8> = Vec::new();
+        server.on_timeout(now);
+        while server.transmit(now, &mut buf).is_some() {}
+        let due = server.timeout();
+        assert!(due.map_or(true, |t| t > now), "{}: spins with {} bytes left", what, budget);
+    };
+    let mut p = pair_with_ids(config(531), config(531), 531, 20);
+    let mut net = Net::new(532);
+    net.delay = 5_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 500_000);
+    p.server.paths.get_mut(&0).unwrap().validated = false;
+    // The numbers, and with them the ACKs, have grown when little is left. The caller comes late,
+    // which makes the delay longer, too.
+    for step in 0..467 {
+        let budget = 1398 - 3 * step;
+        now += 200_000;
+        let mut ping = crafted(&mut p.client, crypto::Level::OneRtt, &[], &[1, 0, 0, 0]);
+        p.server.receive(now - 200_000, 0, &mut ping);
+        settled(&mut p.server, budget, now, "1-RTT");
+    }
+    for budget in (0..1400).step_by(3) {
+        let mut p = pair_with_ids(config(533), config(533), 533, 20);
+        let mut buf: Vec<u8> = Vec::new();
+        assert!(p.client.transmit(0, &mut buf).is_some());
+        p.server.receive(0, 0, &mut buf);
+        settled(&mut p.server, budget, 50_000, "Initial");
+    }
+}
+
 // An ACK that says nothing new does not put off what is about to be declared lost.
 fn a_repeated_ack_keeps_the_loss_timer() {
     let (mut p, now) = finished_pair(531);
@@ -2607,6 +2708,7 @@ fn main() {
     nothing_follows_a_close();
     outage_keeps_the_threshold();
     leftover_amplification_budget();
+    a_large_mtu_does_not_stop_the_handshake();
     client_initials_are_padded();
     route_change_with_data_in_flight();
     packets_without_frames_are_an_error();
@@ -2618,11 +2720,15 @@ fn main() {
     largest_datagram_frame();
     datagram_that_no_longer_fits();
     path_response_follows_the_challenge();
+    answered_probes_are_not_kept();
+    empty_datagrams_fill_the_queue();
+    no_budget_leaves_a_timer_due();
     short_initial_is_ignored();
     route_change_ignores_old_rtt();
     a_window_is_spread_over_a_round_trip();
     the_window_grows_under_the_pacer();
     lost_challenge_is_repeated();
+    a_slow_route_is_validated_in_time();
     no_probe_before_confirmation();
     closed_window_sends_only_acks();
     full_datagram_queue_can_drop_the_oldest();
