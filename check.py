@@ -69,7 +69,9 @@ def main():
     modules = sys.argv[1:] or known
     if not modules or set(modules) - set(known):
         sys.exit(f"unknown module, choose from {known}")
-    jobs = [(m, c) for m in modules for c in ("rattle", "rustc")]
+    # The long ones first, so that none of them runs alone at the end.
+    modules = sorted(modules, key=lambda m: -(ROOT / f"rattle/{m}_check.rt").stat().st_size)
+    jobs = [(m, c) for c in ("rattle", "rustc") for m in modules]
     failed = False
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         for (module, compiler), error in zip(jobs, pool.map(lambda job: check(*job), jobs)):
