@@ -216,6 +216,9 @@ def decided():
         ("keyUsage with zeros at its end", "no", lambda root, ca, server: server.put(made.KEY_USAGE, made.bits(b"\x80"))),
         # RFC 5280, 4.2.1.9: no pathLenConstraint without cA and keyCertSign.
         ("a path length on a server", "no", lambda root, ca, server: server.put(made.BASIC, made.basic(False, 0), True)),
+        # X.690, 8.19.2: a number of an object identifier begins with no byte 0x80.
+        ("a use that is no object identifier", "no",
+         lambda root, ca, server: server.put(made.EKU, made.seq(made.oid(made.SERVER_AUTH), made.tlv(6, b"\x80\x01")))),
     ]
     for name, answer, change in cases:
         yield f"decided, {name}", small(change), answer
