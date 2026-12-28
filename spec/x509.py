@@ -206,6 +206,8 @@ def decided():
         # X.690, 11.5, the DER of RFC 5280, 4.1: a value that is the default is left out.
         ("critical written as FALSE", "no", lambda root, ca, server: setattr(server.find(made.SAN), "critical", made.FALSE)),
         ("cA written as FALSE", "no", lambda root, ca, server: server.put(made.BASIC, made.seq(made.FALSE))),
+        # X.690, 11.2.2: a BIT STRING of named bits is written without the zeros at its end.
+        ("keyUsage with zeros at its end", "no", lambda root, ca, server: server.put(made.KEY_USAGE, made.bits(b"\x80"))),
     ]
     for name, answer, change in cases:
         yield f"decided, {name}", small(change), answer
