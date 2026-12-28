@@ -1,0 +1,699 @@
+namespace quiqed.simulation.host
+
+// One engine with the application on top of it. The application acts only on what the engine
+// tells it, as a real one does, so that a lost event shows as a stall.
+
+pub const WRITE_CHUNK: u64 = 3_000
+const MAX_TRANSMITS: u64 = 2_000
+
+pub struct Out {
+    pub id: u64
+    pub want: u64
+    // Bytes that write() accepted.
+    pub written: u64
+    pub finish: bool
+    pub finished: bool
+    pub reset: Option<u64>
+    pub stopped: Option<u64>
+    pub blocked: bool
+    // The Finished event came.
+    pub acked: bool
+}
+
+pub struct In {
+    pub id: u64
+    pub got: u64
+    pub readable: bool
+    pub finished: bool
+    pub reset: Option<u64>
+    pub stopped: Option<u64>
+}
+
+pub struct Sent {
+    pub len: u64
+    pub accepted: bool
+    pub received: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum End {
+    Local { application: bool, code: u64, frame: Option<u64> }
+    Peer { application: bool, code: u64, frame: Option<u64> }
+    TimedOut
+    Reset
+}
+
+pub struct Host {
+    pub server: bool
+    pub conn: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>
+    pub outs: Vec<Out>
+    pub ins: Vec<In>
+    pub connected: bool
+    // Actions that wait for the handshake.
+    pub queued: Vec<quiqed.simulation.scenario.Action>
+    // Streams still to open and what each is to write, by direction.
+    pub wanted: [Vec<u64>; 2]
+    pub open_blocked: [bool; 2]
+    pub pause_until: u64
+    // Every stream is finished as soon as it has nothing left to write.
+    pub draining: bool
+    pub datagrams: Vec<Sent>
+    pub ended: Option<End>
+    pub drained: bool
+    pub paths_opened: Vec<u32>
+    pub paths_closed: Vec<u32>
+    pub app_closed: Option<u64>
+    pub app_abandoned: bool
+    pub auto_paths: u64
+    // Counts what the application learnt: bytes, ends of streams, the handshake.
+    pub progress: u64
+    pub last_rx: u64
+    pub bad: Vec<str>
+}
+
+priv fn config_of(s: quiqed.simulation.scenario.Scenario) -> quiqed.engine.connection.Config {
+    let c = quiqed.engine.connection.Config.new()
+    c.params.max_idle_timeout = s.idle_ms
+    c.params.initial_max_data = s.conn_window
+    c.params.initial_max_stream_data_bidi_local = s.stream_window
+    c.params.initial_max_stream_data_bidi_remote = s.stream_window
+    c.params.initial_max_stream_data_uni = s.stream_window
+    c.params.initial_max_streams_bidi = s.streams
+    c.params.initial_max_streams_uni = s.streams
+    c.params.max_datagram_frame_size = 1200
+    c.params.active_connection_id_limit = 4
+    c.keep_alive = s.keep_alive
+    c.send_window = s.send_window
+    c.datagram_buffer = s.datagram_buffer
+    c.initial_rtt = s.initial_rtt
+    c.key_update_after = s.key_update_after
+    c.max_paths = s.max_paths
+    c
+}
+
+priv fn cid_of(seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..8 {
+        out.push(seed.wrapping_mul(31).wrapping_add(i.to_u8()).wrapping_add(1))
+    }
+    out
+}
+
+pub fn Host.new(server: bool, s: quiqed.simulation.scenario.Scenario) -> Host {
+    let ids = quiqed.engine.connection.Ids {
+        local: cid_of(if server { 3 } else { 1 }),
+        original: cid_of(2),
+        peer: if server { .Some(cid_of(1)) } else { .None },
+    }
+    let config = config_of(s)
+    let side: quiqed.engine.crypto.Side = if server { .Server } else { .Client }
+    let wire = quiqed.engine.params.encode(config.params_for(side, ids))
+    let tls = quiqed.engine.fake_crypto.FakeCrypto.new(side, move wire, ids.original.view_of(), s.seed)
+    let conn = if server {
+        quiqed.engine.connection.Connection.server(move config, move tls, move ids, 0, 0)
+    } else {
+        quiqed.engine.connection.Connection.client(move config, move tls, move ids, 0, 0)
+    }
+    Host {
+        server,
+        conn,
+        outs: Vec.new(),
+        ins: Vec.new(),
+        connected: false,
+        queued: Vec.new(),
+        wanted: [Vec.new(), Vec.new()],
+        open_blocked: [false, false],
+        pause_until: 0,
+        draining: false,
+        datagrams: Vec.new(),
+        ended: .None,
+        drained: false,
+        paths_opened: Vec.new(),
+        paths_closed: Vec.new(),
+        app_closed: .None,
+        app_abandoned: false,
+        auto_paths: if server { 0 } else { s.auto_paths },
+        progress: 0,
+        last_rx: 0,
+        bad: Vec.new(),
+    }
+}
+
+pub fn byte_at(server: bool, id: u64, offset: u64) -> u8 {
+    let side: u64 = if server { 1 } else { 0 }
+    (std.rand.splitmix_mix((id << 40) ^ (side << 39) ^ offset) & 0xff).to_u8()
+}
+
+priv fn datagram_of(server: bool, seq: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push((seq & 0xff).to_u8())
+    out.push((seq >> 8).to_u8())
+    while out.len() < len {
+        out.push(byte_at(server, seq, out.len()))
+    }
+    out
+}
+
+priv fn Host.fail(mut h: Host, what: str) {
+    let who = if h.server { "server" } else { "client" }
+    h.bad.push("${who}: ${what}")
+}
+
+priv fn Host.out_index(h: Host, id: u64) -> Option<u64> {
+    for i in 0..h.outs.len() {
+        if h.outs[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn Host.in_index(h: Host, id: u64) -> Option<u64> {
+    for i in 0..h.ins.len() {
+        if h.ins[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn Host.add_out(mut h: Host, id: u64, want: u64) {
+    h.outs.push(Out {
+        id,
+        want,
+        written: 0,
+        finish: h.draining,
+        finished: false,
+        reset: .None,
+        stopped: .None,
+        blocked: false,
+        acked: false,
+    })
+}
+
+priv fn Host.add_in(mut h: Host, id: u64, readable: bool) {
+    h.ins.push(In { id, got: 0, readable, finished: false, reset: .None, stopped: .None })
+}
+
+// Indices of the streams that the application may still write to.
+priv fn Host.writable(h: Host) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0..h.outs.len() {
+        if !h.outs[i].finish && h.outs[i].reset.is_none() && h.outs[i].stopped.is_none() {
+            out.push(i)
+        }
+    }
+    out
+}
+
+pub fn Host.open_path(mut h: Host, now: u64, line: u64) {
+    if h.server || h.conn.uses_route(line.to_u32()) {
+        return
+    }
+    try {
+        h.conn.open_path(now, line.to_u32())?
+        ()
+    } catch {
+        _ => {}
+    }
+}
+
+priv fn Host.act_on_stream(mut h: Host, now: u64, action: quiqed.simulation.scenario.Action) {
+    match action {
+        .Open { uni, .. } => {
+            let d: u64 = if uni { 1 } else { 0 }
+            h.wanted[d].push(0)
+        }
+        .Write { pick, len, .. } => {
+            let choice = h.writable()
+            if choice.len() > 0 {
+                h.outs[choice[pick % choice.len()]].want += len
+            } else {
+                h.wanted[pick % 2].push(len)
+            }
+        }
+        .Finish { pick, .. } => {
+            let choice = h.writable()
+            if choice.len() > 0 {
+                h.outs[choice[pick % choice.len()]].finish = true
+            }
+        }
+        .Reset { pick, .. } => {
+            let choice: Vec<u64> = Vec.new()
+            for i in 0..h.outs.len() {
+                if h.outs[i].reset.is_none() {
+                    choice.push(i)
+                }
+            }
+            if choice.len() == 0 {
+                return
+            }
+            let i = choice[pick % choice.len()]
+            let id = h.outs[i].id
+            let code = 100 + pick
+            try {
+                h.conn.streams.reset(id, code)?
+                h.outs[i].reset = .Some(code)
+                h.outs[i].want = 0
+                h.outs[i].blocked = false
+            } catch {
+                e => {
+                    // Only a stream that is all acknowledged, or that the peer stopped, refuses.
+                    if !h.outs[i].acked && h.outs[i].stopped.is_none() {
+                        h.fail("reset of stream ${id} refused: ${e}")
+                    }
+                }
+            }
+        }
+        .Stop { pick, .. } => {
+            let choice: Vec<u64> = Vec.new()
+            for i in 0..h.ins.len() {
+                if !h.ins[i].finished && h.ins[i].reset.is_none() && h.ins[i].stopped.is_none() {
+                    choice.push(i)
+                }
+            }
+            if choice.len() == 0 {
+                return
+            }
+            let i = choice[pick % choice.len()]
+            let id = h.ins[i].id
+            let code = 200 + pick
+            try {
+                h.conn.streams.stop(id, code)?
+                h.ins[i].stopped = .Some(code)
+                h.ins[i].readable = false
+            } catch {
+                e => h.fail("stop of stream ${id} refused: ${e}"),
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn Host.send_datagram(mut h: Host, len: u64, drop_oldest: bool) {
+    let .Some(cap) = h.conn.max_datagram() else {
+        h.fail("no datagrams although both sides offered them")
+        return
+    }
+    let seq = h.datagrams.len()
+    let data = datagram_of(h.server, seq, len)
+    let size = data.len()
+    let accepted = false
+    try {
+        h.conn.send_datagram(move data, drop_oldest)?
+        accepted = true
+    } catch {
+        e => {
+            let expected = match e {
+                .TooLarge => size > cap,
+                .Full => !drop_oldest || size > h.conn.config.datagram_buffer,
+                _ => false,
+            }
+            if !expected {
+                h.fail("datagram of ${size} bytes refused: ${e}")
+            }
+        }
+    }
+    h.datagrams.push(Sent { len: size, accepted, received: false })
+}
+
+pub fn Host.act(mut h: Host, now: u64, action: quiqed.simulation.scenario.Action) {
+    if h.ended.is_some() || h.app_closed.is_some() {
+        return
+    }
+    if !h.connected {
+        h.queued.push(action)
+        return
+    }
+    match action {
+        .Open { .. } | .Write { .. } | .Finish { .. } | .Reset { .. } | .Stop { .. } => h.act_on_stream(now, action),
+        .Datagram { len, drop_oldest, .. } => h.send_datagram(len, drop_oldest),
+        .PauseRead { pause, .. } => h.pause_until = now + pause,
+        .OpenPath { line } => h.open_path(now, line),
+        .AbandonPath { pick, .. } => {
+            let paths = h.conn.paths()
+            if paths.len() > 0 {
+                try {
+                    h.conn.abandon_path(now, paths[pick % paths.len()].id, 7)?
+                    h.app_abandoned = true
+                } catch {
+                    _ => {}
+                }
+            }
+        }
+        .Backup { pick, backup, .. } => {
+            let paths = h.conn.paths()
+            if paths.len() > 0 {
+                try {
+                    h.conn.set_path_status(paths[pick % paths.len()].id, backup)?
+                } catch {
+                    _ => {}
+                }
+            }
+        }
+        .Close { .. } => {
+            h.app_closed = .Some(9)
+            h.conn.close(now, 9, b"sim")
+        }
+        .Cut { .. } | .Lose { .. } | .Rebind { .. } => {}
+    }
+}
+
+priv fn Host.on_stream_event(mut h: Host, ev: quiqed.engine.streams.StreamEvent) {
+    match ev {
+        .Opened(dir) => {
+            loop {
+                let .Some(id) = h.conn.streams.accept(dir) else { break }
+                if h.in_index(id).is_some() {
+                    h.fail("stream ${id} accepted twice")
+                }
+                h.add_in(id, true)
+                if dir == .Bi {
+                    h.add_out(id, 0)
+                }
+            }
+        }
+        .Available(dir) => {
+            let d: u64 = if dir == .Bi { 0 } else { 1 }
+            h.open_blocked[d] = false
+        }
+        .Readable(id) => {
+            let .Some(i) = h.in_index(id) else {
+                h.fail("Readable for unknown stream ${id}")
+                return
+            }
+            if !h.ins[i].finished && h.ins[i].reset.is_none() && h.ins[i].stopped.is_none() {
+                h.ins[i].readable = true
+            }
+        }
+        .Writable(id) => {
+            if h.out_index(id) is .Some(i) {
+                h.outs[i].blocked = false
+            }
+        }
+        .Stopped { id, code } => {
+            let .Some(i) = h.out_index(id) else {
+                h.fail("Stopped for unknown stream ${id}")
+                return
+            }
+            if h.outs[i].stopped.is_some() {
+                h.fail("stream ${id} stopped twice")
+            }
+            h.outs[i].stopped = .Some(code)
+            h.outs[i].want = 0
+            h.progress += 1
+        }
+        .Finished(id) => {
+            let .Some(i) = h.out_index(id) else {
+                h.fail("Finished for unknown stream ${id}")
+                return
+            }
+            if h.outs[i].acked {
+                h.fail("stream ${id} Finished twice")
+            }
+            if !h.outs[i].finished || h.outs[i].reset.is_some() {
+                h.fail("Finished for stream ${id} that was not finished or was reset")
+            }
+            h.outs[i].acked = true
+            h.progress += 1
+        }
+    }
+}
+
+// Takes the events of the engine. Returns how many there were.
+pub fn Host.drain(mut h: Host, now: u64) -> u64 {
+    let count: u64 = 0
+    loop {
+        let .Some(ev) = h.conn.event() else { break }
+        count += 1
+        match ev {
+            .Connected => {
+                if h.connected {
+                    h.fail("Connected twice")
+                }
+                h.connected = true
+                h.progress += 1
+                let queued = h.queued.clone()
+                h.queued.clear()
+                for action in queued {
+                    h.act(now, action)
+                }
+            }
+            .Closed(reason) => {
+                if h.ended.is_some() {
+                    h.fail("Closed twice")
+                }
+                h.ended = .Some(match reason {
+                    .Local(c) => .Local { application: c.application, code: c.code, frame: c.frame_type },
+                    .Peer(c) => .Peer { application: c.application, code: c.code, frame: c.frame_type },
+                    .TimedOut => .TimedOut,
+                    .Reset => .Reset,
+                })
+            }
+            .Drained => {
+                if h.drained || h.ended.is_none() {
+                    h.fail("Drained twice or before Closed")
+                }
+                h.drained = true
+            }
+            .Stream(stream) => h.on_stream_event(stream),
+            .DatagramReceived => {}
+            .DatagramsUnblocked => {}
+            .CidIssued(_) => {}
+            .CidRetired(_) => {}
+            .PathAvailable => {
+                if h.auto_paths > 0 {
+                    for line in 1..quiqed.simulation.scenario.LINES {
+                        if !h.conn.uses_route(line.to_u32()) {
+                            h.auto_paths -= 1
+                            h.open_path(now, line)
+                            break
+                        }
+                    }
+                }
+            }
+            .PathOpened(path) => {
+                if h.paths_opened.contains(path) || h.paths_closed.contains(path) {
+                    h.fail("path ${path} opened twice")
+                }
+                h.paths_opened.push(path)
+            }
+            .PathClosed { path, .. } => {
+                if h.paths_closed.contains(path) {
+                    h.fail("path ${path} closed twice")
+                }
+                h.paths_closed.push(path)
+            }
+        }
+    }
+    count
+}
+
+priv fn Host.open_wanted(mut h: Host) -> bool {
+    let did = false
+    for d in 0..2 {
+        while h.wanted[d].len() > 0 && !h.open_blocked[d] {
+            let dir: quiqed.engine.streams.Dir = if d == 0 { .Bi } else { .Uni }
+            let .Some(id) = h.conn.streams.open(dir) else {
+                h.open_blocked[d] = true
+                break
+            }
+            if h.out_index(id).is_some() {
+                h.fail("stream ${id} opened twice")
+            }
+            let want = h.wanted[d].try_remove(0) ?? 0
+            h.add_out(id, want)
+            if d == 0 {
+                h.add_in(id, false)
+            }
+            did = true
+        }
+    }
+    did
+}
+
+priv fn Host.write_all(mut h: Host) -> bool {
+    let did = false
+    for i in 0..h.outs.len() {
+        let id = h.outs[i].id
+        while h.outs[i].want > 0 && !h.outs[i].blocked && h.outs[i].reset.is_none() && h.outs[i].stopped.is_none() {
+            let n = std.num.min(h.outs[i].want, WRITE_CHUNK)
+            let data: Vec<u8> = Vec.new()
+            for k in 0..n {
+                data.push(byte_at(h.server, id, h.outs[i].written + k))
+            }
+            try {
+                let w = h.conn.streams.write(id, data.view_of())?
+                if w > n {
+                    h.fail("stream ${id} accepted ${w} of ${n} bytes")
+                }
+                h.outs[i].written += w
+                h.outs[i].want -= w
+                if w == 0 {
+                    h.outs[i].blocked = true
+                } else {
+                    did = true
+                }
+            } catch {
+                e => {
+                    h.fail("write to stream ${id} refused: ${e}")
+                    h.outs[i].want = 0
+                }
+            }
+        }
+        if h.outs[i].finish && h.outs[i].want == 0 && !h.outs[i].finished
+            && h.outs[i].reset.is_none() && h.outs[i].stopped.is_none()
+        {
+            try {
+                h.conn.streams.finish(id)?
+                h.outs[i].finished = true
+                did = true
+            } catch {
+                e => h.fail("finish of stream ${id} refused: ${e}"),
+            }
+        }
+    }
+    did
+}
+
+// Reads what the engine said is readable and compares it with what the peer wrote.
+priv fn Host.read_all(mut h: Host, peer: Host) -> bool {
+    let did = false
+    let buf = [0u8; 700]
+    for i in 0..h.ins.len() {
+        let id = h.ins[i].id
+        while h.ins[i].readable {
+            let .Some(k) = peer.out_index(id) else {
+                h.fail("stream ${id} is readable but the peer never wrote it")
+                h.ins[i].readable = false
+                break
+            }
+            try {
+                match h.conn.streams.read(id, mut buf)? {
+                    .Data(n) => {
+                        did = true
+                        h.progress += 1
+                        let offset = h.ins[i].got
+                        if offset + n > peer.outs[k].written {
+                            h.fail("stream ${id} delivered ${offset + n} of ${peer.outs[k].written} written bytes")
+                        }
+                        for j in 0..n {
+                            if buf[j] != byte_at(peer.server, id, offset + j) {
+                                h.fail("stream ${id} delivered a wrong byte at ${offset + j}")
+                                break
+                            }
+                        }
+                        h.ins[i].got += n
+                    }
+                    .Blocked => h.ins[i].readable = false,
+                    .Finished => {
+                        did = true
+                        h.progress += 1
+                        if !peer.outs[k].finished || h.ins[i].got != peer.outs[k].written {
+                            h.fail("stream ${id} ended after ${h.ins[i].got} of ${peer.outs[k].written} bytes, finished=${peer.outs[k].finished}")
+                        }
+                        h.ins[i].finished = true
+                        h.ins[i].readable = false
+                    }
+                }
+            } catch {
+                quiqed.engine.streams.ReadError.Reset(code) => {
+                    did = true
+                    h.progress += 1
+                    if peer.outs[k].reset != .Some(code) && peer.outs[k].stopped != .Some(code) {
+                        h.fail("stream ${id} reset with ${code}, which the peer did not send")
+                    }
+                    h.ins[i].reset = .Some(code)
+                    h.ins[i].readable = false
+                }
+                e => {
+                    h.fail("read of stream ${id} refused: ${e}")
+                    h.ins[i].readable = false
+                }
+            }
+        }
+    }
+    did
+}
+
+priv fn Host.read_datagrams(mut h: Host, mut peer: Host) {
+    loop {
+        let .Some(d) = h.conn.receive_datagram() else { break }
+        if d.len() < 2 {
+            h.fail("datagram of ${d.len()} bytes")
+            continue
+        }
+        let seq = d[0].to_u64() | (d[1].to_u64() << 8)
+        if seq >= peer.datagrams.len() || !peer.datagrams[seq].accepted {
+            h.fail("datagram ${seq} was never accepted for sending")
+        } else if peer.datagrams[seq].received {
+            h.fail("datagram ${seq} delivered twice")
+        } else {
+            let expected = datagram_of(peer.server, seq, peer.datagrams[seq].len)
+            if !std.slice.eq(d.view_of(), expected.view_of()) {
+                h.fail("datagram ${seq} has the wrong content")
+            }
+            peer.datagrams[seq].received = true
+        }
+    }
+}
+
+// What the application does once it is told something. Returns whether it did anything.
+pub fn Host.pump(mut h: Host, now: u64, mut peer: Host) -> bool {
+    if !h.connected || h.ended.is_some() || h.app_closed.is_some() {
+        return false
+    }
+    let did = h.open_wanted()
+    if now >= h.pause_until {
+        if h.read_all(peer) {
+            did = true
+        }
+        h.read_datagrams(mut peer)
+    }
+    if h.write_all() {
+        did = true
+    }
+    did
+}
+
+priv fn Host.in_flight(h: Host) -> Vec<(u32, u64, u64)> {
+    let out: Vec<(u32, u64, u64)> = Vec.new()
+    for p in h.conn.paths {
+        out.push((p.id, p.congestion.in_flight, p.space.probes.to_u64()))
+    }
+    out
+}
+
+// Sends until there is nothing more to send. Returns how many datagrams went out.
+pub fn Host.send_all(mut h: Host, now: u64, mut net: quiqed.simulation.net.Net) -> u64 {
+    let out: Vec<u8> = Vec.new()
+    let count: u64 = 0
+    loop {
+        if count >= MAX_TRANSMITS {
+            h.fail("transmit never stops")
+            break
+        }
+        let before = h.in_flight()
+        let handshake_probes = h.conn.initial.probes.to_u64() + h.conn.handshake.probes.to_u64()
+        let confirmed = h.conn.handshake_confirmed
+        let .Some(route) = h.conn.transmit(now, mut out) else { break }
+        count += 1
+        if out.len() > 1200 || out.len() == 0 {
+            h.fail("datagram of ${out.len()} bytes")
+        }
+        // Congestion control: only probes may go beyond the window, and, until the handshake is
+        // confirmed, a packet that keeps it going (docs/design.md).
+        for p in h.conn.paths {
+            for b in before {
+                if b.0 == p.id && p.congestion.in_flight > b.1 && p.congestion.in_flight > p.congestion.window
+                    && b.2 == 0 && handshake_probes == 0 && confirmed
+                {
+                    h.fail("path ${p.id} has ${p.congestion.in_flight} bytes in flight after ${b.1}, window ${p.congestion.window}")
+                }
+            }
+        }
+        net.emit(now, h.server, route, out.view_of())
+        let _ = h.drain(now)
+    }
+    count
+}

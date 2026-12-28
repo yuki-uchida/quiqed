@@ -1,0 +1,161 @@
+namespace quiqed.simulation.net
+
+// A network of separate lines in virtual time. The client numbers a line as its route; the
+// server sees the same number until the line is rebound to a new address.
+
+pub const DUP_LATE: u64 = 20_000
+// A cut that lasts longer than any run.
+pub const FOR_GOOD: u64 = 1_000_000_000_000
+
+pub struct Line {
+    pub spec: quiqed.simulation.scenario.LineSpec
+    // Index 0 is towards the server, 1 towards the client.
+    pub cut_until: [u64; 2]
+    pub lose: [u64; 2]
+    free: [u64; 2]
+    pub generation: u32
+}
+
+pub struct Flight {
+    pub at: u64
+    seq: u64
+    pub to_server: bool
+    pub route: u32
+    line: u64
+    pub data: Vec<u8>
+}
+
+pub struct Net {
+    pub lines: Vec<Line>
+    flights: Vec<Flight>
+    seq: u64
+    seed: u64
+    draws: u64
+    pub sent: u64
+    // The longest time a datagram waited for the line to be free.
+    pub max_queue: u64
+}
+
+pub fn Net.new(s: quiqed.simulation.scenario.Scenario) -> Net {
+    let lines: Vec<Line> = Vec.new()
+    for i in 0..quiqed.simulation.scenario.LINES {
+        lines.push(Line { spec: s.lines[i], cut_until: [0, 0], lose: [0, 0], free: [0, 0], generation: 0 })
+    }
+    Net { lines, flights: Vec.new(), seq: 0, seed: s.seed, draws: 0, sent: 0, max_queue: 0 }
+}
+
+priv fn Net.random(mut n: Net, below: u64) -> u64 {
+    let word = std.rand.splitmix_word(n.seed, n.draws)
+    n.draws += 1
+    word % below
+}
+
+pub fn Net.up(n: Net, line: u64, way: u64, now: u64) -> bool {
+    n.lines[line].cut_until[way] <= now
+}
+
+// way: 0 both directions, 1 towards the server, 2 towards the client.
+pub fn Net.cut(mut n: Net, line: u64, way: u64, until: u64) {
+    if way != 2 {
+        n.lines[line].cut_until[0] = until
+    }
+    if way != 1 {
+        n.lines[line].cut_until[1] = until
+    }
+}
+
+pub fn Net.restore(mut n: Net, line: u64) {
+    n.lines[line].cut_until = [0, 0]
+    n.lines[line].lose = [0, 0]
+}
+
+// Ends loss, duplication and jitter. Delay and rate stay.
+pub fn Net.calm(mut n: Net) {
+    for i in 0..n.lines.len() {
+        n.lines[i].spec.loss = 0
+        n.lines[i].spec.dup = 0
+        n.lines[i].spec.jitter = 0
+        n.lines[i].lose = [0, 0]
+    }
+}
+
+pub fn Net.emit(mut n: Net, now: u64, from_server: bool, route: u32, data: [u8]) {
+    n.sent += 1
+    let line = route.to_u64() % quiqed.simulation.scenario.LINES
+    let way: u64 = if from_server { 1 } else { 0 }
+    let generation = route.to_u64() / quiqed.simulation.scenario.LINES
+    // The address that the server still uses is gone after a rebinding.
+    if from_server && generation != n.lines[line].generation.to_u64() {
+        return
+    }
+    if !n.up(line, way, now) {
+        return
+    }
+    if n.lines[line].lose[way] > 0 {
+        n.lines[line].lose[way] -= 1
+        return
+    }
+    let spec = n.lines[line].spec
+    if spec.loss > 0 && n.random(1000) < spec.loss {
+        return
+    }
+    let begin = std.num.max(n.lines[line].free[way], now)
+    let serial = if spec.rate > 0 { data.len() * 1_000_000 / spec.rate } else { 0 }
+    n.lines[line].free[way] = begin + serial
+    n.max_queue = std.num.max(n.max_queue, begin + serial - now)
+    let extra = if spec.jitter > 0 { n.random(spec.jitter + 1) } else { 0 }
+    let at = begin + serial + spec.delay + extra
+    let wire: u32 = if from_server {
+        line.to_u32()
+    } else {
+        (line + quiqed.simulation.scenario.LINES * n.lines[line].generation.to_u64()).to_u32()
+    }
+    n.push(at, !from_server, wire, line, data)
+    if spec.dup > 0 && n.random(1000) < spec.dup {
+        let late = 1 + n.random(DUP_LATE)
+        n.push(at + late, !from_server, wire, line, data)
+    }
+}
+
+priv fn Net.push(mut n: Net, at: u64, to_server: bool, route: u32, line: u64, data: [u8]) {
+    n.seq += 1
+    n.flights.push(Flight { at, seq: n.seq, to_server, route, line, data: data.to_vec() })
+}
+
+// The earliest datagram due by now. A line that is cut loses what is under way too.
+pub fn Net.pop(mut n: Net, now: u64) -> Option<Flight> {
+    loop {
+        let best: Option<u64> = .None
+        for i in 0..n.flights.len() {
+            if n.flights[i].at > now {
+                continue
+            }
+            match best {
+                .None => best = .Some(i),
+                .Some(b) => {
+                    if (n.flights[i].at, n.flights[i].seq) < (n.flights[b].at, n.flights[b].seq) {
+                        best = .Some(i)
+                    }
+                }
+            }
+        }
+        let .Some(b) = best else { return .None }
+        let .Some(f) = n.flights.try_remove(b) else { return .None }
+        let way: u64 = if f.to_server { 0 } else { 1 }
+        if n.up(f.line, way, now) {
+            return .Some(f)
+        }
+    }
+    .None
+}
+
+pub fn Net.next(n: Net) -> Option<u64> {
+    let best: Option<u64> = .None
+    for f in n.flights {
+        best = .Some(match best {
+            .Some(b) => std.num.min(b, f.at),
+            .None => f.at,
+        })
+    }
+    best
+}

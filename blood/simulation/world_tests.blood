@@ -1,0 +1,991 @@
+namespace quiqed.simulation.world
+
+// Runs one scenario on two engines and checks what must hold.
+//
+// The phases of a run:
+//   faults   the scripted faults and actions.
+//   recover  loss, duplication and jitter end, and a line with an open path works again.
+//            Everything written and not reset has to arrive.
+//   settle   nothing to do. The network has to fall quiet and the sides to agree.
+//   cut      with several paths: a line is cut in the middle of a transfer on a clean network.
+//   closing  one side closes; both have to be drained with no timer left.
+// A connection that ends early goes to closing at once, and a blackout takes the place of
+// recover.
+//
+// The bounds, with A = max_ack_delay = 25 ms, D = the largest one-way delay plus jitter of any
+// line and Q = the longest time a datagram waited for a line of limited rate:
+//   R    = 2D + 2Q + A + DUP_LATE    the largest RTT sample.
+//   PTO  = max(5R + A, 3 initial_rtt + A)
+//          smoothed + 4 variance + A, where neither exceeds R; before the first sample the
+//          variance is half of initial_rtt.
+//   idle = max(idle_timeout, 3 PTO)  RFC 9000 section 10.1.
+// Stall while recovering (no byte, stream end or handshake reaches an application):
+//   P + 4R, where P is the longest wait for the next probe: with several paths the doubling
+//   stops at max(PTO, 1 s) (docs/design.md); with one path it goes on, so the next probe is at
+//   most as far off as the faults lasted, plus 2 PTO. 4R: probe and ACK, the retransmission,
+//   a flow control update that it needs, and its answer.
+// Stall after a line is cut on a clean network: 2 PTO_x + 4R, where PTO_x is the larger PTO
+//   that either side has for the path on that line. The sender notices after one PTO_x and
+//   moves on; the receiver may then send its flow control update on the same line, as it has
+//   had nothing to lose there yet, and needs one PTO_x itself.
+
+const A: u64 = 25_000
+const MAX_ROUNDS: u64 = 16
+const MAX_DATAGRAMS: u64 = 60_000
+const BULK: u64 = 30_000
+const SECOND: u64 = 1_000_000
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Faults
+    Recover
+    Settle
+    Cut
+    Closing
+    Blackout
+}
+
+// What a run went through, to see what the property covers.
+@derive(Copy, Show)
+pub struct Seen {
+    pub connected: bool
+    pub multipath: bool
+    pub paths: u64
+    pub ended_early: bool
+    pub timed_out: bool
+    pub blackout: bool
+    pub recovered: bool
+    pub settled_quiet: bool
+    pub cut_run: bool
+    pub rebound: bool
+    pub resets: u64
+    pub stops: u64
+    pub bytes: u64
+    pub datagrams: u64
+    pub virtual_us: u64
+}
+
+pub struct World {
+    pub s: quiqed.simulation.scenario.Scenario
+    pub net: quiqed.simulation.net.Net
+    pub client: quiqed.simulation.host.Host
+    pub server: quiqed.simulation.host.Host
+    pub now: u64
+    pub phase: Phase
+    deadline: u64
+    next_step: u64
+    step_at: u64
+    healed_at: u64
+    progress: u64
+    progress_at: u64
+    stall: u64
+    // Delivery to each side at the end of the faults.
+    heard: [u64; 2]
+    received: [u64; 2]
+    several: bool
+    quiet_from: Option<(u64, u64)>
+    // When each side gave up each path: (server, path ID, time).
+    abandoned: Vec<(bool, u32, u64)>
+    cut_done: bool
+    pub failure: Option<(str, str)>
+    pub done: bool
+    pub seen: Seen
+}
+
+pub fn World.new(move s: quiqed.simulation.scenario.Scenario) -> World {
+    let net = quiqed.simulation.net.Net.new(s)
+    let client = quiqed.simulation.host.Host.new(false, s)
+    let server = quiqed.simulation.host.Host.new(true, s)
+    let step_at = if s.steps.len() > 0 { s.steps[0].gap } else { 0 }
+    let deadline = s.faults
+    let w = World {
+        s,
+        net,
+        client,
+        server,
+        now: 0,
+        phase: .Faults,
+        deadline,
+        next_step: 0,
+        step_at,
+        healed_at: 0,
+        progress: 0,
+        progress_at: 0,
+        stall: 0,
+        heard: [0, 0],
+        received: [0, 0],
+        several: false,
+        quiet_from: .None,
+        abandoned: Vec.new(),
+        cut_done: false,
+        failure: .None,
+        done: false,
+        seen: Seen {
+            connected: false,
+            multipath: false,
+            paths: 1,
+            ended_early: false,
+            timed_out: false,
+            blackout: false,
+            recovered: false,
+            settled_quiet: false,
+            cut_run: false,
+            rebound: false,
+            resets: 0,
+            stops: 0,
+            bytes: 0,
+            datagrams: 0,
+            virtual_us: 0,
+        },
+    }
+    // The client opens a stream in each direction by itself, so that every run carries data.
+    w.client.wanted[0].push(2_000)
+    w.client.wanted[1].push(500)
+    w
+}
+
+priv fn World.fail(mut w: World, check: str, detail: str) {
+    if w.failure.is_none() {
+        let full = "at ${w.now} in ${w.phase}: ${detail}\n${w.dump()}"
+        w.failure = .Some((check.clone(), full))
+    }
+}
+
+priv fn dump_host(h: quiqed.simulation.host.Host) -> str {
+    let out: str = if h.server { "server" } else { "client" }
+    out.push(": connected=${h.connected} ended=${h.ended} drained=${h.drained} timer=${h.conn.timeout()} last_rx=${h.last_rx}\n")
+    for p in h.conn.paths {
+        out.push("  path ${p.id} route=${p.route} validated=${p.validated} suspect=${p.suspect} ")
+        out.push("abandon=${p.abandon_code} pto_count=${p.space.pto_count} srtt=${p.rtt.smoothed} ")
+        out.push("window=${p.congestion.window} in_flight=${p.congestion.in_flight} backup=${p.backup()}\n")
+    }
+    for o in h.outs {
+        out.push("  out ${o.id} written=${o.written} want=${o.want} finished=${o.finished} acked=${o.acked} ")
+        out.push("reset=${o.reset} stopped=${o.stopped} blocked=${o.blocked}\n")
+    }
+    for i in h.ins {
+        out.push("  in ${i.id} got=${i.got} readable=${i.readable} finished=${i.finished} reset=${i.reset} stopped=${i.stopped}\n")
+    }
+    let s = h.conn.streams
+    out.push("  wanted=${h.wanted[0].len()}+${h.wanted[1].len()} blocked_open=${h.open_blocked[0]},${h.open_blocked[1]} ")
+    out.push("streams=${s.active()} buffered=${s.buffered} sent=${s.conn_sent} peer_max=${s.peer_max_data} ")
+    out.push("received=${s.conn_received} consumed=${s.conn_consumed} announced=${s.announced_data}\n")
+    out
+}
+
+pub fn World.dump(w: World) -> str {
+    let out = dump_host(w.client)
+    out.push(dump_host(w.server))
+    out
+}
+
+// The largest RTT sample any path can take.
+priv fn World.r(w: World) -> u64 {
+    let d: u64 = 0
+    for l in w.net.lines {
+        d = std.num.max(d, l.spec.delay + l.spec.jitter)
+    }
+    // The jitter that ends with the faults still belongs to what was measured then.
+    for i in 0..quiqed.simulation.scenario.LINES {
+        d = std.num.max(d, w.s.lines[i].delay + w.s.lines[i].jitter)
+    }
+    2 * d + 2 * w.net.max_queue + A + quiqed.simulation.net.DUP_LATE
+}
+
+priv fn World.pto(w: World) -> u64 {
+    std.num.max(5 * w.r() + A, 3 * w.s.initial_rtt + A)
+}
+
+priv fn World.idle(w: World) -> u64 {
+    if w.s.idle_ms == 0 {
+        0
+    } else {
+        std.num.max(w.s.idle_ms * 1000, 3 * w.pto())
+    }
+}
+
+priv fn open_ids(h: quiqed.simulation.host.Host) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for p in h.conn.paths {
+        if p.abandon_code.is_none() {
+            out.push(p.id)
+        }
+    }
+    out
+}
+
+// The lines of the validated paths that both sides have open.
+priv fn World.common_paths(w: World) -> Vec<(u32, u64)> {
+    let out: Vec<(u32, u64)> = Vec.new()
+    for p in w.client.conn.paths {
+        if p.abandon_code.is_some() || !p.validated {
+            continue
+        }
+        for q in w.server.conn.paths {
+            if q.id == p.id && q.abandon_code.is_none() && q.validated {
+                out.push((p.id, p.route.to_u64() % quiqed.simulation.scenario.LINES))
+            }
+        }
+    }
+    out
+}
+
+priv fn World.line_up(w: World, line: u64) -> bool {
+    w.net.up(line, 0, w.now) && w.net.up(line, 1, w.now)
+}
+
+// Ends loss, duplication, jitter and cuts, except for the lines that the scenario leaves cut.
+// One line with a path of both sides is always restored.
+priv fn World.heal(mut w: World) {
+    w.net.calm()
+    for line in 0..quiqed.simulation.scenario.LINES {
+        if w.s.stay_cut & (1 << line) != 0 {
+            w.net.cut(line, 0, quiqed.simulation.net.FOR_GOOD)
+        } else {
+            w.net.restore(line)
+        }
+    }
+    let common = w.common_paths()
+    let up = false
+    for c in common {
+        if w.line_up(c.1) && (c.0 == 0 || (w.client.conn.handshake_confirmed)) {
+            up = true
+        }
+    }
+    if !up {
+        // Path 0 is all there is before the handshake ends.
+        let line = if common.len() > 0 && w.client.conn.handshake_confirmed { common[0].1 } else { 0 }
+        w.net.restore(line)
+    }
+    w.client.pause_until = 0
+    w.server.pause_until = 0
+    drain_streams(mut w.client)
+    drain_streams(mut w.server)
+}
+
+priv fn drain_streams(mut h: quiqed.simulation.host.Host) {
+    h.draining = true
+    h.auto_paths = 0
+    for i in 0..h.outs.len() {
+        h.outs[i].finish = true
+    }
+}
+
+priv fn World.apply_step(mut w: World, step: quiqed.simulation.scenario.Step) {
+    match step.action {
+        .Cut { line, way, length } => w.net.cut(line, way, w.now + length),
+        .Lose { line, way, count } => {
+            if way != 2 {
+                w.net.lines[line].lose[0] = count
+            }
+            if way != 1 {
+                w.net.lines[line].lose[1] = count
+            }
+        }
+        // RFC 9000 section 9: no migration before the handshake is confirmed.
+        .Rebind { line } => {
+            if w.client.conn.handshake_confirmed && w.server.conn.handshake_confirmed {
+                w.net.lines[line].generation += 1
+                w.seen.rebound = true
+            }
+        }
+        .Open { server, .. }
+        | .Write { server, .. }
+        | .Finish { server, .. }
+        | .Reset { server, .. }
+        | .Stop { server, .. }
+        | .Datagram { server, .. }
+        | .PauseRead { server, .. }
+        | .AbandonPath { server, .. }
+        | .Backup { server, .. }
+        | .Close { server } => {
+            if server {
+                w.server.act(w.now, step.action)
+            } else {
+                w.client.act(w.now, step.action)
+            }
+        }
+        .OpenPath { .. } => w.client.act(w.now, step.action),
+    }
+}
+
+priv fn World.script(mut w: World) {
+    while w.phase == .Faults && w.next_step < w.s.steps.len() && w.step_at <= w.now && w.step_at < w.s.faults {
+        let step = w.s.steps[w.next_step]
+        w.next_step += 1
+        if w.next_step < w.s.steps.len() {
+            w.step_at = w.now + w.s.steps[w.next_step].gap
+        }
+        w.apply_step(step)
+    }
+}
+
+priv fn World.deliver(mut w: World) {
+    loop {
+        let .Some(f) = w.net.pop(w.now) else { break }
+        if f.to_server {
+            w.server.conn.receive(w.now, f.route, mut f.data)
+            let n = w.server.conn.stats().received_packets
+            if n != w.received[1] {
+                w.received[1] = n
+                w.server.last_rx = w.now
+            }
+            let _ = w.server.drain(w.now)
+        } else {
+            let route = (f.route.to_u64() % quiqed.simulation.scenario.LINES).to_u32()
+            w.client.conn.receive(w.now, route, mut f.data)
+            let n = w.client.conn.stats().received_packets
+            if n != w.received[0] {
+                w.received[0] = n
+                w.client.last_rx = w.now
+            }
+            let _ = w.client.drain(w.now)
+        }
+    }
+}
+
+priv fn timer_due(h: quiqed.simulation.host.Host, now: u64) -> bool {
+    match h.conn.timeout() {
+        .Some(t) => t <= now,
+        .None => false,
+    }
+}
+
+// Everything that happens at one moment, until neither side has anything left to do.
+priv fn World.instant(mut w: World) {
+    w.script()
+    w.deliver()
+    for round in 0..MAX_ROUNDS {
+        let did = w.client.pump(w.now, mut w.server)
+        if w.server.pump(w.now, mut w.client) {
+            did = true
+        }
+        if timer_due(w.client, w.now) {
+            w.client.conn.on_timeout(w.now)
+        }
+        if timer_due(w.server, w.now) {
+            w.server.conn.on_timeout(w.now)
+        }
+        let events = w.client.drain(w.now) + w.server.drain(w.now)
+        let sent = w.client.send_all(w.now, mut w.net) + w.server.send_all(w.now, mut w.net)
+        if !did && events == 0 && sent == 0 && !timer_due(w.client, w.now) && !timer_due(w.server, w.now) {
+            return
+        }
+    }
+    if timer_due(w.client, w.now) || timer_due(w.server, w.now) {
+        w.fail("timer stuck", "a timer stays due after ${MAX_ROUNDS} rounds at one moment")
+    }
+}
+
+priv fn World.note_abandoned(mut w: World) {
+    for p in w.client.conn.paths {
+        if p.abandon_code.is_some() {
+            note(mut w.abandoned, false, p.id, w.now)
+        }
+    }
+    for p in w.server.conn.paths {
+        if p.abandon_code.is_some() {
+            note(mut w.abandoned, true, p.id, w.now)
+        }
+    }
+}
+
+priv fn note(mut seen: Vec<(bool, u32, u64)>, server: bool, id: u32, now: u64) {
+    for a in seen {
+        if a.0 == server && a.1 == id {
+            return
+        }
+    }
+    seen.push((server, id, now))
+}
+
+priv fn World.check_side(mut w: World, server: bool) {
+    let problem = if server {
+        side_problem(w.server, w.client, w.s)
+    } else {
+        side_problem(w.client, w.server, w.s)
+    }
+    if problem is .Some(p) {
+        w.fail(p.0, p.1)
+    }
+}
+
+// What has to hold on one side at every moment.
+priv fn side_problem(
+    h: quiqed.simulation.host.Host,
+    peer: quiqed.simulation.host.Host,
+    s: quiqed.simulation.scenario.Scenario,
+) -> Option<(str, str)> {
+    if h.bad.len() > 0 {
+        return .Some(("application", h.bad[0].clone()))
+    }
+    let who = if h.server { "server" } else { "client" }
+    let paths = h.conn.paths
+    let most = std.num.max(s.max_paths.to_u64(), 1)
+    if paths.len() > most {
+        return .Some(("paths", "${who} has ${paths.len()} paths, max_paths is ${s.max_paths}"))
+    }
+    for i in 0..paths.len() {
+        if i > 0 && paths[i - 1].id >= paths[i].id {
+            return .Some(("paths", "${who} has path ID ${paths[i].id} twice or out of order"))
+        }
+        if h.paths_closed.contains(paths[i].id) {
+            return .Some(("paths", "${who} opened the closed path ID ${paths[i].id} again"))
+        }
+        // RFC 9000 section 8.1: at most three times what came from an unvalidated address.
+        if h.server && !paths[i].validated && paths[i].bytes_sent > 3 * paths[i].bytes_received {
+            return .Some(("amplification", "${who} sent ${paths[i].bytes_sent} bytes on path ${paths[i].id} after ${paths[i].bytes_received}"))
+        }
+    }
+    let streams = h.conn.streams
+    if streams.buffered > s.send_window {
+        return .Some(("flow control", "${who} buffers ${streams.buffered} bytes, send window ${s.send_window}"))
+    }
+    if h.conn.datagram_bytes_out > s.datagram_buffer || h.conn.datagram_bytes_in > s.datagram_buffer {
+        return .Some(("flow control", "${who} holds more datagram bytes than ${s.datagram_buffer}"))
+    }
+    if h.conn.peer_params.is_some() {
+        if streams.conn_sent > peer.conn.streams.announced_data {
+            return .Some(("flow control", "${who} sent ${streams.conn_sent} bytes, the peer allows ${peer.conn.streams.announced_data}"))
+        }
+        if streams.conn_received > streams.announced_data || streams.conn_consumed > streams.conn_received {
+            return .Some(("flow control", "${who} received ${streams.conn_received} and consumed ${streams.conn_consumed} of ${streams.announced_data}"))
+        }
+        if streams.announced_data > streams.conn_consumed + s.conn_window {
+            return .Some(("flow control", "${who} allows ${streams.announced_data} after consuming ${streams.conn_consumed}"))
+        }
+    }
+    for o in h.outs {
+        let read = read_of(peer, o.id)
+        if o.written > read + s.stream_window {
+            return .Some(("flow control", "${who} wrote ${o.written} bytes to stream ${o.id}, of which ${read} were read, window ${s.stream_window}"))
+        }
+    }
+    // The peer allows one more stream for each that it is through with.
+    for d in 0..2 {
+        let opened: u64 = 0
+        for o in h.outs {
+            if opened_by(o.id, h.server) && (o.id & 2) >> 1 == d {
+                opened += 1
+            }
+        }
+        let through: u64 = 0
+        for i in peer.ins {
+            if opened_by(i.id, h.server) && (i.id & 2) >> 1 == d && (i.finished || i.reset.is_some() || i.stopped.is_some()) {
+                through += 1
+            }
+        }
+        if opened > s.streams + through {
+            return .Some(("flow control", "${who} opened ${opened} streams, limit ${s.streams} and ${through} closed"))
+        }
+    }
+    .None
+}
+
+priv fn opened_by(id: u64, server: bool) -> bool {
+    (id & 1 == 1) == server
+}
+
+priv fn read_of(h: quiqed.simulation.host.Host, id: u64) -> u64 {
+    for i in h.ins {
+        if i.id == id {
+            return i.got
+        }
+    }
+    0
+}
+
+// Whether the end of the connection is one that may happen.
+priv fn World.check_end(mut w: World, server: bool) {
+    let problem = if server {
+        w.end_problem(w.server, w.client, 1)
+    } else {
+        w.end_problem(w.client, w.server, 0)
+    }
+    if problem is .Some(p) {
+        w.fail(p.0, p.1)
+    }
+}
+
+priv fn World.end_problem(
+    w: World,
+    h: quiqed.simulation.host.Host,
+    peer: quiqed.simulation.host.Host,
+    index: u64,
+) -> Option<(str, str)> {
+    let .Some(end) = h.ended else { return .None }
+    let who = if h.server { "server" } else { "client" }
+    match end {
+        .Local { application, code, frame } => {
+            if application && h.app_closed == .Some(code) {
+                return .None
+            }
+            if !application && code == 0 && frame == .Some(0x3e75) && (h.app_abandoned || peer.app_abandoned) {
+                return .None
+            }
+            .Some(("unexpected close", "${who} closed by itself: ${end}"))
+        }
+        .Peer { application, code, frame } => {
+            if peer.app_closed.is_some() && ((application && peer.app_closed == .Some(code)) || (!application && code == 0xc)) {
+                return .None
+            }
+            if !application && code == 0 && frame == .Some(0x3e75) && (h.app_abandoned || peer.app_abandoned) {
+                return .None
+            }
+            .Some(("unexpected close", "${who} was closed by the peer: ${end}"))
+        }
+        .TimedOut => {
+            if w.s.idle_ms == 0 || w.now < h.last_rx + w.s.idle_ms * 1000 {
+                return .Some(("early timeout", "${who} timed out ${w.now - h.last_rx} us after the last packet, idle_timeout ${w.s.idle_ms} ms"))
+            }
+            // The peer is gone for good once it closed; then the timeout is what ends this side.
+            if w.healed_at == 0 || w.seen.blackout || peer.ended.is_some() {
+                return .None
+            }
+            // Silent since before the faults ended, the next probe is at most this far off:
+            // with several paths the next second, with one as long again as the silence.
+            let silent = w.healed_at - w.heard[index]
+            let need = if w.several {
+                silent + std.num.max(w.pto(), SECOND)
+            } else {
+                2 * silent + 2 * w.pto()
+            }
+            if need + 2 * w.r() < w.s.idle_ms * 1000 {
+                return .Some(("closed after faults", "${who} timed out although the faults ended ${silent} us after its last packet"))
+            }
+            .None
+        }
+        .Reset => .Some(("unexpected close", "${who} got a stateless reset that nobody sent")),
+    }
+}
+
+// Whether everything that was written and not reset has arrived and everything is closed.
+priv fn all_delivered(a: quiqed.simulation.host.Host, b: quiqed.simulation.host.Host) -> bool {
+    if a.wanted[0].len() > 0 || a.wanted[1].len() > 0 || a.queued.len() > 0 {
+        return false
+    }
+    for o in a.outs {
+        let peer = find_in(b, o.id)
+        match peer {
+            .Some(i) => {
+                if o.reset.is_some() {
+                    if !i.finished && i.reset.is_none() && i.stopped.is_none() {
+                        return false
+                    }
+                } else if o.stopped.is_none() {
+                    if i.stopped.is_some() {
+                        if !o.acked {
+                            return false
+                        }
+                    } else if !o.acked || !i.finished {
+                        return false
+                    }
+                }
+            }
+            // Only a stream that the peer stopped itself can be unknown to it.
+            .None => {
+                if o.stopped.is_none() {
+                    return false
+                }
+            }
+        }
+    }
+    for i in a.ins {
+        if !i.finished && i.reset.is_none() && i.stopped.is_none() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_in(h: quiqed.simulation.host.Host, id: u64) -> Option<quiqed.simulation.host.In> {
+    for i in h.ins {
+        if i.id == id {
+            return .Some(quiqed.simulation.host.In {
+                id: i.id,
+                got: i.got,
+                readable: i.readable,
+                finished: i.finished,
+                reset: i.reset,
+                stopped: i.stopped,
+            })
+        }
+    }
+    .None
+}
+
+priv fn World.complete(w: World) -> bool {
+    w.client.connected && w.server.connected && all_delivered(w.client, w.server) && all_delivered(w.server, w.client)
+}
+
+// Whether the path was given up so lately that the other side may not have dropped it yet:
+// a PTO to hand over the ABANDON and three after the answer.
+priv fn World.leaving(w: World, id: u32) -> bool {
+    for a in w.abandoned {
+        if a.1 == id && w.now < a.2 + 5 * w.pto() + 2 * SECOND {
+            return true
+        }
+    }
+    false
+}
+
+// What has to hold once nothing is under way any more.
+priv fn World.check_settled(mut w: World) {
+    let client = open_ids(w.client)
+    let server = open_ids(w.server)
+    for id in client {
+        if !w.leaving(id) && !server.contains(id) {
+            w.fail("paths disagree", "client has open paths ${client}, server ${server}")
+        }
+    }
+    for id in server {
+        if !w.leaving(id) && !client.contains(id) {
+            w.fail("paths disagree", "client has open paths ${client}, server ${server}")
+        }
+    }
+    for p in w.client.conn.paths {
+        if p.abandon_code.is_some() && !w.leaving(p.id) {
+            w.fail("paths left", "the client never dropped the closed path ${p.id}")
+        }
+    }
+    for p in w.server.conn.paths {
+        if p.abandon_code.is_some() && !w.leaving(p.id) {
+            w.fail("paths left", "the server never dropped the closed path ${p.id}")
+        }
+    }
+    w.check_quiet_side(false)
+    w.check_quiet_side(true)
+}
+
+priv fn World.check_quiet_side(mut w: World, server: bool) {
+    let problem = if server {
+        quiet_problem(w.server, w.client, w)
+    } else {
+        quiet_problem(w.client, w.server, w)
+    }
+    if problem is .Some(p) {
+        w.fail(p.0, p.1)
+    }
+}
+
+priv fn quiet_problem(
+    h: quiqed.simulation.host.Host,
+    peer: quiqed.simulation.host.Host,
+    w: World,
+) -> Option<(str, str)> {
+    let who = if h.server { "server" } else { "client" }
+    let streams = h.conn.streams
+    if streams.buffered != 0 {
+        return .Some(("leak", "${who} still counts ${streams.buffered} bytes as buffered"))
+    }
+    if streams.active() != 0 {
+        return .Some(("leak", "${who} still holds ${streams.active()} streams"))
+    }
+    if streams.conn_sent != peer.conn.streams.conn_received {
+        return .Some(("flow control", "${who} counts ${streams.conn_sent} bytes sent, the peer ${peer.conn.streams.conn_received} received"))
+    }
+    if streams.conn_consumed != streams.conn_received {
+        return .Some(("flow control", "${who} consumed ${streams.conn_consumed} of ${streams.conn_received} bytes of closed streams"))
+    }
+    // A path on a line that stays cut keeps probing, and the others answer for it.
+    if w.s.keep_alive.is_none() && w.s.stay_cut == 0 {
+        for p in h.conn.paths {
+            if w.line_up(p.route.to_u64() % quiqed.simulation.scenario.LINES) && p.congestion.in_flight != 0 {
+                return .Some(("leak", "${who} has ${p.congestion.in_flight} bytes in flight on path ${p.id} with nothing under way"))
+            }
+        }
+    }
+    .None
+}
+
+priv fn World.enter_closing(mut w: World) {
+    w.phase = .Closing
+    // The close, then three PTOs on either side; a peer that misses it waits out its idle period.
+    w.deadline = w.now + 6 * w.pto() + 2 * w.idle() + 2 * SECOND
+    if w.client.ended.is_some() || w.server.ended.is_some() {
+        return
+    }
+    if w.s.closer_server {
+        w.server.app_closed = .Some(9)
+        w.server.conn.close(w.now, 9, b"sim")
+        let _ = w.server.drain(w.now)
+    } else {
+        w.client.app_closed = .Some(9)
+        w.client.conn.close(w.now, 9, b"sim")
+        let _ = w.client.drain(w.now)
+    }
+}
+
+priv fn World.enter_cut(mut w: World) -> bool {
+    let common = w.common_paths()
+    let up: u64 = 0
+    for c in common {
+        if w.line_up(c.1) {
+            up += 1
+        }
+    }
+    if up < 2 || !w.client.connected {
+        return false
+    }
+    w.phase = .Cut
+    w.seen.cut_run = true
+    w.client.wanted[1].push(BULK)
+    w.server.wanted[1].push(BULK)
+    w.progress_at = w.now
+    w.stall = std.num.max(w.pto(), SECOND) + 4 * w.r()
+    w.deadline = w.now + 120 * SECOND
+    true
+}
+
+// Cuts one of the lines that the two sides can use, once the transfer is under way.
+priv fn World.cut_under_way(mut w: World) {
+    let common = w.common_paths()
+    let up: Vec<(u32, u64)> = Vec.new()
+    for c in common {
+        if w.line_up(c.1) {
+            up.push(c)
+        }
+    }
+    if up.len() < 2 {
+        return
+    }
+    let chosen = up[w.s.second_line % up.len()]
+    let worst: u64 = 0
+    for p in w.client.conn.paths {
+        if p.id == chosen.0 {
+            worst = std.num.max(worst, p.rtt.pto(A))
+        }
+    }
+    for p in w.server.conn.paths {
+        if p.id == chosen.0 {
+            worst = std.num.max(worst, p.rtt.pto(A))
+        }
+    }
+    w.net.cut(chosen.1, w.s.second_way, quiqed.simulation.net.FOR_GOOD)
+    w.cut_done = true
+    w.stall = 2 * std.num.min(worst, w.pto()) + 4 * w.r()
+    w.progress_at = w.now
+}
+
+priv fn World.advance_phase(mut w: World) {
+    if w.client.ended.is_some() || w.server.ended.is_some() {
+        if w.phase != .Closing && w.phase != .Blackout {
+            w.seen.ended_early = true
+            w.enter_closing()
+        }
+    }
+    match w.phase {
+        .Faults => {
+            if w.now < w.deadline {
+                return
+            }
+            // A side may only drop out of a blackout through its idle timeout.
+            if w.s.blackout && w.s.idle_ms != 0 {
+                w.phase = .Blackout
+                w.seen.blackout = true
+                for line in 0..quiqed.simulation.scenario.LINES {
+                    w.net.cut(line, 0, quiqed.simulation.net.FOR_GOOD)
+                }
+                w.deadline = w.now + 2 * w.idle() + 2 * w.r() + SECOND
+                return
+            }
+            w.several = w.client.conn.paths.len() > 1 && w.server.conn.paths.len() > 1
+            w.heard = [w.client.last_rx, w.server.last_rx]
+            w.healed_at = std.num.max(w.now, 1)
+            w.heal()
+            w.phase = .Recover
+            w.progress_at = w.now
+            let wait = if w.several { std.num.max(w.pto(), SECOND) } else { w.now + 2 * w.pto() }
+            w.stall = wait + 4 * w.r()
+            w.deadline = w.now + 600 * SECOND
+        }
+        .Recover => {
+            if w.complete() {
+                w.seen.recovered = true
+                // Longer than it takes to close a path: a PTO to hand over its ABANDON and
+                // three after the answer.
+                let settle = 5 * w.pto() + 2 * SECOND
+                if w.s.idle_ms != 0 && w.s.keep_alive.is_none() && w.s.idle_ms * 1000 < settle + 3 * SECOND {
+                    if !w.enter_cut() {
+                        w.enter_closing()
+                    }
+                    return
+                }
+                w.phase = .Settle
+                w.deadline = w.now + settle
+            } else if w.now >= w.progress_at + w.stall || w.now >= w.deadline {
+                w.fail("stall", "nothing reached an application for ${w.now - w.progress_at} us after the faults, bound ${w.stall}")
+            }
+        }
+        .Settle => {
+            if w.now < w.deadline {
+                return
+            }
+            match w.quiet_from {
+                .None => {
+                    w.quiet_from = .Some((w.now, w.net.sent))
+                    w.deadline = w.now + SECOND
+                }
+                .Some(q) => {
+                    let all_up = w.s.stay_cut == 0
+                    if w.s.keep_alive.is_none() && all_up {
+                        w.seen.settled_quiet = true
+                        if w.net.sent != q.1 {
+                            w.fail("not quiet", "${w.net.sent - q.1} datagrams in a second with nothing to do")
+                        }
+                    }
+                    w.check_settled()
+                    if !w.enter_cut() {
+                        w.enter_closing()
+                    }
+                }
+            }
+        }
+        .Cut => {
+            if !w.cut_done && w.progress_at == w.now && read_of_bulk(w) {
+                w.cut_under_way()
+            }
+            if w.complete() {
+                w.enter_closing()
+            } else if w.now >= w.progress_at + w.stall || w.now >= w.deadline {
+                w.fail("stall after cut", "nothing reached an application for ${w.now - w.progress_at} us with a line cut, bound ${w.stall}")
+            }
+        }
+        .Closing => {
+            if finished(w.client) && finished(w.server) {
+                w.done = true
+                return
+            }
+            // Without an idle timeout nothing ends a side whose peer's close was lost.
+            if w.now >= w.deadline {
+                if w.s.idle_ms == 0 && (finished(w.client) || finished(w.server)) {
+                    w.done = true
+                } else {
+                    w.fail("not drained", "a side is not drained or still has a timer")
+                }
+            }
+        }
+        .Blackout => {
+            if w.now < w.deadline {
+                return
+            }
+            if !finished(w.client) || !finished(w.server) {
+                w.fail("blackout", "a side is still up after all lines were down for ${2 * w.idle()} us")
+            }
+            w.done = true
+        }
+    }
+}
+
+priv fn read_of_bulk(w: World) -> bool {
+    for i in w.client.ins {
+        if i.got > 0 && !i.finished && i.id & 3 == 3 {
+            return true
+        }
+    }
+    for i in w.server.ins {
+        if i.got > 0 && !i.finished && i.id & 3 == 2 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn finished(h: quiqed.simulation.host.Host) -> bool {
+    h.drained && h.conn.timeout().is_none()
+}
+
+priv fn World.next_time(w: World) -> u64 {
+    let next = w.deadline
+    if w.net.next() is .Some(t) {
+        next = std.num.min(next, t)
+    }
+    if w.client.conn.timeout() is .Some(t) {
+        next = std.num.min(next, t)
+    }
+    if w.server.conn.timeout() is .Some(t) {
+        next = std.num.min(next, t)
+    }
+    if w.phase == .Faults && w.next_step < w.s.steps.len() && w.step_at < w.s.faults {
+        next = std.num.min(next, w.step_at)
+    }
+    if w.client.pause_until > w.now {
+        next = std.num.min(next, w.client.pause_until)
+    }
+    if w.server.pause_until > w.now {
+        next = std.num.min(next, w.server.pause_until)
+    }
+    if w.phase == .Recover || w.phase == .Cut {
+        next = std.num.min(next, w.progress_at + w.stall)
+    }
+    std.num.max(next, w.now + 1)
+}
+
+pub fn World.run(mut w: World) {
+    while !w.done && w.failure.is_none() {
+        w.instant()
+        if w.client.progress + w.server.progress != w.progress {
+            w.progress = w.client.progress + w.server.progress
+            w.progress_at = w.now
+        }
+        w.note_abandoned()
+        w.check_side(false)
+        w.check_side(true)
+        w.check_end(false)
+        w.check_end(true)
+        if w.failure.is_some() {
+            break
+        }
+        w.advance_phase()
+        if w.net.sent > MAX_DATAGRAMS {
+            w.fail("livelock", "more than ${MAX_DATAGRAMS} datagrams")
+        }
+        if w.done || w.failure.is_some() {
+            break
+        }
+        // A phase that just began may have work at this moment.
+        w.instant()
+        w.now = w.next_time()
+    }
+    w.note_seen()
+}
+
+priv fn World.note_seen(mut w: World) {
+    w.seen.connected = w.client.connected && w.server.connected
+    w.seen.multipath = w.client.conn.multipath
+    w.seen.paths = std.num.max(w.client.paths_opened.len() + 1, 1)
+    w.seen.timed_out = w.client.ended == .Some(.TimedOut) || w.server.ended == .Some(.TimedOut)
+    let resets: u64 = 0
+    let stops: u64 = 0
+    let bytes: u64 = 0
+    for o in w.client.outs {
+        bytes += o.written
+        if o.reset.is_some() {
+            resets += 1
+        }
+        if o.stopped.is_some() {
+            stops += 1
+        }
+    }
+    for o in w.server.outs {
+        bytes += o.written
+        if o.reset.is_some() {
+            resets += 1
+        }
+        if o.stopped.is_some() {
+            stops += 1
+        }
+    }
+    w.seen.resets = resets
+    w.seen.stops = stops
+    w.seen.bytes = bytes
+    w.seen.datagrams = w.net.sent
+    w.seen.virtual_us = w.now
+}
+
+// The scenario drawn from the tape, run to its end.
+pub fn run(mut t: std.Tape) -> World {
+    let w = World.new(quiqed.simulation.scenario.draw(mut t))
+    w.run()
+    w
+}

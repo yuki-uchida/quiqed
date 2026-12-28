@@ -1,0 +1,186 @@
+namespace quiqed.simulation.scenario
+
+// Everything a run does, drawn from one tape. A draw of zero is the mildest choice, so that
+// shrinking leads to a short scenario on a clean network.
+
+pub const LINES: u64 = 4
+
+@derive(Copy, Eq, Show)
+pub struct LineSpec {
+    pub delay: u64
+    pub jitter: u64
+    // Per mille.
+    pub loss: u64
+    pub dup: u64
+    // Bytes per second, 0 for no limit.
+    pub rate: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Open { server: bool, uni: bool }
+    Write { server: bool, pick: u64, len: u64 }
+    Finish { server: bool, pick: u64 }
+    Reset { server: bool, pick: u64 }
+    Stop { server: bool, pick: u64 }
+    Datagram { server: bool, len: u64, drop_oldest: bool }
+    PauseRead { server: bool, pause: u64 }
+    OpenPath { line: u64 }
+    AbandonPath { server: bool, pick: u64 }
+    Backup { server: bool, pick: u64, backup: bool }
+    // way: 0 both directions, 1 towards the server, 2 towards the client.
+    Cut { line: u64, way: u64, length: u64 }
+    Lose { line: u64, way: u64, count: u64 }
+    Rebind { line: u64 }
+    Close { server: bool }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Step {
+    // Microseconds after the step before.
+    pub gap: u64
+    pub action: Action
+}
+
+pub struct Scenario {
+    pub seed: u64
+    pub max_paths: u32
+    pub stream_window: u64
+    pub conn_window: u64
+    pub send_window: u64
+    pub streams: u64
+    pub idle_ms: u64
+    pub keep_alive: Option<u64>
+    pub initial_rtt: u64
+    pub key_update_after: u64
+    pub datagram_buffer: u64
+    // How many extra paths the client opens by itself, on lines 1 and up.
+    pub auto_paths: u64
+    pub lines: [LineSpec; 4]
+    pub steps: Vec<Step>
+    // When the faults end.
+    pub faults: u64
+    // All lines go down for good when the faults end.
+    pub blackout: bool
+    // Lines that stay cut after the faults, one bit each.
+    pub stay_cut: u64
+    // The direction of the cut made during a transfer on a clean network.
+    pub second_way: u64
+    pub second_line: u64
+    pub closer_server: bool
+}
+
+pub fn pick_of(mut t: std.Tape, table: [u64]) -> u64 {
+    table[t.pick(table.len())]
+}
+
+priv fn line_of(mut t: std.Tape) -> LineSpec {
+    LineSpec {
+        delay: pick_of(mut t, [10_000u64, 1_000, 30_000, 100_000]),
+        jitter: pick_of(mut t, [0u64, 0, 1_000, 10_000, 50_000]),
+        loss: pick_of(mut t, [0u64, 0, 10, 50, 150, 300]),
+        dup: pick_of(mut t, [0u64, 0, 20, 200]),
+        rate: pick_of(mut t, [0u64, 0, 2_000_000, 250_000]),
+    }
+}
+
+priv fn action_of(mut t: std.Tape) -> Action {
+    let kind = t.pick(32)
+    let server = t.bool()
+    if kind < 3 {
+        .Open { server, uni: t.bool() }
+    } else if kind < 10 {
+        .Write { server, pick: t.pick(8), len: pick_of(mut t, [100u64, 1, 1_100, 5_000, 20_000]) }
+    } else if kind < 12 {
+        .Finish { server, pick: t.pick(8) }
+    } else if kind == 12 {
+        .Reset { server, pick: t.pick(8) }
+    } else if kind == 13 {
+        .Stop { server, pick: t.pick(8) }
+    } else if kind < 16 {
+        .Datagram { server, len: pick_of(mut t, [20u64, 4, 600, 1_100, 1_300]), drop_oldest: t.bool() }
+    } else if kind == 16 {
+        .PauseRead { server, pause: pick_of(mut t, [100_000u64, 500_000, 2_000_000]) }
+    } else if kind < 19 {
+        .OpenPath { line: t.pick(LINES) }
+    } else if kind == 19 {
+        .AbandonPath { server, pick: t.pick(4) }
+    } else if kind == 20 {
+        .Backup { server, pick: t.pick(4), backup: !t.bool() }
+    } else if kind < 27 {
+        .Cut {
+            line: t.pick(LINES),
+            way: t.pick(3),
+            length: pick_of(mut t, [50_000u64, 300_000, 1_200_000, 4_000_000, 100_000_000]),
+        }
+    } else if kind < 30 {
+        .Lose { line: t.pick(LINES), way: t.pick(3), count: 1 + t.pick(4) }
+    } else if kind == 30 {
+        .Rebind { line: t.pick(LINES) }
+    } else {
+        .Close { server }
+    }
+}
+
+priv fn step_of(mut t: std.Tape) -> Step {
+    let gap = pick_of(mut t, [0u64, 1_000, 10_000, 50_000, 200_000, 700_000])
+    Step { gap, action: action_of(mut t) }
+}
+
+pub fn draw(mut t: std.Tape) -> Scenario {
+    let seed = t.pick(1 << 32)
+    let max_paths = pick_of(mut t, [1u64, 2, 2, 3, 4]).to_u32()
+    let stream_window = pick_of(mut t, [65_536u64, 4_096, 1_024, 1_048_576, 300])
+    let conn_window = pick_of(mut t, [1_048_576u64, 16_384, 4_096, 1_500])
+    let send_window = pick_of(mut t, [1_048_576u64, 4_096, 1_500])
+    let streams = pick_of(mut t, [16u64, 4, 1, 2])
+    let idle_ms = pick_of(mut t, [30_000u64, 10_000, 3_000, 1_000, 0])
+    let keep_alive_us = pick_of(mut t, [0u64, 0, 100_000, 500_000, 2_000_000])
+    let initial_rtt = pick_of(mut t, [100_000u64, 333_000, 20_000])
+    let key_update_after = pick_of(mut t, [8_388_608u64, 8_388_608, 10, 100])
+    let datagram_buffer = pick_of(mut t, [65_536u64, 2_000])
+    let auto_paths = t.pick(max_paths.to_u64())
+    let lines = [line_of(mut t), line_of(mut t), line_of(mut t), line_of(mut t)]
+    let steps = t.vec(40) { mut tape => step_of(mut tape) }
+    let faults = t.uint_span(0, 6_000) * 1_000
+    Scenario {
+        seed,
+        max_paths,
+        stream_window,
+        conn_window,
+        send_window,
+        streams,
+        idle_ms,
+        keep_alive: if keep_alive_us == 0 { .None } else { .Some(keep_alive_us) },
+        initial_rtt,
+        key_update_after,
+        datagram_buffer,
+        auto_paths,
+        lines,
+        steps,
+        faults,
+        blackout: t.pick(12) == 11,
+        stay_cut: if t.pick(4) == 3 { t.pick(16) } else { 0 },
+        second_way: t.pick(3),
+        second_line: t.pick(LINES),
+        closer_server: t.bool(),
+    }
+}
+
+pub fn describe(s: Scenario) -> str {
+    let out: str = "seed=${s.seed} max_paths=${s.max_paths} stream_window=${s.stream_window} "
+    out.push("conn_window=${s.conn_window} send_window=${s.send_window} streams=${s.streams} ")
+    out.push("idle_ms=${s.idle_ms} keep_alive=${s.keep_alive} initial_rtt=${s.initial_rtt} ")
+    out.push("key_update_after=${s.key_update_after} datagram_buffer=${s.datagram_buffer} ")
+    out.push("auto_paths=${s.auto_paths} faults=${s.faults} blackout=${s.blackout} ")
+    out.push("stay_cut=${s.stay_cut} second=${s.second_line}/${s.second_way} closer_server=${s.closer_server}\n")
+    for i in 0..LINES {
+        out.push("line ${i}: ${s.lines[i]}\n")
+    }
+    let at: u64 = 0
+    for step in s.steps {
+        at += step.gap
+        out.push("at ${at}: ${step.action}\n")
+    }
+    out
+}

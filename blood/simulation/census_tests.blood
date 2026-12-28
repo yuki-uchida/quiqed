@@ -1,0 +1,148 @@
+namespace quiqed.simulation.census
+
+// Long runs and the tools to look into a failure, all driven by environment variables:
+//   SIM_RUNS=n [SIM_SEED=s]  run n trials and list the failures by check.
+//   SIM_CHECK=name           with SIM_RUNS: shrink the first failure of that check.
+//   SIM_TRIAL=n [SIM_SEED=s] show one run by its number.
+//   SIM_REPLAY=token         show one run.
+
+priv struct Bucket {
+    check: str
+    count: u64
+    first: u64
+    // Scripted steps of the shortest failing scenario, and its trial.
+    steps: u64
+    shortest: u64
+}
+
+priv struct Total {
+    datagrams: u64
+    bytes: u64
+    virtual_us: u64
+    connected: u64
+    multipath: u64
+    several_paths: u64
+    timed_out: u64
+    blackout: u64
+    recovered: u64
+    quiet: u64
+    cut_run: u64
+    rebound: u64
+    resets: u64
+    stops: u64
+}
+
+// `dbg` is dropped from release builds.
+priv fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn trial_tape(seed: u64, trial: u64) -> std.Tape {
+    std.tape.fresh(std.rand.splitmix_word(std.rand.splitmix_mix(seed), trial))
+}
+
+priv fn number(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => try { std.num.parse_u64(v)? } catch { _ => fallback },
+        .None => fallback,
+    }
+}
+
+priv fn show(w: quiqed.simulation.world.World) needs { std.sys.Stdio } {
+    say(quiqed.simulation.scenario.describe(w.s))
+    if w.failure is .Some(f) {
+        say(f.0.clone())
+        say(f.1.clone())
+    }
+    say("${w.seen}")
+}
+
+priv fn count_failures(seed: u64, runs: u64) needs { std.sys.Stdio } {
+    let buckets: Vec<Bucket> = Vec.new()
+    let total = Total {
+        datagrams: 0, bytes: 0, virtual_us: 0, connected: 0, multipath: 0, several_paths: 0, timed_out: 0,
+        blackout: 0, recovered: 0, quiet: 0, cut_run: 0, rebound: 0, resets: 0, stops: 0,
+    }
+    for trial in 0..runs {
+        let t = trial_tape(seed, trial)
+        let w = quiqed.simulation.world.run(mut t)
+        let seen = w.seen
+        total.datagrams += seen.datagrams
+        total.bytes += seen.bytes
+        total.virtual_us += seen.virtual_us
+        total.connected += if seen.connected { 1 } else { 0 }
+        total.multipath += if seen.multipath { 1 } else { 0 }
+        total.several_paths += if seen.paths > 1 { 1 } else { 0 }
+        total.timed_out += if seen.timed_out { 1 } else { 0 }
+        total.blackout += if seen.blackout { 1 } else { 0 }
+        total.recovered += if seen.recovered { 1 } else { 0 }
+        total.quiet += if seen.settled_quiet { 1 } else { 0 }
+        total.cut_run += if seen.cut_run { 1 } else { 0 }
+        total.rebound += if seen.rebound { 1 } else { 0 }
+        total.resets += seen.resets
+        total.stops += seen.stops
+        let .Some(f) = w.failure else { continue }
+        say("trial ${trial}: ${f.0}")
+        let steps = w.s.steps.len()
+        let found = false
+        for i in 0..buckets.len() {
+            if buckets[i].check == f.0 {
+                found = true
+                buckets[i].count += 1
+                if steps < buckets[i].steps {
+                    buckets[i].steps = steps
+                    buckets[i].shortest = trial
+                }
+            }
+        }
+        if !found {
+            buckets.push(Bucket { check: f.0.clone(), count: 1, first: trial, steps, shortest: trial })
+        }
+    }
+    say("seed ${seed} runs ${runs} datagrams ${total.datagrams} bytes written ${total.bytes} virtual us ${total.virtual_us}")
+    say("connected ${total.connected} multipath ${total.multipath} several paths ${total.several_paths} timed out ${total.timed_out} blackout ${total.blackout}")
+    say("recovered ${total.recovered} quiet checked ${total.quiet} cut ${total.cut_run} rebound ${total.rebound} resets ${total.resets} stops ${total.stops}")
+    for b in buckets {
+        say("${b.check}: ${b.count} runs, first trial ${b.first}, shortest trial ${b.shortest} (${b.steps} steps)")
+    }
+}
+
+priv fn shrink(seed: u64, runs: u64, check: str) needs { std.sys.Stdio } {
+    let proof = verify.check(.{ seed, trials: runs, shrink_replays: 4_000 }) { mut t =>
+        let w = quiqed.simulation.world.run(mut t)
+        match w.failure {
+            .Some(f) => f.0 != check,
+            .None => true,
+        }
+    }
+    match proof {
+        .Violated { detail, .. } => {
+            say(detail.clone())
+        }
+        _ => {
+            say("no run failed that check")
+        }
+    }
+}
+
+test "census" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("SIM_REPLAY") is .Some(token) {
+            let replay = std.tape.decode_token(token)?
+            let t = std.Tape.replaying_strict(replay.draws.clone())
+            show(quiqed.simulation.world.run(mut t))
+        }
+        if std.sys.Env.var("SIM_TRIAL") is .Some(_) {
+            let t = trial_tape(number("SIM_SEED", 1), number("SIM_TRIAL", 0))
+            show(quiqed.simulation.world.run(mut t))
+        }
+        let runs = number("SIM_RUNS", 0)
+        if runs > 0 {
+            let seed = number("SIM_SEED", 1)
+            match std.sys.Env.var("SIM_CHECK") {
+                .Some(check) => shrink(seed, runs, check),
+                .None => count_failures(seed, runs),
+            }
+        }
+    }
+}
