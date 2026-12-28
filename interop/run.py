@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from toolchain import RATTLE, ROOT, TOOLS, WORK
+from toolchain import RATTLE, ROOT, WORK, build_blood
 
 TIMEOUT = 60
 START = 10
@@ -36,13 +36,12 @@ GROUPS = ["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"]
 def build(name, folder):
     """The command that starts the program."""
     exe = folder / f"{name}.exe"
-    if name == "rattle":
-        command, cwd = [RATTLE / "build.cmd", ROOT / "rattle/peer.rt", exe, "-O3"], ROOT
-    elif name == "blood":
-        command, cwd = [TOOLS / "bin/blood.exe", "build", "quiqed.peer.main", "--release", "-o", exe], ROOT / "blood"
+    if name == "blood":
+        done = build_blood("quiqed.peer.main", exe)
     else:
-        command, cwd = ["cargo", "build", "--locked"], ROOT / "interop/quinn"
-    done = subprocess.run([str(c) for c in command], cwd=cwd, capture_output=True, encoding="utf-8", errors="replace")
+        command, cwd = {"rattle": ([RATTLE / "build.cmd", ROOT / "rattle/peer.rt", exe, "-O3"], ROOT),
+                        "quinn": (["cargo", "build", "--locked"], ROOT / "interop/quinn")}[name]
+        done = subprocess.run([str(c) for c in command], cwd=cwd, capture_output=True, encoding="utf-8", errors="replace")
     if done.returncode:
         sys.exit(f"{name} does not build\n{done.stdout[-3000:]}{done.stderr[-3000:]}")
     if name == "quinn":

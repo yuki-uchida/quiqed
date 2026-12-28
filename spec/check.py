@@ -21,7 +21,7 @@ sys.path.insert(0, str(ROOT))
 import random_x509
 import tls
 import x509
-from toolchain import RATTLE, TOOLS, WORK
+from toolchain import RATTLE, TOOLS, WORK, build_blood
 
 HASHES = {"SHA-256": "sha256", "SHA-384": "sha384", "SHA-512": "sha512"}
 GROUPS = {"tls": tls.questions, "x509": x509.questions}
@@ -225,7 +225,7 @@ class Blood(Rattle):
     def build(self, folder):
         exe = folder / "blood.exe"
         # Optimized: the arithmetic of the --dev build is many times slower.
-        return self.run([TOOLS / "bin/blood.exe", "build", "quiqed.answer.main", "--release", "-o", exe], ROOT / "blood"), exe
+        return build_blood("quiqed.answer.main", exe), exe
 
 
 LANGUAGES = {"rattle": Rattle(), "blood": Blood()}
