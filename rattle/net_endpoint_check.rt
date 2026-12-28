@@ -730,7 +730,8 @@ fn first_initial() -> Vec<u8> {
     sim.connect(client);
     let mut out = Vec::new();
     assert!(sim.nodes[client].endpoint.transmit(0, &mut out).is_some());
-    assert!(out.len() == 1200 && out[5] == 8);
+    // Both IDs have 8 bytes, no token, and a Length of two bytes.
+    assert!(out.len() == 1200 && out[5] == 8 && out[14] == 8 && out[23] == 0 && out[24] >> 6 == 1);
     out
 }
 
@@ -755,15 +756,23 @@ fn limits() {
     assert!(taken == MAX_ATTEMPTS);
     server.on_timeout(31 * SECOND);
     assert!(server.table_sizes() == [0; 9]);
-    // Too short, not an Initial, a short original: no attempt.
-    server.receive(0, 0, peer, &mut initial[..1199].to_vec());
+    // Well-formed packets that start no attempt: a datagram too small, a Handshake packet,
+    // which has no token, and an original ID too short.
+    let mut small_datagram = initial[..1199].to_vec();
+    let length = u16::from_be_bytes([initial[24], initial[25]]) - 1;
+    small_datagram[24..26].copy_from_slice(&length.to_be_bytes());
     let mut handshake = initial.clone();
+    handshake.remove(23);
+    handshake.push(0);
     handshake[0] = 0xe0;
-    server.receive(0, 0, peer, &mut handshake);
     let mut short = initial.clone();
+    short.remove(13);
+    short.push(0);
     short[5] = 7;
-    server.receive(0, 0, peer, &mut short);
-    assert!(server.table_sizes() == [0; 9]);
+    for datagram in [&mut small_datagram, &mut handshake, &mut short] {
+        server.receive(0, 0, peer, datagram);
+        assert!(server.table_sizes() == [0; 9]);
+    }
     // How much one attempt holds: first by bytes, then by datagrams.
     let small = initial[..40].to_vec();
     for (more, held) in [
