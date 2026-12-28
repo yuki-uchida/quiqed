@@ -663,6 +663,42 @@ test "refused, ignored and silent clients leave nothing behind" {
     }
 }
 
+test "connections with something to send take turns" {
+    verify.property(.{ seed: 18, trials: 1 }) { mut t =>
+        let w = World.new(false)
+        w.client(.Accept, false)
+        w.client(.Accept, false)
+        while w.now < LIMIT && !(w.clients[0].peer.connected && w.clients[1].peer.connected) {
+            w.turn(mut t)
+        }
+        for i in 0..w.served.len() {
+            let _ = w.ends[0].connection(w.served[i].handle) { (mut c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> bool =>
+                if c.streams.open(.Uni) is .Some(id) {
+                    let data: Vec<u8> = Vec.filled(50_000, 0u8)
+                    try {
+                        let _ = c.streams.write(id, data.view_of())?
+                    } catch {
+                        _ => {}
+                    }
+                }
+                true
+            }
+        }
+        let out: Vec<u8> = Vec.new()
+        let first: u64 = 0
+        let second: u64 = 0
+        for _ in 0..8 {
+            let .Some((_, to)) = w.ends[0].transmit(w.now, mut out) else { break }
+            if to == address(1, 0) {
+                first += 1
+            } else {
+                second += 1
+            }
+        }
+        first >= 3 && second >= 3
+    }
+}
+
 // The first datagram of a new client.
 priv fn first_datagram(mut w: World) -> Vec<u8> {
     w.client(.Accept, false)
@@ -731,10 +767,43 @@ test "a new attempt is handed out once, with what arrived later" {
     let handle = w.ends[0].accept(move attempt, move crypto, 2)
     assert w.ends[0].waiting.len() == 0
     assert w.ends[0].len() == 1
-    let received = w.ends[0].connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> u64 =>
+    assert received(mut w.ends[0], handle) == 2 * first.len()
+    // A late copy still finds the connection under the client's first ID.
+    feed(mut w.ends[0], 3, first.view_of())
+    assert w.ends[0].waiting.len() == 0
+    assert received(mut w.ends[0], handle) == 3 * first.len()
+}
+
+priv fn received(mut e: Endpoint<quiqed.engine.fake_crypto.FakeCrypto>, handle: Handle) -> u64 {
+    e.connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> u64 =>
         c.stats().received_bytes
+    } ?? 0
+}
+
+priv fn accept_first(mut w: World, move local: Vec<u8>) -> Option<Handle> {
+    let first = first_datagram(mut w)
+    feed(mut w.ends[0], 0, first.view_of())
+    let attempt = w.ends[0].incoming(move local)?
+    w.seed += 1
+    let crypto = quiqed.engine.fake_crypto.FakeCrypto.new(.Server, attempt.params.clone(), attempt.original.view_of(), w.seed)
+    .Some(w.ends[0].accept(move attempt, move crypto, 1))
+}
+
+test "an ID that leads to a connection is not taken over" {
+    let w = World.new(false)
+    let local: Vec<u8> = Vec.filled(8, 5u8)
+    let .Some(first) = accept_first(mut w, local.clone()) else { assert false; return }
+    let .Some(_) = accept_first(mut w, local.clone()) else { assert false; return }
+    assert w.ends[0].len() == 2
+    // A short header under that ID.
+    let short: Vec<u8> = Vec.filled(50, 1u8)
+    short[0] = 0x40
+    for i in 0..local.len() {
+        short[1 + i] = local[i]
     }
-    assert received == .Some(2 * first.len())
+    let before = received(mut w.ends[0], first)
+    feed(mut w.ends[0], 2, short.view_of())
+    assert received(mut w.ends[0], first) == before + 50
 }
 
 priv fn long_header(version: u32, dcid: [u8], scid: [u8], length: u64) -> Vec<u8> {
