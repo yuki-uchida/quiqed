@@ -1,5 +1,138 @@
 namespace quiqed.answer.tls
 
+// The group `tls` of spec/README.md.
+
 pub fn answer(words: Vec<str>) -> quiqed.answer.Answer {
-    .Unknown
+    let kind = words[0]
+    if kind == "tls-expand" {
+        let .Some(alg) = hash_alg(words[1]) else { return .Unknown }
+        let out = Vec.filled(number(words[5]), 0u8)
+        let done = quiqed.tls.schedule.expand_label(
+            alg,
+            quiqed.answer.hex(words[2]),
+            quiqed.answer.hex(words[3]),
+            quiqed.answer.hex(words[4]),
+            mut out,
+        )
+        if done { .Bytes(out) } else { .No }
+    } else if kind == "tls-secrets" {
+        let .Some(alg) = hash_alg(words[1]) else { return .Unknown }
+        let schedule = quiqed.tls.schedule.Schedule.new(alg)
+        let out = both(schedule.handshake(quiqed.answer.hex(words[2]), digest(words[3])))
+        out.push_bytes(both(schedule.application(digest(words[4]))).view_of())
+        .Bytes(out)
+    } else if kind == "tls-finished" {
+        let .Some(alg) = hash_alg(words[1]) else { return .Unknown }
+        let out = quiqed.tls.schedule.finished(alg, digest(words[2]), digest(words[3])).as_slice().to_vec()
+        .Bytes(out)
+    } else if kind == "quic-initial" {
+        .Bytes(both(quiqed.tls.schedule.initial(quiqed.answer.hex(words[1]))))
+    } else if kind == "quic-keys" {
+        // The name of the cipher gives the suite, and with it the hash.
+        let .Some(suite) = suite_of(words[1]) else { return .Unknown }
+        let keys = quiqed.tls.schedule.keys(suite, digest(words[3]))
+        let out = keys.key[0..suite.key_len()].to_vec()
+        out.push_bytes(keys.iv)
+        out.push_bytes(keys.hp[0..suite.key_len()])
+        .Bytes(out)
+    } else if kind == "quic-next" {
+        let .Some(alg) = hash_alg(words[1]) else { return .Unknown }
+        .Bytes(quiqed.tls.schedule.next(alg, digest(words[2])).as_slice().to_vec())
+    } else if kind == "quic-seal" {
+        seal(words)
+    } else if kind == "quic-open" {
+        open(words)
+    } else {
+        .Unknown
+    }
+}
+
+// cipher, hash, secret, path, packet number, place of the number, header and plaintext
+priv fn seal(words: Vec<str>) -> quiqed.answer.Answer {
+    let .Some(suite) = suite_of(words[1]) else { return .Unknown }
+    let packet = quiqed.answer.hex(words[7])
+    if packet.is_empty() {
+        return .No
+    }
+    let level = level_of(packet[0])
+    let protection = protection_of(level, suite, words[3])
+    let sealed = protection.seal(level, path_of(words[4]), number(words[5]), number(words[6]), mut packet)
+    if sealed { .Bytes(packet) } else { .No }
+}
+
+// cipher, hash, secret, path, largest number, place of the number, protected packet
+priv fn open(words: Vec<str>) -> quiqed.answer.Answer {
+    let .Some(suite) = suite_of(words[1]) else { return .Unknown }
+    let packet = quiqed.answer.hex(words[7])
+    if packet.is_empty() {
+        return .No
+    }
+    let level = level_of(packet[0])
+    let protection = protection_of(level, suite, words[3])
+    let largest: Option<u64> = if words[5] == "-" { .None } else { .Some(number(words[5])) }
+    let opened = protection.open(level, path_of(words[4]), largest, number(words[6]), mut packet)
+    match opened {
+        .Some(o) => {
+            packet.truncate(o.end)
+            .Bytes(packet)
+        }
+        .None => .No,
+    }
+}
+
+// A long header is protected like a packet of the Handshake level.
+priv fn level_of(first: u8) -> quiqed.engine.crypto.Level {
+    if first & 0x80 != 0 { .Handshake } else { .OneRtt }
+}
+
+/// A protection whose one secret serves both directions.
+priv fn protection_of(
+    level: quiqed.engine.crypto.Level,
+    suite: quiqed.tls.schedule.Suite,
+    secret: str,
+) -> quiqed.tls.protection.Protection {
+    let protection = quiqed.tls.protection.Protection.new(.Client, b"")
+    let own = digest(secret)
+    protection.install(level, suite, quiqed.tls.schedule.Secrets { client: own, server: own })
+    protection
+}
+
+priv fn both(secrets: quiqed.tls.schedule.Secrets) -> Vec<u8> {
+    let out = secrets.client.as_slice().to_vec()
+    out.push_bytes(secrets.server.as_slice())
+    out
+}
+
+priv fn digest(word: str) -> quiqed.crypto.hash.Digest {
+    quiqed.tls.schedule.digest_of(quiqed.answer.hex(word))
+}
+
+priv fn number(word: str) -> u64 {
+    std.num.parse_u64(word) catch { _ => 0 }
+}
+
+priv fn path_of(word: str) -> Option<u32> {
+    if word == "-" { .None } else { .Some(number(word).to_u32()) }
+}
+
+priv fn hash_alg(name: str) -> Option<quiqed.crypto.hash.Alg> {
+    if name == "sha256" {
+        .Some(.Sha256)
+    } else if name == "sha384" {
+        .Some(.Sha384)
+    } else {
+        .None
+    }
+}
+
+priv fn suite_of(cipher: str) -> Option<quiqed.tls.schedule.Suite> {
+    if cipher == "aes128gcm" {
+        .Some(.Aes128GcmSha256)
+    } else if cipher == "aes256gcm" {
+        .Some(.Aes256GcmSha384)
+    } else if cipher == "chacha20poly1305" {
+        .Some(.ChaCha20Poly1305Sha256)
+    } else {
+        .None
+    }
 }
