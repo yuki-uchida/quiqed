@@ -219,6 +219,9 @@ def decided():
         # X.690, 8.19.2: a number of an object identifier begins with no byte 0x80.
         ("a use that is no object identifier", "no",
          lambda root, ca, server: server.put(made.EKU, made.seq(made.oid(made.SERVER_AUTH), made.tlv(6, b"\x80\x01")))),
+        # RFC 5280, 4.2.1.6 and 4.2.1.10: a GeneralName is one of nine choices, and a directoryName a Name.
+        ("a GeneralName of no choice", "no", lambda root, ca, server: server.alternatives.append(made.tlv(0x89, b"x"))),
+        ("a subtree that is no Name", "no", constrained_to([], excluded=[made.directory(made.NULL)])),
     ]
     for name, answer, change in cases:
         yield f"decided, {name}", small(change), answer
