@@ -1365,6 +1365,34 @@ fn stateless_reset_detected() {
     let mut cl2 = EvLog::new();
     collect(&mut p2.client, &mut cl2);
     assert!(cl2.closed == 1 && cl2.reason == Some(connection::Reason::Reset));
+
+    // Any packet may be one (RFC 9000 section 10.3): here a long header of version 1 and of an
+    // unknown version. After a close it stops the answers without a second Closed.
+    for (version, closed_first) in [(1u8, false), (9, false), (1, true)] {
+        let mut sc3 = Config::new();
+        sc3.params.stateless_reset_token = Some(token);
+        let mut p3 = pair_with(Config::new(), sc3, 384);
+        let mut net3 = Net::new(385);
+        net3.delay = 5_000;
+        let mut now3 = 0u64;
+        settle(&mut p3, &mut net3, &mut now3, 200_000);
+        collect(&mut p3.client, &mut EvLog::new());
+        if closed_first {
+            p3.client.close(now3, 7, b"");
+        }
+        let mut long = vec![0xe0, 0, 0, 0, version, 8];
+        long.extend_from_slice(&cid(1, 8));
+        long.push(8);
+        long.extend_from_slice(&cid(2, 8));
+        long.extend_from_slice(&[24, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11]);
+        long.extend_from_slice(&token);
+        p3.client.receive(now3, 0, &mut long);
+        let mut cl3 = EvLog::new();
+        collect(&mut p3.client, &mut cl3);
+        assert!(cl3.closed == 1);
+        assert!(closed_first || cl3.reason == Some(connection::Reason::Reset));
+        assert!(p3.client.transmit(now3, &mut Vec::new()).is_none());
+    }
 }
 
 fn incoming_datagram_queue_drops_oldest() {

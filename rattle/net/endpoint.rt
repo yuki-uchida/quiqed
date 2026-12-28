@@ -3,7 +3,7 @@
 // See docs/endpoint.md.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::engine::connection::{Close, Config, Connection, Event, Ids, PathError};
+use crate::engine::connection::{Close, Config, Connection, Event, Ids, PathError, Reason, State};
 use crate::engine::crypto::{Crypto, Side};
 use crate::engine::packet::{self, PacketType, MAX_CID_LEN, VERSION_1};
 use crate::engine::params;
@@ -61,6 +61,13 @@ struct Pending {
     deadline: u64,
 }
 
+// Socket, IP address, port and connection.
+type AddressKey = (u32, [u8; 16], u16, u64);
+
+fn address_key(socket: u32, peer: Address, handle: u64) -> AddressKey {
+    (socket, peer.ip, peer.port, handle)
+}
+
 struct Entry<C: Crypto> {
     conn: Connection<C>,
     // The socket and address of every route number of the connection.
@@ -76,7 +83,13 @@ struct Entry<C: Crypto> {
 }
 
 impl<C: Crypto> Entry<C> {
-    fn route(&mut self, socket: u32, peer: Address) -> u32 {
+    fn route(
+        &mut self,
+        handle: u64,
+        socket: u32,
+        peer: Address,
+        addresses: &mut BTreeSet<AddressKey>,
+    ) -> u32 {
         let wanted = (socket, peer);
         if let Some(at) = self.routes.iter().position(|r| *r == wanted) {
             return at as u32;
@@ -89,8 +102,11 @@ impl<C: Crypto> Entry<C> {
         if at == self.routes.len() {
             self.routes.push(wanted);
         } else {
+            let (left_socket, left) = self.routes[at];
+            addresses.remove(&address_key(left_socket, left, handle));
             self.routes[at] = wanted;
         }
+        addresses.insert(address_key(socket, peer, handle));
         at as u32
     }
 }
@@ -157,6 +173,8 @@ pub struct Endpoint<C: Crypto> {
     connections: BTreeMap<u64, Entry<C>>,
     next_handle: u64,
     table: Table,
+    // The routes of all connections by address, for stateless resets.
+    addresses: BTreeSet<AddressKey>,
     timers: BTreeSet<(u64, u64)>,
     // Connections that may have something to send, in the order of their turns.
     ready: VecDeque<u64>,
@@ -182,6 +200,7 @@ impl<C: Crypto> Endpoint<C> {
                 cids: BTreeMap::new(),
                 lengths: [0; MAX_CID_LEN + 1],
             },
+            addresses: BTreeSet::new(),
             timers: BTreeSet::new(),
             ready: VecDeque::new(),
             touched: Vec::new(),
@@ -276,27 +295,43 @@ impl<C: Crypto> Endpoint<C> {
                 );
             }
         }
-        self.look_at(handle);
+        // A damaged or forged copy may have come first and named the wrong peer. Without one
+        // authentic packet there is no connection, and the client's next datagram starts anew.
+        let unheard = self.connections.get_mut(&handle).map_or(false, |entry| {
+            entry.conn.stats().received_packets == 0
+                && matches!(entry.conn.state, State::Handshaking)
+        });
+        if unheard {
+            self.abandon(handle);
+        } else {
+            self.look_at(handle);
+        }
         Handle(handle)
     }
 
+    // Answers CONNECTION_REFUSED once and remembers nothing.
     pub fn refuse(&mut self, attempt: Attempt, crypto: C, now: u64) {
-        self.take_attempt(&attempt.original);
+        let pending = self.take_attempt(&attempt.original);
         let (socket, peer) = (attempt.socket, attempt.peer);
         let mut conn = self.server_connection(attempt, crypto, now);
-        // RFC 9000 section 8.1: the Initial of the client pays for the answer.
-        if let Some(path) = conn.paths.get_mut(&0) {
-            path.bytes_received = MIN_INITIAL as u64;
+        // RFC 9000 section 8.1: the client's bytes pay for the answer.
+        for mut datagram in pending.into_iter().flat_map(|p| p.datagrams) {
+            conn.receive(now, 0, &mut datagram.data);
         }
-        conn.begin_close(
-            now,
-            Close {
-                application: false,
-                code: CONNECTION_REFUSED,
-                frame_type: None,
-                reason: Vec::new(),
-            },
-        );
+        if conn.stats().received_packets == 0 {
+            return;
+        }
+        if matches!(conn.state, State::Handshaking | State::Connected) {
+            conn.begin_close(
+                now,
+                Close {
+                    application: false,
+                    code: CONNECTION_REFUSED,
+                    frame_type: None,
+                    reason: Vec::new(),
+                },
+            );
+        }
         let mut data = Vec::new();
         if conn.transmit(now, &mut data).is_some() {
             self.reply(socket, peer, data);
@@ -309,7 +344,11 @@ impl<C: Crypto> Endpoint<C> {
         }
         match self.table.find(datagram) {
             Some(handle) => self.deliver(handle, now, socket, peer, datagram),
-            None => self.receive_unknown(now, socket, peer, datagram),
+            None => {
+                if !self.receive_reset(now, socket, peer, datagram) {
+                    self.receive_unknown(now, socket, peer, datagram);
+                }
+            }
         }
     }
 
@@ -413,7 +452,7 @@ impl<C: Crypto> Endpoint<C> {
             .connections
             .get_mut(&handle.0)
             .ok_or(PathError::Unavailable)?;
-        let route = entry.route(socket, peer);
+        let route = entry.route(handle.0, socket, peer, &mut self.addresses);
         let path = entry.conn.open_path(now, route)?;
         self.look_at(handle.0);
         Ok(path)
@@ -424,10 +463,12 @@ impl<C: Crypto> Endpoint<C> {
     }
 
     // Entries of every table, for the check that nothing stays behind: connections, connection
-    // IDs, timers, turns, borrowed connections, replies, events, attempts and their IDs.
-    pub fn table_sizes(&self) -> [usize; 9] {
+    // IDs, timers, turns, borrowed connections, replies, events, attempts, their IDs and addresses.
+    pub fn table_sizes(&self) -> [usize; 10] {
         let lengths: usize = self.table.lengths.iter().sum();
         assert!(lengths == self.table.cids.len());
+        let routes: usize = self.connections.values().map(|e| e.routes.len()).sum();
+        assert!(routes == self.addresses.len());
         [
             self.connections.len(),
             self.table.cids.len(),
@@ -438,6 +479,7 @@ impl<C: Crypto> Endpoint<C> {
             self.events.len(),
             self.attempts.len(),
             self.originals.len(),
+            self.addresses.len(),
         ]
     }
 
@@ -466,16 +508,41 @@ impl<C: Crypto> Endpoint<C> {
             touched: false,
         };
         self.table.add(handle, local, &mut entry.cids);
+        self.addresses.insert(address_key(socket, peer, handle));
         self.connections.insert(handle, entry);
         handle
     }
 
     fn deliver(&mut self, handle: u64, now: u64, socket: u32, peer: Address, datagram: &mut [u8]) {
         if let Some(entry) = self.connections.get_mut(&handle) {
-            let route = entry.route(socket, peer);
+            let route = entry.route(handle, socket, peer, &mut self.addresses);
             entry.conn.receive(now, route, datagram);
         }
         self.look_at(handle);
+    }
+
+    // RFC 9000 section 10.3.1: a reset carries a random connection ID, so only its address names
+    // the connections whose tokens it may hold.
+    fn receive_reset(&mut self, now: u64, socket: u32, peer: Address, datagram: &[u8]) -> bool {
+        let first = address_key(socket, peer, 0);
+        let last = address_key(socket, peer, u64::MAX);
+        let connections = &mut self.connections;
+        let found = self
+            .addresses
+            .range(first..=last)
+            .map(|key| key.3)
+            .find(|handle| {
+                connections
+                    .get_mut(handle)
+                    .map_or(false, |e| e.conn.receive_reset(now, datagram))
+            });
+        match found {
+            Some(handle) => {
+                self.look_at(handle);
+                true
+            }
+            None => false,
+        }
     }
 
     fn receive_unknown(&mut self, now: u64, socket: u32, peer: Address, datagram: &[u8]) {
@@ -609,7 +676,25 @@ impl<C: Crypto> Endpoint<C> {
             if let Some(deadline) = entry.timer {
                 self.timers.remove(&(deadline, handle));
             }
+            for (socket, peer) in &entry.routes {
+                self.addresses
+                    .remove(&address_key(*socket, *peer, handle));
+            }
         }
+    }
+
+    // Ends a connection at once, without a word to the peer.
+    fn abandon(&mut self, handle: u64) {
+        self.remove(handle);
+        let close = Close {
+            application: false,
+            code: 0,
+            frame_type: None,
+            reason: Vec::new(),
+        };
+        self.events
+            .push_back((Handle(handle), Event::Closed(Reason::Local(close))));
+        self.events.push_back((Handle(handle), Event::Drained));
     }
 
     fn queue(&mut self, handle: u64) {

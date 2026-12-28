@@ -26,6 +26,7 @@ mod engine {
 }
 mod net;
 
+use crate::engine::cids::LocalIds;
 use crate::engine::connection::{Close, Config, Event, Reason};
 use crate::engine::connection_net::{pattern, Rng};
 use crate::engine::crypto::Side;
@@ -456,7 +457,7 @@ impl Sim {
     fn forgotten(&self) -> bool {
         self.nodes
             .iter()
-            .all(|n| n.endpoint.table_sizes() == [0; 9])
+            .all(|n| n.endpoint.table_sizes() == [0; 10])
     }
 
     // Each endpoint routes exactly the connection IDs that its connections accept, and a server
@@ -756,7 +757,7 @@ fn limits() {
     }
     assert!(taken == MAX_ATTEMPTS);
     server.on_timeout(31 * SECOND);
-    assert!(server.table_sizes() == [0; 9]);
+    assert!(server.table_sizes() == [0; 10]);
     // Well-formed packets that start no attempt: a datagram too small, a Handshake packet,
     // which has no token, and an original ID too short.
     let mut small_datagram = initial[..1199].to_vec();
@@ -772,7 +773,7 @@ fn limits() {
     short[5] = 7;
     for datagram in [&mut small_datagram, &mut handshake, &mut short] {
         server.receive(0, 0, peer, datagram);
-        assert!(server.table_sizes() == [0; 9]);
+        assert!(server.table_sizes() == [0; 10]);
     }
     // How much one attempt holds: first by bytes, then by datagrams.
     let small = initial[..40].to_vec();
@@ -828,13 +829,279 @@ fn versions() {
     let mut client: Endpoint<FakeCrypto> = Endpoint::new(None);
     client.receive(0, 0, peer, &mut unknown_version(0x1a2a_3a4a, 1200));
     client.receive(0, 0, peer, &mut first_initial());
-    assert!(client.transmit(0, &mut out).is_none() && client.table_sizes() == [0; 9]);
+    assert!(client.transmit(0, &mut out).is_none() && client.table_sizes() == [0; 10]);
     for _ in 0..MAX_REPLIES + 20 {
         server.receive(0, 2, peer, &mut unknown_version(5, 1200));
     }
     assert!(server.table_sizes()[5] == MAX_REPLIES);
     while server.transmit(0, &mut out).is_some() {}
-    assert!(server.table_sizes() == [0; 9]);
+    assert!(server.table_sizes() == [0; 10]);
+}
+
+// An attempt whose datagrams cannot be read may name a wrong peer: it ends at once, without a
+// word, and the client's next datagram starts anew.
+fn unauthentic() {
+    let initial = first_initial();
+    let peer = address(1, 0);
+    let mut server: Endpoint<FakeCrypto> = Endpoint::new(Some(config()));
+    let mut forged = initial.clone();
+    forged[600] ^= 1;
+    server.receive(0, 0, peer, &mut forged);
+    let attempt = server.incoming(vec![2; 8]).unwrap();
+    let crypto = FakeCrypto::new(Side::Server, attempt.params.clone(), &attempt.original, 1);
+    let handle = server.accept(attempt, crypto, 0);
+    let close = Close {
+        application: false,
+        code: 0,
+        frame_type: None,
+        reason: Vec::new(),
+    };
+    match server.event() {
+        Some((h, Event::Closed(reason))) => assert!(h == handle && reason == Reason::Local(close)),
+        _ => panic!("no Closed"),
+    }
+    assert!(matches!(server.event(), Some((h, Event::Drained)) if h == handle));
+    assert!(server.transmit(0, &mut Vec::new()).is_none() && server.table_sizes() == [0; 10]);
+    server.receive(0, 0, peer, &mut initial.clone());
+    assert!(server.incoming(vec![3; 8]).is_some());
+    // Refusing it says nothing either, as the address may be anybody's.
+    let mut server: Endpoint<FakeCrypto> = Endpoint::new(Some(config()));
+    server.receive(0, 0, peer, &mut forged);
+    let attempt = server.incoming(vec![2; 8]).unwrap();
+    let crypto = FakeCrypto::new(Side::Server, attempt.params.clone(), &attempt.original, 1);
+    server.refuse(attempt, crypto, 0);
+    assert!(server.transmit(0, &mut Vec::new()).is_none() && server.table_sizes() == [0; 10]);
+}
+
+// The token of every ID that was issued, read back from the frame that gives it to the peer.
+fn tokens(ids: &mut LocalIds, path: u32) -> Vec<[u8; 16]> {
+    for sequence in 0..ids.next() {
+        ids.lost(sequence);
+    }
+    let mut out = Vec::new();
+    let mut tokens = Vec::new();
+    while ids.write(&mut out, 4096, Some(path)).is_some() {
+        let mut token = [0u8; 16];
+        token.copy_from_slice(&out[out.len() - 16..]);
+        tokens.push(token);
+    }
+    tokens
+}
+
+// What a server that knows nothing sends: a random connection ID, and the token at the end.
+fn reset_datagram(first: u8, token: &[u8; 16], len: usize) -> Vec<u8> {
+    let mut out = vec![0xa7; len];
+    out[0] = first;
+    // For a long header: version 1 and two connection IDs of 8 bytes.
+    out[1..5].copy_from_slice(&[0, 0, 0, 1]);
+    out[5] = 8;
+    out[14] = 8;
+    out[len - 16..].copy_from_slice(token);
+    out
+}
+
+// Two connections of one client, both with two paths, and a server that loses its state.
+fn stateless_reset() {
+    let token = [0x5a; 16];
+    let server_address = address(SERVER, 0);
+    // The socket of the client that the reset reaches, and the first byte of the reset.
+    for (socket, first) in [(0, 0x41), (1, 0x41), (0, 0xc3)] {
+        let mut sim = Sim::new(12);
+        let mut c = config();
+        c.params.stateless_reset_token = Some(token);
+        sim.nodes[SERVER].endpoint = Endpoint::new(Some(c));
+        let client = sim.add(false, 1, 1000);
+        let handles = [sim.connect(client), sim.connect(client)];
+        assert!(sim.run(10, |s| s.transferred()
+            && s.nodes[1].talks.values().all(|t| t.path_available)));
+        for handle in handles {
+            let now = sim.now;
+            assert!(sim.nodes[client]
+                .endpoint
+                .open_path(now, handle, 1, server_address)
+                .is_ok());
+        }
+        assert!(!sim.run(2, |_| false));
+        let last = Handle(*sim.nodes[SERVER].talks.keys().last().unwrap());
+        let conn = sim.nodes[SERVER].endpoint.connection(last).unwrap();
+        // The token of the handshake ID is in the transport parameters, not in a frame.
+        let spare = tokens(&mut conn.paths.get_mut(&0).unwrap().local_ids, 0)[1];
+        let second = tokens(&mut conn.paths.get_mut(&1).unwrap().local_ids, 1);
+        let unused = tokens(&mut conn.pending.get_mut(&2).unwrap().local_ids, 2)[0];
+        let good = if socket == 0 { token } else { second[0] };
+        sim.nodes[SERVER].endpoint = Endpoint::new(Some(config()));
+        sim.nodes[SERVER].talks.clear();
+        assert!(!sim.run(1, |_| false));
+
+        let now = sim.now;
+        let endpoint = &mut sim.nodes[client].endpoint;
+        let mut flipped = good;
+        flipped[15] ^= 1;
+        let mut wrong = vec![
+            (socket, server_address, reset_datagram(first, &flipped, 40)),
+            (socket, server_address, reset_datagram(first, &spare, 40)),
+            (socket, server_address, reset_datagram(first, &unused, 40)),
+            (socket, server_address, reset_datagram(first, &second[1], 40)),
+            (socket, address(99, 0), reset_datagram(first, &good, 40)),
+            (2, server_address, reset_datagram(first, &good, 40)),
+        ];
+        let mut short = vec![first; 4];
+        short.extend_from_slice(&good);
+        wrong.push((socket, server_address, short));
+        let mut before = Vec::new();
+        for handle in handles {
+            let conn = endpoint.connection(handle).unwrap();
+            before.push((conn.stats().received_bytes, conn.timeout()));
+        }
+        while endpoint.transmit(now, &mut Vec::new()).is_some() {}
+        for (socket, from, mut datagram) in wrong {
+            endpoint.receive(now, socket, from, &mut datagram);
+            let sizes = endpoint.table_sizes();
+            assert!(sizes[3] == 0 && sizes[6] == 0, "a datagram that is no reset");
+        }
+        for (i, handle) in handles.into_iter().enumerate() {
+            let conn = endpoint.connection(handle).unwrap();
+            assert!((conn.stats().received_bytes, conn.timeout()) == before[i]);
+        }
+        while endpoint.transmit(now, &mut Vec::new()).is_some() {}
+        endpoint.receive(
+            now,
+            socket,
+            server_address,
+            &mut reset_datagram(first, &good, 21),
+        );
+        sim.step(now);
+        // The token of the handshake ID is the same for both connections, so one of them ends.
+        let reset: Vec<u64> = sim.nodes[client]
+            .talks
+            .iter()
+            .filter(|(_, t)| t.reason == Some(Reason::Reset))
+            .map(|(handle, _)| *handle)
+            .collect();
+        assert!(reset.len() == 1, "reset at socket {}: {}", socket, reset.len());
+        if socket == 1 {
+            assert!(reset[0] == handles[1].0);
+        }
+        sim.finish();
+    }
+}
+
+// A path that is closed takes its tokens with it.
+fn retired_tokens() {
+    let server_address = address(SERVER, 0);
+    let mut sim = Sim::new(13);
+    let client = sim.add(false, 1, 1000);
+    let handle = sim.connect(client);
+    assert!(sim.run(10, |s| s.transferred()
+        && s.nodes[1].talks.values().all(|t| t.path_available)));
+    let now = sim.now;
+    let path = sim.nodes[client]
+        .endpoint
+        .open_path(now, handle, 1, server_address)
+        .unwrap();
+    assert!(!sim.run(2, |_| false));
+    let server = Handle(*sim.nodes[SERVER].talks.keys().next().unwrap());
+    let conn = sim.nodes[SERVER].endpoint.connection(server).unwrap();
+    let token = tokens(&mut conn.paths.get_mut(&path).unwrap().local_ids, path)[0];
+    let now = sim.now;
+    let conn = sim.nodes[client].endpoint.connection(handle).unwrap();
+    assert!(conn.abandon_path(now, path, 0) == Ok(()));
+    for (seconds, socket) in [(0, 1), (10, 0), (0, 1)] {
+        assert!(!sim.run(seconds, |_| false));
+        let now = sim.now;
+        let mut datagram = reset_datagram(0x41, &token, 40);
+        sim.nodes[client]
+            .endpoint
+            .receive(now, socket, server_address, &mut datagram);
+        sim.step(now);
+        assert!(sim.nodes[client].talks[&handle.0].reason.is_none());
+    }
+    sim.finish();
+}
+
+// A Version Negotiation packet (RFC 9000 section 17.2.1).
+fn negotiation(dcid: &[u8], scid: &[u8], versions: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x80, 0, 0, 0, 0, dcid.len() as u8];
+    out.extend_from_slice(dcid);
+    out.push(scid.len() as u8);
+    out.extend_from_slice(scid);
+    out.extend_from_slice(versions);
+    out
+}
+
+fn version_mismatch() {
+    let server = address(SERVER, 0);
+    let other = [0x1a, 0x2a, 0x3a, 0x4a];
+    let mut sim = Sim::new(14);
+    let client = sim.add(false, 0, 0);
+    let handle = sim.connect(client);
+    let mut out = Vec::new();
+    let endpoint = &mut sim.nodes[client].endpoint;
+    assert!(endpoint.transmit(0, &mut out).is_some());
+    let (original, local) = (out[6..14].to_vec(), out[15..23].to_vec());
+    let mut with_v1 = other.to_vec();
+    with_v1.extend_from_slice(&[0, 0, 0, 1]);
+    let ignored = [
+        (server, negotiation(&local, &original, &with_v1)),
+        (server, negotiation(&local, &local, &other)),
+        (server, negotiation(&original, &original, &other)),
+        (server, negotiation(&local, &original, &[])),
+        (server, negotiation(&local, &original, &other[..3])),
+        (address(99, 0), negotiation(&local, &original, &other)),
+    ];
+    for (from, mut datagram) in ignored {
+        endpoint.receive(0, 0, from, &mut datagram);
+        assert!(endpoint.event().is_none());
+    }
+    endpoint.receive(0, 0, server, &mut negotiation(&local, &original, &other));
+    assert!(matches!(
+        endpoint.event(),
+        Some((h, Event::Closed(Reason::VersionMismatch))) if h == handle
+    ));
+    assert!(matches!(endpoint.event(), Some((h, Event::Drained)) if h == handle));
+    assert!(endpoint.transmit(0, &mut out).is_none() && endpoint.table_sizes() == [0; 10]);
+
+    // Once the server has been heard, and at a server, it says nothing.
+    let mut sim = Sim::new(15);
+    let client = sim.add(false, 0, 0);
+    let handle = sim.connect(client);
+    while sim.nodes[client]
+        .endpoint
+        .connection(handle)
+        .unwrap()
+        .stats()
+        .received_packets
+        == 0
+    {
+        sim.step(SECOND);
+    }
+    let conn = sim.nodes[client].endpoint.connection(handle).unwrap();
+    let (local, original) = (conn.ids.local.clone(), conn.ids.original.clone());
+    let server_handle = Handle(*sim.nodes[SERVER].talks.keys().next().unwrap());
+    let conn = sim.nodes[SERVER]
+        .endpoint
+        .connection(server_handle)
+        .unwrap();
+    let server_cid = conn.ids.local.clone();
+    let now = sim.now;
+    sim.nodes[client].endpoint.receive(
+        now,
+        0,
+        server,
+        &mut negotiation(&local, &original, &other),
+    );
+    sim.nodes[SERVER].endpoint.receive(
+        now,
+        0,
+        address(client, 0),
+        &mut negotiation(&server_cid, &original, &other),
+    );
+    assert!(sim.run(10, Sim::all_connected));
+    assert!(sim
+        .nodes
+        .iter()
+        .all(|n| n.talks.values().all(|t| t.reason.is_none())));
+    sim.finish();
 }
 
 // Truncated and changed copies of real datagrams and plain noise, at both ends, while two
@@ -914,7 +1181,7 @@ fn own_timers() {
         .unwrap()
         .on_timeout(now + 100 * SECOND);
     while endpoint.event().is_some() {}
-    assert!(endpoint.len() == 0 && endpoint.table_sizes() == [0; 9]);
+    assert!(endpoint.len() == 0 && endpoint.table_sizes() == [0; 10]);
 }
 
 // Anything that can happen to clients and their networks, in any order: paths opened and given up,
@@ -1015,6 +1282,10 @@ fn main() {
     unfinished();
     limits();
     versions();
+    unauthentic();
+    stateless_reset();
+    retired_tokens();
+    version_mismatch();
     damaged();
     own_timers();
     for seed in 1..=SEEDS {
