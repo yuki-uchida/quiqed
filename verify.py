@@ -48,6 +48,10 @@ CHECKS = {
     "Rattle talks to Rattle": lambda: run(sys.executable, "interop/run.py", "--servers", "rattle", "--clients", "rattle"),
     "Quinn talks to the Rattle server": lambda: run(sys.executable, "interop/run.py", "--servers", "rattle", "--clients", "quinn"),
     "the Rattle client talks to Quinn": lambda: run(sys.executable, "interop/run.py", "--servers", "quinn", "--clients", "rattle"),
+    "the Blood server with the Blood, Rattle and Quinn clients": lambda: run(
+        sys.executable, "interop/run.py", "--servers", "blood", "--clients", "blood,rattle,quinn"),
+    "the Blood client with the Rattle and Quinn servers": lambda: run(
+        sys.executable, "interop/run.py", "--servers", "rattle,quinn", "--clients", "blood"),
 }
 
 
