@@ -240,18 +240,22 @@ fn is_general_name(tag: u8) -> bool {
     matches!(tag, 0xa0 | 0x81 | 0x82 | 0xa3 | 0xa4 | 0xa5 | 0x86 | 0x87 | 0x88)
 }
 
-/// A `Name`: a sequence of relative distinguished names, each a set.
-fn is_name(der: &[u8]) -> bool {
-    let Some(content) = single(der, SEQUENCE) else {
-        return false;
-    };
+/// The content of a `Name` (RFC 5280, 4.1.2.4): sets of one or more attributes, each a type and a value.
+fn read_name(content: &[u8]) -> Option<()> {
     let mut parts = Reader::new(content);
     while !parts.is_empty() {
-        if parts.read(SET).is_none() {
-            return false;
+        let mut part = Reader::new(parts.read(SET)?);
+        if part.is_empty() {
+            return None;
+        }
+        while !part.is_empty() {
+            let mut attribute = part.sequence()?;
+            attribute.oid()?;
+            attribute.element()?;
+            attribute.end()?;
         }
     }
-    true
+    Some(())
 }
 
 /// The content of the `GeneralNames` of a certificate.
@@ -297,7 +301,7 @@ fn name_constraints(value: &[u8]) -> Option<&[u8]> {
             let good = match tag {
                 DNS_NAME => base.is_empty() || is_dns_name(base),
                 IP_ADDRESS => (base.len() == 8 || base.len() == 32) && is_mask(&base[base.len() / 2..]),
-                DIRECTORY_NAME => is_name(base),
+                DIRECTORY_NAME => single(base, SEQUENCE).and_then(read_name).is_some(),
                 _ => is_general_name(tag),
             };
             if !good {
@@ -336,11 +340,13 @@ impl<'a> Certificate<'a> {
         if issuer.is_empty() {
             return None;
         }
+        read_name(issuer)?;
         let mut validity = fields.sequence()?;
         let not_before = time(&mut validity)?;
         let not_after = time(&mut validity)?;
         validity.end()?;
         let subject = fields.read(SEQUENCE)?;
+        read_name(subject)?;
         let (tag, _, spki) = fields.element()?;
         if tag != SEQUENCE {
             return None;
@@ -578,7 +584,7 @@ fn names_are_allowed(constraints: &[u8], certificate: &Certificate, comparisons:
         let Some((tag, name, _)) = names.element() else {
             return false;
         };
-        let name = if tag == DIRECTORY_NAME { single(name, SEQUENCE) } else { Some(name).filter(|name| is_readable(tag, name)) };
+        let name = if tag == DIRECTORY_NAME { single(name, SEQUENCE).filter(|content| read_name(content).is_some()) } else { Some(name).filter(|name| is_readable(tag, name)) };
         if name_is_allowed(constraints, tag, name, comparisons) != Some(true) {
             return false;
         }

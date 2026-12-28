@@ -234,7 +234,7 @@ priv fn is_readable(name: GeneralName) -> bool {
     } else if name.tag == IP_ADDRESS {
         name.value.len() == 4 || name.value.len() == 16
     } else {
-        name.tag == DIRECTORY_NAME && quiqed.tls.der.only(name.value, quiqed.tls.der.SEQUENCE).is_some()
+        name.tag == DIRECTORY_NAME && is_name(name.value)
     }
 }
 
@@ -331,11 +331,24 @@ priv fn is_mask(mask: [u8]) -> bool {
     true
 }
 
-/// A Name: a sequence of relative distinguished names, each a set.
+/// A Name (RFC 5280, 4.1.2.4): sets of one or more attributes, each a type and a value.
 priv fn is_name(der: [u8]) -> bool {
     let .Some(rest) = quiqed.tls.der.only(der, quiqed.tls.der.SEQUENCE) else { return false }
     while rest.len() != 0 {
         let .Some(part) = quiqed.tls.der.take(rest, quiqed.tls.der.SET) else { return false }
+        let attributes = part.body
+        if attributes.len() == 0 {
+            return false
+        }
+        while attributes.len() != 0 {
+            let .Some(attribute) = quiqed.tls.der.take(attributes, quiqed.tls.der.SEQUENCE) else { return false }
+            let .Some(kind) = quiqed.tls.der.take(attribute.body, quiqed.tls.der.OID) else { return false }
+            let .Some(value) = quiqed.tls.der.split(kind.rest) else { return false }
+            if !quiqed.tls.der.is_oid(kind.body) || value.rest.len() != 0 {
+                return false
+            }
+            attributes = attribute.rest
+        }
         rest = part.rest
     }
     true
@@ -512,7 +525,7 @@ priv fn parse(der: [u8]) -> Option<Certificate> {
     let not_after = quiqed.tls.der.split(not_before.rest)?
     let subject = quiqed.tls.der.take(validity.rest, quiqed.tls.der.SEQUENCE)?
     let spki = quiqed.tls.der.take(subject.rest, quiqed.tls.der.SEQUENCE)?
-    if issuer.body.len() == 0 || not_after.rest.len() != 0 {
+    if issuer.body.len() == 0 || not_after.rest.len() != 0 || !is_name(issuer.raw) || !is_name(subject.raw) {
         return .None
     }
 

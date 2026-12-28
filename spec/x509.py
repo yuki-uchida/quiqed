@@ -248,6 +248,10 @@ def decided():
         ("an RSA key of 4097 bits", "no", rsa_of(4097)),
         # RFC 5280, 6.1: a path holds no certificate twice; a server is not its issuer for having its name and key.
         ("a server with the name and key of its issuer", "ok", like_its_issuer),
+        # RFC 5280, 4.1.2.4 and 4.1.2.6: issuer and subject are Names, sets of attributes with a type and a value.
+        ("a subject that is no Name", "no", lambda root, ca, server: server.fields.update(subject=made.seq(made.NULL))),
+        ("a subject with an empty relative name", "no",
+         lambda root, ca, server: server.fields.update(subject=made.seq(made.tlv(0x31)))),
     ]
     for name, answer, change in cases:
         yield f"decided, {name}", small(change), answer
