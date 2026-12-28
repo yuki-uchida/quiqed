@@ -1,0 +1,343 @@
+// QUIC transport parameters (RFC 9000 section 18), plus the multipath
+// initial_max_path_id parameter from Multipath QUIC draft-21.
+
+const MAX_STREAMS: u64 = 1u64 << 60;
+const MAX_ACK_DELAY: u64 = 1u64 << 14;
+const MAX_PATH_ID: u64 = 4294967295;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Params {
+    pub original_dcid: Option<Vec<u8>>,
+    pub max_idle_timeout: u64,
+    pub stateless_reset_token: Option<[u8; 16]>,
+    pub max_udp_payload_size: u64,
+    pub initial_max_data: u64,
+    pub initial_max_stream_data_bidi_local: u64,
+    pub initial_max_stream_data_bidi_remote: u64,
+    pub initial_max_stream_data_uni: u64,
+    pub initial_max_streams_bidi: u64,
+    pub initial_max_streams_uni: u64,
+    pub ack_delay_exponent: u64,
+    pub max_ack_delay: u64,
+    pub disable_active_migration: bool,
+    pub active_connection_id_limit: u64,
+    pub initial_source_cid: Option<Vec<u8>>,
+    pub retry_source_cid: Option<Vec<u8>>,
+    pub max_datagram_frame_size: u64,
+    pub initial_max_path_id: Option<u32>,
+}
+
+impl Params {
+    #[total]
+    pub fn new() -> Self
+        ensures {
+            (specs.Limits result) × (specs.ServerOnlyAbsent result)
+        }
+    {
+        Self {
+            original_dcid: None,
+            max_idle_timeout: 0,
+            stateless_reset_token: None,
+            max_udp_payload_size: 65527,
+            initial_max_data: 0,
+            initial_max_stream_data_bidi_local: 0,
+            initial_max_stream_data_bidi_remote: 0,
+            initial_max_stream_data_uni: 0,
+            initial_max_streams_bidi: 0,
+            initial_max_streams_uni: 0,
+            ack_delay_exponent: 3,
+            max_ack_delay: 25,
+            disable_active_migration: false,
+            active_connection_id_limit: 2,
+            initial_source_cid: None,
+            retry_source_cid: None,
+            max_datagram_frame_size: 0,
+            initial_max_path_id: None,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ParamError {
+    Truncated,
+    Duplicate,
+    Invalid,
+    ServerOnly,
+}
+
+fn put_varint(out: &mut Vec<u8>, value: u64) {
+    let mut bytes = [0u8; 8];
+    if let Some(used) = super::core::encode(value, &mut bytes) {
+        out.extend_from_slice(&bytes[..used]);
+    }
+}
+
+fn put_int(out: &mut Vec<u8>, id: u64, value: u64) {
+    let mut bytes = [0u8; 8];
+    if let Some(used) = super::core::encode(value, &mut bytes) {
+        put_bytes(out, id, &bytes[..used]);
+    }
+}
+
+fn put_bytes(out: &mut Vec<u8>, id: u64, data: &[u8]) {
+    put_varint(out, id);
+    put_varint(out, data.len() as u64);
+    out.extend_from_slice(data);
+}
+
+pub fn encode(params: &Params) -> Vec<u8> {
+    let mut out = Vec::new();
+    match &params.original_dcid {
+        Some(cid) => put_bytes(&mut out, 0x00, &cid[..]),
+        None => {}
+    }
+    if params.max_idle_timeout != 0 {
+        put_int(&mut out, 0x01, params.max_idle_timeout);
+    }
+    match &params.stateless_reset_token {
+        Some(token) => put_bytes(&mut out, 0x02, &token[..]),
+        None => {}
+    }
+    if params.max_udp_payload_size != 65527 {
+        put_int(&mut out, 0x03, params.max_udp_payload_size);
+    }
+    if params.initial_max_data != 0 {
+        put_int(&mut out, 0x04, params.initial_max_data);
+    }
+    if params.initial_max_stream_data_bidi_local != 0 {
+        put_int(
+            &mut out,
+            0x05,
+            params.initial_max_stream_data_bidi_local,
+        );
+    }
+    if params.initial_max_stream_data_bidi_remote != 0 {
+        put_int(
+            &mut out,
+            0x06,
+            params.initial_max_stream_data_bidi_remote,
+        );
+    }
+    if params.initial_max_stream_data_uni != 0 {
+        put_int(&mut out, 0x07, params.initial_max_stream_data_uni);
+    }
+    if params.initial_max_streams_bidi != 0 {
+        put_int(&mut out, 0x08, params.initial_max_streams_bidi);
+    }
+    if params.initial_max_streams_uni != 0 {
+        put_int(&mut out, 0x09, params.initial_max_streams_uni);
+    }
+    if params.ack_delay_exponent != 3 {
+        put_int(&mut out, 0x0a, params.ack_delay_exponent);
+    }
+    if params.max_ack_delay != 25 {
+        put_int(&mut out, 0x0b, params.max_ack_delay);
+    }
+    if params.disable_active_migration {
+        put_varint(&mut out, 0x0c);
+        put_varint(&mut out, 0);
+    }
+    if params.active_connection_id_limit != 2 {
+        put_int(&mut out, 0x0e, params.active_connection_id_limit);
+    }
+    match &params.initial_source_cid {
+        Some(cid) => put_bytes(&mut out, 0x0f, &cid[..]),
+        None => {}
+    }
+    match &params.retry_source_cid {
+        Some(cid) => put_bytes(&mut out, 0x10, &cid[..]),
+        None => {}
+    }
+    if params.max_datagram_frame_size != 0 {
+        put_int(&mut out, 0x20, params.max_datagram_frame_size);
+    }
+    match params.initial_max_path_id {
+        Some(id) => put_int(&mut out, 0x3e, id as u64),
+        None => {}
+    }
+    out
+}
+
+#[total]
+fn read_int(input: &[u8], start: usize, end: usize) -> Result<u64, ParamError>
+    requires inside {
+        (start ≤ end) × (end ≤ length input.now)
+    }
+{
+    let bytes = &input[start..end];
+    let (value, used) = match super::core::decode(bytes) {
+        Some(pair) => pair,
+        None => return Err(ParamError::Invalid),
+    };
+    if used != bytes.len() {
+        return Err(ParamError::Invalid);
+    }
+    Ok(value)
+}
+
+#[total]
+fn read_cid(input: &[u8], start: usize, end: usize) -> Result<Vec<u8>, ParamError>
+    requires inside {
+        (start ≤ end) × (end ≤ length input.now)
+    }
+    ensures short {
+        (cid : _) → result ≡ Ok cid → length cid ≤ 20
+    }
+{
+    if end - start > 20 {
+        return Err(ParamError::Invalid);
+    }
+    Ok(input[start..end].to_vec())
+}
+
+#[total]
+fn read_token(input: &[u8], start: usize, end: usize) -> Result<[u8; 16], ParamError>
+    requires inside {
+        (start ≤ end) × (end ≤ length input.now)
+    }
+{
+    let mut token = [0u8; 16];
+    if end - start != token.len() {
+        return Err(ParamError::Invalid);
+    }
+    token.copy_from_slice(&input[start..end]);
+    Ok(token)
+}
+
+#[total]
+pub fn decode(input: &[u8], from_client: bool) -> Result<Params, ParamError>
+    ensures limits {
+        (params : _) → result ≡ Ok params → specs.Limits params
+    }
+    ensures client {
+        (params : _) → result ≡ Ok params → from_client ≡ true
+        → specs.ServerOnlyAbsent params
+    }
+{
+    if input.len() > 65535 {
+        return Err(ParamError::Invalid);
+    }
+    let mut params = Params::new();
+    let mut ids: Vec<u64> = Vec::new();
+    let mut at = 0;
+    while at < input.len() {
+        let (id, id_used) = match super::core::decode(&input[at..]) {
+            Some(value) => value,
+            None => return Err(ParamError::Truncated),
+        };
+        at += id_used;
+        let (len, len_used) = match super::core::decode(&input[at..]) {
+            Some(value) => value,
+            None => return Err(ParamError::Truncated),
+        };
+        at += len_used;
+        if len > (input.len() - at) as u64 {
+            return Err(ParamError::Truncated);
+        }
+        if from_client && (id == 0x00 || id == 0x02 || id == 0x0d || id == 0x10) {
+            return Err(ParamError::ServerOnly);
+        }
+        ids.push(id);
+        let end = at + len as usize;
+        match id {
+            0x00 => {
+                params.original_dcid = Some(read_cid(input, at, end)?);
+            }
+            0x01 => {
+                params.max_idle_timeout = read_int(input, at, end)?;
+            }
+            0x02 => {
+                params.stateless_reset_token = Some(read_token(input, at, end)?);
+            }
+            0x03 => {
+                let value = read_int(input, at, end)?;
+                if value < 1200 {
+                    return Err(ParamError::Invalid);
+                }
+                params.max_udp_payload_size = value;
+            }
+            0x04 => {
+                params.initial_max_data = read_int(input, at, end)?;
+            }
+            0x05 => {
+                params.initial_max_stream_data_bidi_local = read_int(input, at, end)?;
+            }
+            0x06 => {
+                params.initial_max_stream_data_bidi_remote = read_int(input, at, end)?;
+            }
+            0x07 => {
+                params.initial_max_stream_data_uni = read_int(input, at, end)?;
+            }
+            0x08 => {
+                let value = read_int(input, at, end)?;
+                if value > MAX_STREAMS {
+                    return Err(ParamError::Invalid);
+                }
+                params.initial_max_streams_bidi = value;
+            }
+            0x09 => {
+                let value = read_int(input, at, end)?;
+                if value > MAX_STREAMS {
+                    return Err(ParamError::Invalid);
+                }
+                params.initial_max_streams_uni = value;
+            }
+            0x0a => {
+                let value = read_int(input, at, end)?;
+                if value > 20 {
+                    return Err(ParamError::Invalid);
+                }
+                params.ack_delay_exponent = value;
+            }
+            0x0b => {
+                let value = read_int(input, at, end)?;
+                if value >= MAX_ACK_DELAY {
+                    return Err(ParamError::Invalid);
+                }
+                params.max_ack_delay = value;
+            }
+            0x0c => {
+                if end != at {
+                    return Err(ParamError::Invalid);
+                }
+                params.disable_active_migration = true;
+            }
+            0x0d => {}
+            0x0e => {
+                let value = read_int(input, at, end)?;
+                if value < 2 {
+                    return Err(ParamError::Invalid);
+                }
+                params.active_connection_id_limit = value;
+            }
+            0x0f => {
+                params.initial_source_cid = Some(read_cid(input, at, end)?);
+            }
+            0x10 => {
+                params.retry_source_cid = Some(read_cid(input, at, end)?);
+            }
+            0x20 => {
+                params.max_datagram_frame_size = read_int(input, at, end)?;
+            }
+            0x3e => {
+                let value = read_int(input, at, end)?;
+                if value > MAX_PATH_ID {
+                    return Err(ParamError::Invalid);
+                }
+                params.initial_max_path_id = Some(value as u32);
+            }
+            _ => {}
+        }
+        at = end;
+    }
+    // Sorting keeps the check cheap for thousands of unknown ids.
+    ids.sort_unstable();
+    let mut i = 1;
+    while i < ids.len() {
+        if ids[i - 1] == ids[i] {
+            return Err(ParamError::Duplicate);
+        }
+        i += 1;
+    }
+    Ok(params)
+}

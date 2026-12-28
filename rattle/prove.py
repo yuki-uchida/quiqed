@@ -23,6 +23,7 @@ DERIVED = {"src/core.rt": "engine/core.rt", "src/packet.rt": "engine/packet.rt",
            "src/ranges.rt": "engine/ranges.rt",
            "src/frames.rt": "engine/frames.rt", "src/path_frames.rt": "engine/path_frames.rt",
            "src/stream.rt": "engine/stream.rt",
+           "src/params.rt": "engine/params.rt",
            "src/field25519.rt": "crypto/field25519.rt"}
 DISTRIBUTION = "quiqed"
 RATTLE = "/opt/rattle/rattle-x86_64-linux"
@@ -54,6 +55,14 @@ MUTATIONS = [
     ("src/frames.rt", "Ok((Frame::Datagram(data), input.len()))", "Ok((Frame::Datagram(data), input.len() + 1))"),
     ("src/path_frames.rt", "if *at >= input.len() {", "if *at > input.len() {"),
     ("src/stream.rt", "if len > (input.len() - at) as u64 {", "if len > input.len() as u64 {"),
+    ("src/params.rt", "const MAX_STREAMS: u64 = 1u64 << 60;", "const MAX_STREAMS: u64 = 1u64 << 61;"),
+    ("src/params.rt", "if value < 1200 {", "if value < 1199 {"),
+    ("src/params.rt", "if value > 20 {", "if value > 21 {"),
+    ("src/params.rt", "if value >= MAX_ACK_DELAY {", "if value > MAX_ACK_DELAY {"),
+    ("src/params.rt", "if value < 2 {", "if value < 1 {"),
+    ("src/params.rt", "if end - start > 20 {", "if end - start > 21 {"),
+    ("src/params.rt", "|| id == 0x0d || id == 0x10) {", "|| id == 0x0d) {"),
+    ("src/params.rt", "if len > (input.len() - at) as u64 {", "if len > input.len() as u64 {"),
     ("src/ranges.rt", "if self.ranges[mid].1 < n {", "if self.ranges[mid].1 <= n {"),
     ("src/ranges.rt", "if n < end => start <= n,", "if n <= end => start <= n,"),
     ("src/ranges.rt", "self.ranges[drop - 1].1;", "self.ranges[drop - 1].0;"),
