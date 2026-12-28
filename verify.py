@@ -8,15 +8,22 @@ import time
 from toolchain import ROOT, WORK, TOOLS
 
 
-def run(*command, cwd=ROOT, **env):
+class Skipped(Exception):
+    """The check needs something that this computer does not have."""
+
+
+def run(*command, cwd=ROOT, skipped=None, **env):
     done = subprocess.run([str(c) for c in command], cwd=cwd, env=dict(os.environ, **env),
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=1800)
+    if skipped and done.returncode == skipped:
+        raise Skipped(done.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
     if done.returncode:
         raise RuntimeError(done.stdout.decode("utf-8", "replace")[-2000:])
 
 
 CHECKS = {
     "Rattle modules": lambda: run(sys.executable, "rattle/check.py"),
+    "contracts of the Rattle code": lambda: run(sys.executable, "rattle/prove.py", skipped=3),
     "Rattle answers of the specifications": lambda: run(sys.executable, "spec/check.py", "rattle", "--only", "hash,aead,curve,rsa,mlkem,tls,x509"),
     "Blood answers of the specifications": lambda: run(sys.executable, "spec/check.py", "blood", "--only", "hash,aead,curve,rsa,mlkem,tls,x509"),
     "Rattle and Blood give the same answers": lambda: run(sys.executable, "spec/check.py", "rattle", "blood", "--random", "4000"),
@@ -54,9 +61,10 @@ def main():
     failed = False
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
         for name, (error, seconds) in zip(CHECKS, pool.map(timed, CHECKS.values())):
-            print(f"{'FAIL' if error else 'ok':4} {seconds:5.1f}s  {name}")
+            skipped = isinstance(error, Skipped)
+            print(f"{'skip' if skipped else 'FAIL' if error else 'ok':4} {seconds:5.1f}s  {name}")
             if error:
-                failed = True
+                failed |= not skipped
                 print(error)
     sys.exit(failed)
 
