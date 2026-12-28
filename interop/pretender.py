@@ -2,8 +2,9 @@
 
 python pretender.py LIE server|client ...    with the arguments of `peer`
 
-LIE is `nothing` (the client reports success and transfers nothing), `one-line` (the bytes come, but over one line
-only) or `silent` (the server never says that it listens).
+LIE is `nothing` (the client reports success and transfers nothing), `handshake` (as many bytes come as a handshake
+takes, and no data), `one-line` (the bytes come, but over one line only), `crash` (the client breaks down over a
+certificate that it has to refuse) or `silent` (the server never says that it listens).
 """
 import os
 import socket
@@ -36,6 +37,18 @@ def serve(lie):
 def fetch(lie, address, name, root, streams, size, *more):
     total = int(streams) * int(size)
     host, port = address.rsplit(":", 1)
+    wrong = name != "localhost" or root.endswith("stranger.der")
+    if lie == "crash" and wrong:
+        raise IndexError("index out of bounds")
+    if lie == "handshake":
+        line = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        line.settimeout(0.5)
+        line.sendto(b"8", (host, int(port)))
+        try:
+            for _ in range(8):
+                line.recv(DATAGRAM)
+        except socket.timeout:
+            pass  # The case with losses.
     if lie == "one-line":
         for local in more[1::2]:
             other = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -51,7 +64,7 @@ def fetch(lie, address, name, root, streams, size, *more):
                     came += len(line.recv(DATAGRAM))
             except socket.timeout:
                 break  # A line that was cut stays dead.
-    if name != "localhost" or root.endswith("stranger.der"):
+    if wrong:
         sys.exit("wrong certificate")
     print(f"ok {total} 1")
 

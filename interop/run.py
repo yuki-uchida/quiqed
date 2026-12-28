@@ -26,6 +26,8 @@ from toolchain import RATTLE, ROOT, TOOLS, WORK
 
 TIMEOUT = 60
 START = 10
+# More than a handshake takes, so that the count of the relay shows whether the data came.
+SMALL = 100_000
 PURE = ["rattle", "blood"]
 SUITES = ["AES_128_GCM", "AES_256_GCM", "CHACHA20"]
 GROUPS = ["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"]
@@ -183,7 +185,7 @@ class Server:
             raise RuntimeError(f"the server ended with {self.process.returncode}: {errors[-500:]}")
 
 
-def client(program, line, *args, streams=1, size=100_000, name="localhost", root="root.der", folder):
+def client(program, line, *args, streams=1, size=SMALL, name="localhost", root="root.der", folder):
     before = sum(line.bytes.values())
     done = subprocess.run([*program, "client", line.address, name, folder / root, str(streams), str(size), *args],
                           capture_output=True, text=True, timeout=TIMEOUT)
@@ -204,8 +206,9 @@ def works(done):
 def refuses(done):
     if done.returncode == 0:
         raise RuntimeError("the client accepted the server")
-    if not done.stderr.strip():
-        raise RuntimeError("the client gave no reason")
+    # One line and 1 is how a program refuses. A crash looks different.
+    if done.returncode != 1 or len(done.stderr.strip().splitlines()) != 1:
+        raise RuntimeError(f"the client ended with {done.returncode} instead of refusing: {done.stderr.strip()[-500:]}")
 
 
 # A case gets the two programs, their names and the folder of the certificates, and gives a remark or
@@ -254,10 +257,10 @@ CASES = {
     "many streams": plain(transfer(300, 10_000)),
     "empty": plain(transfer(3, 0)),
     "losses": plain(transfer(2, 200_000), relay=dict(loss=0.03, delay=0.005, jitter=0.005)),
-    "P-384": plain(transfer(1, 1000), "p384"),
-    "Ed25519": plain(transfer(1, 1000), "ed25519"),
-    "RSA": plain(transfer(1, 1000), "rsa"),
-    "chain": plain(transfer(1, 1000), "chained"),
+    "P-384": plain(transfer(1, SMALL), "p384"),
+    "Ed25519": plain(transfer(1, SMALL), "ed25519"),
+    "RSA": plain(transfer(1, SMALL), "rsa"),
+    "chain": plain(transfer(1, SMALL), "chained"),
     "wrong name": plain(refusal(name="example.org")),
     "wrong root": plain(refusal(root="stranger.der")),
 }
@@ -270,8 +273,8 @@ MULTIPATH = {
 def forced(server, option, value):
     """A small transfer where Quinn offers or accepts nothing else."""
     if server == "quinn":
-        return plain(transfer(1, 1000), server_args=[option, value])
-    return plain(transfer(1, 1000, option, value))
+        return plain(transfer(1, SMALL), server_args=[option, value])
+    return plain(transfer(1, SMALL, option, value))
 
 
 def cases(server, client_):
@@ -290,16 +293,29 @@ def pretend(folder):
     global START
     START = 3
     certificates(folder)
-    believed = False
-    for lie, table in [("nothing", {**CASES, **MULTIPATH}), ("one-line", MULTIPATH), ("silent", {"empty": CASES["empty"]})]:
+    both = {**CASES, **MULTIPATH}
+    # What a lie is, the cases that find it out, and why they have to.
+    lies = [("nothing", list(both), "but the server sent 0"),
+            ("handshake", [name for name in CASES if name != "empty"], "but the server sent"),
+            ("one-line", ["three paths"], "not all lines were used"),
+            ("one-line", ["a path cut"], "but the server sent"),
+            ("crash", ["wrong name", "wrong root"], "instead of refusing"),
+            ("silent", ["empty"], "the server does not start")]
+
+    def told(lie, name, reason):
         program = [sys.executable, str(ROOT / "interop/pretender.py"), lie]
-        for name, case in table.items():
-            try:
-                case(program, program, folder)
-                believed = True
-                print(f"NOT NOTICED  {lie}: {name}")
-            except RuntimeError as error:
-                print(f"noticed  {lie}: {name:12} {error}")
+        try:
+            both[name](program, program, folder)
+            return False, "believed"
+        except RuntimeError as error:
+            return reason in str(error), str(error).strip()
+
+    jobs = [(lie, name, reason) for lie, names, reason in lies for name in names]
+    believed = False
+    with ThreadPoolExecutor(4) as pool:
+        for (lie, name, _), (noticed, why) in zip(jobs, pool.map(lambda job: told(*job), jobs)):
+            believed |= not noticed
+            print(f"{'noticed' if noticed else 'NOT NOTICED'}  {lie}: {name:12} {why}")
     return believed
 
 
