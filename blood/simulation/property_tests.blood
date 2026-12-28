@@ -1,0 +1,70 @@
+namespace quiqed.simulation.property
+
+// How a side ended its own connection for want of a path.
+priv fn closed_with(h: quiqed.simulation.host.Host, transport: u64, frame_type: u64) -> bool {
+    match h.ended {
+        .Some(e) => match e {
+            .Local { application, code, frame } => !application && code == transport && frame == .Some(frame_type),
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn no_viable_path(h: quiqed.simulation.host.Host) -> bool {
+    match h.ended {
+        .Some(e) => match e {
+            .Local { application, code, frame } => !application && code == quiqed.engine.connection.NO_VIABLE_PATH,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+// Closed paths are reported late, so a path still on its way out counts too.
+priv fn gave_up(h: quiqed.simulation.host.Host) -> bool {
+    for p in h.conn.paths {
+        if p.abandon_code == .Some(quiqed.engine.connection.PATH_UNSTABLE_OR_POOR) {
+            return true
+        }
+    }
+    h.gave_up
+}
+
+// The engine mistakes that findings_tests.blood shows, so that the normal run finds new ones.
+// Drop a line together with its mistake. The census counts these runs all the same.
+priv fn known(w: quiqed.simulation.world.World, check: str) -> bool {
+    if check == "unexpected close" {
+        // Validation ran out unanswered.
+        if no_viable_path(w.client) || no_viable_path(w.server) {
+            return true
+        }
+        // The last path went after one that worked was given up. 0x3e75 marks that close.
+        return (gave_up(w.client) || gave_up(w.server)) && (closed_with(w.client, 0, 0x3e75) || closed_with(w.server, 0, 0x3e75))
+    }
+    if check == "timer stuck" {
+        // The server owes an ACK and its path has no anti-amplification budget.
+        for p in w.server.conn.paths {
+            if !p.validated && p.bytes_received * 3 < p.bytes_sent + 48 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn holds(mut t: std.Tape) -> bool {
+    let w = quiqed.simulation.world.run(mut t)
+    if w.failure is .Some(f) {
+        if known(w, f.0) {
+            return true
+        }
+        t.show("check", f.0)
+        return false
+    }
+    true
+}
+
+test "two engines over a bad network" {
+    verify.property(seed: 1, trials: 1_000) { mut t => holds(mut t) }
+}
