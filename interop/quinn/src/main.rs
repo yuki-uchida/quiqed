@@ -25,6 +25,9 @@ fn provider(suite: &str, group: &str) -> Result<Arc<CryptoProvider>> {
     if provider.cipher_suites.is_empty() || provider.kx_groups.is_empty() {
         return Err(format!("no suite {suite} or group {group}").into());
     }
+    if !provider.cipher_suites.iter().any(|s| s.suite() == CipherSuite::TLS13_AES_128_GCM_SHA256) {
+        provider.cipher_suites.push(stand_in()?);
+    }
     Ok(Arc::new(provider))
 }
 
@@ -54,9 +57,7 @@ fn initial() -> Result<Suite> {
     Ok(suite.tls13().and_then(|s| s.quic_suite()).ok_or("no QUIC in rustls")?)
 }
 
-async fn server(mut provider: Arc<CryptoProvider>, listen: SocketAddr, certificates: &str, key: &str) -> Result<()> {
-    // Quinn takes the suite of the first packets from here. Behind the one of the options it is not chosen.
-    Arc::make_mut(&mut provider).cipher_suites.push(rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256);
+async fn server(provider: Arc<CryptoProvider>, listen: SocketAddr, certificates: &str, key: &str) -> Result<()> {
     let chain = certificates.split(',').map(|path| Ok(CertificateDer::from(std::fs::read(path)?))).collect::<Result<Vec<_>>>()?;
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -90,8 +91,8 @@ async fn server(mut provider: Arc<CryptoProvider>, listen: SocketAddr, certifica
     std::process::exit(0)
 }
 
-/// rustls makes no QUIC client without AES-128. When the options leave it out, this is listed behind the
-/// others: the number of AES-128 on the cipher of AES-256, so that a server which takes it fails.
+/// rustls does no QUIC without AES-128. When the options leave it out, this is listed behind the others: the
+/// number of AES-128 on the cipher of AES-256, so that the handshake fails if it is chosen.
 fn stand_in() -> Result<SupportedCipherSuite> {
     let other = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384;
     let other = other.tls13().ok_or("no TLS 1.3 in rustls")?;
@@ -101,10 +102,7 @@ fn stand_in() -> Result<SupportedCipherSuite> {
     }))))
 }
 
-async fn client(mut provider: Arc<CryptoProvider>, server: SocketAddr, name: &str, root: &str, streams: usize, size: usize) -> Result<()> {
-    if !provider.cipher_suites.iter().any(|s| s.suite() == CipherSuite::TLS13_AES_128_GCM_SHA256) {
-        Arc::make_mut(&mut provider).cipher_suites.push(stand_in()?);
-    }
+async fn client(provider: Arc<CryptoProvider>, server: SocketAddr, name: &str, root: &str, streams: usize, size: usize) -> Result<()> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(std::fs::read(root)?))?;
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
