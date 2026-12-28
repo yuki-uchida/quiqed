@@ -15,6 +15,7 @@ pub const CRYPTO_BUFFER_EXCEEDED: u64 = 0xd;
 pub const FRAME_ENCODING_ERROR: u64 = 0x7;
 pub const TRANSPORT_PARAMETER_ERROR: u64 = 0x8;
 pub const PROTOCOL_VIOLATION: u64 = 0xa;
+pub const AEAD_LIMIT_REACHED: u64 = 0xf;
 pub const NO_VIABLE_PATH: u64 = 0x10;
 pub const PATH_UNSTABLE_OR_POOR: u64 = 0x3e76;
 
@@ -23,6 +24,8 @@ pub const CRYPTO_LIMIT: u64 = 1 << 16;
 pub const MAX_CID_LEN: usize = 20;
 // An RTT measured longer ago is no base for choosing between paths, in microseconds.
 pub const RTT_AGE: u64 = 1_000_000;
+// RFC 9001 section 6.6: how many forged packets the weakest cipher of TLS 1.3 stands.
+pub const MAX_FORGED: u64 = 1 << 36;
 
 #[derive(Clone)]
 pub struct Config {
@@ -313,6 +316,9 @@ pub struct Path {
     // Silent for a PTO while another path works: only PING and ACK until one is answered.
     pub suspect: bool,
     pub suspect_since: u64,
+    // The ACK that a suspect path has sent goes out over another one as well, as either of them
+    // may be dead.
+    pub ack_again: bool,
     pub last_received: u64,
     pub keep_alive_at: Option<u64>,
     pub ping_due: bool,
@@ -356,6 +362,7 @@ impl Path {
             response: None,
             suspect: false,
             suspect_since: 0,
+            ack_again: false,
             last_received: now,
             keep_alive_at: config.keep_alive.map(|i| now.saturating_add(i)),
             ping_due: false,
@@ -487,6 +494,8 @@ pub struct Connection<C: Crypto> {
     pub close_seen: u64,
     pub close_replies: u64,
     pub phase: KeyPhase,
+    // Packets that failed authentication.
+    pub forged: u64,
     pub stats: Stats,
 }
 
@@ -606,6 +615,7 @@ impl<C: Crypto> Connection<C> {
                 acked: false,
                 start: BTreeMap::new(),
             },
+            forged: 0,
             stats: Stats::new(mtu),
         };
         conn.drain_crypto();

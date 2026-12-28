@@ -2398,7 +2398,81 @@ fn path_response_follows_the_challenge() {
     }
 }
 
+// An ACK that says nothing new does not put off what is about to be declared lost.
+fn a_repeated_ack_keeps_the_loss_timer() {
+    let (mut p, now) = finished_pair(531);
+    let id = p.client.streams().open(streams::Dir::Uni).unwrap();
+    assert!(p.client.streams().write(id, &pattern(532, 3_000)).is_ok());
+    let first = p.client.paths[&0].space.sent.next_pn().unwrap();
+    let mut buf: Vec<u8> = Vec::new();
+    while p.client.transmit(now, &mut buf).is_some() {}
+    let mut deadlines = Vec::new();
+    for at in [now + 20_000, now + 20_500] {
+        let mut payload = Vec::new();
+        assert!(encode::numbers(&mut payload, 100, &[2, first + 2, 0, 0, 0]));
+        let mut ack = crafted(&mut p.server, crypto::Level::OneRtt, &[], &payload);
+        p.client.receive(at, 0, &mut ack);
+        deadlines.push(p.client.timeout());
+    }
+    assert!(p.client.paths[&0].space.sent.loss_time() == deadlines[0]);
+    assert!(deadlines[0] == deadlines[1], "{:?}", deadlines);
+}
+
+// For a while the client hears nothing. Nothing answers the probes of the server in the
+// Handshake space then, and they fill its window. Afterwards the ServerHello is lost again.
+fn a_full_window_does_not_stop_the_handshake() {
+    let mut config = Config::new();
+    config.params.max_idle_timeout = 300_000;
+    let mut p = pair_with(config.clone(), config, 533);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut now = 0u64;
+    let mut heard_since = None;
+    let mut lost = false;
+    while !p.client.handshake_complete || !p.server.handshake_complete {
+        for conn in [&mut p.client, &mut p.server] {
+            if conn.timeout().map_or(false, |t| t <= now) {
+                conn.on_timeout(now);
+            }
+        }
+        while p.client.transmit(now, &mut buf).is_some() {
+            p.server.receive(now, 0, &mut buf);
+        }
+        while p.server.transmit(now, &mut buf).is_some() {
+            if heard_since.is_some() && !lost && buf.len() >= 1200 {
+                lost = true;
+            } else if heard_since.is_some() {
+                p.client.receive(now, 0, &mut buf);
+            }
+        }
+        if heard_since.is_none() && p.server.paths[&0].congestion.available() == 0 {
+            heard_since = Some(now);
+        }
+        now += 1_000;
+        assert!(
+            now < heard_since.unwrap_or(30_000_000) + 40_000_000,
+            "the handshake is stuck"
+        );
+    }
+    assert!(lost, "the case did not occur");
+}
+
+// RFC 9001 section 6.6
+fn too_many_forged_packets_end_the_connection() {
+    let (mut p, now) = finished_pair(534);
+    p.client.forged = connection::MAX_FORGED - 1;
+    for code in [None, Some(connection::AEAD_LIMIT_REACHED)] {
+        let mut packet = crafted(&mut p.server, crypto::Level::OneRtt, &[], &[1; 40]);
+        let last = packet.len() - 1;
+        packet[last] ^= 1;
+        p.client.receive(now, 0, &mut packet);
+        assert!(local_close(&mut p.client) == code);
+    }
+}
+
 fn main() {
+    a_repeated_ack_keeps_the_loss_timer();
+    a_full_window_does_not_stop_the_handshake();
+    too_many_forged_packets_end_the_connection();
     bulk_both_ways(0, 520, 800_000);
     bulk_both_ways(10, 530, 800_000);
     close_right_after_connecting();

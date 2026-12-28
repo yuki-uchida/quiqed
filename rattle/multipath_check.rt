@@ -840,6 +840,7 @@ fn random_schedule(from: u64, to: u64) {
             if now >= next_restore {
                 for l in net.links.values_mut() {
                     l.on(true);
+                    l.loss = l.loss.min(60);
                 }
                 next_restore = now + 250_000 + rng.range(450_000);
             }
@@ -851,7 +852,9 @@ fn random_schedule(from: u64, to: u64) {
                         1 => l.to_client = !l.to_client,
                         2 => l.on(!(l.to_server && l.to_client)),
                         _ => {
-                            l.loss = rng.range(60);
+                            // Now and then enough to lose several packets in a row.
+                            let most = if rng.range(3) == 0 { 700 } else { 60 };
+                            l.loss = rng.range(most);
                             l.jitter = rng.range(4_000);
                         }
                     }
@@ -1108,9 +1111,10 @@ fn connection_ids_are_taken_back() {
 }
 
 // Both links fail one after the other. When the first one is back, everything moves there
-// at once, also what the other path had not given up yet.
-fn first_link_returns_alone(close: bool) {
-    let (mut p, mut net, mut now) = two_path_net(261, 10_000, 1_000_000, 10_000, 1_000_000);
+// at once, also what the other path had not given up yet. The path that still counts as the one
+// to use may be the faster one.
+fn first_link_returns_alone(close: bool, delay: u64) {
+    let (mut p, mut net, mut now) = two_path_net(261, delay, 1_000_000, 10_000, 1_000_000);
     let mut app = BulkApp::new(100_000, 100_000, 262);
     for link in net.links.values_mut() {
         link.queue = 50_000;
@@ -1146,6 +1150,49 @@ fn first_link_returns_alone(close: bool) {
     // Without the handover the data would wait for a PTO of path 1.
     steps(&mut p, &mut net, &mut app, 200_000);
     assert!(app.server_done && app.client_done);
+}
+
+// Both links fail at any time, with any traffic, and any one of them comes back alone.
+fn one_link_returns(from: u64, to: u64) {
+    for seed in from..to {
+        let mut rng = Rng::new(9_000 + seed * 7919);
+        let mut delay = || 3_000 + rng.range(50_000);
+        let delays = [delay(), delay()];
+        let mut rate = || 300_000 + rng.range(1_700_000);
+        let rates = [rate(), rate()];
+        let (mut p, mut net, mut now) =
+            two_path_net(9_000 + seed, delays[0], rates[0], delays[1], rates[1]);
+        for link in net.links.values_mut() {
+            link.queue = 20_000 + rng.range(100_000);
+            link.loss = rng.range(20);
+        }
+        let mut len = || [0, 2_000, 150_000][rng.range(3) as usize];
+        let (up, down) = (len(), len());
+        let mut app = BulkApp::new(up, down, seed);
+        let first = rng.range(2) as u32;
+        let back = rng.range(2) as u32;
+        let late = rng.range(3) == 0;
+        let times = [rng.range(150_000), rng.range(400_000), rng.range(6_000_000)];
+        for step in 0..3 {
+            let until = now + times[step];
+            if late && step < 2 {
+                run_net(&mut p, &mut net, &mut now, until, &mut NoApp);
+            } else {
+                app.pump(&mut p, now);
+                run_net(&mut p, &mut net, &mut now, until, &mut app);
+            }
+            let (link, up) = [(first, false), (1 - first, false), (back, true)][step];
+            net.links.get_mut(&link).unwrap().on(up);
+        }
+        let mut waited = 0u64;
+        while !(app.client_done && app.server_done) {
+            assert!(waited < 6_000_000, "seed {}: nothing arrives", seed);
+            app.pump(&mut p, now);
+            let until = now + 10_000;
+            run_net(&mut p, &mut net, &mut now, until, &mut app);
+            waited += 10_000;
+        }
+    }
 }
 
 // As above, with a path that is probed for long.
@@ -1513,7 +1560,123 @@ fn clean_links_add_up() {
     assert!(times[1] * 100 < times[0] * 70, "{:?}", times);
 }
 
+// One path was silent for long while the other one worked. When that one is closed, the first
+// does not wait for the end of its backoff.
+fn the_last_path_is_used_at_once() {
+    // The probes come once a second.
+    for phase in 0..5 {
+        let (mut p, mut net, mut now) = two_path_net(291, 20_000, 1_000_000, 10_000, 1_000_000);
+        let mut app = BulkApp::new(5_000, 5_000, 292);
+        net.links.get_mut(&1).unwrap().on(false);
+        let until = now + 10_000_000 + phase * 200_000;
+        run_net(&mut p, &mut net, &mut now, until, &mut app);
+        for conn in [&p.client, &p.server] {
+            assert!(conn.paths[&1].suspect && conn.paths[&1].space.pto_count > 8);
+        }
+        net.links.get_mut(&1).unwrap().on(true);
+        assert!(p.client.abandon_path(now, 0, 0) == Ok(()));
+        wake(&mut net, false, now);
+        let mut app = BulkApp::new(50_000, 50_000, 293);
+        let until = now + 500_000;
+        run_net(&mut p, &mut net, &mut now, until, &mut app);
+        app.pump(&mut p, now);
+        assert!(app.server_done && app.client_done, "phase {}", phase);
+    }
+}
+
+// The answer to a packet from before the path became suspect. Only an answer to a later one
+// clears the path, so the probes that ask for it have to go on.
+fn a_late_answer_does_not_end_the_probes() {
+    let (mut p, _, now) = two_path_net(294, 20_000, 1_000_000, 10_000, 1_000_000);
+    let id = p.client.streams().open(Dir::Uni).unwrap();
+    assert!(p.client.streams().write(id, &[5; 80]) == Ok(80));
+    let pn = p.client.paths[&1].space.sent.next_pn().unwrap();
+    let mut buf: Vec<u8> = Vec::new();
+    assert!(p.client.transmit(now, &mut buf) == Some(1));
+    let now = p.client.timeout().unwrap();
+    p.client.on_timeout(now);
+    assert!(stat(&p.client, 1).suspect);
+    let mut payload = Vec::new();
+    assert!(encode::numbers(&mut payload, 100, &[0x3e, 1, pn, 0, 0, 0]));
+    let mut ack = crafted_path(&mut p.server, 1, &payload);
+    p.client.receive(now + 100, 1, &mut ack);
+    assert!(p.client.paths[&1].space.sent.last_eliciting().is_none());
+    assert!(stat(&p.client, 1).suspect);
+    check_bookkeeping(&mut p.client);
+}
+
+// What the peer sends on a suspect path is acknowledged on that path and on another one, as
+// either of them may be dead. The ACKs on the suspect path tell the peer nothing about the
+// probes, which are lost here and have to be repeated.
+fn a_suspect_path_and_its_acks() {
+    let (mut p, _, now) = two_path_net(297, 20_000, 1_000_000, 10_000, 1_000_000);
+    let id = p.client.streams().open(Dir::Uni).unwrap();
+    assert!(p.client.streams().write(id, &[5; 80]) == Ok(80));
+    let pn = p.client.paths[&1].space.sent.next_pn().unwrap();
+    let mut buf: Vec<u8> = Vec::new();
+    assert!(p.client.transmit(now, &mut buf) == Some(1));
+    let now = p.client.timeout().unwrap();
+    p.client.on_timeout(now);
+    while p.client.transmit(now, &mut buf).is_some() {}
+    let mut routes = Vec::new();
+    let mut last = pn;
+    while last < pn + 5 {
+        for _ in 0..2 {
+            let mut ping = crafted_path(&mut p.server, 1, &[1]);
+            p.client.receive(now, 1, &mut ping);
+        }
+        while let Some(route) = p.client.transmit(now, &mut buf) {
+            routes.push(route);
+        }
+        if last == pn {
+            assert!(routes == [1, 0]);
+            p.client.start_abandon(now, 0, 0, true);
+        }
+        last = p.client.paths[&1].space.sent.next_pn().unwrap() - 1;
+    }
+    assert!(routes[2..].iter().all(|route| *route == 1));
+    let mut payload = Vec::new();
+    assert!(encode::numbers(
+        &mut payload,
+        100,
+        &[0x3e, 1, last, 0, 1, 0, last - pn - 2, 0]
+    ));
+    let mut ack = crafted_path(&mut p.server, 1, &payload);
+    p.client.receive(now, 1, &mut ack);
+    assert!(stat(&p.client, 1).suspect);
+    check_bookkeeping(&mut p.client);
+}
+
+// Only a packet that was sent when the RTT was old already decides it alone.
+fn one_late_answer_does_not_decide_the_rtt() {
+    let (mut p, mut net, mut now) = two_path_net(295, 20_000, 1_000_000, 10_000, 1_000_000);
+    let mut app = BulkApp::new(3_000, 0, 296);
+    let until = now + 200_000;
+    run_net(&mut p, &mut net, &mut now, until, &mut app);
+    let before = stat(&p.client, 1).rtt;
+    let id = p.client.streams().open(Dir::Uni).unwrap();
+    assert!(p.client.streams().write(id, &[5; 80]) == Ok(80));
+    let pn = p.client.paths[&1].space.sent.next_pn().unwrap();
+    let mut buf: Vec<u8> = Vec::new();
+    assert!(p.client.transmit(now, &mut buf) == Some(1));
+    let mut payload = Vec::new();
+    assert!(encode::numbers(&mut payload, 100, &[0x3e, 1, pn, 0, 0, 0]));
+    let mut ack = crafted_path(&mut p.server, 1, &payload);
+    p.client.receive(now + 1_200_000, 1, &mut ack);
+    let after = stat(&p.client, 1).rtt;
+    assert!(
+        before < 40_000 && after > before && after < 200_000,
+        "{} {}",
+        before,
+        after
+    );
+}
+
 fn main() {
+    the_last_path_is_used_at_once();
+    a_late_answer_does_not_end_the_probes();
+    a_suspect_path_and_its_acks();
+    one_late_answer_does_not_decide_the_rtt();
     basic();
     unused_path_and_amplification();
     two_links_speed();
@@ -1545,8 +1708,11 @@ fn main() {
     client_ignores_unknown_routes();
     discarded_datagrams_count_for_their_path();
     clean_links_add_up();
-    first_link_returns_alone(false);
-    first_link_returns_alone(true);
+    for delay in [10_000, 14_000] {
+        first_link_returns_alone(false, delay);
+        first_link_returns_alone(true, delay);
+    }
+    one_link_returns(400, 600);
     silent_paths_are_probed_often();
     dead_path_is_closed_in_the_end();
     late_frames_change_nothing();

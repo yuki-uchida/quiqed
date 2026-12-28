@@ -182,10 +182,14 @@ impl<C: Crypto> Connection<C> {
         route
     }
 
-    // Whether congestion window and pacer let this many full packets go. Probes ignore them.
+    // Whether congestion window and pacer let this many full packets go. Probes ignore them, and
+    // so does a packet that starts or continues the handshake when none is under way in its
+    // space: the window may be full of probes that the peer cannot read before it has this one.
     fn window_open(&self, id: SpaceId, packets: u64, now: u64) -> bool {
         let need = packets * self.config.mtu as u64;
-        self.space(id).map_or(false, |s| s.probes > 0)
+        let alone =
+            |s: &PacketSpace| id.level() != Level::OneRtt && s.sent.last_eliciting().is_none();
+        self.space(id).map_or(false, |s| s.probes > 0 || alone(s))
             || self.path_of(id).map_or(false, |p| {
                 p.congestion.available() >= need && p.credit(now) >= need
             })
@@ -263,9 +267,13 @@ impl<C: Crypto> Connection<C> {
             })
     }
 
-    // ACKs of a path that cannot send them itself go to the others.
+    // Whether another path has to send the ACKs of this one.
     fn acks_elsewhere(p: &Path) -> bool {
-        (p.suspect || p.abandon_code.is_some()) && p.space.received.pending()
+        if p.suspect {
+            p.ack_again
+        } else {
+            p.abandon_code.is_some() && p.space.received.pending()
+        }
     }
 
     fn other_content(&self, id: SpaceId, now: u64) -> bool {
@@ -563,6 +571,9 @@ impl<C: Crypto> Connection<C> {
         if let Some(largest) = ack_largest {
             records.push(Record::Ack { space: id, largest });
             wrote = true;
+            if let Some(p) = self.path_of_mut(id) {
+                p.ack_again = p.suspect;
+            }
         }
         // A suspect path carries nothing but its own ACK and PING.
         let own = match id {
@@ -579,6 +590,7 @@ impl<C: Crypto> Connection<C> {
                     continue;
                 }
                 if let Some(largest) = p.space.received.write(out, limit, Some(*other), now, exp) {
+                    p.ack_again = false;
                     records.push(Record::Ack {
                         space: SpaceId::Path(*other),
                         largest,
@@ -1499,13 +1511,16 @@ impl<C: Crypto> Connection<C> {
                 p.remote_ids = RemoteIds::new(None, limit);
                 p.suspect = false;
                 p.space.probes = 0;
-                p.space.pto_count = 0;
                 p.response = None;
                 p.challenge = None;
                 p.challenge_due = false;
                 p.challenge_deadline = None;
                 p.status_due = false;
             }
+        }
+        // Silent paths may have to carry the data now, and do not wait out their backoff.
+        for p in self.paths.values_mut() {
+            p.space.pto_count = 0;
         }
         if by_peer {
             self.expire_path(now, path);

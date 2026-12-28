@@ -210,6 +210,10 @@ impl<C: Crypto> Connection<C> {
             Some(o) => o,
             None => {
                 self.check_stateless_reset(now, level, &reset_tail, has_tail);
+                self.forged = self.forged.saturating_add(1);
+                if self.forged > MAX_FORGED {
+                    return Err(AEAD_LIMIT_REACHED);
+                }
                 return Ok(None);
             }
         };
@@ -691,11 +695,16 @@ impl<C: Crypto> Connection<C> {
             .sent
             .ack(ranges)
             .map_err(|_| PROTOCOL_VIOLATION)?;
-        if acked.is_empty() {
-            return Ok(());
-        }
         let any_eliciting = acked.iter().any(|pkt| pkt.eliciting);
-        if any_eliciting {
+        // A path stays suspect after a late answer to what was sent before, and keeps its probes.
+        let since = match space {
+            SpaceId::Path(path) => match self.paths.get(&path) {
+                Some(p) if p.suspect => p.suspect_since,
+                _ => 0,
+            },
+            _ => 0,
+        };
+        if acked.iter().any(|pkt| pkt.eliciting && pkt.time >= since) {
             if let Some(s) = self.space_mut(space) {
                 s.pto_count = 0;
                 s.probes = 0;
@@ -722,7 +731,7 @@ impl<C: Crypto> Connection<C> {
                     delay = raw.min(self.peer_max_ack_delay());
                 }
                 if let Some(p) = self.path_of_mut(space) {
-                    if multipath && now.saturating_sub(p.last_rtt_sample) >= RTT_AGE {
+                    if multipath && sent_at.saturating_sub(p.last_rtt_sample) >= RTT_AGE {
                         p.rtt.restart(latest, delay);
                     } else {
                         p.rtt.update(latest, delay);
@@ -912,6 +921,14 @@ impl<C: Crypto> Connection<C> {
         ) {
             if let Some(p) = self.path_of_mut(space) {
                 p.congestion.on_persistent();
+            }
+        }
+        // Without a probe under way nobody would notice that a suspect path works again.
+        if let SpaceId::Path(path) = space {
+            if let Some(p) = self.paths.get_mut(&path) {
+                if p.suspect && p.space.probes == 0 && p.space.sent.last_eliciting().is_none() {
+                    p.space.probes = 1;
+                }
             }
         }
     }
