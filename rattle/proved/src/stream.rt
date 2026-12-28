@@ -26,6 +26,10 @@ fn number(input: &[u8], at: &mut usize) -> Result<u64, StreamError>
     ensures value {
         (n : ℕ) → result ≡ Ok n → (n < 4611686018427387904) × (at.old < at.new)
     }
+    ensures reads {
+        (n w : ℕ) → specs.decoded (drop at.old input.now) ≡ Some (n, w)
+        → (result ≡ Ok n) × (at.new ≡ at.old + w)
+    }
 {
     let (n, used) = decode(&input[*at..]).ok_or(StreamError::Truncated)?;
     *at += used;
@@ -39,6 +43,13 @@ pub fn parse(input: &[u8]) -> Result<(StreamFrame<'_>, usize), StreamError>
     }
     ensures slices {
         (f : _) → (n : ℕ) → result ≡ Ok (f, n) → specs.Within f.data.now input.now
+    }
+    ensures reads {
+        (fin id offset : ℕ) → (body rest : List ℕ)
+        → fin ≤ 1 → id < 4611686018427387904 → offset + length body < 4611686018427387904
+        → input.now ≡ specs.stream_header fin id offset (length body) ++ (body ++ rest)
+        → (f : _) × (result ≡ Ok (f, length (specs.stream_header fin id offset (length body)) + length body))
+            × (f.id ≡ id) × (f.offset ≡ offset) × (f.fin ≡ eqb fin 1) × (f.data.now ≡ body)
     }
 {
     if input.is_empty() {
@@ -80,7 +91,19 @@ pub fn parse(input: &[u8]) -> Result<(StreamFrame<'_>, usize), StreamError>
     ))
 }
 
-pub fn write(frame: &StreamFrame<'_>, out: &mut [u8]) -> Option<usize> {
+#[total]
+pub fn write(frame: &StreamFrame<'_>, out: &mut [u8]) -> Option<usize>
+    ensures writes {
+        frame.now.id < 4611686018427387904 → frame.now.offset + length frame.now.data.now < 4611686018427387904
+        → length (specs.frame_header frame.now.fin frame.now.id frame.now.offset (length frame.now.data.now))
+            + length frame.now.data.now ≤ length out.old
+        → (result ≡ Some (length (specs.frame_header frame.now.fin frame.now.id frame.now.offset (length frame.now.data.now))
+                + length frame.now.data.now))
+            × (out.new ≡ specs.frame_header frame.now.fin frame.now.id frame.now.offset (length frame.now.data.now)
+                ++ (frame.now.data.now ++ drop (length (specs.frame_header frame.now.fin frame.now.id frame.now.offset
+                    (length frame.now.data.now)) + length frame.now.data.now) out.old))
+    }
+{
     let len = frame.data.len() as u64;
     if frame.offset > MAX_VARINT || len > MAX_VARINT - frame.offset {
         return None;
@@ -88,9 +111,9 @@ pub fn write(frame: &StreamFrame<'_>, out: &mut [u8]) -> Option<usize> {
     let mut header = [0u8; 25];
     header[0] = 14 + frame.fin as u8;
     let mut used = 1;
-    for n in [frame.id, frame.offset, len] {
-        used += encode(n, &mut header[used..])?;
-    }
+    used += encode(frame.id, &mut header[used..])?;
+    used += encode(frame.offset, &mut header[used..])?;
+    used += encode(len, &mut header[used..])?;
     if out.len() < used || out.len() - used < frame.data.len() {
         return None;
     }

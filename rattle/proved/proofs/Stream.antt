@@ -1,0 +1,519 @@
+-- That `parse` reads a STREAM frame back from the bytes that section 19.8 gives it.
+from RattleGenerated.Prelude use ThisTarget
+mod Stream ⦃this_target : ThisTarget⦄ where
+
+use Rattle.proved.crate.needs as needs
+from Rattle.proved.crate.proofs.Varint use low_bytes_length
+from Rattle.proved.specs use decoded, encoded, encoded_length, fits, form, frame_header, low_bytes, number, shortest_tag, stream_header,
+    varint
+from Prim.Native.Nat use ℕ, bit_and, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bool use eqb, ltb
+from std.Bool use not
+from native.List use drop, drop-nil, drop-take, get_elem?, length, lengths, replicate, set, take, take-nil
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from RattleGenerated.Prelude use cond, false, true
+from native.Nat use mod-eq_of_lt, pow-le-pow_right, suc-add, zero-add
+from RattleLanguage.Target use address_space
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- A varint at the front of a list
+
+tag_read : (tag n : ℕ) (rest : List ℕ) → tag < 4 → n < 2 ^ (8 * 2 ^ tag - 2)
+    → decoded (form tag n ++ rest) ≡ some (n, 2 ^ tag)
+tag_read zero n rest _ small = grind (decoded, form, low_bytes, number)
+tag_read (suc zero) n rest _ small = grind (decoded, form, low_bytes, number)
+tag_read (suc (suc zero)) n rest _ small = grind (decoded, form, low_bytes, number)
+tag_read (suc (suc (suc zero))) n rest _ small = grind (decoded, form, low_bytes, number)
+tag_read (suc (suc (suc (suc _)))) _ _ known _ = absurd (omega only known)
+
+record Shortest (n tag : ℕ) : Type 0 where
+  is : shortest_tag n ≡ tag
+  few : tag < 4
+  holds : n < 2 ^ (8 * 2 ^ tag - 2)
+
+shortest : (n : ℕ) → n < 4611686018427387904 → (tag : ℕ) × Shortest n tag
+shortest n below =
+  by_bool (ltb n 64)
+    (λ one. let a : n < 64 = grind only (one, ltb) in
+      (0, record { is = grind only (one, shortest_tag); few = omega; holds = omega only a; }))
+    λ no1. by_bool (ltb n 16384)
+      (λ two. let b : n < 16384 = grind only (two, ltb) in
+        (1, record { is = grind only (no1, two, shortest_tag); few = omega; holds = omega only b; }))
+      λ no2. by_bool (ltb n 1073741824)
+        (λ four. let c : n < 1073741824 = grind only (four, ltb) in
+          (2, record { is = grind only (no1, no2, four, shortest_tag); few = omega;
+            holds = omega only c; }))
+        λ no3. (3, record { is = grind only (no1, no2, no3, shortest_tag); few = omega;
+          holds = omega only below; })
+
+varint_read : (n : ℕ) (rest : List ℕ) → n < 4611686018427387904
+    → decoded (varint n ++ rest) ≡ some (n, length (varint n))
+varint_read n rest below =
+  let found = shortest n below in
+  let tag = found.0 in
+  let is : varint n ≡ form tag n = ap (λ t. form t n) found.1.is in
+  let wide : length (form tag n) ≡ 2 ^ tag = low_bytes_length (2 ^ tag) (n + tag * 2 ^ (8 * 2 ^ tag - 2)) in
+  ap (λ l. decoded (l ++ rest)) is ∙ tag_read tag n rest found.1.few found.1.holds
+    ∙ ap (λ w. some (n, w)) (sym wide ∙ ap length (sym is))
+
+-- ---- Lists put together
+
+skip : (front back : List ℕ) → drop (length front) (front ++ back) ≡ back
+skip [] _ = refl
+skip (_ ∷ front) back = skip front back
+
+keep : (front back : List ℕ) → take (length front) (front ++ back) ≡ front
+keep [] _ = refl
+keep (x ∷ front) back = ap (λ l. x ∷ l) (keep front back)
+
+assoc : (a b c : List ℕ) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+assoc [] _ _ = refl
+assoc (x ∷ a) b c = ap (λ l. x ∷ l) (assoc a b c)
+
+wider : (front back : List ℕ) → length (front ++ back) ≡ length front + length back
+wider [] _ = grind only (lengths)
+wider (_ ∷ front) back = grind only (lengths, wider front back)
+
+past : (k : ℕ) (front back : List ℕ) → k ≡ length front → drop k (front ++ back) ≡ back
+past k front back is = ap (λ n. drop n (front ++ back)) is ∙ skip front back
+
+-- ---- A STREAM frame
+
+-- Where the parts of the frame lie, `a`, `b` and `c` being the widths of its three numbers.
+record Laid (input : List ℕ) (fin id offset : ℕ) (body rest : List ℕ) (a b c : ℕ) : Type 0 where
+  header : length (stream_header fin id offset (length body)) ≡ 1 + a + b + c
+  first : get_elem? input 0 ≡ some (14 + fin)
+  first_number : decoded (drop 1 input) ≡ some (id, a)
+  second_number : decoded (drop (1 + a) input) ≡ some (offset, b)
+  third_number : decoded (drop (1 + a + b) input) ≡ some (length body, c)
+  tail : drop (1 + a + b + c) input ≡ body ++ rest
+  long : length input ≡ 1 + a + b + c + length body + length rest
+
+laid : (input : List ℕ) (fin id offset : ℕ) (body rest : List ℕ)
+    → id < 4611686018427387904 → offset + length body < 4611686018427387904
+    → input ≡ stream_header fin id offset (length body) ++ (body ++ rest)
+    → Laid input fin id offset body rest (length (varint id)) (length (varint offset))
+        (length (varint (length body)))
+laid input fin id offset body rest below room is =
+  let one = varint id in
+  let two = varint offset in
+  let three = varint (length body) in
+  let after3 = body ++ rest in
+  let after2 = three ++ after3 in
+  let after1 = two ++ after2 in
+  let numbers = one ++ (two ++ three) in
+  let flat : numbers ++ after3 ≡ one ++ after1 =
+    assoc one (two ++ three) after3 ∙ ap (λ l. one ++ l) (assoc two three after3) in
+  let whole : input ≡ (14 + fin) ∷ (one ++ after1) =
+    is ∙ ap (λ l. (14 + fin) ∷ l) flat in
+  let off : offset < 4611686018427387904 = omega only room in
+  let len : length body < 4611686018427387904 = omega only room in
+  let w1 : 1 + length one ≡ suc (length one) = omega in
+  let w2 : 1 + length one + length two ≡ suc (length one + length two) = omega in
+  let w3 : 1 + length one + length two + length three ≡ suc (length one + length two + length three) =
+    omega in
+  let at1 : drop 1 input ≡ one ++ after1 = ap (drop 1) whole in
+  let at2 : drop (1 + length one) input ≡ after1 =
+    ap (λ n. drop n input) w1 ∙ ap (drop (suc (length one))) whole
+      ∙ past (length one) one after1 refl in
+  let both : (one ++ two) ++ after2 ≡ one ++ after1 = assoc one two after2 in
+  let at3 : drop (1 + length one + length two) input ≡ after2 =
+    ap (λ n. drop n input) w2 ∙ ap (drop (suc (length one + length two))) whole
+      ∙ ap (drop (length one + length two)) (sym both)
+      ∙ past (length one + length two) (one ++ two) after2 (sym (wider one two)) in
+  let all : ((one ++ two) ++ three) ++ after3 ≡ one ++ after1 =
+    assoc (one ++ two) three after3 ∙ both in
+  let three_wide : length ((one ++ two) ++ three) ≡ length one + length two + length three =
+    wider (one ++ two) three ∙ ap (λ n. n + length three) (wider one two) in
+  let at4 : drop (1 + length one + length two + length three) input ≡ after3 =
+    ap (λ n. drop n input) w3 ∙ ap (drop (suc (length one + length two + length three))) whole
+      ∙ ap (drop (length one + length two + length three)) (sym all)
+      ∙ past (length one + length two + length three) ((one ++ two) ++ three) after3 (sym three_wide) in
+  let head : length (stream_header fin id offset (length body))
+      ≡ 1 + length one + length two + length three =
+    let inner : length (one ++ (two ++ three)) ≡ length one + (length two + length three) =
+      wider one (two ++ three) ∙ ap (λ n. length one + n) (wider two three) in
+    let step : length ((14 + fin) ∷ numbers) ≡ suc (length numbers) = refl in
+    omega only (step, inner) in
+  let total : length input ≡ 1 + length one + length two + length three + length body + length rest =
+    let sizes : length (one ++ after1)
+        ≡ length one + (length two + (length three + (length body + length rest))) =
+      wider one after1 ∙ ap (λ n. length one + n)
+        (wider two after2 ∙ ap (λ n. length two + n)
+          (wider three after3 ∙ ap (λ n. length three + n) (wider body rest))) in
+    let step : length ((14 + fin) ∷ (one ++ after1)) ≡ suc (length (one ++ after1)) = refl in
+    let same : length input ≡ length ((14 + fin) ∷ (one ++ after1)) = ap length whole in
+    omega only (same, step, sizes) in
+  record {
+    header = head;
+    first = ap (λ l. get_elem? l 0) whole;
+    first_number = ap decoded at1 ∙ varint_read id after1 below;
+    second_number = ap decoded at2 ∙ varint_read offset after2 off;
+    third_number = ap decoded at3 ∙ varint_read (length body) after3 len;
+    tail = at4;
+    long = total;
+  }
+
+-- The bits of the types 0x0e and 0x0f.
+record Flags (flags fin : ℕ) : Type 0 where
+  offset : bit_and flags 4 ≡ 4
+  len : bit_and flags 2 ≡ 2
+  last : bit_and flags 1 ≡ fin
+  ends : not (eqb fin 0) ≡ eqb fin 1
+
+flags : (fin : ℕ) → fin ≤ 1 → Flags (14 + fin) fin
+flags zero _ = record { offset = refl; len = refl; last = refl; ends = refl; }
+flags (suc zero) _ = record { offset = refl; len = refl; last = refl; ends = refl; }
+flags (suc (suc _)) small = absurd (omega only small)
+
+pub stream-parse-returns-in_err-id-clause-reads {𝓁} : needs.stream-parse-returns-in_err-id-clause-reads-goal {𝓁}
+stream-parse-returns-in_err-id-clause-reads known = λ fin id offset body rest small below room is.
+  let input = known.args.input.now in
+  let parts = laid input fin id offset body rest below room is in
+  let a = length (varint id) in
+  let b = length (varint offset) in
+  let c = length (varint (length body)) in
+  let one = known.number-id.ensures.reads id a parts.first_number in
+  absurd (grind only (one.0, known.in_err-id.is))
+
+pub stream-parse-returns-in_err-offset-clause-reads {𝓁} : needs.stream-parse-returns-in_err-offset-clause-reads-goal {𝓁}
+stream-parse-returns-in_err-offset-clause-reads known = λ fin id offset body rest small below room is.
+  let input = known.args.input.now in
+  let parts = laid input fin id offset body rest below room is in
+  let a = length (varint id) in
+  let b = length (varint offset) in
+  let c = length (varint (length body)) in
+  let one = known.number-id.ensures.reads id a parts.first_number in
+  let found2 : decoded (drop known.borrow-number.new input) ≡ some (offset, b) =
+    ap (λ n. decoded (drop n input)) one.1 ∙ parts.second_number in
+  let two = known.number-offset.ensures.reads offset b found2 in
+  absurd (grind only (two.0, known.in_err-offset.is))
+
+pub stream-parse-returns-in_err-len-clause-reads {𝓁} : needs.stream-parse-returns-in_err-len-clause-reads-goal {𝓁}
+stream-parse-returns-in_err-len-clause-reads known = λ fin id offset body rest small below room is.
+  let input = known.args.input.now in
+  let parts = laid input fin id offset body rest below room is in
+  let a = length (varint id) in
+  let b = length (varint offset) in
+  let c = length (varint (length body)) in
+  let one = known.number-id.ensures.reads id a parts.first_number in
+  let v = known.element-input.value in
+  let kind : v ≡ 14 + fin = grind only (known.element-input.is, parts.first) in
+  let bits = flags fin small in
+  let found2 : decoded (drop known.borrow-number.new input) ≡ some (offset, b) =
+    ap (λ n. decoded (drop n input)) one.1 ∙ parts.second_number in
+  let after : (known.if-flags-ne0.at ≡ 1 + a + b) × (known.if-flags-ne0.offset ≡ offset) =
+    elim known.if-flags-ne0.branch
+      [ inl way ↦
+          let two = way.number-offset.ensures.reads offset b found2 in
+          let same : way.in_ok-offset.field-0 ≡ offset = grind only (two.0, way.in_ok-offset.is) in
+          (way.at-is ∙ two.1 ∙ ap (λ n. n + b) one.1, way.offset-is ∙ same)
+      | inr way ↦ absurd (grind only (way.if-flags-ne0.is, kind, bits.offset)) ] in
+  let found3 : decoded (drop known.if-flags-ne0.at input) ≡ some (length body, c) =
+    ap (λ n. decoded (drop n input)) after.0 ∙ parts.third_number in
+  let three = known.number-len.ensures.reads (length body) c found3 in
+  absurd (grind only (three.0, known.in_err-len.is))
+
+pub stream-parse-returns-then-len-sub-clause-reads {𝓁} : needs.stream-parse-returns-then-len-sub-clause-reads-goal {𝓁}
+stream-parse-returns-then-len-sub-clause-reads known = λ fin id offset body rest small below room is.
+  let input = known.args.input.now in
+  let parts = laid input fin id offset body rest below room is in
+  let a = length (varint id) in
+  let b = length (varint offset) in
+  let c = length (varint (length body)) in
+  let one = known.number-id.ensures.reads id a parts.first_number in
+  let v = known.element-input.value in
+  let kind : v ≡ 14 + fin = grind only (known.element-input.is, parts.first) in
+  let bits = flags fin small in
+  let found2 : decoded (drop known.borrow-number.new input) ≡ some (offset, b) =
+    ap (λ n. decoded (drop n input)) one.1 ∙ parts.second_number in
+  let after : (known.if-flags-ne0.at ≡ 1 + a + b) × (known.if-flags-ne0.offset ≡ offset) =
+    elim known.if-flags-ne0.branch
+      [ inl way ↦
+          let two = way.number-offset.ensures.reads offset b found2 in
+          let same : way.in_ok-offset.field-0 ≡ offset = grind only (two.0, way.in_ok-offset.is) in
+          (way.at-is ∙ two.1 ∙ ap (λ n. n + b) one.1, way.offset-is ∙ same)
+      | inr way ↦ absurd (grind only (way.if-flags-ne0.is, kind, bits.offset)) ] in
+  let found3 : decoded (drop known.if-flags-ne0.at input) ≡ some (length body, c) =
+    ap (λ n. decoded (drop n input)) after.0 ∙ parts.third_number in
+  let last : (known.if-flags-ne0-2.at ≡ 1 + a + b + c) × (known.if-flags-ne0-2.len ≡ length body) =
+    elim known.if-flags-ne0-2.branch
+      [ inl way ↦
+          let three = way.number-len.ensures.reads (length body) c found3 in
+          let same : way.in_ok-len.field-0 ≡ length body = grind only (three.0, way.in_ok-len.is) in
+          (way.at-is ∙ three.1 ∙ ap (λ n. n + c) after.0, way.len-is ∙ same)
+      | inr way ↦ absurd (grind only (way.if-flags-ne0-2.is, kind, bits.len)) ] in
+  absurd (omega only (known.if-len-sub.is, after.1, last.1, room))
+
+pub stream-parse-returns-then-len-truncating_cast-clause-reads {𝓁} : needs.stream-parse-returns-then-len-truncating_cast-clause-reads-goal {𝓁}
+stream-parse-returns-then-len-truncating_cast-clause-reads known = λ fin id offset body rest small below room is.
+  let input = known.args.input.now in
+  let parts = laid input fin id offset body rest below room is in
+  let a = length (varint id) in
+  let b = length (varint offset) in
+  let c = length (varint (length body)) in
+  let one = known.number-id.ensures.reads id a parts.first_number in
+  let v = known.element-input.value in
+  let kind : v ≡ 14 + fin = grind only (known.element-input.is, parts.first) in
+  let bits = flags fin small in
+  let found2 : decoded (drop known.borrow-number.new input) ≡ some (offset, b) =
+    ap (λ n. decoded (drop n input)) one.1 ∙ parts.second_number in
+  let after : (known.if-flags-ne0.at ≡ 1 + a + b) × (known.if-flags-ne0.offset ≡ offset) =
+    elim known.if-flags-ne0.branch
+      [ inl way ↦
+          let two = way.number-offset.ensures.reads offset b found2 in
+          let same : way.in_ok-offset.field-0 ≡ offset = grind only (two.0, way.in_ok-offset.is) in
+          (way.at-is ∙ two.1 ∙ ap (λ n. n + b) one.1, way.offset-is ∙ same)
+      | inr way ↦ absurd (grind only (way.if-flags-ne0.is, kind, bits.offset)) ] in
+  let found3 : decoded (drop known.if-flags-ne0.at input) ≡ some (length body, c) =
+    ap (λ n. decoded (drop n input)) after.0 ∙ parts.third_number in
+  let last : (known.if-flags-ne0-2.at ≡ 1 + a + b + c) × (known.if-flags-ne0-2.len ≡ length body) =
+    elim known.if-flags-ne0-2.branch
+      [ inl way ↦
+          let three = way.number-len.ensures.reads (length body) c found3 in
+          let same : way.in_ok-len.field-0 ≡ length body = grind only (three.0, way.in_ok-len.is) in
+          (way.at-is ∙ three.1 ∙ ap (λ n. n + c) after.0, way.len-is ∙ same)
+      | inr way ↦ absurd (grind only (way.if-flags-ne0-2.is, kind, bits.len)) ] in
+  absurd (omega only (known.if-len-truncating_cast.is, known.len-2.ensures.value, parts.long,
+    last.0, last.1))
+
+pub stream-parse-returns-clause-reads {𝓁} : needs.stream-parse-returns-clause-reads-goal {𝓁}
+stream-parse-returns-clause-reads known = λ fin id offset body rest small below room is.
+  let input = known.args.input.now in
+  let parts = laid input fin id offset body rest below room is in
+  let a = length (varint id) in
+  let b = length (varint offset) in
+  let c = length (varint (length body)) in
+  let one = known.number-id.ensures.reads id a parts.first_number in
+  let v = known.element-input.value in
+  let kind : v ≡ 14 + fin = grind only (known.element-input.is, parts.first) in
+  let bits = flags fin small in
+  let found2 : decoded (drop known.borrow-number.new input) ≡ some (offset, b) =
+    ap (λ n. decoded (drop n input)) one.1 ∙ parts.second_number in
+  let after : (known.if-flags-ne0.at ≡ 1 + a + b) × (known.if-flags-ne0.offset ≡ offset) =
+    elim known.if-flags-ne0.branch
+      [ inl way ↦
+          let two = way.number-offset.ensures.reads offset b found2 in
+          let same : way.in_ok-offset.field-0 ≡ offset = grind only (two.0, way.in_ok-offset.is) in
+          (way.at-is ∙ two.1 ∙ ap (λ n. n + b) one.1, way.offset-is ∙ same)
+      | inr way ↦ absurd (grind only (way.if-flags-ne0.is, kind, bits.offset)) ] in
+  let found3 : decoded (drop known.if-flags-ne0.at input) ≡ some (length body, c) =
+    ap (λ n. decoded (drop n input)) after.0 ∙ parts.third_number in
+  let last : (known.if-flags-ne0-2.at ≡ 1 + a + b + c) × (known.if-flags-ne0-2.len ≡ length body) =
+    elim known.if-flags-ne0-2.branch
+      [ inl way ↦
+          let three = way.number-len.ensures.reads (length body) c found3 in
+          let same : way.in_ok-len.field-0 ≡ length body = grind only (three.0, way.in_ok-len.is) in
+          (way.at-is ∙ three.1 ∙ ap (λ n. n + c) after.0, way.len-is ∙ same)
+      | inr way ↦ absurd (grind only (way.if-flags-ne0-2.is, kind, bits.len)) ] in
+  let start = known.if-flags-ne0-2.at in
+  let len = known.if-flags-ne0-2.len in
+  let narrow : len % (address_space known.target) ≡ len =
+    mod-eq_of_lt (omega only (known.if-len-truncating_cast.is, known.len-2.range)) in
+  let end : known.end.result ≡ start + len = known.end.is ∙ ap (λ n. start + n) narrow in
+  let value = known.checked_subslice-data.result in
+  let picked : value.now ≡ drop start (take known.end.result input) =
+    known.checked_subslice-data.ensures.picks in
+  let width : known.end.result - start ≡ len = omega only end in
+  let same : value.now ≡ body =
+    picked ∙ drop-take start known.end.result input
+      ∙ ap (λ n. take n (drop start input)) (width ∙ last.1)
+      ∙ ap (λ n. take (length body) (drop n input)) last.0
+      ∙ ap (take (length body)) parts.tail ∙ keep body rest in
+  let total : known.end.result
+      ≡ length (stream_header fin id offset (length body)) + length body =
+    omega only (end, last.0, last.1, parts.header) in
+  let got : known.in_ok-id.field-0 ≡ id = grind only (one.0, known.in_ok-id.is) in
+  let fin-is : not (eqb (bit_and v 1) 0) ≡ eqb fin 1 =
+    ap (λ x. not (eqb x 0)) (ap (λ k. bit_and k 1) kind ∙ bits.last) ∙ bits.ends in
+  (record { id = known.in_ok-id.field-0; offset = known.if-flags-ne0.offset;
+      fin = not (eqb (bit_and v 1) 0); «data» = value; },
+    grind only (total), got, after.1, fin-is, same)
+
+-- ---- Writing one
+
+-- The shortest form of `n` is 1 to 8 bytes and fits into any room of 8.
+record Written (n room : ℕ) : Type 0 where
+  most : length (varint n) ≤ 8
+  length-is : encoded_length n room ≡ some (length (varint n))
+  bytes : (old : List ℕ) → length old ≡ room → encoded n old ≡ varint n ++ drop (length (varint n)) old
+
+written : (n room : ℕ) → n < 4611686018427387904 → 8 ≤ room → Written n room
+written n room below wide =
+  let found = shortest n below in
+  let tag = found.0 in
+  let is : varint n ≡ form tag n = ap (λ t. form t n) found.1.is in
+  let size : length (form tag n) ≡ 2 ^ tag = low_bytes_length (2 ^ tag) (n + tag * 2 ^ (8 * 2 ^ tag - 2)) in
+  let small : 2 ^ tag ≤ 2 ^ 3 = pow-le-pow_right omega {i = tag} {j = 3} (omega only found.1.few) in
+  let width : length (varint n) ≡ 2 ^ tag = ap length is ∙ size in
+  let fitting : fits n room ≡ true =
+    let room2 : 2 ^ shortest_tag n ≤ room = subst (λ t. 2 ^ t ≤ room) (sym found.1.is) (omega only (small, wide)) in
+    grind only (below, room2, fits) in
+  record {
+    most = omega only (width, small);
+    length-is = ap (λ x. cond x (some (2 ^ shortest_tag n)) none) fitting
+      ∙ ap (λ t. some (2 ^ t)) found.1.is ∙ ap some (sym width);
+    bytes = λ old same.
+      let all : fits n (length old) ≡ true = ap (fits n) same ∙ fitting in
+      ap (λ x. cond x (form (shortest_tag n) n ++ drop (2 ^ shortest_tag n) old) old) all
+        ∙ ap (λ t. form t n ++ drop (2 ^ t) old) found.1.is
+        ∙ (λ i. sym is i ++ drop (sym width i) old);
+  }
+
+-- One number written behind `front`.
+put : (front tail old : List ℕ) (used n : ℕ) (whole next part new : List ℕ)
+    → whole ≡ front ++ tail → used ≡ length front → part ≡ drop used whole
+    → next ≡ take used whole ++ new → new ≡ encoded n part
+    → n < 4611686018427387904 → 8 ≤ length tail
+    → next ≡ (front ++ varint n) ++ drop (length (varint n)) tail
+put front tail old used n whole next part new shape at lent back wrote below wide =
+  let same : part ≡ tail = lent ∙ ap (drop used) shape ∙ past used front tail at in
+  let kept : take used whole ≡ front =
+    ap (take used) shape ∙ ap (λ k. take k (front ++ tail)) at ∙ keep front tail in
+  let it : new ≡ varint n ++ drop (length (varint n)) tail =
+    wrote ∙ ap (encoded n) same ∙ (written n (length tail) below wide).bytes tail refl in
+  back ∙ (λ i. kept i ++ it i) ∙ sym (assoc front (varint n) (drop (length (varint n)) tail))
+
+drop_more : (n k : ℕ) (l : List ℕ) → drop k (drop n l) ≡ drop (n + k) l
+drop_more zero k l = ap (λ m. drop m l) (sym (zero-add k))
+drop_more (suc n) k [] = drop-nil k ∙ sym (drop-nil (suc n + k))
+drop_more (suc n) k (head ∷ l) =
+  drop_more n k l ∙ sym (ap (λ m. drop m (head ∷ l)) (suc-add n k))
+
+beyond : (front back : List ℕ) (k : ℕ) → drop (length front + k) (front ++ back) ≡ drop k back
+beyond front back k =
+  sym (drop_more (length front) k (front ++ back)) ∙ ap (drop k) (skip front back)
+
+-- The header buffer once its first byte is in.
+first_byte : (y : ℕ) → set (replicate 25 0) 0 y ≡ y ∷ replicate 24 0
+unfolding replicate
+first_byte _ = refl
+
+shorter : (n k : ℕ) (l : List ℕ) → take n (take (n + k) l) ≡ take n l
+shorter zero _ _ = refl
+shorter (suc n) k [] = ap (take (suc n)) (take-nil (suc n + k))
+shorter (suc n) k (head ∷ l) =
+  ap (λ m. take (suc n) (take m (head ∷ l))) (suc-add n k) ∙ ap (λ r. head ∷ r) (shorter n k l)
+
+pub stream-write-returns-clause-writes {𝓁} : needs.stream-write-returns-clause-writes-goal {𝓁}
+stream-write-returns-clause-writes known = λ below room fitting.
+  let id = known.args.frame.now.id in
+  let offset = known.args.frame.now.offset in
+  let value = known.args.frame.now.data.now in
+  let len = length value in
+  let old = known.args.out.old in
+  let off : offset < 4611686018427387904 = omega only room in
+  let small : len < 4611686018427387904 = omega only room in
+  let carried : known.len-2.result ≡ len = known.len-2.is ∙ known.len.ensures.value in
+  let a = length (varint id) in
+  let b = length (varint offset) in
+  let c = length (varint len) in
+  let one = written id 24 below omega in
+  let two = written offset (24 - a) off (omega only one.most) in
+  let three = written len (24 - a - b) small (omega only (one.most, two.most)) in
+  let y = 14 + cond known.args.frame.now.fin 1 0 in
+  let h0 = set (replicate 25 0) 0 y in
+  let front0 : List ℕ = [ y ] in
+  let tail0 : List ℕ = replicate 24 0 in
+  let start : h0 ≡ front0 ++ tail0 = first_byte y in
+  let long0 : length tail0 ≡ 24 = grind (lengths) in
+  -- the three numbers, one after the other
+  let lent1 = known.checked_subslice.ensures.picks in
+  let h1 = known.borrow-checked_subslice.new in
+  let after1 : h1 ≡ (front0 ++ varint id) ++ drop a tail0 =
+    put front0 tail0 h0 1 id h0 h1 known.checked_subslice.result.old known.borrow.new start refl
+      lent1.0 (lent1.1 ∙ ap (λ l. take 1 h0 ++ l) known.end-value) known.encode.ensures.bytes below
+      (omega only long0) in
+  let part1 : length known.checked_subslice.result.old ≡ 24 = ap length (lent1.0 ∙ ap (drop 1) start) ∙ long0 in
+  let got1 : known.in_ok-encode.field-0 ≡ a =
+    let both : some known.in_ok-encode.field-0 ≡ some a =
+      sym known.in_ok-encode.is ∙ known.encode.ensures.length ∙ ap (encoded_length id) part1
+        ∙ one.length-is in
+    grind only (both) in
+  let used1 : known.used.result ≡ length (front0 ++ varint id) =
+    let joined : length (front0 ++ varint id) ≡ suc a = refl in
+    omega only (known.used.is, got1, joined) in
+  let tail1 = drop a tail0 in
+  let long1 : length tail1 ≡ 24 - a = grind only (lengths, long0) in
+  let lent2 = known.checked_subslice-2.ensures.picks in
+  let h2 = known.borrow-checked_subslice-2.new in
+  let after2 : h2 ≡ ((front0 ++ varint id) ++ varint offset) ++ drop b tail1 =
+    put (front0 ++ varint id) tail1 h1 known.used.result offset h1 h2
+      known.checked_subslice-2.result.old known.borrow-2.new after1 used1 lent2.0
+      (lent2.1 ∙ ap (λ l. take known.used.result h1 ++ l) known.end-value-2)
+      known.encode-2.ensures.bytes off (omega only (long1, one.most)) in
+  let part2 : length known.checked_subslice-2.result.old ≡ 24 - a =
+    ap length (lent2.0 ∙ ap (drop known.used.result) after1
+      ∙ past known.used.result (front0 ++ varint id) tail1 used1) ∙ long1 in
+  let got2 : known.in_ok-encode-2.field-0 ≡ b =
+    let both : some known.in_ok-encode-2.field-0 ≡ some b =
+      sym known.in_ok-encode-2.is ∙ known.encode-2.ensures.length ∙ ap (encoded_length offset) part2
+        ∙ two.length-is in
+    grind only (both) in
+  let front2 = (front0 ++ varint id) ++ varint offset in
+  let used2 : known.used-2.result ≡ length front2 =
+    let joined : length front2 ≡ length (front0 ++ varint id) + b =
+      wider (front0 ++ varint id) (varint offset) in
+    omega only (known.used-2.is, got2, used1, joined) in
+  let tail2 = drop b tail1 in
+  let long2 : length tail2 ≡ 24 - a - b = grind only (lengths, long1) in
+  let lent3 = known.checked_subslice-3.ensures.picks in
+  let h3 = known.borrow-checked_subslice-3.new in
+  let after3 : h3 ≡ (front2 ++ varint len) ++ drop c tail2 =
+    put front2 tail2 h2 known.used-2.result len h2 h3 known.checked_subslice-3.result.old
+      known.borrow-3.new after2 used2 lent3.0
+      (lent3.1 ∙ ap (λ l. take known.used-2.result h2 ++ l) known.end-value-3)
+      (known.encode-3.ensures.bytes ∙ ap (λ n. encoded n known.checked_subslice-3.result.old) carried)
+      small (omega only (long2, one.most, two.most)) in
+  let part3 : length known.checked_subslice-3.result.old ≡ 24 - a - b =
+    ap length (lent3.0 ∙ ap (drop known.used-2.result) after2
+      ∙ past known.used-2.result front2 tail2 used2) ∙ long2 in
+  let got3 : known.in_ok-encode-3.field-0 ≡ c =
+    let both : some known.in_ok-encode-3.field-0 ≡ some c =
+      sym known.in_ok-encode-3.is ∙ known.encode-3.ensures.length
+        ∙ (λ i. encoded_length (carried i) (part3 i)) ∙ three.length-is in
+    grind only (both) in
+  -- the header that goes out, and the data behind it
+  let header = front2 ++ varint len in
+  let used3 : known.used-3.result ≡ length header =
+    let joined : length header ≡ length front2 + c = wider front2 (varint len) in
+    omega only (known.used-3.is, got3, used2, joined) in
+  let spelled : frame_header known.args.frame.now.fin id offset len ≡ header =
+    let flat : header ≡ y ∷ (varint id ++ (varint offset ++ varint len)) =
+      assoc (front0 ++ varint id) (varint offset) (varint len)
+        ∙ assoc front0 (varint id) (varint offset ++ varint len) in
+    sym flat in
+  let copied : known.checked_subslice-4.result.new ≡ header =
+    known.copy_from_slice.ensures.value ∙ known.checked_subslice-5.ensures.picks
+      ∙ ap (take known.used-3.result) after3
+      ∙ ap (λ k. take k (header ++ drop c tail2)) used3 ∙ keep header (drop c tail2) in
+  let out4 = known.borrow-checked_subslice-4.new in
+  let first : out4 ≡ header ++ drop known.used-3.result old =
+    known.checked_subslice-4.ensures.picks.1
+      ∙ ap (λ l. l ++ drop known.used-3.result old) copied in
+  let at-end : known.end.result ≡ length header + len =
+    omega only (known.end.is, known.len-3.ensures.value, used3) in
+  let front-kept : take known.used-3.result (take known.end.result out4) ≡ header =
+    ap (λ k. take known.used-3.result (take k out4)) (at-end ∙ ap (λ h. h + len) (sym used3))
+      ∙ shorter known.used-3.result len out4
+      ∙ ap (take known.used-3.result) first
+      ∙ ap (λ k. take k (header ++ drop known.used-3.result old)) used3
+      ∙ keep header (drop known.used-3.result old) in
+  let rest-kept : drop known.end.result out4 ≡ drop (length header + len) old =
+    ap (drop known.end.result) first
+      ∙ ap (λ k. drop k (header ++ drop known.used-3.result old)) at-end
+      ∙ beyond header (drop known.used-3.result old) len
+      ∙ drop_more known.used-3.result len old
+      ∙ ap (λ k. drop (k + len) old) used3 in
+  let out : known.args.out.new ≡ header ++ (value ++ drop (length header + len) old) =
+    known.end-out ∙ known.checked_subslice-6.ensures.picks.1
+      ∙ (λ i. (front-kept i ++ known.copy_from_slice-2.ensures.value i) ++ rest-kept i)
+      ∙ assoc header value (drop (length header + len) old) in
+  let total : known.end.result
+      ≡ length (frame_header known.args.frame.now.fin id offset len) + len =
+    at-end ∙ ap (λ h. length h + len) (sym spelled) in
+  (ap some total,
+    out ∙ (λ i. sym spelled i ++ (value ++ drop (length (sym spelled i) + len) old)))
