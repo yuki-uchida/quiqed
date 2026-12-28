@@ -1,0 +1,253 @@
+// RSA signatures (RFC 8017) for moduli of 2048 to 4096 bits: verification of PKCS #1 v1.5 and
+// PSS, and signing with PSS, the salt as long as the hash value. Numbers are big-endian, without
+// zeros in front.
+//
+// Of a private key, only the lengths and the public key are not secret.
+namespace quiqed.crypto.rsa
+
+pub struct PublicKey {
+    n: Vec<u8>
+    e: u64
+    bits: u64
+}
+
+pub struct PrivateKey {
+    public: PublicKey
+    p: Vec<u8>
+    q: Vec<u8>
+    dp: Vec<u8>
+    dq: Vec<u8>
+    /// 1 / q modulo p.
+    coefficient: Vec<u8>
+}
+
+/// Before a hash value, its ASN.1 header. Zeros and ones fill the front.
+priv fn pkcs1(alg: quiqed.crypto.hash.Alg, digest: [u8], len: u64) -> Vec<u8> {
+    let size = alg.len().to_u8()
+    let number: u8 = match alg {
+        .Sha256 => 1,
+        .Sha384 => 2,
+        .Sha512 => 3,
+    }
+    let header: [u8; 20] = [0, 48, 17 + size, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, number, 5, 0, 4, size]
+    let out: Vec<u8> = Vec.filled(len, 0xffu8)
+    out[0] = 0
+    out[1] = 1
+    let end = len - digest.len()
+    for i in 0..header.len() {
+        out[end - header.len() + i] = header[i]
+    }
+    for i in 0..digest.len() {
+        out[end + i] = digest[i]
+    }
+    out
+}
+
+priv fn hash(alg: quiqed.crypto.hash.Alg, first: [u8], second: [u8], third: [u8]) -> Vec<u8> {
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(first)
+    data.push_bytes(second)
+    data.push_bytes(third)
+    quiqed.crypto.hash_for_now.sha(alg, data.view_of())
+}
+
+/// Adds or removes the mask MGF1 of the hash value.
+priv fn mask(alg: quiqed.crypto.hash.Alg, value: [u8], mut data: [u8]) {
+    let block: Vec<u8> = Vec.new()
+    let counter = std.bytes.Bytes.new()
+    for i in 0..data.len() {
+        if i % alg.len() == 0 {
+            counter.clear()
+            counter.push_u32_be((i / alg.len()).to_u32())
+            block = hash(alg, value, counter.view_of(), b"")
+        }
+        data[i] ^= block[i % alg.len()]
+    }
+}
+
+/// Where the masked data and the hash value of PSS begin. The number has one bit less than the
+/// modulus, which can make it one byte shorter.
+priv fn pss_parts(alg: quiqed.crypto.hash.Alg, bits: u64) -> (u64, u64) {
+    let len = (bits + 7) / 8
+    (len - (bits + 6) / 8, len - 1 - alg.len())
+}
+
+priv fn pss(alg: quiqed.crypto.hash.Alg, digest: [u8], salt: [u8], bits: u64) -> Vec<u8> {
+    let (start, end) = pss_parts(alg, bits)
+    let out: Vec<u8> = Vec.filled(end, 0u8)
+    out[end - salt.len() - 1] = 1
+    for i in 0..salt.len() {
+        out[end - salt.len() + i] = salt[i]
+    }
+    let zeros: [u8; 8] = [0; 8]
+    let value = hash(alg, zeros, digest, salt)
+    mask(alg, value, mut out[start..])
+    out[start] &= 0xffu8 >> (7 - (bits + 6) % 8).to_u8()
+    for byte in value {
+        out.push(byte)
+    }
+    out.push(0xbc)
+    out
+}
+
+/// `.None` for a modulus that is even or has the wrong length, and for an exponent that is even,
+/// 1 or has more than 33 bits.
+pub fn PublicKey.new(n: [u8], e: [u8]) -> Option<PublicKey> {
+    let exponent: [u64; 1] = [0]
+    if !quiqed.crypto.montgomery.from_bytes(e, mut exponent) {
+        return .None
+    }
+    let e = exponent[0]
+    if n.len() == 0 || n[0] == 0 || n[n.len() - 1] & 1 == 0 || e & 1 == 0 || e == 1 || e >> 33 != 0 {
+        return .None
+    }
+    let bits = 8 * (n.len() - 1) + 64 - n[0].to_u64().leading_zeros()
+    if bits < 2048 || bits > 4096 {
+        return .None
+    }
+    .Some(PublicKey { n: n.to_vec(), e, bits })
+}
+
+priv fn product(n: quiqed.crypto.montgomery.Modulus, a: [u64], b: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(n.m.len(), 0u64)
+    n.mul(a, b, mut out)
+    out
+}
+
+/// The signature to the power of e. `.None` unless it is as long as the modulus and below it.
+priv fn PublicKey.power(key: PublicKey, signature: [u8]) -> Option<Vec<u8>> {
+    if signature.len() != key.n.len() {
+        return .None
+    }
+    let limbs = (key.n.len() + 7) / 8
+    let m: Vec<u64> = Vec.filled(limbs, 0u64)
+    let s: Vec<u64> = Vec.filled(limbs, 0u64)
+    let _ = quiqed.crypto.montgomery.from_bytes(key.n, mut m)
+    let _ = quiqed.crypto.montgomery.from_bytes(signature, mut s)
+    let difference: Vec<u64> = Vec.filled(limbs, 0u64)
+    if quiqed.crypto.montgomery.minus(s, m, mut difference) == 0 {
+        return .None
+    }
+    let n = quiqed.crypto.montgomery.Modulus.new(m)?
+    let base: Vec<u64> = Vec.filled(limbs, 0u64)
+    n.enter(s, mut base)
+    let out = base.clone()
+    let top = 63 - key.e.leading_zeros()
+    for k in 0..top {
+        out = product(n, out, out)
+        if key.e >> (top - 1 - k) & 1 == 1 {
+            out = product(n, out, base)
+        }
+    }
+    let plain: Vec<u64> = Vec.filled(limbs, 0u64)
+    n.leave(out, mut plain)
+    .Some(quiqed.crypto.montgomery.to_bytes(plain, key.n.len()))
+}
+
+pub fn PublicKey.verify_pkcs1(key: PublicKey, alg: quiqed.crypto.hash.Alg, digest: [u8], signature: [u8]) -> bool {
+    if digest.len() != alg.len() {
+        return false
+    }
+    let .Some(encoded) = key.power(signature) else { return false }
+    encoded == pkcs1(alg, digest, key.n.len())
+}
+
+pub fn PublicKey.verify_pss(key: PublicKey, alg: quiqed.crypto.hash.Alg, digest: [u8], signature: [u8]) -> bool {
+    if digest.len() != alg.len() {
+        return false
+    }
+    let .Some(encoded) = key.power(signature) else { return false }
+    // The salt inside determines everything else.
+    let (start, end) = pss_parts(alg, key.bits)
+    let data = encoded[start..end].to_vec()
+    mask(alg, encoded[end..end + alg.len()], mut data)
+    encoded == pss(alg, digest, data[data.len() - alg.len()..], key.bits)
+}
+
+/// Numbers that do not belong together are only found by signing.
+pub fn PrivateKey.new(n: [u8], e: [u8], p: [u8], q: [u8], dp: [u8], dq: [u8], coefficient: [u8]) -> Option<PrivateKey> {
+    let public = PublicKey.new(n, e)?
+    .Some(PrivateKey {
+        public,
+        p: p.to_vec(),
+        q: q.to_vec(),
+        dp: dp.to_vec(),
+        dq: dq.to_vec(),
+        coefficient: coefficient.to_vec(),
+    })
+}
+
+/// A number of `limbs` limbs. `.None` when it does not fit.
+priv fn number(bytes: [u8], limbs: u64) -> Option<Vec<u64>> {
+    let out: Vec<u64> = Vec.filled(limbs, 0u64)
+    if !quiqed.crypto.montgomery.from_bytes(bytes, mut out) {
+        return .None
+    }
+    .Some(out)
+}
+
+/// `high R + low` to the power of `exponent` modulo the prime, times R.
+priv fn residue(prime: quiqed.crypto.montgomery.Modulus, high: [u64], low: [u64], exponent: [u64]) -> Vec<u64> {
+    let len = prime.m.len()
+    let once: Vec<u64> = Vec.filled(len, 0u64)
+    let twice: Vec<u64> = Vec.filled(len, 0u64)
+    let entered: Vec<u64> = Vec.filled(len, 0u64)
+    let message: Vec<u64> = Vec.filled(len, 0u64)
+    // The high half counts R times.
+    prime.enter(high, mut once)
+    prime.enter(once, mut twice)
+    prime.enter(low, mut entered)
+    prime.add(twice, entered, mut message)
+    let out: Vec<u64> = Vec.filled(len, 0u64)
+    prime.power(message, exponent, mut out)
+    out
+}
+
+/// The message to the power of d: computed modulo both primes, and the results joined. `.None`
+/// if a number of the key has more limbs than half the modulus may.
+priv fn PrivateKey.join(key: PrivateKey, message: [u8]) -> Option<Vec<u8>> {
+    let limbs: u64 = if key.public.bits <= 2048 {
+        16
+    } else if key.public.bits <= 3072 {
+        24
+    } else {
+        32
+    }
+    let p = quiqed.crypto.montgomery.Modulus.new(number(key.p, limbs)?)?
+    let q = quiqed.crypto.montgomery.Modulus.new(number(key.q, limbs)?)?
+    let at = message.len() - 8 * limbs
+    let high = number(message[..at], limbs)?
+    let low = number(message[at..], limbs)?
+    let of_p = residue(p, high, low, number(key.dp, limbs)?)
+    let power = residue(q, high, low, number(key.dq, limbs)?)
+    let of_q: Vec<u64> = Vec.filled(limbs, 0u64)
+    q.leave(power, mut of_q)
+    let entered: Vec<u64> = Vec.filled(limbs, 0u64)
+    p.enter(of_q, mut entered)
+    let difference: Vec<u64> = Vec.filled(limbs, 0u64)
+    p.sub(of_p, entered, mut difference)
+    let times = product(p, difference, number(key.coefficient, limbs)?)
+    let out: Vec<u64> = Vec.filled(2 * limbs, 0u64)
+    quiqed.crypto.montgomery.multiply_add(times, q.m, of_q, mut out)
+    .Some(quiqed.crypto.montgomery.to_bytes(out, key.public.n.len()))
+}
+
+/// `.None` if the result is wrong. Two results that differ modulo one prime only would reveal
+/// the key.
+priv fn PrivateKey.power(key: PrivateKey, message: [u8]) -> Option<Vec<u8>> {
+    let signature = key.join(message)?
+    let back = key.public.power(signature)?
+    if back.view_of() != message {
+        return .None
+    }
+    .Some(signature)
+}
+
+/// The salt is random and as long as the hash value. `.None` if a length is wrong, or the
+/// numbers of the key do not belong together.
+pub fn PrivateKey.sign_pss(key: PrivateKey, alg: quiqed.crypto.hash.Alg, digest: [u8], salt: [u8]) -> Option<Vec<u8>> {
+    if digest.len() != alg.len() || salt.len() != alg.len() {
+        return .None
+    }
+    key.power(pss(alg, digest, salt, key.public.bits))
+}
