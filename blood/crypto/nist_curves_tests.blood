@@ -1,0 +1,100 @@
+namespace quiqed.crypto.nist_curves
+
+priv fn draw(mut t: std.Tape, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for _ in 0..len {
+        out.push(t.draw<u8>())
+    }
+    out
+}
+
+/// A number below the order of either curve, and not zero.
+priv fn private_key(mut t: std.Tape, curve: Curve) -> Vec<u8> {
+    let out = draw(mut t, curve.len())
+    out[0] &= 0x7f
+    out[out.len() - 1] |= 1
+    out
+}
+
+priv fn flipped(bytes: [u8], mut t: std.Tape) -> Vec<u8> {
+    let bit = t.pick(8 * bytes.len())
+    let out = bytes.to_vec()
+    out[bit / 8] ^= 1u8 << (bit % 8).to_u8()
+    out
+}
+
+priv fn holds(mut t: std.Tape) -> bool {
+    let curve: Curve = if t.pick(2) == 0 { .P256 } else { .P384 }
+    let size = curve.len()
+    let a = private_key(mut t, curve)
+    let b = private_key(mut t, curve)
+    let .Some(of_a) = public(curve, a) else { return false }
+    let .Some(of_b) = public(curve, b) else { return false }
+    let .Some(left) = ecdh(curve, a, of_b) else { return false }
+    let .Some(right) = ecdh(curve, b, of_a) else { return false }
+
+    let digest = draw(mut t, if t.pick(2) == 0 { 32 } else { 48 })
+    let .Some(signature) = ecdsa_sign(curve, a, digest, private_key(mut t, curve)) else { return false }
+    let r = signature[..size]
+    let s = signature[size..]
+    let wrong = flipped(signature, mut t)
+    // Only the bytes that the curve reads change the number that is signed.
+    let changed = digest.clone()
+    changed[t.pick(32)] ^= 1
+    left == right
+        && ecdsa_verify(curve, of_a, digest, r, s)
+        && !ecdsa_verify(curve, of_a, digest, wrong[..size], wrong[size..])
+        && !ecdsa_verify(curve, of_a, changed, r, s)
+        && !ecdsa_verify(curve, of_b, digest, r, s)
+        && !ecdsa_verify(curve, flipped(of_a, mut t), digest, r, s)
+}
+
+test "both sides agree, and verify accepts what sign makes and nothing else" {
+    verify.property(seed: 186, trials: 24) { mut t => holds(mut t) }
+}
+
+priv fn order(curve: Curve) -> Vec<u8> {
+    quiqed.answer.hex(match curve {
+        .P256 => "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
+        .P384 => "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973",
+    })
+}
+
+priv fn edges(curve: Curve) -> bool {
+    let size = curve.len()
+    let zero: Vec<u8> = Vec.filled(size, 0u8)
+    let one = zero.clone()
+    one[size - 1] = 1
+    // The order is odd, so this does not borrow.
+    let last = order(curve)
+    last[size - 1] -= 1
+    let .Some(base) = public(curve, one) else { return false }
+    let .Some(mirrored) = public(curve, last) else { return false }
+    let short: Vec<u8> = [1]
+    let compressed = base[..1 + size].to_vec()
+    compressed[0] = 2
+    let outside = base.clone()
+    outside[2 * size] ^= 1
+    let digest: Vec<u8> = Vec.filled(32u64, 9u8)
+    let above = order(curve)
+    above[size - 1] += 1
+    // (order - 1) G = -G has the x of G.
+    mirrored.view_of()[..1 + size] == base[..1 + size] && mirrored != base
+        && (public(curve, short) ?? Vec.new()) == base
+        && public(curve, zero).is_none()
+        && public(curve, order(curve)).is_none()
+        && public(curve, above).is_none()
+        && ecdh(curve, one, compressed).is_none()
+        && ecdh(curve, one, outside).is_none()
+        && ecdh(curve, one, base[1..]).is_none()
+        && ecdsa_sign(curve, one, digest, zero).is_none()
+        && ecdsa_sign(curve, one, digest, order(curve)).is_none()
+        && ecdsa_sign(curve, zero, digest, one).is_none()
+        && !ecdsa_verify(curve, base, digest, zero, one)
+        && !ecdsa_verify(curve, base, digest, one, order(curve))
+}
+
+test "numbers out of range and points that are none are refused" {
+    assert edges(.P256)
+    assert edges(.P384)
+}
