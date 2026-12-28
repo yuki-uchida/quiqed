@@ -4,7 +4,6 @@ python interop/compare_engines.py            compare the two traces
 python interop/compare_engines.py --mutate   break the range set on a copy under .work and
                                    require that the comparison reports a difference
 """
-import os
 import shutil
 import subprocess
 import sys
@@ -66,8 +65,7 @@ def build_rattle(exe):
 
 
 def build_blood(package, exe, cache):
-    env = dict(os.environ, BLOOD_CACHE_DIR=str(cache))
-    built = run([BLOOD, "build", "--dev", "-o", exe], cwd=package, env=env)
+    built = run([BLOOD, "build", "--dev", "-o", exe], cwd=package, env=toolchain.blood_cache(cache))
     if built.returncode:
         raise RuntimeError("blood build failed\n" + built.stdout[-4000:] + built.stderr[-4000:])
 

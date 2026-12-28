@@ -6,7 +6,6 @@ Every edit changes the behavior of nothing and the text of one function, so each
 build has to compile again and its trace still has to match. The traces are compared after
 the last build, a few at a time, so that they do not disturb the times.
 """
-import os
 import shutil
 import statistics
 import sys
@@ -16,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from compare_engines import BLOOD, RATTLE, ROOT, run, trace_of
+from toolchain import blood_cache
 
 ROUNDS = 5
 TRACES_AT_ONCE = 6
@@ -45,7 +45,7 @@ def build(language, folder, cache):
     if language == "rattle":
         command, env = [RATTLE, "trace.rt", exe], None
     else:
-        command, env = [BLOOD, "build", "--dev", "-o", exe], dict(os.environ, BLOOD_CACHE_DIR=str(cache))
+        command, env = [BLOOD, "build", "--dev", "-o", exe], blood_cache(cache)
     start = time.perf_counter()
     built = run(command, cwd=folder, env=env)
     ms = (time.perf_counter() - start) * 1000
