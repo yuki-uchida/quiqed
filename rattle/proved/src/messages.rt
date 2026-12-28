@@ -90,7 +90,8 @@ pub struct Share {
 /// An extension in the form that its message gives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Extension {
-    ServerName(Vec<u8>),
+    /// The names of a ClientHello, each with its type; 0 is a host name.
+    ServerName(Vec<(u8, Vec<u8>)>),
     /// The empty answer of a server to `server_name`.
     ServerNameAck,
     SupportedGroups(Vec<u16>),
@@ -298,16 +299,42 @@ impl<'a> Reader<'a> {
 #[total]
 fn server_name(data: &mut Reader) -> Result<Extension, u64> {
     let mut list = Reader { rest: data.vector(2, 1)? };
-    // host_name is the only kind there is, and no kind may come twice (RFC 6066, section 3).
-    if list.u8()? != 0 {
-        return Err(ILLEGAL_PARAMETER);
+    let mut names: Vec<(u8, Vec<u8>)> = Vec::new();
+    while !list.rest.is_empty() {
+        // A name of any type, also one that is not defined yet, starts with its length, and no
+        // type may come twice (RFC 6066, section 3).
+        let kind = list.u8()?;
+        let name = list.vector(2, 0)?;
+        if names.iter().any(|(other, _)| *other == kind) {
+            return Err(ILLEGAL_PARAMETER);
+        }
+        if kind == 0 {
+            if name.is_empty() {
+                return Err(DECODE_ERROR);
+            }
+            if !name.iter().all(|byte| byte.is_ascii_graphic()) {
+                return Err(ILLEGAL_PARAMETER);
+            }
+        }
+        names.push((kind, name.to_vec()));
     }
-    let name = list.vector(2, 1)?;
-    list.end()?;
-    if !name.iter().all(|byte| byte.is_ascii_graphic()) {
-        return Err(ILLEGAL_PARAMETER);
+    Ok(Extension::ServerName(names))
+}
+
+/// The offer of a pre-shared key (RFC 8446, 4.2.11): identities with their ages, then binders.
+/// None is ever taken up, but its form counts.
+#[total]
+fn psk_offer(data: &mut Reader) -> Result<(), u64> {
+    let mut identities = Reader { rest: data.vector(2, 7)? };
+    while !identities.rest.is_empty() {
+        identities.vector(2, 1)?;
+        identities.take(4)?;
     }
-    Ok(Extension::ServerName(name.to_vec()))
+    let mut binders = Reader { rest: data.vector(2, 33)? };
+    while !binders.rest.is_empty() {
+        binders.vector(1, 32)?;
+    }
+    Ok(())
 }
 
 #[total]
@@ -340,10 +367,19 @@ fn extension(kind: u16, data: &[u8], place: u8) -> Result<Extension, u64> {
         (KEY_SHARE, IN_SERVER_HELLO) => Extension::KeyShare(reader.share()?),
         (KEY_SHARE, _) => Extension::RetryGroup(reader.u16()?),
         (COOKIE, _) => Extension::Cookie(reader.vector(2, 1)?.to_vec()),
+        (PRE_SHARED_KEY, IN_CLIENT_HELLO) => {
+            psk_offer(&mut reader)?;
+            Extension::Other(kind, data.to_vec())
+        }
+        (PSK_KEY_EXCHANGE_MODES, _) => {
+            reader.vector(1, 1)?;
+            Extension::Other(kind, data.to_vec())
+        }
         (TRANSPORT_PARAMETERS, _) => Extension::TransportParameters(reader.take(data.len())?.to_vec()),
         _ => {
-            // early_data is empty but in a ticket, where it is a size (RFC 8446, 4.2.10).
-            if kind == EARLY_DATA && data.len() != if place == IN_TICKET { 4 } else { 0 } {
+            // early_data is empty in a ClientHello and a size in a ticket (RFC 8446, 4.2.10). In
+            // EncryptedExtensions it was not asked for, which the client says whatever it holds.
+            if kind == EARLY_DATA && place != IN_ENCRYPTED && data.len() != if place == IN_TICKET { 4 } else { 0 } {
                 return Err(DECODE_ERROR);
             }
             Extension::Other(kind, reader.take(data.len())?.to_vec())
@@ -508,9 +544,11 @@ fn share(out: &mut Vec<u8>, share: &Share) {
 fn put_extension(out: &mut Vec<u8>, extension: &Extension) {
     put(out, 2, extension.kind() as usize);
     block(out, 2, |out| match extension {
-        Extension::ServerName(name) => block(out, 2, |out| {
-            out.push(0);
-            vector(out, 2, name);
+        Extension::ServerName(names) => block(out, 2, |out| {
+            for (kind, name) in names {
+                out.push(*kind);
+                vector(out, 2, name);
+            }
         }),
         Extension::ServerNameAck => {}
         Extension::SupportedGroups(list)
