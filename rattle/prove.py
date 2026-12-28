@@ -67,6 +67,8 @@ MUTATIONS = [
     ("src/params.rt", "if value < 2 {", "if value < 1 {"),
     ("src/params.rt", "if end - start > 20 {", "if end - start > 21 {"),
     ("src/params.rt", "if value.len() < 41", "if value.len() < 24"),
+    ("src/params.rt", "|| value[24] == 0", "|| value[24] == 21"),
+    ("src/params.rt", "|| value[24] > 20", "|| value[24] > 21"),
     ("src/params.rt", "input[at + 25..token_at]", "input[at + 42..token_at]"),
     ("src/params.rt", "|| id == 0x0d || id == 0x10) {", "|| id == 0x0d) {"),
     ("src/params.rt", "if len > (input.len() - at) as u64 {", "if len > input.len() as u64 {"),
