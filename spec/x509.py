@@ -161,6 +161,8 @@ def decided():
         # RFC 5280, 4.2: a critical extension that cannot be processed refuses; policies are not processed (4.2.1.4).
         ("critical certificatePolicies", "no",
          lambda root, ca, server: server.extensions.append(made.Extension(made.POLICIES, made.seq(), True))),
+        # docs/tls.md: unique identifiers, which no CA of the web writes (RFC 5280, 4.1.2.8), refuse.
+        ("subjectUniqueID", "no", lambda root, ca, server: server.fields.update(ids=made.tlv(0x82, b"\0"))),
     ]
     for name, answer, change in cases:
         yield f"decided, {name}", small(change), answer
