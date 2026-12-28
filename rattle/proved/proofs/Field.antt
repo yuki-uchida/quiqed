@@ -1,0 +1,1103 @@
+-- The goals of `src/field25519.rt`: no limb or partial sum overflows, and what comes out is the
+-- right number modulo 2^255 - 19.
+from RattleGenerated.Prelude use ThisTarget
+mod Field ⦃this_target : ThisTarget⦄ where
+
+use Rattle.proved.crate.needs as needs
+from Rattle.proved.crate.invariants use
+    carried, differed, mul_step, nth, row, rows, settle_step, settled, sum_step, summed, taken,
+    zeros
+from Rattle.proved.specs.Field use below, p, value
+from RattleStatements.ThisTarget use usize_bits_cases
+from RattleSpecs.ThisTarget use usize_bits
+from RattleLanguage.Target use Target, address_space
+from Prim.Native.Nat use ℕ, bit_and, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bits use bit_and-two-pow-sub-one
+from native.List use get_elem?, length, set
+from native.Nat use mod-eq_of_lt, mul-le-mul
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from RattleGenerated.Prelude use cond, ltb
+
+-- ---- lists
+
+got : (xs : List ℕ) (k v : ℕ) → get_elem? xs k ≡ some v → nth xs k ≡ v
+unfolding nth
+got [] _ _ found = absurd (grind only found)
+got (_ ∷ _) zero _ found = grind only found
+got (_ ∷ rest) (suc k) v found = got rest k v found
+
+below_nth : (bound : ℕ) (xs : List ℕ) (k : ℕ) → below bound xs → k < length xs → nth xs k < bound
+unfolding below nth
+below_nth _ [] _ _ inside = absurd (grind only inside)
+below_nth _ (_ ∷ _) zero all _ = all.0
+below_nth bound (_ ∷ rest) (suc k) all inside =
+  let smaller : k < length rest = grind only inside in
+  below_nth bound rest k all.1 smaller
+
+below_set : (bound : ℕ) (xs : List ℕ) (k v : ℕ) → below bound xs → v < bound
+    → below bound (set xs k v)
+unfolding below
+below_set _ [] _ _ all _ = all
+below_set _ (_ ∷ _) zero _ all small = (small, all.1)
+below_set bound (_ ∷ rest) (suc k) v all small = (all.0, below_set bound rest k v all.1 small)
+
+below_wider : (bound wider : ℕ) (xs : List ℕ) → bound ≤ wider → below bound xs → below wider xs
+unfolding below
+below_wider _ _ [] _ all = all
+below_wider bound wider (_ ∷ rest) more all =
+  (omega (all.0, more), below_wider bound wider rest more all.1)
+
+five : (xs : List ℕ) → length xs ≡ 5
+    → (a : ℕ) × (b : ℕ) × (c : ℕ) × (d : ℕ) × (e : ℕ) × (xs ≡ [ a, b, c, d, e ])
+five [] size = absurd (grind only size)
+five (_ ∷ []) size = absurd (grind only size)
+five (_ ∷ _ ∷ []) size = absurd (grind only size)
+five (_ ∷ _ ∷ _ ∷ []) size = absurd (grind only size)
+five (_ ∷ _ ∷ _ ∷ _ ∷ []) size = absurd (grind only size)
+five (a ∷ b ∷ c ∷ d ∷ e ∷ []) _ = (a, b, c, d, e, refl)
+five (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) size = absurd (grind only size)
+
+-- `x & (2^51 - 1)`
+low : (x : ℕ) → bit_and x 2251799813685247 ≡ x % 2251799813685248
+low x = bit_and-two-pow-sub-one 51 x
+
+-- An index one further still fits in a `usize`, of 32 bits or of 64.
+step : (t : Target) (i : ℕ) → address_space t ≡ 2 ^ usize_bits → i < 5
+    → (i + 1) % address_space t ≡ i + 1
+step t i width short =
+  let wide : 6 ≤ address_space t = grind only (usize_bits_cases, width) in
+  let fits : i + 1 < address_space t = omega (wide, short) in
+  mod-eq_of_lt fits
+
+-- ---- settle
+
+-- Whichever limb the loop is at, adding the carry into the next one doesn't overflow.
+settle_room : (x0 x1 x2 x3 x4 i : ℕ) → x0 < 9223372036854775808 → x1 < 9223372036854775808
+    → x2 < 9223372036854775808 → x3 < 9223372036854775808 → x4 < 9223372036854775808 → i < 4
+    → nth (settled i [ x0, x1, x2, x3, x4 ]) (i + 1)
+        + nth (settled i [ x0, x1, x2, x3, x4 ]) i / 2251799813685248 < 18446744073709551616
+unfolding settled settle_step nth
+settle_room x0 x1 x2 x3 x4 zero a b c d e _ = omega (a, b, c, d, e)
+settle_room x0 x1 x2 x3 x4 (suc zero) a b c d e _ = omega (a, b, c, d, e)
+settle_room x0 x1 x2 x3 x4 (suc (suc zero)) a b c d e _ = omega (a, b, c, d, e)
+settle_room x0 x1 x2 x3 x4 (suc (suc (suc zero))) a b c d e _ = omega (a, b, c, d, e)
+settle_room _ _ _ _ _ (suc (suc (suc (suc _)))) _ _ _ _ _ short = absurd (omega only short)
+
+-- After the four steps and the mask of the last limb.
+settle_done : (x0 x1 x2 x3 x4 : ℕ)
+    → let a = settled 4 [ x0, x1, x2, x3, x4 ] in
+      let out = set a 4 (nth a 4 % 2251799813685248) in
+      (below 2251799813685248 out)
+      × (value [ x0, x1, x2, x3, x4 ] ≡ value out + nth a 4 / 2251799813685248 * 2 ^ 255)
+unfolding settled settle_step nth below value
+settle_done x0 x1 x2 x3 x4 = ((omega, (omega, (omega, (omega, (omega, tt))))), omega)
+
+pub field25519-settle-loop-i-init {𝓁} : needs.field25519-settle-loop-i-init-goal {𝓁}
+unfolding settled
+field25519-settle-loop-i-init known = (omega, refl, refl, refl)
+
+pub field25519-settle-add-a-allowed {𝓁} : needs.field25519-settle-add-a-allowed-goal {𝓁}
+unfolding below
+field25519-settle-add-a-allowed known =
+  λ over.
+    let start = known.args.a.old in
+    let limbs = five start known.ranges.a-length in
+    let x = [ limbs.0, limbs.1, limbs.2, limbs.3, limbs.4 ] in
+    let shape : start ≡ x = limbs.5 in
+    let small : below (2 ^ 63) x = subst (below (2 ^ 63)) shape known.requires.small in
+    let i = known.loop-i.i in
+    let now : known.loop-i.a ≡ settled i x = known.loop-i.invariant.2 ∙ ap (settled i) shape in
+    let first : nth (settled i x) i ≡ known.element-a.value =
+      sym (ap (λ l. nth l i) now) ∙ got known.loop-i.a i known.element-a.value known.element-a.is in
+    let second : nth (settled i x) (i + 1) ≡ known.element-a-2.value =
+      sym (ap (λ l. nth l (i + 1)) now)
+        ∙ got known.loop-i.a (i + 1) known.element-a-2.value known.element-a-2.is in
+    let room = settle_room limbs.0 limbs.1 limbs.2 limbs.3 limbs.4 i small.0 small.1.0 small.1.1.0
+      small.1.1.1.0 small.1.1.1.1.0 known.loop-i-test.is in
+    absurd (omega only (over, room, first, second))
+
+pub field25519-settle-loop-i-preserved {𝓁} : needs.field25519-settle-loop-i-preserved-goal {𝓁}
+unfolding settle_step settled
+field25519-settle-loop-i-preserved known =
+  let start = known.args.a.old in
+  let i = known.loop-i.i in
+  let a = known.loop-i.a in
+  let v1 = known.element-a.value in
+  let v2 = known.element-a-2.value in
+  let v3 = known.element-a-3.value in
+  let moved = set a (i + 1) (v2 + v1 / 2251799813685248) in
+  let next : (i + 1) % address_space known.target ≡ i + 1 =
+    mod-eq_of_lt known.add.passed in
+  let one : nth a i ≡ v1 = got a i v1 known.element-a.is in
+  let two : nth a (i + 1) ≡ v2 = got a (i + 1) v2 known.element-a-2.is in
+  let three : nth moved i ≡ v3 = got moved i v3 known.element-a-3.is in
+  let stepped : settle_step i a ≡ set moved i (bit_and v3 2251799813685247) =
+    let same : set a (i + 1) (nth a (i + 1) + nth a i / 2251799813685248) ≡ moved =
+      ap (λ y. set a (i + 1) (y + nth a i / 2251799813685248)) two
+        ∙ ap (λ y. set a (i + 1) (v2 + y / 2251799813685248)) one in
+    let masked : nth moved i % 2251799813685248 ≡ bit_and v3 2251799813685247 =
+      ap (λ y. y % 2251799813685248) three ∙ sym (low v3) in
+    ap (λ m. set m i (nth m i % 2251799813685248)) same ∙ ap (set moved i) masked in
+  let after : suc i ≡ i + 1 = omega in
+  let reached : set moved i (bit_and v3 2251799813685247) ≡ settled (i + 1) start =
+    sym stepped ∙ ap (settle_step i) known.loop-i.invariant.2
+      ∙ ap (λ j. settled j start) after in
+  let four : ℕ = 4 in
+  let Holds = λ (j : ℕ). (j ≤ four) × (four ≡ four)
+      × (set moved i (bit_and v3 2251799813685247) ≡ settled j start)
+      × (known.args.a.new ≡ known.args.a.new) in
+  let goal : Holds (i + 1) = (omega known.loop-i-test.is, refl, reached, refl) in
+  subst Holds (sym next) goal
+
+pub field25519-settle-returns-clause-limbs {𝓁}
+    : needs.field25519-settle-returns-clause-limbs-goal {𝓁}
+field25519-settle-returns-clause-limbs known =
+  let start = known.args.a.old in
+  let limbs = five start known.ranges.a-length in
+  let x = [ limbs.0, limbs.1, limbs.2, limbs.3, limbs.4 ] in
+  let at_end : known.loop-i.i ≡ 4 = omega (known.loop-i.is-between, known.loop-i-test.is) in
+  let now : known.loop-i.a ≡ settled 4 x =
+    known.loop-i.invariant.2 ∙ ap (λ j. settled j start) at_end ∙ ap (settled 4) limbs.5 in
+  let last : nth (settled 4 x) 4 ≡ known.element-a.value =
+    sym (ap (λ l. nth l 4) now) ∙ got known.loop-i.a 4 known.element-a.value known.element-a.is in
+  let written : known.args.a.new ≡ set (settled 4 x) 4 (nth (settled 4 x) 4 % 2251799813685248) =
+    known.end-a ∙ ap (λ l. set l 4 (bit_and known.element-a.value 2251799813685247)) now
+      ∙ ap (set (settled 4 x) 4) (low known.element-a.value ∙ ap (λ y. y % 2251799813685248) (sym last)) in
+  subst (below (2 ^ 51)) (sym written) (settle_done limbs.0 limbs.1 limbs.2 limbs.3 limbs.4).0
+
+pub field25519-settle-returns {𝓁} : needs.field25519-settle-returns-goal {𝓁}
+field25519-settle-returns known =
+  let start = known.args.a.old in
+  let limbs = five start known.ranges.a-length in
+  let x = [ limbs.0, limbs.1, limbs.2, limbs.3, limbs.4 ] in
+  let at_end : known.loop-i.i ≡ 4 = omega (known.loop-i.is-between, known.loop-i-test.is) in
+  let now : known.loop-i.a ≡ settled 4 x =
+    known.loop-i.invariant.2 ∙ ap (λ j. settled j start) at_end ∙ ap (settled 4) limbs.5 in
+  let last : nth (settled 4 x) 4 ≡ known.element-a.value =
+    sym (ap (λ l. nth l 4) now) ∙ got known.loop-i.a 4 known.element-a.value known.element-a.is in
+  let written : known.args.a.new ≡ set (settled 4 x) 4 (nth (settled 4 x) 4 % 2251799813685248) =
+    known.end-a ∙ ap (λ l. set l 4 (bit_and known.element-a.value 2251799813685247)) now
+      ∙ ap (set (settled 4 x) 4) (low known.element-a.value ∙ ap (λ y. y % 2251799813685248) (sym last)) in
+  let carried_out : known.over.result ≡ nth (settled 4 x) 4 / 2251799813685248 =
+    known.over.is ∙ ap (λ y. y / 2251799813685248) (sym last) in
+  let done = (settle_done limbs.0 limbs.1 limbs.2 limbs.3 limbs.4).1 in
+  ap value limbs.5 ∙ done ∙ ap (λ l. value l + nth (settled 4 x) 4 / 2251799813685248 * 2 ^ 255) (sym written)
+    ∙ ap (λ r. value known.args.a.new + r * 2 ^ 255) (sym carried_out)
+
+-- ---- carry
+
+-- What `settle` leaves, with 19 times what it took out added at the bottom.
+folded : (a0 a1 a2 a3 a4 m0 m1 m2 m3 m4 r : ℕ)
+    → below 9223372036854775808 [ a0, a1, a2, a3, a4 ]
+    → below 2251799813685248 [ m0, m1, m2, m3, m4 ]
+    → value [ a0, a1, a2, a3, a4 ] ≡ value [ m0, m1, m2, m3, m4 ] + r * 2 ^ 255
+    → (19 * r < 18446744073709551616) × (m0 + 19 * r < 4503599627370496)
+      × (below 4503599627370496 [ m0 + 19 * r, m1, m2, m3, m4 ])
+      × (value [ m0 + 19 * r, m1, m2, m3, m4 ] % p ≡ value [ a0, a1, a2, a3, a4 ] % p)
+unfolding below value
+folded a0 a1 a2 a3 a4 m0 m1 m2 m3 m4 r big small same =
+  let few : r < 8192 = omega (big.0, big.1.0, big.1.1.0, big.1.1.1.0, big.1.1.1.1.0, same) in
+  let first : m0 + 19 * r < 4503599627370496 = omega (small.0, few) in
+  (omega (few), first,
+    (first, (omega (small.1.0), (omega (small.1.1.0), (omega (small.1.1.1.0), (omega (small.1.1.1.1.0), tt))))),
+    omega (same))
+
+carry_facts : (a m : List ℕ) (r : ℕ) → length a ≡ 5 → length m ≡ 5 → below (2 ^ 63) a
+    → below (2 ^ 51) m → value a ≡ value m + r * 2 ^ 255
+    → (19 * r < 18446744073709551616) × (nth m 0 + 19 * r < 4503599627370496)
+      × (below (2 ^ 52) (set m 0 (nth m 0 + 19 * r)))
+      × (value (set m 0 (nth m 0 + 19 * r)) % p ≡ value a % p)
+unfolding nth
+carry_facts a m r size_a size_m big small same =
+  let x = five a size_a in
+  let y = five m size_m in
+  let done = folded x.0 x.1 x.2 x.3 x.4 y.0 y.1 y.2 y.3 y.4 r
+    (subst (below (2 ^ 63)) x.5 big) (subst (below (2 ^ 51)) y.5 small)
+    (sym (ap value x.5) ∙ same ∙ ap (λ l. value l + r * 2 ^ 255) y.5) in
+  subst (λ l. (19 * r < 18446744073709551616) × (nth l 0 + 19 * r < 4503599627370496)
+      × (below (2 ^ 52) (set l 0 (nth l 0 + 19 * r)))
+      × (value (set l 0 (nth l 0 + 19 * r)) % p ≡ value a % p)) (sym y.5)
+    (done.0, done.1, done.2, done.3 ∙ ap (λ l. value l % p) (sym x.5))
+
+pub field25519-carry-mul-allowed {𝓁} : needs.field25519-carry-mul-allowed-goal {𝓁}
+field25519-carry-mul-allowed known =
+  λ over.
+    let facts = carry_facts known.args.a known.borrow-settle.new known.settle-over.result
+      known.ranges.a-length known.ranges-returned-a.a-length known.requires.small
+      known.settle-over.ensures.limbs known.settle-over.ensures.value in
+    absurd (omega only (over, facts.0))
+
+pub field25519-carry-add-a-allowed {𝓁} : needs.field25519-carry-add-a-allowed-goal {𝓁}
+field25519-carry-add-a-allowed known =
+  λ over.
+    let m = known.borrow-settle.new in
+    let facts = carry_facts known.args.a m known.settle-over.result known.ranges.a-length
+      known.ranges-returned-a.a-length known.requires.small known.settle-over.ensures.limbs
+      known.settle-over.ensures.value in
+    let first : nth m 0 ≡ known.element-a.value = got m 0 known.element-a.value known.element-a.is in
+    absurd (omega only (over, facts.1, first))
+
+pub field25519-carry-returns-clause-limbs {𝓁}
+    : needs.field25519-carry-returns-clause-limbs-goal {𝓁}
+field25519-carry-returns-clause-limbs known =
+  let m = known.borrow-settle.new in
+  let r = known.settle-over.result in
+  let facts = carry_facts known.args.a m r known.ranges.a-length
+    known.ranges-returned-a.a-length known.requires.small known.settle-over.ensures.limbs
+    known.settle-over.ensures.value in
+  let first : nth m 0 ≡ known.element-a.value = got m 0 known.element-a.value known.element-a.is in
+  subst (λ y. below (2 ^ 52) (set m 0 (y + 19 * r))) first facts.2
+
+pub field25519-carry-returns {𝓁} : needs.field25519-carry-returns-goal {𝓁}
+field25519-carry-returns known =
+  let m = known.borrow-settle.new in
+  let r = known.settle-over.result in
+  let facts = carry_facts known.args.a m r known.ranges.a-length
+    known.ranges-returned-a.a-length known.requires.small known.settle-over.ensures.limbs
+    known.settle-over.ensures.value in
+  let first : nth m 0 ≡ known.element-a.value = got m 0 known.element-a.value known.element-a.is in
+  subst (λ y. value (set m 0 (y + 19 * r)) % p ≡ value known.args.a % p) first facts.3
+
+-- ---- add and sub
+
+sum_facts : (a b : List ℕ) → length a ≡ 5 → length b ≡ 5 → below (2 ^ 52) a → below (2 ^ 52) b
+    → (below (2 ^ 63) (summed a b 5)) × (value (summed a b 5) ≡ value a + value b)
+unfolding below value summed sum_step nth zeros
+sum_facts a b size_a size_b small_a small_b =
+  let x = five a size_a in
+  let y = five b size_b in
+  let left : below 4503599627370496 [ x.0, x.1, x.2, x.3, x.4 ] = subst (below (2 ^ 52)) x.5 small_a in
+  let right : below 4503599627370496 [ y.0, y.1, y.2, y.3, y.4 ] = subst (below (2 ^ 52)) y.5 small_b in
+  let explicit : (below (2 ^ 63) (summed [ x.0, x.1, x.2, x.3, x.4 ] [ y.0, y.1, y.2, y.3, y.4 ] 5))
+      × (value (summed [ x.0, x.1, x.2, x.3, x.4 ] [ y.0, y.1, y.2, y.3, y.4 ] 5)
+          ≡ value [ x.0, x.1, x.2, x.3, x.4 ] + value [ y.0, y.1, y.2, y.3, y.4 ]) =
+    ((omega (left.0, right.0), (omega (left.1.0, right.1.0), (omega (left.1.1.0, right.1.1.0),
+        (omega (left.1.1.1.0, right.1.1.1.0), (omega (left.1.1.1.1.0, right.1.1.1.1.0), tt))))),
+      omega) in
+  subst (λ l. (below (2 ^ 63) (summed l b 5)) × (value (summed l b 5) ≡ value l + value b)) (sym x.5)
+    (subst (λ m. (below (2 ^ 63) (summed [ x.0, x.1, x.2, x.3, x.4 ] m 5))
+        × (value (summed [ x.0, x.1, x.2, x.3, x.4 ] m 5) ≡ value [ x.0, x.1, x.2, x.3, x.4 ] + value m))
+      (sym y.5) explicit)
+
+pub field25519-add-loop-i-init {𝓁} : needs.field25519-add-loop-i-init-goal {𝓁}
+unfolding summed zeros native.List.replicate
+field25519-add-loop-i-init known = (omega, refl, refl)
+
+pub field25519-add-add-out-allowed {𝓁} : needs.field25519-add-add-out-allowed-goal {𝓁}
+field25519-add-add-out-allowed known =
+  λ over.
+    let a = known.args.a.now in
+    let b = known.args.b.now in
+    let i = known.loop-i.i in
+    let at_a : i < length a = omega (known.loop-i-test.is, known.ranges.a-length) in
+    let at_b : i < length b = omega (known.loop-i-test.is, known.ranges.b-length) in
+    let small_a = below_nth (2 ^ 52) a i known.requires.left at_a in
+    let small_b = below_nth (2 ^ 52) b i known.requires.right at_b in
+    let is_a : nth a i ≡ known.element-a.value = got a i known.element-a.value known.element-a.is in
+    let is_b : nth b i ≡ known.element-b.value = got b i known.element-b.value known.element-b.is in
+    absurd (omega only (over, small_a, small_b, is_a, is_b))
+
+pub field25519-add-loop-i-preserved {𝓁} : needs.field25519-add-loop-i-preserved-goal {𝓁}
+unfolding summed sum_step
+field25519-add-loop-i-preserved known =
+  let a = known.args.a.now in
+  let b = known.args.b.now in
+  let i = known.loop-i.i in
+  let next : (i + 1) % address_space known.target ≡ i + 1 =
+    step known.target i known.target-width known.loop-i-test.is in
+  let is_a : nth a i ≡ known.element-a.value = got a i known.element-a.value known.element-a.is in
+  let is_b : nth b i ≡ known.element-b.value = got b i known.element-b.value known.element-b.is in
+  let after : suc i ≡ i + 1 = omega in
+  let reached : set known.loop-i.out i (known.element-a.value + known.element-b.value)
+      ≡ summed a b (i + 1) =
+    ap (λ y. set known.loop-i.out i (y + known.element-b.value)) (sym is_a)
+      ∙ ap (λ y. set known.loop-i.out i (nth a i + y)) (sym is_b)
+      ∙ ap (λ l. set l i (nth a i + nth b i)) known.loop-i.invariant.2
+      ∙ ap (summed a b) after in
+  let five_long : ℕ = 5 in
+  let Holds = λ (j : ℕ). (j ≤ five_long) × (five_long ≡ five_long)
+      × (set known.loop-i.out i (known.element-a.value + known.element-b.value) ≡ summed a b j) in
+  let goal : Holds (i + 1) = (omega known.loop-i-test.is, refl, reached) in
+  subst Holds (sym next) goal
+
+pub field25519-add-carry-requires-clause-small {𝓁}
+    : needs.field25519-add-carry-requires-clause-small-goal {𝓁}
+field25519-add-carry-requires-clause-small known =
+  let a = known.args.a.now in
+  let b = known.args.b.now in
+  let at_end : known.loop-i.i ≡ 5 = omega (known.loop-i.is-between, known.loop-i-test.is) in
+  let now : known.loop-i.out ≡ summed a b 5 =
+    known.loop-i.invariant.2 ∙ ap (summed a b) at_end in
+  subst (below (2 ^ 63)) (sym now)
+    (sum_facts a b known.ranges.a-length known.ranges.b-length known.requires.left
+      known.requires.right).0
+
+pub field25519-add-returns-clause-sum {𝓁} : needs.field25519-add-returns-clause-sum-goal {𝓁}
+field25519-add-returns-clause-sum known =
+  let a = known.args.a.now in
+  let b = known.args.b.now in
+  let at_end : known.loop-i.i ≡ 5 = omega (known.loop-i.is-between, known.loop-i-test.is) in
+  let now : known.loop-i.out ≡ summed a b 5 =
+    known.loop-i.invariant.2 ∙ ap (summed a b) at_end in
+  let facts = sum_facts a b known.ranges.a-length known.ranges.b-length known.requires.left
+    known.requires.right in
+  known.carry.ensures.value ∙ ap (λ l. value l % p) now ∙ ap (λ v. v % p) facts.1
+
+-- 4 p limb by limb, which `sub` adds so that no limb gets negative.
+four_p : List ℕ
+four_p = [ 9007199254740916, 9007199254740988, 9007199254740988, 9007199254740988,
+    9007199254740988 ]
+
+four_p_nth : (i : ℕ) → i < 5 → (4503599627370496 ≤ nth four_p i) × (nth four_p i < 18014398509481984)
+unfolding nth four_p
+four_p_nth zero _ = (omega, omega)
+four_p_nth (suc zero) _ = (omega, omega)
+four_p_nth (suc (suc zero)) _ = (omega, omega)
+four_p_nth (suc (suc (suc zero))) _ = (omega, omega)
+four_p_nth (suc (suc (suc (suc zero)))) _ = (omega, omega)
+four_p_nth (suc (suc (suc (suc (suc _))))) short = absurd (omega only short)
+
+difference_facts : (a b : List ℕ) → length a ≡ 5 → length b ≡ 5 → below (2 ^ 52) a
+    → below (2 ^ 52) b
+    → (below (2 ^ 63) (differed a four_p b 5))
+      × (value (differed a four_p b 5) + value b ≡ value a + 4 * p)
+unfolding below value differed nth zeros four_p
+difference_facts a b size_a size_b small_a small_b =
+  let x = five a size_a in
+  let y = five b size_b in
+  let left : below 4503599627370496 [ x.0, x.1, x.2, x.3, x.4 ] = subst (below (2 ^ 52)) x.5 small_a in
+  let right : below 4503599627370496 [ y.0, y.1, y.2, y.3, y.4 ] = subst (below (2 ^ 52)) y.5 small_b in
+  let explicit : (below (2 ^ 63) (differed [ x.0, x.1, x.2, x.3, x.4 ] four_p [ y.0, y.1, y.2, y.3, y.4 ] 5))
+      × (value (differed [ x.0, x.1, x.2, x.3, x.4 ] four_p [ y.0, y.1, y.2, y.3, y.4 ] 5)
+            + value [ y.0, y.1, y.2, y.3, y.4 ]
+          ≡ value [ x.0, x.1, x.2, x.3, x.4 ] + 4 * p) =
+    ((omega (left.0, right.0), (omega (left.1.0, right.1.0), (omega (left.1.1.0, right.1.1.0),
+        (omega (left.1.1.1.0, right.1.1.1.0), (omega (left.1.1.1.1.0, right.1.1.1.1.0), tt))))),
+      omega (right.0, right.1.0, right.1.1.0, right.1.1.1.0, right.1.1.1.1.0)) in
+  subst (λ l. (below (2 ^ 63) (differed l four_p b 5))
+      × (value (differed l four_p b 5) + value b ≡ value l + 4 * p)) (sym x.5)
+    (subst (λ m. (below (2 ^ 63) (differed [ x.0, x.1, x.2, x.3, x.4 ] four_p m 5))
+        × (value (differed [ x.0, x.1, x.2, x.3, x.4 ] four_p m 5) + value m
+            ≡ value [ x.0, x.1, x.2, x.3, x.4 ] + 4 * p))
+      (sym y.5) explicit)
+
+pub field25519-sub-loop-i-init {𝓁} : needs.field25519-sub-loop-i-init-goal {𝓁}
+unfolding differed zeros native.List.replicate
+field25519-sub-loop-i-init known = (omega, refl, refl)
+
+pub field25519-sub-add-allowed {𝓁} : needs.field25519-sub-add-allowed-goal {𝓁}
+unfolding four_p
+field25519-sub-add-allowed known =
+  λ over.
+    let a = known.args.a.now in
+    let i = known.loop-i.i in
+    let at_a : i < length a = omega (known.loop-i-test.is, known.ranges.a-length) in
+    let small_a = below_nth (2 ^ 52) a i known.requires.left at_a in
+    let is_a : nth a i ≡ known.element-a.value = got a i known.element-a.value known.element-a.is in
+    let is_p : nth four_p i ≡ known.element-p4.value =
+      got four_p i known.element-p4.value known.element-p4.is in
+    let bounds = four_p_nth i known.loop-i-test.is in
+    absurd (omega only (over, small_a, is_a, is_p, bounds.1))
+
+pub field25519-sub-sub-out-allowed {𝓁} : needs.field25519-sub-sub-out-allowed-goal {𝓁}
+unfolding four_p
+field25519-sub-sub-out-allowed known =
+  λ under.
+    let b = known.args.b.now in
+    let i = known.loop-i.i in
+    let at_b : i < length b = omega (known.loop-i-test.is, known.ranges.b-length) in
+    let small_b = below_nth (2 ^ 52) b i known.requires.right at_b in
+    let is_b : nth b i ≡ known.element-b.value = got b i known.element-b.value known.element-b.is in
+    let is_p : nth four_p i ≡ known.element-p4.value =
+      got four_p i known.element-p4.value known.element-p4.is in
+    let bounds = four_p_nth i known.loop-i-test.is in
+    absurd (omega only (under, small_b, is_b, is_p, bounds.0))
+
+pub field25519-sub-loop-i-preserved {𝓁} : needs.field25519-sub-loop-i-preserved-goal {𝓁}
+unfolding differed four_p
+field25519-sub-loop-i-preserved known =
+  let a = known.args.a.now in
+  let b = known.args.b.now in
+  let i = known.loop-i.i in
+  let va = known.element-a.value in
+  let vp = known.element-p4.value in
+  let vb = known.element-b.value in
+  let next : (i + 1) % address_space known.target ≡ i + 1 =
+    step known.target i known.target-width known.loop-i-test.is in
+  let is_a : nth a i ≡ va = got a i va known.element-a.is in
+  let is_p : nth four_p i ≡ vp = got four_p i vp known.element-p4.is in
+  let is_b : nth b i ≡ vb = got b i vb known.element-b.is in
+  let after : suc i ≡ i + 1 = omega in
+  let reached : set known.loop-i.out i (va + vp - vb) ≡ differed a four_p b (i + 1) =
+    ap (λ y. set known.loop-i.out i (y + vp - vb)) (sym is_a)
+      ∙ ap (λ y. set known.loop-i.out i (nth a i + y - vb)) (sym is_p)
+      ∙ ap (λ y. set known.loop-i.out i (nth a i + nth four_p i - y)) (sym is_b)
+      ∙ ap (λ l. set l i (nth a i + nth four_p i - nth b i)) known.loop-i.invariant.2
+      ∙ ap (differed a four_p b) after in
+  let five_long : ℕ = 5 in
+  let Holds = λ (j : ℕ). (j ≤ five_long) × (five_long ≡ five_long)
+      × (set known.loop-i.out i (va + vp - vb) ≡ differed a four_p b j) in
+  let goal : Holds (i + 1) = (omega known.loop-i-test.is, refl, reached) in
+  subst Holds (sym next) goal
+
+pub field25519-sub-carry-requires-clause-small {𝓁}
+    : needs.field25519-sub-carry-requires-clause-small-goal {𝓁}
+unfolding four_p
+field25519-sub-carry-requires-clause-small known =
+  let a = known.args.a.now in
+  let b = known.args.b.now in
+  let at_end : known.loop-i.i ≡ 5 = omega (known.loop-i.is-between, known.loop-i-test.is) in
+  let now : known.loop-i.out ≡ differed a four_p b 5 =
+    known.loop-i.invariant.2 ∙ ap (differed a four_p b) at_end in
+  subst (below (2 ^ 63)) (sym now)
+    (difference_facts a b known.ranges.a-length known.ranges.b-length known.requires.left
+      known.requires.right).0
+
+pub field25519-sub-returns-clause-difference {𝓁}
+    : needs.field25519-sub-returns-clause-difference-goal {𝓁}
+unfolding four_p
+field25519-sub-returns-clause-difference known =
+  let a = known.args.a.now in
+  let b = known.args.b.now in
+  let at_end : known.loop-i.i ≡ 5 = omega (known.loop-i.is-between, known.loop-i-test.is) in
+  let now : known.loop-i.out ≡ differed a four_p b 5 =
+    known.loop-i.invariant.2 ∙ ap (differed a four_p b) at_end in
+  let facts = difference_facts a b known.ranges.a-length known.ranges.b-length known.requires.left
+    known.requires.right in
+  let out = value known.carry.result in
+  let sum = value (differed a four_p b 5) in
+  let same : out % p ≡ sum % p = known.carry.ensures.value ∙ ap (λ l. value l % p) now in
+  omega (same, facts.1)
+
+-- ---- from_words and to_words
+
+limb_small : (x : ℕ) → bit_and x 2251799813685247 < 4503599627370496
+limb_small x =
+  let is : bit_and x 2251799813685247 ≡ x % 2251799813685248 = low x in
+  omega is
+
+pub field25519-from_words-returns-clause-limbs {𝓁}
+    : needs.field25519-from_words-returns-clause-limbs-goal {𝓁}
+unfolding below
+field25519-from_words-returns-clause-limbs known =
+  (limb_small _, (limb_small _, (limb_small _, (limb_small _, (limb_small _, tt)))))
+
+over_small : (a m : List ℕ) (r : ℕ) → length a ≡ 5 → length m ≡ 5 → below (2 ^ 63) a
+    → value a ≡ value m + r * 2 ^ 255 → r < 8192
+unfolding below value
+over_small a m r size_a size_m big same =
+  let x = five a size_a in
+  let y = five m size_m in
+  let all : below 9223372036854775808 [ x.0, x.1, x.2, x.3, x.4 ] = subst (below (2 ^ 63)) x.5 big in
+  let both : value [ x.0, x.1, x.2, x.3, x.4 ] ≡ value [ y.0, y.1, y.2, y.3, y.4 ] + r * 2 ^ 255 =
+    sym (ap value x.5) ∙ same ∙ ap (λ l. value l + r * 2 ^ 255) y.5 in
+  omega (all.0, all.1.0, all.1.1.0, all.1.1.1.0, all.1.1.1.1.0, both)
+
+pub field25519-to_words-carry-a-requires-clause-small {𝓁}
+    : needs.field25519-to_words-carry-a-requires-clause-small-goal {𝓁}
+field25519-to_words-carry-a-requires-clause-small known =
+  below_wider (2 ^ 52) (2 ^ 63) known.args.a.now omega known.requires.small
+
+pub field25519-to_words-add-more-allowed {𝓁} : needs.field25519-to_words-add-more-allowed-goal {𝓁}
+field25519-to_words-add-more-allowed known =
+  λ over.
+    let c = known.carry-a.result in
+    let v = known.element-more.value in
+    let held : 0 < length c = omega (known.carry-a.range-length) in
+    let small = below_nth (2 ^ 52) c 0 known.carry-a.ensures.limbs held in
+    let is : nth c 0 ≡ v = got c 0 v known.element-more.is in
+    absurd (omega only (over, small, is))
+
+-- `more`, the sum with 19, is still within what `settle` takes.
+more_small : (c : List ℕ) (v : ℕ) → length c ≡ 5 → below (2 ^ 52) c → get_elem? c 0 ≡ some v
+    → (v < 4503599627370496) × (below (2 ^ 63) (set c 0 (v + 19)))
+more_small c v size all found =
+  let held : 0 < length c = omega size in
+  let small = below_nth (2 ^ 52) c 0 all held in
+  let is : nth c 0 ≡ v = got c 0 v found in
+  let bound : v < 4503599627370496 = omega (small, is) in
+  let room : v + 19 < 2 ^ 63 = omega bound in
+  (bound, below_set (2 ^ 63) c 0 (v + 19) (below_wider (2 ^ 52) (2 ^ 63) c omega all) room)
+
+pub field25519-to_words-settle-requires-clause-small {𝓁}
+    : needs.field25519-to_words-settle-requires-clause-small-goal {𝓁}
+field25519-to_words-settle-requires-clause-small known =
+  (more_small known.carry-a.result known.element-more.value known.carry-a.range-length
+    known.carry-a.ensures.limbs known.element-more.is).1
+
+pub field25519-to_words-mul-allowed {𝓁} : needs.field25519-to_words-mul-allowed-goal {𝓁}
+field25519-to_words-mul-allowed known =
+  λ over.
+    let c = known.carry-a.result in
+    let v = known.element-more.value in
+    let more = more_small c v known.carry-a.range-length known.carry-a.ensures.limbs
+      known.element-more.is in
+    let size : length (set c 0 (v + 19)) ≡ 5 = grind only (known.carry-a.range-length) in
+    let few = over_small (set c 0 (v + 19)) known.borrow-settle.new known.settle.result size
+      known.ranges-returned-more.more-length more.1 known.settle.ensures.value in
+    absurd (omega only (over, few))
+
+pub field25519-to_words-add-a-allowed {𝓁} : needs.field25519-to_words-add-a-allowed-goal {𝓁}
+field25519-to_words-add-a-allowed known =
+  λ over.
+    let c = known.carry-a.result in
+    let v = known.element-more.value in
+    let more = more_small c v known.carry-a.range-length known.carry-a.ensures.limbs
+      known.element-more.is in
+    let size : length (set c 0 (v + 19)) ≡ 5 = grind only (known.carry-a.range-length) in
+    let few = over_small (set c 0 (v + 19)) known.borrow-settle.new known.settle.result size
+      known.ranges-returned-more.more-length more.1 known.settle.ensures.value in
+    absurd (omega only (over, few, more.0))
+
+pub field25519-to_words-settle-2-requires-clause-small {𝓁}
+    : needs.field25519-to_words-settle-2-requires-clause-small-goal {𝓁}
+field25519-to_words-settle-2-requires-clause-small known =
+  let c = known.carry-a.result in
+  let v = known.element-more.value in
+  let r = known.settle.result in
+  let more = more_small c v known.carry-a.range-length known.carry-a.ensures.limbs
+    known.element-more.is in
+  let size : length (set c 0 (v + 19)) ≡ 5 = grind only (known.carry-a.range-length) in
+  let few = over_small (set c 0 (v + 19)) known.borrow-settle.new r size
+    known.ranges-returned-more.more-length more.1 known.settle.ensures.value in
+  let room : v + 19 * r < 2 ^ 63 = omega (few, more.0) in
+  below_set (2 ^ 63) c 0 (v + 19 * r) (below_wider (2 ^ 52) (2 ^ 63) c omega known.carry-a.ensures.limbs)
+    room
+
+-- ---- mul
+
+-- A limb times a limb is below 2^104; with the factor 19, below 19 * 2^104.
+times : (x y : ℕ) → x < 4503599627370496 → y < 4503599627370496
+    → x * y < 20282409603651670423947251286016
+times x y small_x small_y =
+  let first : x ≤ 4503599627370495 = omega small_x in
+  let second : y ≤ 4503599627370495 = omega small_y in
+  let both : x * y ≤ 4503599627370495 * 4503599627370495 = mul-le-mul first second in
+  omega both
+
+times19 : (x y : ℕ) → x < 4503599627370496 → y < 4503599627370496
+    → x * (19 * y) < 385365782469381738054997774434304
+times19 x y small_x small_y =
+  let first : x ≤ 4503599627370495 = omega small_x in
+  let second : 19 * y ≤ 19 * 4503599627370495 = omega small_y in
+  let both : x * (19 * y) ≤ 4503599627370495 * (19 * 4503599627370495) = mul-le-mul first second in
+  omega both
+
+under : (s x y : ℕ) → s < 5 → x ≡ cond (ltb s 5) x y
+under s x y short =
+  by_bool (ltb s 5) (λ is. grind only is) λ no. absurd (grind only (no, short))
+
+over_five : (s x y : ℕ) → 5 ≤ s → y ≡ cond (ltb s 5) x y
+over_five s x y long =
+  by_bool (ltb s 5) (λ is. absurd (grind only (is, long))) λ no. grind only no
+
+-- What the two nested loops leave in `wide`.
+column : (a0 a1 a2 a3 a4 b0 b1 b2 b3 b4 : ℕ) → rows [ a0, a1, a2, a3, a4 ] [ b0, b1, b2, b3, b4 ] 5
+    ≡ [ 0 + a0 * b0 + a1 * (19 * b4) + a2 * (19 * b3) + a3 * (19 * b2) + a4 * (19 * b1),
+        0 + a0 * b1 + a1 * b0 + a2 * (19 * b4) + a3 * (19 * b3) + a4 * (19 * b2),
+        0 + a0 * b2 + a1 * b1 + a2 * b0 + a3 * (19 * b4) + a4 * (19 * b3),
+        0 + a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + a4 * (19 * b4),
+        0 + a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0 ]
+unfolding rows row mul_step nth zeros
+column a0 a1 a2 a3 a4 b0 b1 b2 b3 b4 = refl
+
+-- Schoolbook multiplication in base r, with what reaches r^5 folded down by 19.
+identity : (r a0 a1 a2 a3 a4 b0 b1 b2 b3 b4 : ℕ)
+    → (a0 + r * (a1 + r * (a2 + r * (a3 + r * (a4 + r * 0)))))
+        * (b0 + r * (b1 + r * (b2 + r * (b3 + r * (b4 + r * 0)))))
+      + 19 * ((a1 * b4 + a2 * b3 + a3 * b2 + a4 * b1)
+          + r * ((a2 * b4 + a3 * b3 + a4 * b2)
+          + r * ((a3 * b4 + a4 * b3)
+          + r * (a4 * b4))))
+    ≡ ((0 + a0 * b0 + a1 * (19 * b4) + a2 * (19 * b3) + a3 * (19 * b2) + a4 * (19 * b1))
+        + r * ((0 + a0 * b1 + a1 * b0 + a2 * (19 * b4) + a3 * (19 * b3) + a4 * (19 * b2))
+        + r * ((0 + a0 * b2 + a1 * b1 + a2 * b0 + a3 * (19 * b4) + a4 * (19 * b3))
+        + r * ((0 + a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + a4 * (19 * b4))
+        + r * ((0 + a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0)
+        + r * 0)))))
+      + r * r * r * r * r * ((a1 * b4 + a2 * b3 + a3 * b2 + a4 * b1)
+          + r * ((a2 * b4 + a3 * b3 + a4 * b2)
+          + r * ((a3 * b4 + a4 * b3)
+          + r * (a4 * b4))))
+identity r a0 a1 a2 a3 a4 b0 b1 b2 b3 b4 = grind
+
+-- The sums are small enough for the carries, and they are the product modulo p.
+columns : (a b : List ℕ) → length a ≡ 5 → length b ≡ 5 → below (2 ^ 52) a → below (2 ^ 52) b
+    → (w0 : ℕ) × (w1 : ℕ) × (w2 : ℕ) × (w3 : ℕ) × (w4 : ℕ)
+      × (rows a b 5 ≡ [ w0, w1, w2, w3, w4 ])
+      × (w0 < 5 * 385365782469381738054997774434304)
+      × (w1 < 5 * 385365782469381738054997774434304)
+      × (w2 < 5 * 385365782469381738054997774434304)
+      × (w3 < 5 * 385365782469381738054997774434304)
+      × (w4 < 5 * 20282409603651670423947251286016)
+      × ((q : ℕ) × (value a * value b ≡ value [ w0, w1, w2, w3, w4 ] + p * q))
+unfolding below value
+columns a b size_a size_b small_a small_b =
+  let x = five a size_a in
+  let y = five b size_b in
+  let a0 = x.0 in
+  let a1 = x.1 in
+  let a2 = x.2 in
+  let a3 = x.3 in
+  let a4 = x.4 in
+  let b0 = y.0 in
+  let b1 = y.1 in
+  let b2 = y.2 in
+  let b3 = y.3 in
+  let b4 = y.4 in
+  let left : below 4503599627370496 [ a0, a1, a2, a3, a4 ] = subst (below (2 ^ 52)) x.5 small_a in
+  let right : below 4503599627370496 [ b0, b1, b2, b3, b4 ] = subst (below (2 ^ 52)) y.5 small_b in
+  let l0 : a0 < 4503599627370496 = left.0 in
+  let l1 : a1 < 4503599627370496 = left.1.0 in
+  let l2 : a2 < 4503599627370496 = left.1.1.0 in
+  let l3 : a3 < 4503599627370496 = left.1.1.1.0 in
+  let l4 : a4 < 4503599627370496 = left.1.1.1.1.0 in
+  let r0 : b0 < 4503599627370496 = right.0 in
+  let r1 : b1 < 4503599627370496 = right.1.0 in
+  let r2 : b2 < 4503599627370496 = right.1.1.0 in
+  let r3 : b3 < 4503599627370496 = right.1.1.1.0 in
+  let r4 : b4 < 4503599627370496 = right.1.1.1.1.0 in
+  let w0 = 0 + a0 * b0 + a1 * (19 * b4) + a2 * (19 * b3) + a3 * (19 * b2) + a4 * (19 * b1) in
+  let w1 = 0 + a0 * b1 + a1 * b0 + a2 * (19 * b4) + a3 * (19 * b3) + a4 * (19 * b2) in
+  let w2 = 0 + a0 * b2 + a1 * b1 + a2 * b0 + a3 * (19 * b4) + a4 * (19 * b3) in
+  let w3 = 0 + a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + a4 * (19 * b4) in
+  let w4 = 0 + a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0 in
+  let s0 : w0 < 5 * 385365782469381738054997774434304 =
+    omega (times a0 b0 l0 r0, times19 a1 b4 l1 r4, times19 a2 b3 l2 r3, times19 a3 b2 l3 r2,
+      times19 a4 b1 l4 r1) in
+  let s1 : w1 < 5 * 385365782469381738054997774434304 =
+    omega (times a0 b1 l0 r1, times a1 b0 l1 r0, times19 a2 b4 l2 r4, times19 a3 b3 l3 r3,
+      times19 a4 b2 l4 r2) in
+  let s2 : w2 < 5 * 385365782469381738054997774434304 =
+    omega (times a0 b2 l0 r2, times a1 b1 l1 r1, times a2 b0 l2 r0, times19 a3 b4 l3 r4,
+      times19 a4 b3 l4 r3) in
+  let s3 : w3 < 5 * 385365782469381738054997774434304 =
+    omega (times a0 b3 l0 r3, times a1 b2 l1 r2, times a2 b1 l2 r1, times a3 b0 l3 r0,
+      times19 a4 b4 l4 r4) in
+  let s4 : w4 < 5 * 20282409603651670423947251286016 =
+    omega (times a0 b4 l0 r4, times a1 b3 l1 r3, times a2 b2 l2 r2, times a3 b1 l3 r1,
+      times a4 b0 l4 r0) in
+  let q = (a1 * b4 + a2 * b3 + a3 * b2 + a4 * b1)
+      + 2251799813685248 * ((a2 * b4 + a3 * b3 + a4 * b2)
+      + 2251799813685248 * ((a3 * b4 + a4 * b3)
+      + 2251799813685248 * (a4 * b4))) in
+  let va = value [ a0, a1, a2, a3, a4 ] in
+  let vb = value [ b0, b1, b2, b3, b4 ] in
+  let vw = value [ w0, w1, w2, w3, w4 ] in
+  let folded_down : va * vb + 19 * q
+      ≡ vw + 2251799813685248 * 2251799813685248 * 2251799813685248 * 2251799813685248
+          * 2251799813685248 * q =
+    identity 2251799813685248 a0 a1 a2 a3 a4 b0 b1 b2 b3 b4 in
+  let product : va * vb ≡ vw + p * q = omega folded_down in
+  let summed_up : rows a b 5 ≡ [ w0, w1, w2, w3, w4 ] =
+    ap (λ l. rows l b 5) x.5 ∙ ap (λ l. rows [ a0, a1, a2, a3, a4 ] l 5) y.5
+      ∙ column a0 a1 a2 a3 a4 b0 b1 b2 b3 b4 in
+  let whole : value a * value b ≡ vw + p * q =
+    ap (λ l. value l * value b) x.5 ∙ ap (λ l. va * value l) y.5 ∙ product in
+  (w0, w1, w2, w3, w4, summed_up, s0, s1, s2, s3, s4, (q, whole))
+
+-- The carry chain of the second loop and its last step, on five sums of those sizes.
+finish : (w0 w1 w2 w3 w4 : ℕ)
+    → w0 < 5 * 385365782469381738054997774434304
+    → w1 < 5 * 385365782469381738054997774434304
+    → w2 < 5 * 385365782469381738054997774434304
+    → w3 < 5 * 385365782469381738054997774434304
+    → w4 < 5 * 20282409603651670423947251286016
+    → let w = carried 4 [ w0, w1, w2, w3, w4 ] in
+      let out = taken 4 [ w0, w1, w2, w3, w4 ] in
+      let top = nth w 4 / 2251799813685248 in
+      let last = set out 4 (nth w 4 % 2251799813685248) in
+      let pre = set last 0 (nth last 0 + 19 * top) in
+      (19 * top < 18446744073709551616)
+      × (top < 18446744073709551616)
+      × (nth last 0 + 19 * top < 18446744073709551616)
+      × (below 9223372036854775808 pre)
+      × (value pre + p * top ≡ value [ w0, w1, w2, w3, w4 ])
+unfolding carried taken nth zeros below value native.List.replicate
+finish w0 w1 w2 w3 w4 s0 s1 s2 s3 s4 =
+  (omega, omega, omega, (omega, (omega, (omega, (omega, (omega, tt))))), omega)
+
+pub field25519-mul-loop-i-init {𝓁} : needs.field25519-mul-loop-i-init-goal {𝓁}
+unfolding rows zeros below native.List.replicate
+field25519-mul-loop-i-init known =
+  (omega, refl, refl, (omega, (omega, (omega, (omega, (omega, tt))))))
+
+pub field25519-mul-loop-j-init {𝓁} : needs.field25519-mul-loop-j-init-goal {𝓁}
+unfolding row
+field25519-mul-loop-j-init known =
+  let same : 5 * known.loop-i.i * (19 * 2 ^ 104) + 1
+      ≡ (5 * known.loop-i.i + 0) * (19 * 2 ^ 104) + 1 = omega in
+  (known.loop-i-test.is, refl, omega, refl, known.loop-i.invariant.2,
+    subst (λ n. below n known.loop-i.wide) same known.loop-i.invariant.3)
+
+pub field25519-mul-mul-factor-allowed {𝓁} : needs.field25519-mul-mul-factor-allowed-goal {𝓁}
+field25519-mul-mul-factor-allowed known =
+  λ over.
+    let b = known.args.b.now in
+    let j = known.loop-j.j in
+    let held : j < length b = omega (known.loop-j-test.is, known.ranges.b-length) in
+    let small = below_nth (2 ^ 52) b j known.requires.right held in
+    let is : nth b j ≡ known.element-b.value = got b j known.element-b.value known.element-b.is in
+    absurd (omega only (over, small, is))
+
+-- One product is below 19 * 2^104, and it is what `mul_step` adds.
+term : (a b : List ℕ) (i j x y factor : ℕ) → below (2 ^ 52) a → below (2 ^ 52) b
+    → i < length a → j < length b → get_elem? a i ≡ some x → get_elem? b j ≡ some y
+    → ((i + j < 5) × (factor ≡ y)) ⊎ ((5 ≤ i + j) × (factor ≡ 19 * y))
+    → (x * factor < 385365782469381738054997774434304)
+      × (x * factor ≡ nth a i * cond (ltb (i + j) 5) (nth b j) (19 * nth b j))
+term a b i j x y factor small_a small_b in_a in_b is_x is_y way =
+  let ax : nth a i ≡ x = got a i x is_x in
+  let by_ : nth b j ≡ y = got b j y is_y in
+  let left : x < 4503599627370496 =
+    subst (λ v. v < 4503599627370496) ax (below_nth (2 ^ 52) a i small_a in_a) in
+  let right : y < 4503599627370496 =
+    subst (λ v. v < 4503599627370496) by_ (below_nth (2 ^ 52) b j small_b in_b) in
+  elim way [
+    inl direct ↦
+      let size : x * y < 385365782469381738054997774434304 = omega (times x y left right) in
+      let chosen : factor ≡ cond (ltb (i + j) 5) (nth b j) (19 * nth b j) =
+        direct.1 ∙ sym by_ ∙ under (i + j) (nth b j) (19 * nth b j) direct.0 in
+      (subst (λ f. x * f < 385365782469381738054997774434304) (sym direct.1) size,
+        ap (λ f. x * f) chosen ∙ ap (λ v. v * cond (ltb (i + j) 5) (nth b j) (19 * nth b j)) (sym ax))
+  | inr wrapped ↦
+      let size = times19 x y left right in
+      let chosen : factor ≡ cond (ltb (i + j) 5) (nth b j) (19 * nth b j) =
+        wrapped.1 ∙ ap (λ v. 19 * v) (sym by_)
+          ∙ over_five (i + j) (nth b j) (19 * nth b j) wrapped.0 in
+      (subst (λ f. x * f < 385365782469381738054997774434304) (sym wrapped.1) size,
+        ap (λ f. x * f) chosen ∙ ap (λ v. v * cond (ltb (i + j) 5) (nth b j) (19 * nth b j)) (sym ax))
+  ]
+
+-- Five steps a round, at most five rounds: the bound after any of them fits a `u128`.
+fits128 : (i j w t : ℕ) → i < 5 → j < 5
+    → w < (5 * i + j) * (19 * 2 ^ 104) + 1 → t < 385365782469381738054997774434304
+    → (w + t < 2 ^ 128) × (w + t < (5 * i + (j + 1)) * (19 * 2 ^ 104) + 1)
+fits128 i j w t round place held small = (omega, omega)
+
+pub field25519-mul-add-wide-allowed {𝓁} : needs.field25519-mul-add-wide-allowed-goal {𝓁}
+field25519-mul-add-wide-allowed known =
+  λ over.
+    let a = known.args.a.now in
+    let b = known.args.b.now in
+    let i = known.loop-i.i in
+    let j = known.loop-j.j in
+    let k = (i + j) % 5 in
+    let wide = known.loop-j.wide in
+    let in_a : i < length a = omega (known.loop-i-test.is, known.ranges.a-length) in
+    let in_b : j < length b = omega (known.loop-j-test.is, known.ranges.b-length) in
+    let chosen : (y : ℕ) × (get_elem? b j ≡ some y)
+        × (((i + j < 5) × (known.if-add-lt5.factor ≡ y))
+            ⊎ ((5 ≤ i + j) × (known.if-add-lt5.factor ≡ 19 * y))) =
+      elim known.if-add-lt5.branch [
+        inl first ↦ (first.element-b.value, first.element-b.is,
+          inl (first.if-add-lt5.is, first.factor-is))
+      | inr second ↦ (second.element-b.value, second.element-b.is,
+          inr (second.if-add-lt5.is, second.factor-is ∙ second.factor.is))
+      ] in
+    let product = term a b i j known.element-a.value chosen.0 known.if-add-lt5.factor
+      known.requires.left known.requires.right in_a in_b known.element-a.is chosen.1 chosen.2 in
+    let held : k < length wide = omega (known.ranges-loop-j.wide-length) in
+    let small = below_nth ((5 * i + j) * (19 * 2 ^ 104) + 1) wide k known.loop-j.invariant.5 held in
+    let is : nth wide k ≡ known.element-wide.value =
+      got wide k known.element-wide.value known.element-wide.is in
+    let size : known.mul.result < 385365782469381738054997774434304 =
+      subst (λ v. v < 385365782469381738054997774434304) (sym known.mul.ensures.value) product.0 in
+    let room = fits128 i j (nth wide k) known.mul.result known.loop-i-test.is known.loop-j-test.is
+      small size in
+    absurd (omega only (over, room.0, is))
+
+pub field25519-mul-loop-j-preserved {𝓁} : needs.field25519-mul-loop-j-preserved-goal {𝓁}
+unfolding row mul_step
+field25519-mul-loop-j-preserved known =
+  let a = known.args.a.now in
+  let b = known.args.b.now in
+  let i = known.loop-i.i in
+  let j = known.loop-j.j in
+  let k = (i + j) % 5 in
+  let wide = known.loop-j.wide in
+  let done = rows a b i in
+  let in_a : i < length a = omega (known.loop-i-test.is, known.ranges.a-length) in
+  let in_b : j < length b = omega (known.loop-j-test.is, known.ranges.b-length) in
+  let chosen : (y : ℕ) × (get_elem? b j ≡ some y)
+      × (((i + j < 5) × (known.if-add-lt5.factor ≡ y))
+          ⊎ ((5 ≤ i + j) × (known.if-add-lt5.factor ≡ 19 * y))) =
+    elim known.if-add-lt5.branch [
+      inl first ↦ (first.element-b.value, first.element-b.is,
+        inl (first.if-add-lt5.is, first.factor-is))
+    | inr second ↦ (second.element-b.value, second.element-b.is,
+        inr (second.if-add-lt5.is, second.factor-is ∙ second.factor.is))
+    ] in
+  let product = term a b i j known.element-a.value chosen.0 known.if-add-lt5.factor
+    known.requires.left known.requires.right in_a in_b known.element-a.is chosen.1 chosen.2 in
+  let held : k < length wide = omega (known.ranges-loop-j.wide-length) in
+  let small = below_nth ((5 * i + j) * (19 * 2 ^ 104) + 1) wide k known.loop-j.invariant.5 held in
+  let is : nth wide k ≡ known.element-wide.value =
+    got wide k known.element-wide.value known.element-wide.is in
+  let size : known.mul.result < 385365782469381738054997774434304 =
+    subst (λ v. v < 385365782469381738054997774434304) (sym known.mul.ensures.value) product.0 in
+  let room = fits128 i j (nth wide k) known.mul.result known.loop-i-test.is known.loop-j-test.is
+    small size in
+  let added : known.add-wide.result
+      ≡ nth wide k + nth a i * cond (ltb (i + j) 5) (nth b j) (19 * nth b j) =
+    known.add-wide.ensures.value ∙ ap (λ v. v + known.mul.result) (sym is)
+      ∙ ap (λ t. nth wide k + t) (known.mul.ensures.value ∙ product.1) in
+  let next : (j + 1) % address_space known.target ≡ j + 1 =
+    step known.target j known.target-width known.loop-j-test.is in
+  let after : suc j ≡ j + 1 = omega in
+  let reached : set wide k known.add-wide.result ≡ row a b i (j + 1) done =
+    ap (set wide k) added
+      ∙ ap (λ l. set l k (nth l k + nth a i * cond (ltb (i + j) 5) (nth b j) (19 * nth b j)))
+          known.loop-j.invariant.4
+      ∙ ap (λ n. row a b i n done) after in
+  let new_small : known.add-wide.result < (5 * i + (j + 1)) * (19 * 2 ^ 104) + 1 =
+    subst (λ v. v < (5 * i + (j + 1)) * (19 * 2 ^ 104) + 1)
+      (sym (known.add-wide.ensures.value ∙ ap (λ v. v + known.mul.result) (sym is))) room.1 in
+  let wider : (5 * i + j) * (19 * 2 ^ 104) + 1 ≤ (5 * i + (j + 1)) * (19 * 2 ^ 104) + 1 = omega in
+  let bounded : below ((5 * i + (j + 1)) * (19 * 2 ^ 104) + 1) (set wide k known.add-wide.result) =
+    below_set ((5 * i + (j + 1)) * (19 * 2 ^ 104) + 1) wide k known.add-wide.result
+      (below_wider ((5 * i + j) * (19 * 2 ^ 104) + 1) ((5 * i + (j + 1)) * (19 * 2 ^ 104) + 1)
+        wide wider known.loop-j.invariant.5)
+      new_small in
+  let five_long : ℕ = 5 in
+  let Holds = λ (n : ℕ). (i < five_long) × (five_long ≡ five_long) × (n ≤ five_long)
+      × (five_long ≡ five_long) × (set wide k known.add-wide.result ≡ row a b i n done)
+      × below ((5 * i + n) * (19 * 2 ^ 104) + 1) (set wide k known.add-wide.result) in
+  let goal : Holds (j + 1) =
+    (known.loop-i-test.is, refl, omega known.loop-j-test.is, refl, reached, bounded) in
+  subst Holds (sym next) goal
+
+pub field25519-mul-loop-i-preserved {𝓁} : needs.field25519-mul-loop-i-preserved-goal {𝓁}
+unfolding rows
+field25519-mul-loop-i-preserved known =
+  let a = known.args.a.now in
+  let b = known.args.b.now in
+  let i = known.loop-i.i in
+  let wide = known.loop-j.wide in
+  let ended : known.loop-j.j ≡ 5 = omega (known.loop-j.is-between, known.loop-j-test.is) in
+  let next : (i + 1) % address_space known.target ≡ i + 1 =
+    step known.target i known.target-width known.loop-i-test.is in
+  let after : suc i ≡ i + 1 = omega in
+  let reached : wide ≡ rows a b (i + 1) =
+    known.loop-j.invariant.4 ∙ ap (λ n. row a b i n (rows a b i)) ended ∙ ap (rows a b) after in
+  let same : (5 * i + known.loop-j.j) * (19 * 2 ^ 104) + 1
+      ≡ 5 * (i + 1) * (19 * 2 ^ 104) + 1 = omega ended in
+  let bounded : below (5 * (i + 1) * (19 * 2 ^ 104) + 1) wide =
+    subst (λ n. below n wide) same known.loop-j.invariant.5 in
+  let five_long : ℕ = 5 in
+  let Holds = λ (n : ℕ). (n ≤ five_long) × (five_long ≡ five_long) × (wide ≡ rows a b n)
+      × below (5 * n * (19 * 2 ^ 104) + 1) wide in
+  let goal : Holds (i + 1) = (omega known.loop-i-test.is, refl, reached, bounded) in
+  subst Holds (sym next) goal
+
+pub field25519-mul-loop-i-2-init {𝓁} : needs.field25519-mul-loop-i-2-init-goal {𝓁}
+unfolding carried taken zeros native.List.replicate
+field25519-mul-loop-i-2-init known = (omega, refl, refl, refl)
+
+-- Each step of the second loop adds a carry below 2^77 to a sum below 2^111.
+carried_room : (w0 w1 w2 w3 w4 i : ℕ) → i < 4
+    → w0 < 5 * 385365782469381738054997774434304
+    → w1 < 5 * 385365782469381738054997774434304
+    → w2 < 5 * 385365782469381738054997774434304
+    → w3 < 5 * 385365782469381738054997774434304
+    → w4 < 5 * 20282409603651670423947251286016
+    → nth (carried i [ w0, w1, w2, w3, w4 ]) (i + 1)
+        + nth (carried i [ w0, w1, w2, w3, w4 ]) i / 2251799813685248 < 2 ^ 128
+unfolding carried nth
+carried_room w0 w1 w2 w3 w4 zero _ s0 s1 s2 s3 s4 = omega (s0, s1)
+carried_room w0 w1 w2 w3 w4 (suc zero) _ s0 s1 s2 s3 s4 = omega (s0, s1, s2)
+carried_room w0 w1 w2 w3 w4 (suc (suc zero)) _ s0 s1 s2 s3 s4 = omega (s0, s1, s2, s3)
+carried_room w0 w1 w2 w3 w4 (suc (suc (suc zero))) _ s0 s1 s2 s3 s4 = omega (s0, s1, s2, s3, s4)
+carried_room _ _ _ _ _ (suc (suc (suc (suc _)))) short _ _ _ _ _ = absurd (omega only short)
+
+pub field25519-mul-add-wide-2-allowed {𝓁} : needs.field25519-mul-add-wide-2-allowed-goal {𝓁}
+field25519-mul-add-wide-2-allowed known =
+  λ over.
+    let a = known.args.a.now in
+    let b = known.args.b.now in
+    let i = known.loop-i-2.i in
+    let now = known.loop-i-2.wide in
+    let c = columns a b known.ranges.a-length known.ranges.b-length known.requires.left
+      known.requires.right in
+    let start = [ c.0, c.1, c.2, c.3, c.4 ] in
+    let ended : known.loop-i.i ≡ 5 = omega (known.loop-i.is-between, known.loop-i-test.is) in
+    let whole : known.loop-i.wide ≡ start =
+      known.loop-i.invariant.2 ∙ ap (rows a b) ended ∙ c.5 in
+    let is_now : now ≡ carried i start =
+      known.loop-i-2.invariant.2 ∙ ap (carried i) whole in
+    let first : nth (carried i start) i ≡ known.element-wide.value =
+      sym (ap (λ l. nth l i) is_now) ∙ got now i known.element-wide.value known.element-wide.is in
+    let second : nth (carried i start) (i + 1) ≡ known.element-wide-2.value =
+      sym (ap (λ l. nth l (i + 1)) is_now)
+        ∙ got now (i + 1) known.element-wide-2.value known.element-wide-2.is in
+    let room = carried_room c.0 c.1 c.2 c.3 c.4 i known.loop-i-2-test.is c.6 c.7 c.8 c.9 c.10 in
+    let shifted : known.shr.result ≡ known.element-wide.value / 2251799813685248 =
+      known.shr.ensures.value.1 in
+    absurd (omega only (over, room, first, second, shifted))
+
+pub field25519-mul-loop-i-2-preserved {𝓁} : needs.field25519-mul-loop-i-2-preserved-goal {𝓁}
+unfolding carried taken
+field25519-mul-loop-i-2-preserved known =
+  let i = known.loop-i-2.i in
+  let now = known.loop-i-2.wide in
+  let out = known.loop-i-2.out in
+  let start = known.loop-i.wide in
+  let v1 = known.element-wide.value in
+  let v2 = known.element-wide-2.value in
+  let first : nth now i ≡ v1 = got now i v1 known.element-wide.is in
+  let second : nth now (i + 1) ≡ v2 = got now (i + 1) v2 known.element-wide-2.is in
+  let shifted : known.shr.result ≡ v1 / 2251799813685248 = known.shr.ensures.value.1 in
+  let added : known.add-wide-2.result ≡ nth now (i + 1) + nth now i / 2251799813685248 =
+    known.add-wide-2.ensures.value ∙ ap (λ v. v + known.shr.result) (sym second)
+      ∙ ap (λ s. nth now (i + 1) + s) (shifted ∙ ap (λ v. v / 2251799813685248) (sym first)) in
+  let after : suc i ≡ i + 1 = omega in
+  let reached : set now (i + 1) known.add-wide-2.result ≡ carried (i + 1) start =
+    ap (set now (i + 1)) added
+      ∙ ap (λ l. set l (i + 1) (nth l (i + 1) + nth l i / 2251799813685248))
+          known.loop-i-2.invariant.2
+      ∙ ap (λ n. carried n start) after in
+  let limb : bit_and (v1 % 18446744073709551616) 2251799813685247 ≡ v1 % 2251799813685248 =
+    low (v1 % 18446744073709551616) ∙ omega in
+  let kept : set out i (bit_and (v1 % 18446744073709551616) 2251799813685247)
+      ≡ taken (i + 1) start =
+    ap (set out i) (limb ∙ ap (λ v. v % 2251799813685248) (sym first))
+      ∙ ap (λ l. set out i (nth l i % 2251799813685248)) known.loop-i-2.invariant.2
+      ∙ ap (λ l. set l i (nth (carried i start) i % 2251799813685248)) known.loop-i-2.invariant.3
+      ∙ ap (λ n. taken n start) after in
+  let next : (i + 1) % address_space known.target ≡ i + 1 = mod-eq_of_lt known.add-3.passed in
+  let four : ℕ = 4 in
+  let Holds = λ (n : ℕ). (n ≤ four) × (four ≡ four)
+      × (set now (i + 1) known.add-wide-2.result ≡ carried n start)
+      × (set out i (bit_and (v1 % 18446744073709551616) 2251799813685247) ≡ taken n start) in
+  let goal : Holds (i + 1) = (omega known.loop-i-2-test.is, refl, reached, kept) in
+  subst Holds (sym next) goal
+
+-- What the code holds after both loops, in terms of the five sums.
+ending : (a b wide now out : List ℕ) (w4 o0 top : ℕ) → length a ≡ 5 → length b ≡ 5
+    → below (2 ^ 52) a → below (2 ^ 52) b → wide ≡ rows a b 5 → now ≡ carried 4 wide
+    → out ≡ taken 4 wide → get_elem? now 4 ≡ some w4 → top ≡ w4 / 2251799813685248
+    → get_elem? (set out 4 (bit_and (w4 % 18446744073709551616) 2251799813685247)) 0 ≡ some o0
+    → let pre = set (set out 4 (bit_and (w4 % 18446744073709551616) 2251799813685247)) 0
+          (o0 + 19 * (top % 18446744073709551616)) in
+      (19 * (top % 18446744073709551616) < 18446744073709551616)
+      × (o0 + 19 * (top % 18446744073709551616) < 18446744073709551616)
+      × (below (2 ^ 63) pre)
+      × (value pre % p ≡ (value a * value b) % p)
+ending a b wide now out w4 o0 top size_a size_b small_a small_b whole is_now is_out last shifted
+    bottom =
+  let c = columns a b size_a size_b small_a small_b in
+  let start = [ c.0, c.1, c.2, c.3, c.4 ] in
+  let from : wide ≡ start = whole ∙ c.5 in
+  let w = carried 4 start in
+  let t = nth w 4 / 2251799813685248 in
+  let cut = set (taken 4 start) 4 (nth w 4 % 2251799813685248) in
+  let pre = set cut 0 (nth cut 0 + 19 * t) in
+  let done = finish c.0 c.1 c.2 c.3 c.4 c.6 c.7 c.8 c.9 c.10 in
+  let is_w4 : nth w 4 ≡ w4 =
+    sym (ap (λ l. nth l 4) (is_now ∙ ap (carried 4) from)) ∙ got now 4 w4 last in
+  let limb : bit_and (w4 % 18446744073709551616) 2251799813685247 ≡ nth w 4 % 2251799813685248 =
+    let masked : bit_and (w4 % 18446744073709551616) 2251799813685247 ≡ w4 % 2251799813685248 =
+      low (w4 % 18446744073709551616) ∙ omega in
+    masked ∙ ap (λ v. v % 2251799813685248) (sym is_w4) in
+  let same_cut : set out 4 (bit_and (w4 % 18446744073709551616) 2251799813685247) ≡ cut =
+    ap (λ l. set l 4 (bit_and (w4 % 18446744073709551616) 2251799813685247))
+        (is_out ∙ ap (taken 4) from)
+      ∙ ap (set (taken 4 start) 4) limb in
+  let is_o0 : nth cut 0 ≡ o0 =
+    sym (ap (λ l. nth l 0) same_cut)
+      ∙ got (set out 4 (bit_and (w4 % 18446744073709551616) 2251799813685247)) 0 o0 bottom in
+  let same_top : top % 18446744073709551616 ≡ t =
+    let is_t : top ≡ t = shifted ∙ ap (λ v. v / 2251799813685248) (sym is_w4) in
+    ap (λ v. v % 18446744073709551616) is_t ∙ mod-eq_of_lt done.1 in
+  let same_pre : set (set out 4 (bit_and (w4 % 18446744073709551616) 2251799813685247)) 0
+        (o0 + 19 * (top % 18446744073709551616)) ≡ pre =
+    ap (λ l. set l 0 (o0 + 19 * (top % 18446744073709551616))) same_cut
+      ∙ ap (λ v. set cut 0 (v + 19 * (top % 18446744073709551616))) (sym is_o0)
+      ∙ ap (λ v. set cut 0 (nth cut 0 + 19 * v)) same_top in
+  let small_top : 19 * (top % 18446744073709551616) < 18446744073709551616 =
+    subst (λ v. 19 * v < 18446744073709551616) (sym same_top) done.0 in
+  let small_sum : o0 + 19 * (top % 18446744073709551616) < 18446744073709551616 =
+    subst (λ v. o0 + 19 * v < 18446744073709551616) (sym same_top)
+      (subst (λ v. v + 19 * t < 18446744073709551616) is_o0 done.2) in
+  let q = c.11.0 in
+  let vp = value pre in
+  let vw = value start in
+  let product = value a * value b in
+  let chain : vp + p * t ≡ vw = done.4 in
+  let folded_down : product ≡ vw + p * q = c.11.1 in
+  let same : vp % p ≡ product % p = omega (chain, folded_down) in
+  (small_top, small_sum, subst (below (2 ^ 63)) (sym same_pre) done.3,
+    ap (λ l. value l % p) same_pre ∙ same)
+
+pub field25519-mul-mul-2-allowed {𝓁} : needs.field25519-mul-mul-2-allowed-goal {𝓁}
+field25519-mul-mul-2-allowed known =
+  λ over.
+    let ended : known.loop-i.i ≡ 5 = omega (known.loop-i.is-between, known.loop-i-test.is) in
+    let ended2 : known.loop-i-2.i ≡ 4 = omega (known.loop-i-2.is-between, known.loop-i-2-test.is) in
+    let a = known.args.a.now in
+    let b = known.args.b.now in
+    let c = columns a b known.ranges.a-length known.ranges.b-length known.requires.left
+      known.requires.right in
+    let start = [ c.0, c.1, c.2, c.3, c.4 ] in
+    let done = finish c.0 c.1 c.2 c.3 c.4 c.6 c.7 c.8 c.9 c.10 in
+    let from : known.loop-i.wide ≡ start =
+      known.loop-i.invariant.2 ∙ ap (rows a b) ended ∙ c.5 in
+    let is_now : known.loop-i-2.wide ≡ carried 4 start =
+      known.loop-i-2.invariant.2 ∙ ap (λ n. carried n known.loop-i.wide) ended2
+        ∙ ap (carried 4) from in
+    let is_w4 : nth (carried 4 start) 4 ≡ known.element-wide.value =
+      sym (ap (λ l. nth l 4) is_now)
+        ∙ got known.loop-i-2.wide 4 known.element-wide.value known.element-wide.is in
+    let t : known.shr-2.result ≡ nth (carried 4 start) 4 / 2251799813685248 =
+      known.shr-2.ensures.value.1 ∙ ap (λ v. v / 2251799813685248) (sym is_w4) in
+    let same : known.shr-2.result % 18446744073709551616
+        ≡ nth (carried 4 start) 4 / 2251799813685248 =
+      ap (λ v. v % 18446744073709551616) t ∙ mod-eq_of_lt done.1 in
+    let small : 19 * (known.shr-2.result % 18446744073709551616) < 18446744073709551616 =
+      subst (λ v. 19 * v < 18446744073709551616) (sym same) done.0 in
+    absurd (omega only (over, small))
+
+pub field25519-mul-add-out-allowed {𝓁} : needs.field25519-mul-add-out-allowed-goal {𝓁}
+field25519-mul-add-out-allowed known =
+  λ over.
+    let ended : known.loop-i.i ≡ 5 = omega (known.loop-i.is-between, known.loop-i-test.is) in
+    let ended2 : known.loop-i-2.i ≡ 4 = omega (known.loop-i-2.is-between, known.loop-i-2-test.is) in
+    let facts = ending known.args.a.now known.args.b.now known.loop-i.wide known.loop-i-2.wide
+      known.loop-i-2.out known.element-wide.value known.element-out-2.value known.shr-2.result
+      known.ranges.a-length known.ranges.b-length known.requires.left known.requires.right
+      (known.loop-i.invariant.2 ∙ ap (rows known.args.a.now known.args.b.now) ended)
+      (known.loop-i-2.invariant.2 ∙ ap (λ n. carried n known.loop-i.wide) ended2)
+      (known.loop-i-2.invariant.3 ∙ ap (λ n. taken n known.loop-i.wide) ended2)
+      known.element-wide.is known.shr-2.ensures.value.1 known.element-out-2.is in
+    absurd (omega only (over, facts.1))
+
+pub field25519-mul-carry-requires-clause-small {𝓁}
+    : needs.field25519-mul-carry-requires-clause-small-goal {𝓁}
+field25519-mul-carry-requires-clause-small known =
+  let ended : known.loop-i.i ≡ 5 = omega (known.loop-i.is-between, known.loop-i-test.is) in
+  let ended2 : known.loop-i-2.i ≡ 4 = omega (known.loop-i-2.is-between, known.loop-i-2-test.is) in
+  (ending known.args.a.now known.args.b.now known.loop-i.wide known.loop-i-2.wide
+    known.loop-i-2.out known.element-wide.value known.element-out-2.value known.shr-2.result
+    known.ranges.a-length known.ranges.b-length known.requires.left known.requires.right
+    (known.loop-i.invariant.2 ∙ ap (rows known.args.a.now known.args.b.now) ended)
+    (known.loop-i-2.invariant.2 ∙ ap (λ n. carried n known.loop-i.wide) ended2)
+    (known.loop-i-2.invariant.3 ∙ ap (λ n. taken n known.loop-i.wide) ended2)
+    known.element-wide.is known.shr-2.ensures.value.1 known.element-out-2.is).2
+
+pub field25519-mul-returns-clause-product {𝓁}
+    : needs.field25519-mul-returns-clause-product-goal {𝓁}
+field25519-mul-returns-clause-product known =
+  let ended : known.loop-i.i ≡ 5 = omega (known.loop-i.is-between, known.loop-i-test.is) in
+  let ended2 : known.loop-i-2.i ≡ 4 = omega (known.loop-i-2.is-between, known.loop-i-2-test.is) in
+  let facts = ending known.args.a.now known.args.b.now known.loop-i.wide known.loop-i-2.wide
+    known.loop-i-2.out known.element-wide.value known.element-out-2.value known.shr-2.result
+    known.ranges.a-length known.ranges.b-length known.requires.left known.requires.right
+    (known.loop-i.invariant.2 ∙ ap (rows known.args.a.now known.args.b.now) ended)
+    (known.loop-i-2.invariant.2 ∙ ap (λ n. carried n known.loop-i.wide) ended2)
+    (known.loop-i-2.invariant.3 ∙ ap (λ n. taken n known.loop-i.wide) ended2)
+    known.element-wide.is known.shr-2.ensures.value.1 known.element-out-2.is in
+  known.carry.ensures.value ∙ facts.3

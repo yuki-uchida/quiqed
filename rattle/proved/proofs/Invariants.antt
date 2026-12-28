@@ -4,13 +4,17 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.proved.crate.given use
     core-decode-given, core-encode-given, packet-encode_pn-given, packet-read_truncated_pn-given,
     ranges-impl-RangeSet-at_or_after-given,
-    ranges-impl-RangeSet-insert-given, ranges-impl-RangeSet-remove-given
-from Rattle.proved.specs use Canonical, Member, larger, low_bytes, number
+    ranges-impl-RangeSet-insert-given, ranges-impl-RangeSet-remove-given,
+    field25519-settle-given, field25519-add-given, field25519-sub-given, field25519-mul-given,
+    field25519-squares-given
+from Rattle.proved.specs use Canonical, Member, below, larger, low_bytes, number
 from std.Option use some
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
-from native.List use drop, get_elem?, length, take
+from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+from native.List use drop, get_elem?, length, set, take
+from std.List use List, [], ◌∷◌
 from std.Path use ◌≡◌
 from std.Logic use ◌⊎◌
+from RattleGenerated.Prelude use cond, ltb
 
 -- `out` holds the first `i` bytes of the value, and the rest as it was.
 abbrev pub core-encode {𝓁} : core-encode-given {𝓁, _}
@@ -92,4 +96,95 @@ ranges-impl-RangeSet-remove = record {
     × ((i a b : ℕ) → now.at ≤ i → get_elem? now.self.old.ranges i ≡ some (a, b)
         → now.removed + now.start ≤ larger a now.start);
   loop-at-measure = λ now. length now.self.ranges - now.at;
+}
+
+-- ---- field25519: each loop's array is what so many steps of it make
+
+unfoldable pub nth : (xs : List ℕ) → ℕ → ℕ
+nth [] _ = 0
+nth (x ∷ _) zero = x
+nth (_ ∷ rest) (suc k) = nth rest k
+
+unfoldable pub zeros : List ℕ
+zeros = [ 0, 0, 0, 0, 0 ]
+
+unfoldable pub settle_step : (k : ℕ) (a : List ℕ) → List ℕ
+settle_step k a =
+  let moved = set a (k + 1) (nth a (k + 1) + nth a k / 2 ^ 51) in
+  set moved k (nth moved k % 2 ^ 51)
+
+unfoldable pub settled : (i : ℕ) (a : List ℕ) → List ℕ
+settled zero a = a
+settled (suc i) a = settle_step i (settled i a)
+
+unfoldable pub sum_step : (a b out : List ℕ) (i : ℕ) → List ℕ
+sum_step a b out i = set out i (nth a i + nth b i)
+
+unfoldable pub summed : (a b : List ℕ) (i : ℕ) → List ℕ
+summed _ _ zero = zeros
+summed a b (suc i) = sum_step a b (summed a b i) i
+
+unfoldable pub differed : (a p b : List ℕ) (i : ℕ) → List ℕ
+differed _ _ _ zero = zeros
+differed a p b (suc i) = set (differed a p b i) i (nth a i + nth p i - nth b i)
+
+unfoldable pub mul_step : (a b : List ℕ) (i j : ℕ) (wide : List ℕ) → List ℕ
+mul_step a b i j wide =
+  let k = (i + j) % 5 in
+  let factor = cond (ltb (i + j) 5) (nth b j) (19 * nth b j) in
+  set wide k (nth wide k + nth a i * factor)
+
+unfoldable pub row : (a b : List ℕ) (i : ℕ) (j : ℕ) (wide : List ℕ) → List ℕ
+row _ _ _ zero wide = wide
+row a b i (suc j) wide = mul_step a b i j (row a b i j wide)
+
+unfoldable pub rows : (a b : List ℕ) (i : ℕ) → List ℕ
+rows _ _ zero = zeros
+rows a b (suc i) = row a b i 5 (rows a b i)
+
+-- The second loop: what is left of `wide`, and the limbs taken from it so far.
+unfoldable pub carried : (i : ℕ) (wide : List ℕ) → List ℕ
+carried zero wide = wide
+carried (suc i) wide =
+  let w = carried i wide in
+  set w (i + 1) (nth w (i + 1) + nth w i / 2 ^ 51)
+
+unfoldable pub taken : (i : ℕ) (wide : List ℕ) → List ℕ
+taken zero _ = zeros
+taken (suc i) wide = set (taken i wide) i (nth (carried i wide) i % 2 ^ 51)
+
+abbrev pub field25519-settle {𝓁} : field25519-settle-given {𝓁, _}
+field25519-settle = record {
+  loop-i = λ now. (now.i ≤ 4) × (now.i-end ≡ 4) × (now.a.old ≡ settled now.i now.args.a.old)
+    × (now.a.new ≡ now.args.a.new);
+}
+
+abbrev pub field25519-add {𝓁} : field25519-add-given {𝓁, _}
+field25519-add = record {
+  loop-i = λ now. (now.i ≤ 5) × (now.i-end ≡ 5)
+    × (now.out ≡ summed now.args.a.now now.args.b.now now.i);
+}
+
+abbrev pub field25519-sub {𝓁} : field25519-sub-given {𝓁, _}
+field25519-sub = record {
+  loop-i = λ now. (now.i ≤ 5) × (now.i-end ≡ 5)
+    × (now.out ≡ differed now.args.a.now now.p4 now.args.b.now now.i);
+}
+
+-- Each step adds less than 19 * 2^104 to one place of `wide`.
+abbrev pub field25519-mul {𝓁} : field25519-mul-given {𝓁, _}
+field25519-mul = record {
+  loop-i = λ now. (now.i ≤ 5) × (now.i-end ≡ 5)
+    × (now.wide ≡ rows now.args.a.now now.args.b.now now.i)
+    × below (5 * now.i * (19 * 2 ^ 104) + 1) now.wide;
+  loop-j = λ now. (now.i < 5) × (now.i-end ≡ 5) × (now.j ≤ 5) × (now.j-end ≡ 5)
+    × (now.wide ≡ row now.args.a.now now.args.b.now now.i now.j (rows now.args.a.now now.args.b.now now.i))
+    × below ((5 * now.i + now.j) * (19 * 2 ^ 104) + 1) now.wide;
+  loop-i-2 = λ now. (now.i ≤ 4) × (now.i-end ≡ 4)
+    × (now.wide ≡ carried now.i now.wide-initial) × (now.out ≡ taken now.i now.wide-initial);
+}
+
+abbrev pub field25519-squares {𝓁} : field25519-squares-given {𝓁, _}
+field25519-squares = record {
+  loop-out = λ now. below (2 ^ 52) now.out;
 }

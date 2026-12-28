@@ -20,7 +20,8 @@ HERE = Path(__file__).resolve().parent
 PACKAGE = HERE / "proved"
 # A source of the package -> the file below rattle/ that is made from it.
 DERIVED = {"src/core.rt": "engine/core.rt", "src/packet.rt": "engine/packet.rt",
-           "src/ranges.rt": "engine/ranges.rt"}
+           "src/ranges.rt": "engine/ranges.rt",
+           "src/field25519.rt": "crypto/field25519.rt"}
 DISTRIBUTION = "quiqed"
 RATTLE = "/opt/rattle/rattle-x86_64-linux"
 NOT_CHECKED = 3
@@ -46,6 +47,10 @@ MUTATIONS = [
     ("src/ranges.rt", "high = high.max(b);", "high = high.max(end);"),
     ("src/ranges.rt", "let right = end < b;", "let right = end <= b;"),
     ("src/ranges.rt", "} else if b <= start {", "} else if b < start {"),
+    ("src/field25519.rt", "else { 19 * b[j] };", "else { 18 * b[j] };"),
+    ("src/field25519.rt", "wide[i + 1] += wide[i] >> 51;", "wide[i + 1] += wide[i] >> 52;"),
+    ("src/field25519.rt", "a[0] += 19 * over;", "a[0] += 18 * over;"),
+    ("src/field25519.rt", "[4 * (LOW - 18), ", "[4 * (LOW - 19), "),
 ]
 
 # Attributes and clauses that only the prover reads.
