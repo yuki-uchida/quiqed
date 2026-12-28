@@ -124,6 +124,36 @@ fn crafted_path(client: &mut Connection<FakeCrypto>, path: u32, payload: &[u8]) 
     buf
 }
 
+// A peer may ask for the IDs of a path that was never opened (RFC 9000 section 5.1.2). One that
+// renews them now and then would in the end be refused for the retirements that pile up.
+fn ids_of_an_unused_path_are_retired() {
+    let mut p = pair_with(mp_config(2), mp_config(2), 31);
+    let mut net = links2(5_000, 2_000_000, 5_000, 2_000_000);
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    // The server renews the first ID of path 1: a third one, and the first one is to be retired.
+    let third = vec![9u8; p.server.ids.local.len()];
+    let unused = p.server.pending.get_mut(&1).unwrap();
+    unused.local_ids.issue(third.clone(), [9u8; 16]);
+    p.server.local_cids.insert(third.clone(), 1);
+    let mut payload = Vec::new();
+    assert!(encode::new_connection_id(
+        &mut payload,
+        100,
+        Some(1),
+        2,
+        1,
+        &third,
+        &[9u8; 16]
+    ));
+    let mut packet = crafted_path(&mut p.server, 0, &payload);
+    p.client.receive(now, 0, &mut packet);
+    settle(&mut p, &mut net, &mut now, 500_000);
+    assert!(matches!(p.client.state, State::Connected) && matches!(p.server.state, State::Connected));
+    let cids = p.server.local_cids.values().filter(|path| **path == 1).count();
+    assert!(cids == 2, "path 1 keeps {} IDs", cids);
+}
+
 fn unused_path_and_amplification() {
     let mut p = pair_with(mp_config(2), mp_config(2), 21);
     let mut net = links2(5_000, 2_000_000, 5_000, 2_000_000);
@@ -1922,6 +1952,7 @@ fn main() {
     peer_abandons_the_only_path();
     unvalidated_path_is_no_replacement();
     connection_ids_are_taken_back();
+    ids_of_an_unused_path_are_retired();
     life_without_path_zero();
     blocked_frames_respect_the_limit();
     client_ignores_unknown_routes();

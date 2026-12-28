@@ -1,0 +1,758 @@
+namespace quiqed.model.cids
+
+// Connection IDs of one direction (RFC 9000 sections 5.1, 19.15 and 19.16, draft-21 sections 3.2
+// and 4): one endpoint issues IDs for path IDs 0 and 1, the other uses them, at most two of a path
+// at a time. A network loses, delays, reorders and repeats. Path 0 is open and the user has its
+// first ID from the handshake; path 1 is opened once the user has an ID for it.
+//
+// The issuer may ask for its IDs back with Retire Prior To, which our engine never does and
+// another may. Either side may close one of the two paths.
+//
+// What is left out, and why it cannot hide a mistake (or could):
+// - ACKs: the sender of a lost frame learns it, and marks what still has to be told.
+// - Time: the issuer drops a closed path only when no packet sent to it is still under way, which
+//   is what three PTOs are for. A packet that the network holds longer is lost in any case.
+// - A retired ID stops leading to the connection when RETIRE_CONNECTION_ID arrives, as RFC 9000
+//   section 5.1.1 allows. A packet sent to it earlier and overtaken by that frame is lost.
+// - PATHS_BLOCKED tells the highest path ID, which does not move here, and no side acts on it or
+//   on PATH_CIDS_BLOCKED. The engine sends neither.
+// - MAX_PATH_ID, more path IDs and the order in which paths open are in paths_tests.blood.
+// - Stateless reset tokens. Sequence numbers above the bounds of `Cids`.
+
+pub const PATHS: u64 = 2
+pub const SLOTS: u64 = 3
+const LIMIT: u8 = 2
+const NONE: u8 = 0
+
+// What the issuer has done with a path.
+pub const HERE: u8 = 0
+// It sent PATH_ABANDON and has not heard the user's.
+pub const CLOSING: u8 = 1
+// The user's PATH_ABANDON is here: the IDs are kept while packets may still be under way.
+pub const DRAINING: u8 = 2
+pub const DROPPED: u8 = 3
+
+// Frame kinds.
+pub const NEW: u8 = 1
+pub const RETIRE: u8 = 2
+// A packet with data, addressed to one of the IDs.
+pub const DATA: u8 = 3
+// PATH_ABANDON of the issuer, and of the user.
+pub const ABANDON: u8 = 4
+pub const LEAVE: u8 = 5
+pub const BLOCKED: u8 = 6
+
+/// Bits of `bad`.
+const BAD_SENDS_RETIRED: u16 = 1
+const BAD_NOT_LED: u16 = 2
+const BAD_TWO_PATHS: u16 = 4
+const BAD_REPEAT: u16 = 8
+const BAD_FRAME: u16 = 16
+
+/// One planted mistake per law.
+@derive(Eq, Ord, Hash, Copy)
+pub enum Mistake {
+    Correct
+    // Rotating to the next ID keeps the old one in use.
+    KeepsRetired
+    // The issuer stops accepting the IDs that it asks back before they are retired.
+    AskedIsGone
+    // PATH_ABANDON drops the issuer's IDs at once.
+    DropsAtOnce
+    // The issuer keeps three IDs of a path with the peer.
+    TooMany
+    // No new ID for a retired one.
+    NoReplacement
+    // A lost NEW_CONNECTION_ID is not sent again.
+    NoResend
+    // IDs of a path that was never opened are not retired: the engine before this model.
+    RetireOnlyOpen
+    // IDs are numbered without their path.
+    SharedNumbers
+    // A side rotates to an ID of the other path.
+    AnyPathSpare
+    // The sequence numbers seen are not remembered, only the IDs held.
+    ForgetsSeen
+}
+
+@derive(Copy)
+pub struct Cids {
+    pub mistake: Mistake
+    // Sequence numbers that exist for each path: 0 up to this, exclusive.
+    pub seqs: [u8; 2]
+    pub flight: u8
+    pub raise: bool
+    pub closes: bool
+    // PATH_CIDS_BLOCKED, whose only effect may be an error.
+    pub blocked: bool
+    // Frames that are delivered and stay in flight.
+    pub repeats: bool
+}
+
+// One path as the issuer has it. Sets have one bit per sequence number.
+@derive(Eq, Ord, Hash, Copy)
+pub struct Issued {
+    pub next: u8
+    pub active: u8
+    pub unsent: u8
+    // RETIRE_CONNECTION_ID arrived for it.
+    pub told: u8
+    pub prior: u8
+    pub gone: u8
+    // PATH_ABANDON has to be sent.
+    pub abandon_due: bool
+}
+
+// The same path as the user has it.
+@derive(Eq, Ord, Hash, Copy)
+pub struct Known {
+    // The IDs held, in the order they came; the first one is in use. ID + 1, 0 for none.
+    pub have: [u8; 2]
+    // A third one, which ends the connection.
+    pub over: bool
+    pub seen: u8
+    pub prior: u8
+    // Retirements to send, in order. Sequence number + 1.
+    pub due: [u8; 4]
+    pub closed: bool
+    pub abandon_due: bool
+    // What the user has decided to retire, whatever it goes on to remember.
+    pub done: u8
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct State {
+    pub issuer: [Issued; 2]
+    pub user: [Known; 2]
+    // Path 1 is open.
+    pub opened: bool
+    // Frames in flight, sorted downwards, 0 for none.
+    pub net: [u16; 3]
+    pub bad: u16
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct Frame {
+    pub kind: u8
+    pub path: u8
+    // The sequence number; for DATA the ID; for BLOCKED the next number expected.
+    pub n: u8
+    // Retire Prior To.
+    pub prior: u8
+}
+
+pub fn Frame.code(f: Frame) -> u16 {
+    f.kind.to_u16() | (f.path.to_u16() << 3u16) | (f.n.to_u16() << 4u16) | (f.prior.to_u16() << 8u16)
+}
+
+pub fn frame_of(code: u16) -> Frame {
+    Frame {
+        kind: (code & 7u16).to_u8(),
+        path: ((code >> 3u16) & 1u16).to_u8(),
+        n: ((code >> 4u16) & 15u16).to_u8(),
+        prior: ((code >> 8u16) & 7u16).to_u8(),
+    }
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum Act {
+    // The issuer sends the lowest ID that has to be told.
+    Issue { path: u8 }
+    // The user sends the first retirement that is due.
+    Retire { path: u8 }
+    Use { path: u8 }
+    Switch { path: u8 }
+    Open
+    Ask { path: u8 }
+    Block { path: u8 }
+    Close { issuer: bool, path: u8 }
+    Abandon { issuer: bool, path: u8 }
+    Expire { path: u8 }
+    Deliver { code: u16 }
+    Repeat { code: u16 }
+    Lose { code: u16 }
+}
+
+fn bit(seq: u8) -> u8 { 1u8 << seq }
+
+fn has(set: u8, seq: u8) -> bool { set & bit(seq) != 0u8 }
+
+fn count(set: u8) -> u8 {
+    let n: u8 = 0
+    for i: u8 in 0..8u8 {
+        if has(set, i) { n += 1 }
+    }
+    n
+}
+
+// The value of an ID, and the sequence number in it.
+pub fn Cids.id(m: Cids, path: u8, seq: u8) -> u8 {
+    if m.mistake == .SharedNumbers { seq } else { path * 8u8 + seq }
+}
+
+pub fn seq_of(id: u8) -> u8 { id & 7u8 }
+pub fn path_of(id: u8) -> u8 { id >> 3u8 }
+
+pub fn Known.holds(k: Known) -> u8 {
+    if k.have[0] == NONE { 0u8 } else if k.have[1] == NONE { 1u8 } else { 2u8 }
+}
+
+// Whether the user has retired a sequence number, or was asked to.
+fn Known.retired(k: Known, seq: u8) -> bool { seq < k.prior || has(k.done, seq) }
+
+fn retire(mut k: Known, seq: u8) {
+    k.done |= bit(seq)
+    for i: u64 in 0..4 {
+        if k.due[i] == seq + 1u8 { return }
+        if k.due[i] == NONE {
+            k.due[i] = seq + 1u8
+            return
+        }
+    }
+}
+
+fn drop_first_due(mut k: Known) {
+    for i: u64 in 0..3 { k.due[i] = k.due[i + 1] }
+    k.due[3] = NONE
+}
+
+// The first ID held is dropped and the next one moves up.
+fn forget_first(mut k: Known) {
+    k.have[0] = k.have[1]
+    k.have[1] = NONE
+}
+
+// Every path gets IDs up to the limit, as far as sequence numbers go.
+fn Cids.replenish(m: Cids, mut x: Issued, path: u8, most: u8) {
+    if x.gone != HERE { return }
+    while count(x.active) < most && x.next < m.seqs[path.to_u64()] {
+        x.active |= bit(x.next)
+        x.unsent |= bit(x.next)
+        x.next += 1
+    }
+}
+
+/// NEW_CONNECTION_ID at the user.
+fn Cids.take_new(m: Cids, mut k: Known, f: Frame) {
+    if k.closed { return }
+    let held = false
+    for i: u64 in 0..2 {
+        if k.have[i] != NONE && seq_of(k.have[i] - 1u8) == f.n { held = true }
+    }
+    let new = !held && (m.mistake == .ForgetsSeen || !has(k.seen, f.n))
+    k.seen |= bit(f.n)
+    if f.prior > k.prior { k.prior = f.prior }
+    // The new one joins the end, and what is to be retired leaves in the order it came.
+    let all = [k.have[0], k.have[1], if new { m.id(f.path, f.n) + 1u8 } else { NONE }]
+    k.have = [NONE; 2]
+    for id in all {
+        if id == NONE { continue }
+        if seq_of(id - 1u8) < k.prior {
+            retire(mut k, seq_of(id - 1u8))
+        } else if k.have[0] == NONE {
+            k.have[0] = id
+        } else if k.have[1] == NONE {
+            k.have[1] = id
+        } else {
+            k.over = true
+        }
+    }
+}
+
+fn drop_user_path(mut k: Known) {
+    if k.closed { return }
+    k.closed = true
+    k.abandon_due = true
+    k.have = [NONE; 2]
+    k.due = [NONE; 4]
+}
+
+/// The frame arrives at the side it is for.
+fn Cids.receive(m: Cids, mut s: State, f: Frame) {
+    let p = f.path.to_u64()
+    if f.kind == NEW {
+        let k = s.user[p]
+        m.take_new(mut k, f)
+        s.user[p] = k
+    } else if f.kind == RETIRE {
+        let x = s.issuer[p]
+        if x.gone == DROPPED { return }
+        if f.n >= x.next {
+            s.bad |= BAD_FRAME
+            return
+        }
+        x.told |= bit(f.n)
+        if has(x.active, f.n) {
+            x.active &= ~bit(f.n)
+            x.unsent &= ~bit(f.n)
+            let most = if m.mistake == .TooMany { LIMIT + 1u8 } else { LIMIT }
+            if m.mistake != .NoReplacement { m.replenish(mut x, f.path, most) }
+        }
+        s.issuer[p] = x
+    } else if f.kind == DATA {
+        // The ID alone says which path a packet belongs to.
+        for q: u8 in 0..2u8 {
+            let x = s.issuer[q.to_u64()]
+            for seq: u8 in 0..x.next {
+                let gone = m.mistake == .AskedIsGone && seq < x.prior
+                if has(x.active, seq) && !gone && m.id(q, seq) == f.n {
+                    if q != f.path { s.bad |= BAD_TWO_PATHS }
+                    return
+                }
+            }
+        }
+        // Only an ID whose retirement has arrived may stop leading here.
+        if !has(s.issuer[p].told, seq_of(f.n)) { s.bad |= BAD_NOT_LED }
+    } else if f.kind == LEAVE {
+        let x = s.issuer[p]
+        if x.gone == DROPPED || x.gone == DRAINING { return }
+        if x.gone == HERE { x.abandon_due = true }
+        x.gone = DRAINING
+        x.unsent = 0
+        if m.mistake == .DropsAtOnce {
+            x.gone = DROPPED
+            x.active = 0
+        }
+        s.issuer[p] = x
+    } else if f.kind == ABANDON {
+        let k = s.user[p]
+        drop_user_path(mut k)
+        s.user[p] = k
+    } else if f.kind == BLOCKED {
+        // The next number that the sender expects is never above what was issued.
+        if f.n > s.issuer[p].next { s.bad |= BAD_FRAME }
+    }
+}
+
+fn sort_net(mut s: State) {
+    for i: u64 in 1..SLOTS {
+        let j = i
+        while j > 0 && s.net[j - 1] < s.net[j] {
+            let t = s.net[j]
+            s.net[j] = s.net[j - 1]
+            s.net[j - 1] = t
+            j -= 1
+        }
+    }
+}
+
+pub fn State.in_flight(s: State, code: u16) -> bool {
+    s.net[0] == code || s.net[1] == code || s.net[2] == code
+}
+
+pub fn Cids.has_room(m: Cids, s: State) -> bool { s.net[m.flight.to_u64() - 1] == 0u16 }
+
+fn Cids.put(m: Cids, mut s: State, f: Frame) {
+    s.net[m.flight.to_u64() - 1] = f.code()
+    sort_net(mut s)
+}
+
+fn take(mut s: State, code: u16) {
+    for i: u64 in 0..SLOTS {
+        if s.net[i] == code {
+            s.net[i] = 0
+            break
+        }
+    }
+    sort_net(mut s)
+}
+
+// The sender learns that the frame was lost, and keeps what it still has to tell.
+fn Cids.lose(m: Cids, mut s: State, f: Frame) {
+    let p = f.path.to_u64()
+    if f.kind == NEW {
+        let x = s.issuer[p]
+        if has(x.active, f.n) && x.gone == HERE && m.mistake != .NoResend { s.issuer[p].unsent |= bit(f.n) }
+    } else if f.kind == RETIRE {
+        let k = s.user[p]
+        if !k.closed {
+            retire(mut k, f.n)
+            s.user[p] = k
+        }
+    } else if f.kind == ABANDON {
+        if s.issuer[p].gone != DROPPED { s.issuer[p].abandon_due = true }
+    } else if f.kind == LEAVE {
+        s.user[p].abandon_due = true
+    }
+}
+
+pub fn State.open_path(s: State, p: u8) -> bool { p == 0u8 || s.opened }
+
+/// The frame that an action would send, if it is one that sends and it is due.
+pub fn Cids.frame_for(m: Cids, s: State, a: Act) -> Option<Frame> {
+    match a {
+        .Issue { path } => {
+            let x = s.issuer[path.to_u64()]
+            for seq: u8 in 0..x.next {
+                if has(x.unsent, seq) {
+                    // Retire Prior To cannot be above the number of the frame that carries it.
+                    return .Some(Frame { kind: NEW, path, n: seq, prior: if seq >= x.prior { x.prior } else { 0u8 } })
+                }
+            }
+            .None
+        }
+        .Retire { path } => {
+            let k = s.user[path.to_u64()]
+            if k.due[0] == NONE || (m.mistake == .RetireOnlyOpen && !s.open_path(path)) { return .None }
+            .Some(Frame { kind: RETIRE, path, n: k.due[0] - 1u8, prior: 0 })
+        }
+        .Use { path } => {
+            let k = s.user[path.to_u64()]
+            if k.have[0] == NONE || !s.open_path(path) { return .None }
+            .Some(Frame { kind: DATA, path, n: k.have[0] - 1u8, prior: 0 })
+        }
+        .Block { path } => {
+            let k = s.user[path.to_u64()]
+            if !m.blocked || k.closed || k.holds() != 1u8 { return .None }
+            let next: u8 = 0
+            for seq: u8 in 0..8u8 {
+                if has(k.seen, seq) { next = seq + 1u8 }
+            }
+            .Some(Frame { kind: BLOCKED, path, n: next, prior: 0 })
+        }
+        .Abandon { issuer, path } => {
+            let p = path.to_u64()
+            let due = if issuer { s.issuer[p].abandon_due } else { s.user[p].abandon_due }
+            if !due { return .None }
+            .Some(Frame { kind: if issuer { ABANDON } else { LEAVE }, path, n: 0, prior: 0 })
+        }
+        _ => .None,
+    }
+}
+
+fn Cids.sent(m: Cids, mut s: State, f: Frame) {
+    let p = f.path.to_u64()
+    if f.kind == NEW {
+        s.issuer[p].unsent &= ~bit(f.n)
+    } else if f.kind == RETIRE {
+        let k = s.user[p]
+        // A retirement must not travel in a packet to the ID that it retires.
+        if k.have[0] != NONE && k.have[0] - 1u8 == m.id(f.path, f.n) { s.bad |= BAD_SENDS_RETIRED }
+        drop_first_due(mut k)
+        s.user[p] = k
+    } else if f.kind == DATA {
+        if path_of(f.n) == f.path && s.user[p].retired(seq_of(f.n)) { s.bad |= BAD_SENDS_RETIRED }
+    } else if f.kind == ABANDON {
+        s.issuer[p].abandon_due = false
+    } else if f.kind == LEAVE {
+        s.user[p].abandon_due = false
+    }
+}
+
+// The path was closed by one side or the other.
+fn closed(s: State) -> bool {
+    s.issuer[0].gone != HERE || s.issuer[1].gone != HERE || s.user[0].closed || s.user[1].closed
+}
+
+/// Everything under way arrives, and everything due is sent and arrives, until nothing is left.
+/// Each path then has as many IDs with the user as the sequence numbers allow, and the issuer
+/// knows of every retirement.
+fn Cids.settles(m: Cids, s: State) -> bool {
+    let t = s
+    let resend = m
+    resend.flight = 1
+    for i: u64 in 0..SLOTS {
+        if t.net[i] != 0u16 { m.receive(mut t, frame_of(t.net[i])) }
+    }
+    t.net = [0u16; 3]
+    for _ in 0..16 {
+        let moved = false
+        for path: u8 in 0..2u8 {
+            for a in [Act.Abandon { issuer: true, path }, Act.Abandon { issuer: false, path }, Act.Issue { path }, Act.Retire { path }] {
+                if resend.frame_for(t, a) is .Some(f) {
+                    resend.sent(mut t, f)
+                    resend.receive(mut t, f)
+                    moved = true
+                }
+            }
+        }
+        if !moved { break }
+    }
+    for p: u8 in 0..2u8 {
+        let x = t.issuer[p.to_u64()]
+        let k = t.user[p.to_u64()]
+        if x.gone != HERE || k.closed { continue }
+        for seq: u8 in 0..x.next {
+            if has(x.active, seq) && k.retired(seq) { return false }
+        }
+        if k.holds() < LIMIT && x.next < m.seqs[p.to_u64()] { return false }
+        if k.holds() == 0u8 && x.active != 0u8 { return false }
+    }
+    true
+}
+
+pub fn Cids.start(m: Cids) -> State {
+    let x = Issued { next: 0, active: 0, unsent: 0, told: 0, prior: 0, gone: HERE, abandon_due: false }
+    let k = Known { have: [NONE; 2], over: false, seen: 0, prior: 0, due: [NONE; 4], closed: false, abandon_due: false, done: 0 }
+    let s = State { issuer: [x, x], user: [k, k], opened: false, net: [0u16; 3], bad: 0 }
+    for p: u8 in 0..2u8 {
+        let y = s.issuer[p.to_u64()]
+        m.replenish(mut y, p, LIMIT)
+        s.issuer[p.to_u64()] = y
+    }
+    // The ID of the handshake is known to both.
+    s.issuer[0].unsent &= ~bit(0)
+    s.user[0].have[0] = m.id(0, 0) + 1u8
+    s.user[0].seen = bit(0)
+    s
+}
+
+impl verify.Model<State, Act> for Cids {
+    fn init(m: Self, mut out: Vec<State>) { out.push(m.start()) }
+
+    fn actions(m: Self, s: State, mut out: Vec<Act>) {
+        let room = m.has_room(s)
+        for path: u8 in 0..2u8 {
+            let p = path.to_u64()
+            if room {
+                for a in [Act.Issue { path }, Act.Retire { path }, Act.Use { path }, Act.Block { path },
+                    Act.Abandon { issuer: true, path }, Act.Abandon { issuer: false, path }] {
+                    if m.frame_for(s, a) is .Some(f) && !s.in_flight(f.code()) { out.push(a) }
+                }
+            }
+            if s.user[p].holds() == 2u8 { out.push(Act.Switch { path }) }
+            let x = s.issuer[p]
+            if m.raise && x.gone == HERE && x.next < m.seqs[p] { out.push(Act.Ask { path }) }
+            if m.closes && !closed(s) && m.seqs[p] != 0u8 {
+                out.push(Act.Close { issuer: true, path })
+                out.push(Act.Close { issuer: false, path })
+            }
+            if x.gone == DRAINING { out.push(Act.Expire { path }) }
+        }
+        if !s.opened { out.push(Act.Open) }
+        for i: u64 in 0..SLOTS {
+            let code = s.net[i]
+            if code == 0u16 || (i > 0 && code == s.net[i - 1]) { continue }
+            out.push(Act.Deliver { code })
+            if m.repeats { out.push(Act.Repeat { code }) }
+            out.push(Act.Lose { code })
+        }
+    }
+
+    fn step(m: Self, s: State, a: Act) -> Option<State> {
+        let t = s
+        match a {
+            .Issue { .. } | .Retire { .. } | .Use { .. } | .Block { .. } | .Abandon { .. } => {
+                let .Some(f) = m.frame_for(s, a) else { return .None }
+                if !m.has_room(s) || s.in_flight(f.code()) { return .None }
+                m.sent(mut t, f)
+                m.put(mut t, f)
+            }
+            .Switch { path } => {
+                let p = path.to_u64()
+                if s.user[p].holds() != 2u8 { return .None }
+                let k = t.user[p]
+                let old = seq_of(k.have[0] - 1u8)
+                retire(mut k, old)
+                if m.mistake != .KeepsRetired { forget_first(mut k) }
+                if m.mistake == .AnyPathSpare {
+                    let other = s.user[1 - p].have[0]
+                    if other != NONE { k.have[0] = other }
+                }
+                t.user[p] = k
+            }
+            .Open => {
+                if s.opened || s.user[1].have[0] == NONE { return .None }
+                t.opened = true
+            }
+            .Ask { path } => {
+                let p = path.to_u64()
+                let x = t.issuer[p]
+                // Not again before what was asked back has been retired (section 5.1.2).
+                if !m.raise || x.gone != HERE || x.next >= m.seqs[p] || x.active & (bit(x.prior) - 1u8) != 0u8 {
+                    return .None
+                }
+                x.prior = x.next
+                x.active |= bit(x.next)
+                x.unsent |= bit(x.next)
+                x.next += 1
+                t.issuer[p] = x
+            }
+            .Close { issuer, path } => {
+                let p = path.to_u64()
+                if !m.closes || closed(s) { return .None }
+                if issuer {
+                    t.issuer[p].gone = CLOSING
+                    t.issuer[p].abandon_due = true
+                    t.issuer[p].unsent = 0
+                } else {
+                    let k = t.user[p]
+                    drop_user_path(mut k)
+                    t.user[p] = k
+                }
+            }
+            .Expire { path } => {
+                let p = path.to_u64()
+                if s.issuer[p].gone != DRAINING { return .None }
+                // Three PTOs: nothing sent to these IDs is still under way.
+                for code in s.net {
+                    if code != 0u16 && frame_of(code).kind == DATA && frame_of(code).path == path { return .None }
+                }
+                t.issuer[p].gone = DROPPED
+                t.issuer[p].active = 0
+                t.issuer[p].abandon_due = false
+            }
+            .Deliver { code } => {
+                if !s.in_flight(code) { return .None }
+                take(mut t, code)
+                let f = frame_of(code)
+                m.receive(mut t, f)
+                // The same frame once more changes nothing.
+                let again = t
+                m.receive(mut again, f)
+                if again != t { t.bad |= BAD_REPEAT }
+            }
+            .Repeat { code } => {
+                if !s.in_flight(code) { return .None }
+                m.receive(mut t, frame_of(code))
+                if t == s { return .None }
+            }
+            .Lose { code } => {
+                if !s.in_flight(code) { return .None }
+                take(mut t, code)
+                m.lose(mut t, frame_of(code))
+            }
+        }
+        .Some(t)
+    }
+
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        let names = [
+            "a side sends to an ID that it has retired",
+            "an ID that the peer has not retired leads nowhere",
+            "one ID serves two paths",
+            "a repeated frame changes something",
+            "a frame says what cannot be",
+        ]
+        // What is held will be sent to, sooner or later.
+        let bad = s.bad
+        for p: u8 in 0..2u8 {
+            let k = s.user[p.to_u64()]
+            for id in k.have {
+                if id != NONE && path_of(id - 1u8) == p && k.retired(seq_of(id - 1u8)) { bad |= BAD_SENDS_RETIRED }
+            }
+        }
+        for i: u16 in 0..5u16 {
+            if (bad & (1u16 << i)) != 0u16 {
+                broken.push(verify.FailureId.invariant(names[i.to_u64()], .Custom("law")))
+            }
+        }
+        for p: u64 in 0..PATHS {
+            let x = s.issuer[p]
+            // Those it asked back may stay with the peer for a while, above the limit.
+            if s.user[p].over || count(x.active & ~(bit(x.prior) - 1u8)) > LIMIT {
+                broken.push(verify.FailureId.invariant("more IDs in use than the limit", .Custom("law")))
+            }
+        }
+        if s.bad == 0u16 && !m.settles(s) {
+            broken.push(verify.FailureId.invariant("the user is left without a fresh ID", .Custom("law")))
+        }
+    }
+}
+
+pub fn frame_name(f: Frame) -> str {
+    let p = f.path
+    if f.kind == NEW {
+        "NEW_CONNECTION_ID path ${p} #${f.n}, Retire Prior To ${f.prior}"
+    } else if f.kind == RETIRE {
+        "RETIRE_CONNECTION_ID path ${p} #${f.n}"
+    } else if f.kind == DATA {
+        "packet of path ${p} to ID ${f.n}"
+    } else if f.kind == ABANDON {
+        "PATH_ABANDON(${p}) of the issuer"
+    } else if f.kind == LEAVE {
+        "PATH_ABANDON(${p}) of the user"
+    } else {
+        "PATH_CIDS_BLOCKED path ${p}, next #${f.n}"
+    }
+}
+
+impl verify.Named<Act> for Cids {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Issue { path } => "the issuer sends an ID of path ${path}",
+            .Retire { path } => "the user sends a retirement of path ${path}",
+            .Use { path } => "the user sends data on path ${path}",
+            .Switch { path } => "the user rotates the ID of path ${path}",
+            .Open => "the user opens path 1",
+            .Ask { path } => "the issuer asks for the IDs of path ${path} back",
+            .Block { path } => "the user sends PATH_CIDS_BLOCKED for path ${path}",
+            .Close { issuer, path } => if issuer { "the issuer closes path ${path}" } else { "the user closes path ${path}" },
+            .Abandon { issuer, path } => if issuer { "the issuer sends PATH_ABANDON(${path})" } else { "the user sends PATH_ABANDON(${path})" },
+            .Expire { path } => "the issuer drops path ${path}",
+            .Deliver { code } => "arrives ${frame_name(frame_of(code))}",
+            .Repeat { code } => "arrives and stays in flight ${frame_name(frame_of(code))}",
+            .Lose { code } => "lost ${frame_name(frame_of(code))}",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+// Path 0 alone, rotating and being asked back, with everything the network can do.
+fn one_path(mistake: Mistake) -> Cids {
+    Cids { mistake, seqs: [5, 0], flight: 3, raise: true, closes: false, blocked: true, repeats: true }
+}
+
+// Both paths, one of which either side may close.
+fn two_paths(mistake: Mistake) -> Cids {
+    Cids { mistake, seqs: [3, 3], flight: 2, raise: false, closes: true, blocked: false, repeats: true }
+}
+
+// Both paths, with the issuer asking for IDs back while a path is closed.
+fn asked_and_closed(mistake: Mistake) -> Cids {
+    Cids { mistake, seqs: [4, 3], flight: 2, raise: true, closes: true, blocked: false, repeats: false }
+}
+
+fn safety(m: Cids) -> verify.Proof<Act> {
+    let found = verify.spec<Cids, State, Act>(m).try_explore(.{ name: "cids" })
+    match found.verdict {
+        .Proved { stats: .Graph { states, edges, depth, .. } } => {
+            let _ = dbg("cids ${m.seqs[0]}+${m.seqs[1]} numbers, ${m.flight} in flight: ${states} states, ${edges} edges, depth ${depth}")
+        }
+        .Violated { detail, witness, .. } => {
+            let _ = dbg(detail.clone())
+            if witness is .Trace { steps, .. } {
+                let _ = dbg("example of ${steps.len()} steps")
+                for a in steps { let _ = dbg(verify.Named.action_name(m, a)) }
+            }
+        }
+        _ => {}
+    }
+    found.verdict
+}
+
+@timeout(ms: 110_000)
+test "no order of events breaks a law of connection IDs on one path" {
+    safety(one_path(.Correct)).assert_proved()
+}
+
+@timeout(ms: 110_000)
+test "no order of events breaks a law of connection IDs on two paths" {
+    safety(two_paths(.Correct)).assert_proved()
+}
+
+@timeout(ms: 110_000)
+test "no order breaks a law with IDs asked back and a path closed" {
+    safety(asked_and_closed(.Correct)).assert_proved()
+}
+
+fn caught(m: Cids, what: str) needs { std.test.Asserts } {
+    let proof = safety(m)
+    verify.breaks(what, proof, .{ op: .Some(what.clone()) }).assert_caught()
+}
+@timeout(ms: 110_000)
+test "each law of connection IDs fails for its planted mistake" {
+    caught(one_path(.KeepsRetired), "a side sends to an ID that it has retired")
+    caught(one_path(.ForgetsSeen), "a side sends to an ID that it has retired")
+    caught(one_path(.AskedIsGone), "an ID that the peer has not retired leads nowhere")
+    caught(two_paths(.DropsAtOnce), "an ID that the peer has not retired leads nowhere")
+    caught(one_path(.TooMany), "more IDs in use than the limit")
+    caught(one_path(.NoReplacement), "the user is left without a fresh ID")
+    caught(one_path(.NoResend), "the user is left without a fresh ID")
+    caught(asked_and_closed(.RetireOnlyOpen), "the user is left without a fresh ID")
+    caught(two_paths(.SharedNumbers), "one ID serves two paths")
+    caught(two_paths(.AnyPathSpare), "one ID serves two paths")
+}

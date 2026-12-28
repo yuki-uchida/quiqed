@@ -527,7 +527,7 @@ priv fn Connection.other_content<C: quiqed.engine.crypto.Crypto>(c: Connection<C
     }
     let i: u64 = 0
     while i < c.pending.len() {
-        if c.pending[i].unused.local_ids.unsent() {
+        if c.pending[i].unused.local_ids.unsent() || c.pending[i].unused.remote_ids.retiring() {
             return true
         }
         i += 1
@@ -734,21 +734,13 @@ priv fn Connection.start_packet<C: quiqed.engine.crypto.Crypto>(
     let key_phase = false
     if level == .OneRtt {
         if allow_update {
-            let current = c.tls.key_phase()
-            if c.handshake_confirmed
-                && c.phase.current == current
-                && c.phase.acked
+            if c.phase.may_update(c.tls.key_phase(), c.handshake_confirmed)
                 && c.phase.packets >= c.config.key_update_after
                 && c.tls.ready(.OneRtt)
             {
                 c.tls.update_keys()
             }
-            let changed = c.tls.key_phase()
-            if c.phase.current != changed {
-                c.phase.current = changed
-                c.phase.packets = 0
-                c.phase.acked = false
-                c.phase.start = Vec.new()
+            if c.phase.follow(c.tls.key_phase()) {
                 c.stats.key_updates = c.stats.key_updates.saturating_add(1)
             }
         }
@@ -1124,6 +1116,15 @@ priv fn Connection.write_connection_frames<C: quiqed.engine.crypto.Crypto>(
             let seq = c.pending[k].unused.local_ids.write(mut out, limit, .Some(path))
             if seq is .Some(sequence) {
                 records.push(Record.NewConnectionId { path, sequence })
+            } else {
+                break
+            }
+        }
+        // A path that was never opened has IDs to give back too (RFC 9000 section 5.1.2).
+        loop {
+            let seq = c.pending[k].unused.remote_ids.write_retire(mut out, limit, .Some(path))
+            if seq is .Some(sequence) {
+                records.push(Record.RetireConnectionId { path, sequence })
             } else {
                 break
             }

@@ -1,0 +1,426 @@
+namespace quiqed.model.cids_conform
+
+// The engine's `LocalIds` and `RemoteIds` of both paths next to the model of cids_tests.blood.
+// Frames are the bytes the real code writes, parsed as the engine parses them. After every step
+// what the real ones hold is read back into the model's state: the numbers issued, active and
+// still to tell, the IDs held in their order, the numbers seen, Retire Prior To and the
+// retirements due. Two walks: every order up to a depth, and every state and step of smaller
+// bounds.
+//
+// The connection around them is replayed here as the engine does it (a retired ID is replaced, a
+// closed path's IDs are dropped, a lost frame is marked), and is not compared: whether a path is
+// open or closed and what was retired come from the model. So are Retire Prior To of the issuer,
+// which our engine never raises, and PATH_CIDS_BLOCKED, which these two types never see.
+
+const LIMIT: u64 = 2
+const ID_LEN: u64 = 8
+
+pub struct Real {
+    m: quiqed.model.cids.Cids
+    local: Vec<quiqed.engine.cids.LocalIds>
+    remote: Vec<quiqed.engine.cids.RemoteIds>
+    // A third ID of a path was taken.
+    over: [bool; 2]
+    // The frames in flight: the model's word for each, its bytes, and the ID that a packet with a
+    // retirement went to.
+    codes: Vec<u16>
+    bytes: Vec<Vec<u8>>
+    used: Vec<Vec<u8>>
+    // Something the model has no word for.
+    odd: bool
+}
+
+fn id_bytes(value: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push(value)
+    for _ in 1..ID_LEN { out.push(0x1du8) }
+    out
+}
+
+fn has(set: u8, seq: u64) -> bool { set & (1u8 << seq.to_u8()) != 0u8 }
+
+// As the engine gives out IDs: up to the limit, here also up to the model's last number.
+fn Real.replenish(mut r: Real, p: u64) {
+    while r.local[p].missing() > 0 && r.local[p].next_sequence() < r.m.seqs[p].to_u64() {
+        let value = r.m.id(p.to_u8(), r.local[p].next_sequence().to_u8())
+        r.local[p].issue(id_bytes(value), [value; 16])
+    }
+}
+
+fn Real.new(m: quiqed.model.cids.Cids) -> Real {
+    let local: Vec<quiqed.engine.cids.LocalIds> = Vec.new()
+    local.push(quiqed.engine.cids.LocalIds.new(.Some(id_bytes(m.id(0, 0)))))
+    local.push(quiqed.engine.cids.LocalIds.new(.None))
+    let remote: Vec<quiqed.engine.cids.RemoteIds> = Vec.new()
+    remote.push(quiqed.engine.cids.RemoteIds.new(.Some(id_bytes(m.id(0, 0))), LIMIT))
+    remote.push(quiqed.engine.cids.RemoteIds.new(.None, LIMIT))
+    let r = Real { m, local, remote, over: [false, false], codes: Vec.new(), bytes: Vec.new(), used: Vec.new(), odd: false }
+    r.replenish(0)
+    r.replenish(1)
+    r
+}
+
+// The state the model says, with what the real code holds put in its place.
+fn Real.observe(mut r: Real, want: quiqed.model.cids.State) -> quiqed.model.cids.State {
+    let s = want
+    for p: u64 in 0..2 {
+        let x = s.issuer[p]
+        if x.gone != quiqed.model.cids.DROPPED { x.next = r.local[p].next_sequence().to_u8() }
+        x.active = 0
+        x.unsent = 0
+        for e in r.local[p].active {
+            let bit = 1u8 << e.sequence.to_u8()
+            x.active |= bit
+            // Nothing more is told on a closed path, whatever is still marked.
+            if e.unsent && x.gone == quiqed.model.cids.HERE { x.unsent |= bit }
+            if e.id[0] != r.m.id(p.to_u8(), e.sequence.to_u8()) { r.odd = true }
+        }
+        s.issuer[p] = x
+
+        let k = s.user[p]
+        k.have = [0u8; 2]
+        k.over = r.over[p]
+        k.due = [0u8; 4]
+        let held = r.remote[p].active.len()
+        for i: u64 in 0..held {
+            if i >= 2 {
+                k.over = true
+                continue
+            }
+            let value = r.remote[p].active[i].id[0]
+            if value != r.m.id(p.to_u8(), r.remote[p].active[i].sequence.to_u8()) { r.odd = true }
+            k.have[i] = value + 1u8
+        }
+        let due = r.remote[p].unsent.len()
+        if due > 4 { r.odd = true }
+        for i: u64 in 0..due {
+            if i < 4 && r.remote[p].unsent.get(i) is .Some(seq) { k.due[i] = seq.to_u8() + 1u8 }
+        }
+        // A closed path's IDs are forgotten as a whole.
+        if !k.closed {
+            k.seen = 0
+            for seq: u64 in 0..8 {
+                if r.remote[p].seen.contains(seq) { k.seen |= 1u8 << seq.to_u8() }
+            }
+            k.prior = r.remote[p].retire_prior_to.to_u8()
+        }
+        s.user[p] = k
+    }
+    s.net = [0u16; 3]
+    for code in r.codes {
+        for i: u64 in 0..quiqed.model.cids.SLOTS {
+            // Sorted downwards, as the model keeps them.
+            if code > s.net[i] {
+                let j = quiqed.model.cids.SLOTS - 1
+                while j > i {
+                    s.net[j] = s.net[j - 1]
+                    j -= 1
+                }
+                s.net[i] = code
+                break
+            }
+        }
+    }
+    if r.odd { s.bad = 0xffff }
+    s
+}
+
+fn Real.find(r: Real, code: u16) -> Option<u64> {
+    for i: u64 in 0..r.codes.len() {
+        if r.codes[i] == code { return .Some(i) }
+    }
+    .None
+}
+
+fn Real.room(r: Real, code: u16) -> bool {
+    r.codes.len() < r.m.flight.to_u64() && r.find(code).is_none()
+}
+
+fn Real.put(mut r: Real, code: u16, move bytes: Vec<u8>, move used: Vec<u8>) {
+    r.codes.push(code)
+    r.bytes.push(bytes)
+    r.used.push(used)
+}
+
+fn Real.remove(mut r: Real, at: u64) {
+    let _ = r.codes.try_remove(at)
+    let _ = r.bytes.try_remove(at)
+    let _ = r.used.try_remove(at)
+}
+
+fn code_of(kind: u8, path: u8, n: u8, prior: u8) -> u16 {
+    quiqed.model.cids.Frame { kind, path, n, prior }.code()
+}
+
+fn Real.issue(mut r: Real, s: quiqed.model.cids.State, path: u8) -> bool {
+    let p = path.to_u64()
+    if s.issuer[p].gone != quiqed.model.cids.HERE { return false }
+    let ids = r.local[p].clone()
+    let out: Vec<u8> = Vec.new()
+    let .Some(seq) = ids.write(mut out, 1200, .Some(path.to_u32())) else { return false }
+    let prior = s.issuer[p].prior
+    let carried = if seq.to_u8() >= prior { prior } else { 0u8 }
+    // Another kind of issuer: the same frame with Retire Prior To.
+    if carried != 0u8 {
+        out = Vec.new()
+        let value = r.m.id(path, seq.to_u8())
+        if !quiqed.engine.encode.new_connection_id(mut out, 1200, .Some(path.to_u32()), seq, carried.to_u64(), id_bytes(value).view_of(), [value; 16]) {
+            r.odd = true
+        }
+    }
+    let code = code_of(quiqed.model.cids.NEW, path, seq.to_u8(), carried)
+    if !r.room(code) { return false }
+    r.local[p] = ids
+    r.put(code, out, Vec.new())
+    true
+}
+
+fn Real.retire(mut r: Real, path: u8) -> bool {
+    let p = path.to_u64()
+    let ids = r.remote[p].clone()
+    let out: Vec<u8> = Vec.new()
+    let .Some(seq) = ids.write_retire(mut out, 1200, .Some(path.to_u32())) else { return false }
+    let code = code_of(quiqed.model.cids.RETIRE, path, seq.to_u8(), 0)
+    if !r.room(code) { return false }
+    r.remote[p] = ids
+    let to = r.remote[p].current() ?? Vec.new()
+    r.put(code, out, to)
+    true
+}
+
+fn Real.send_data(mut r: Real, s: quiqed.model.cids.State, path: u8) -> bool {
+    if !s.open_path(path) { return false }
+    let .Some(to) = r.remote[path.to_u64()].current() else { return false }
+    let code = code_of(quiqed.model.cids.DATA, path, to[0], 0)
+    if !r.room(code) { return false }
+    r.put(code, Vec.new(), to)
+    true
+}
+
+fn Real.close_user(mut r: Real, p: u64) {
+    r.remote[p] = quiqed.engine.cids.RemoteIds.new(.None, LIMIT)
+}
+
+/// The frame at `at` arrives at the side it is for.
+fn Real.receive(mut r: Real, s: quiqed.model.cids.State, at: u64) {
+    let f = quiqed.model.cids.frame_of(r.codes[at])
+    let p = f.path.to_u64()
+    if f.kind == quiqed.model.cids.NEW {
+        if s.user[p].closed { return }
+        let bytes = r.bytes[at].clone()
+        try {
+            let parsed = quiqed.engine.path_frames.parse(bytes.view_of())?
+            if parsed.0 is .NewConnectionId { sequence, retire_prior_to, id, token, .. } {
+                try {
+                    r.remote[p].add(sequence, retire_prior_to, id, token)?
+                } catch {
+                    e => if e == .ConnectionIdLimit { r.over[p] = true } else { r.odd = true }
+                }
+            } else {
+                r.odd = true
+            }
+        } catch {
+            _ => r.odd = true
+        }
+    } else if f.kind == quiqed.model.cids.RETIRE {
+        if s.issuer[p].gone == quiqed.model.cids.DROPPED { return }
+        let bytes = r.bytes[at].clone()
+        let to = r.used[at].clone()
+        try {
+            let parsed = quiqed.engine.path_frames.parse(bytes.view_of())?
+            if parsed.0 is .RetireConnectionId { sequence, .. } {
+                try {
+                    let gone = r.local[p].retire(sequence, to.view_of())?
+                    if gone is .Some(_) && s.issuer[p].gone == quiqed.model.cids.HERE { r.replenish(p) }
+                } catch {
+                    _ => r.odd = true
+                }
+            } else {
+                r.odd = true
+            }
+        } catch {
+            _ => r.odd = true
+        }
+    } else if f.kind == quiqed.model.cids.DATA {
+        let led = false
+        for q: u64 in 0..2 {
+            for e in r.local[q].active {
+                if std.slice.eq(e.id.view_of(), r.used[at].view_of()) { led = true }
+            }
+        }
+        if !led && !has(s.issuer[p].told, quiqed.model.cids.seq_of(f.n).to_u64()) { r.odd = true }
+    } else if f.kind == quiqed.model.cids.ABANDON {
+        if !s.user[p].closed { r.close_user(p) }
+    }
+}
+
+fn Real.apply(mut r: Real, s: quiqed.model.cids.State, a: quiqed.model.cids.Act) -> bool {
+    match a {
+        .Issue { path } => r.issue(s, path),
+        .Retire { path } => r.retire(path),
+        .Use { path } => r.send_data(s, path),
+        .Switch { path } => r.remote[path.to_u64()].switch(),
+        .Open => !s.opened && r.remote[1].current().is_some(),
+        .Ask { path } => {
+            let p = path.to_u64()
+            let x = s.issuer[p]
+            if !r.m.raise || x.gone != quiqed.model.cids.HERE || r.local[p].next_sequence() >= r.m.seqs[p].to_u64() {
+                return false
+            }
+            for e in r.local[p].active {
+                if e.sequence < x.prior.to_u64() { return false }
+            }
+            let value = r.m.id(path, r.local[p].next_sequence().to_u8())
+            r.local[p].issue(id_bytes(value), [value; 16])
+            true
+        }
+        .Block { .. } => false,
+        .Close { issuer, path } => {
+            let p = path.to_u64()
+            let closed = s.issuer[0].gone != 0u8 || s.issuer[1].gone != 0u8 || s.user[0].closed || s.user[1].closed
+            if !r.m.closes || closed { return false }
+            if !issuer { r.close_user(p) }
+            true
+        }
+        .Abandon { issuer, path } => {
+            let p = path.to_u64()
+            let due = if issuer { s.issuer[p].abandon_due } else { s.user[p].abandon_due }
+            let kind = if issuer { quiqed.model.cids.ABANDON } else { quiqed.model.cids.LEAVE }
+            let code = code_of(kind, path, 0, 0)
+            if !due || !r.room(code) { return false }
+            r.put(code, Vec.new(), Vec.new())
+            true
+        }
+        .Expire { path } => {
+            let p = path.to_u64()
+            if s.issuer[p].gone != quiqed.model.cids.DRAINING { return false }
+            for code in r.codes {
+                let f = quiqed.model.cids.frame_of(code)
+                if f.kind == quiqed.model.cids.DATA && f.path == path { return false }
+            }
+            r.local[p] = quiqed.engine.cids.LocalIds.new(.None)
+            true
+        }
+        .Deliver { code } => {
+            let .Some(at) = r.find(code) else { return false }
+            r.receive(s, at)
+            r.remove(at)
+            true
+        }
+        .Repeat { code } => {
+            let .Some(at) = r.find(code) else { return false }
+            r.receive(s, at)
+            true
+        }
+        .Lose { code } => {
+            let .Some(at) = r.find(code) else { return false }
+            r.remove(at)
+            let f = quiqed.model.cids.frame_of(code)
+            let p = f.path.to_u64()
+            if f.kind == quiqed.model.cids.NEW {
+                r.local[p].lost(f.n.to_u64())
+            } else if f.kind == quiqed.model.cids.RETIRE && !s.user[p].closed {
+                r.remote[p].lost_retire(f.n.to_u64())
+            }
+            true
+        }
+    }
+}
+
+// Takes every action from `s` on a copy of the real types. The first disagreement leaves its
+// steps in `trail` and ends the walk. With `memo` each state is left only once.
+fn walk(
+    m: quiqed.model.cids.Cids,
+    s: quiqed.model.cids.State,
+    real: Real,
+    depth: u64,
+    memo: bool,
+    mut seen: Map<quiqed.model.cids.State, bool>,
+    mut trail: Vec<quiqed.model.cids.Act>,
+    mut steps: u64,
+) -> bool {
+    if depth == 0 { return true }
+    let actions: Vec<quiqed.model.cids.Act> = Vec.new()
+    verify.Model.actions(m, s, mut actions)
+    // Also what the model does not offer, so that the real code refuses it too.
+    for path: u8 in 0..2u8 {
+        for a in [quiqed.model.cids.Act.Issue { path }, quiqed.model.cids.Act.Retire { path }, quiqed.model.cids.Act.Switch { path }] {
+            if !actions.contains(a) { actions.push(a) }
+        }
+    }
+    for a in actions {
+        let r = real.clone()
+        let taken = r.apply(s, a)
+        let next = verify.Model.step(m, s, a)
+        let want = next ?? s
+        let got = r.observe(want)
+        // A repeated frame is refused by the model when it changes nothing.
+        let same_answer = if a is .Repeat { .. } { true } else { taken == next.is_some() }
+        if !same_answer || got != want {
+            trail.push(a)
+            let _ = dbg("model takes it: ${next.is_some()}, the real code: ${taken}")
+            let _ = dbg(describe(want))
+            let _ = dbg(describe(got))
+            return false
+        }
+        if next is .None { continue }
+        steps += 1
+        // A step that changes nothing leads nowhere new.
+        if want == s { continue }
+        if memo {
+            if seen.contains(want) { continue }
+            seen.insert(want, true)
+        }
+        trail.push(a)
+        if !walk(m, want, r, depth - 1, memo, mut seen, mut trail, mut steps) { return false }
+        trail.truncate(trail.len() - 1)
+    }
+    true
+}
+
+fn describe(s: quiqed.model.cids.State) -> str {
+    let text = "bad ${s.bad}"
+    for p: u64 in 0..2 {
+        let x = s.issuer[p]
+        let k = s.user[p]
+        text = "${text}; path ${p}: issued next ${x.next} active ${x.active} unsent ${x.unsent}, held ${k.have[0]}/${k.have[1]} over ${k.over} seen ${k.seen} prior ${k.prior} due ${k.due[0]}/${k.due[1]}/${k.due[2]}/${k.due[3]}"
+    }
+    for code in s.net {
+        if code != 0u16 { text = "${text}; in flight ${quiqed.model.cids.frame_name(quiqed.model.cids.frame_of(code))}" }
+    }
+    text
+}
+
+fn conforms(m: quiqed.model.cids.Cids, depth: u64, memo: bool) needs { std.test.Asserts } {
+    let real = Real.new(m)
+    let first = m.start()
+    assert(real.observe(first) == first)
+    let seen: Map<quiqed.model.cids.State, bool> = Map.new()
+    let trail: Vec<quiqed.model.cids.Act> = Vec.new()
+    let steps: u64 = 0
+    let agree = walk(m, first, real, depth, memo, mut seen, mut trail, mut steps)
+    if !agree {
+        for a in trail { let _ = dbg(verify.Named.action_name(m, a)) }
+    }
+    let _ = dbg("cids ${m.seqs[0]}+${m.seqs[1]}, depth ${depth}, states once ${memo}: ${steps} steps agree, ${seen.len()} states")
+    assert(agree)
+}
+
+fn bounds(a: u8, b: u8, raise: bool, closes: bool, repeats: bool) -> quiqed.model.cids.Cids {
+    quiqed.model.cids.Cids { mistake: .Correct, seqs: [a, b], flight: 2, raise, closes, blocked: false, repeats }
+}
+
+@timeout(ms: 300_000)
+test "every order of seven steps gives the same on the real connection IDs" {
+    conforms(bounds(4, 3, true, true, true), 7, false)
+}
+
+@timeout(ms: 300_000)
+test "every state of one path gives the same on the real connection IDs" {
+    conforms(bounds(5, 0, true, false, true), 100, true)
+}
+
+@timeout(ms: 300_000)
+test "every state of two paths gives the same on the real connection IDs" {
+    conforms(bounds(3, 2, true, true, false), 100, true)
+}

@@ -1,0 +1,521 @@
+namespace quiqed.model.keys
+
+// Key updates of 1-RTT packets (RFC 9001 section 6, draft-21 sections 2.4 and 2.5): two sides, A
+// and B, two paths, and a network that loses, delays and reorders. Either side may update when the
+// rules allow it, both at the same moment too. A side receives as section 6.5 says: the key phase
+// bit and, for the other phase, the packet number pick one of the previous, current and next keys.
+//
+// What may rightly be lost: a packet whose receiver has updated twice since it was sealed, as the
+// keys of one update back are all that is kept (section 6.5, docs/tls.md), and packets of a
+// closed path. Every other packet that arrives must open.
+//
+// What is left out, and why it cannot hide a mistake (or could):
+// - Keys are numbers. A packet opens when the number tried is the one it was sealed with; the
+//   comparison with the real code is where the AEAD does this.
+// - A packet carries, for each path, the largest number its sender has received, as an ACK frame
+//   does. An update needs no more than one acknowledged number at or above the first of the keys.
+// - Every packet asks for an acknowledgement. The engine ignores ACKs of those that do not, which
+//   only holds updates back.
+// - Time: no key is dropped after three PTOs and no update waits three PTOs (6.5, both SHOULD).
+//   The engine does neither.
+// - Duplicates: the connection refuses a number it has seen. The AEAD limits of section 6.6.
+// - Closing a path happens on both sides at once; one side alone is that side's packets lost.
+// - Sizes: the counts of `Keys`. A third update would only repeat the second.
+
+pub const A: u8 = 0
+pub const B: u8 = 1
+pub const SLOTS: u64 = 3
+// A key number that no packet of ours was sealed with.
+pub const FORGED: u8 = 255
+
+/// Bits of `bad`.
+const BAD_LOST: u8 = 1
+const BAD_OTHER_KEYS: u8 = 2
+const BAD_EARLY: u8 = 4
+const BAD_NONCE: u8 = 8
+const BAD_FORGED: u8 = 16
+const BAD_OLD_ACK: u8 = 32
+
+/// One planted mistake per law, to show that no law holds for a trivial reason.
+@derive(Eq, Ord, Hash, Copy)
+pub enum Mistake {
+    Correct
+    // The keys before an update are dropped with it.
+    DropPrevious
+    // One lowest number of the current keys for all paths.
+    OneLow
+    // Two sets of keys that the phase bit swaps, instead of new ones at each update.
+    TwoKeys
+    // An update without any acknowledgement since the last one.
+    NoAckNeeded
+    // Any acknowledgement allows the next update, also one of an older packet.
+    AnyAck
+    // One first number of the current keys for all paths.
+    OneStart
+    // Only an acknowledgement for path 0 counts.
+    FirstPathOnly
+    // An update before the handshake is confirmed.
+    Unconfirmed
+    // The path ID is left out of the nonce.
+    NoPathNonce
+    // The next keys are taken on the phase bit, before the packet is authenticated.
+    ForgedMoves
+    // The first packet after following the peer's update still leaves with the old keys.
+    LateSendKeys
+}
+
+@derive(Copy)
+pub struct Keys {
+    pub mistake: Mistake
+    // The first update needs no acknowledgement (RFC 9001 section 6.1). The engine asks for one.
+    pub eager: bool
+    // Packets that each side sends at most.
+    pub send_a: u8
+    pub send_b: u8
+    pub flight: u8
+    pub updates: u8
+    pub closes: bool
+    // Whether forged packets are steps of their own. While the laws hold they change no state, and
+    // each state is asked about them anyway.
+    pub forge: bool
+    // Whether each state is also asked that the sides still find each other.
+    pub converge: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct Side {
+    // How many updates the keys have been through. Its parity is the phase bit.
+    pub gen: u8
+    pub confirmed: bool
+    // An ACK came for a packet sent with the current keys.
+    pub acked: bool
+    // Per path: the last number sent, the first sent with the current keys, the lowest and the
+    // largest received, the lowest only of the current keys. 0 for none.
+    pub sent: [u8; 2]
+    pub start: [u8; 2]
+    pub low: [u8; 2]
+    pub big: [u8; 2]
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct State {
+    pub side: [Side; 2]
+    // Packets in flight, sorted downwards, 0 for none.
+    pub net: [u16; 3]
+    // 0, or 1 + the path ID that was closed.
+    pub closed: u8
+    pub bad: u8
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct Packet {
+    pub from: u8
+    pub path: u8
+    pub pn: u8
+    // The keys it was sealed with.
+    pub gen: u8
+    pub ack: [u8; 2]
+}
+
+pub fn Packet.code(p: Packet) -> u16 {
+    1u16 | (p.from.to_u16() << 1u16) | (p.path.to_u16() << 2u16) | (p.pn.to_u16() << 3u16)
+        | (p.gen.to_u16() << 6u16) | (p.ack[0].to_u16() << 8u16) | (p.ack[1].to_u16() << 11u16)
+}
+
+pub fn packet_of(code: u16) -> Packet {
+    Packet {
+        from: ((code >> 1u16) & 1u16).to_u8(),
+        path: ((code >> 2u16) & 1u16).to_u8(),
+        pn: ((code >> 3u16) & 7u16).to_u8(),
+        gen: ((code >> 6u16) & 3u16).to_u8(),
+        ack: [((code >> 8u16) & 7u16).to_u8(), ((code >> 11u16) & 7u16).to_u8()],
+    }
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum Act {
+    Confirm { side: u8 }
+    Send { side: u8, path: u8, update: bool }
+    Deliver { code: u16 }
+    Lose { code: u16 }
+    // The attacker's packet for side `to`, with the phase bit of the other keys: a number of its
+    // own, above all that came, or number 1.
+    Forge { to: u8, path: u8, old: bool }
+    Close { path: u8 }
+}
+
+pub fn State.open_path(s: State, q: u8) -> bool { s.closed != q + 1u8 }
+
+pub fn start() -> State {
+    let side = Side {
+        gen: 0, confirmed: false, acked: false, sent: [0u8; 2], start: [0u8; 2], low: [0u8; 2], big: [0u8; 2],
+    }
+    let s = State { side: [side, side], net: [0u16; 3], closed: 0, bad: 0 }
+    s.side[0].confirmed = true
+    s
+}
+
+pub fn Keys.may_update(m: Keys, x: Side) -> bool {
+    (x.confirmed || m.mistake == .Unconfirmed)
+        && x.gen < m.updates
+        && (x.acked || m.mistake == .NoAckNeeded || (m.eager && x.gen == 0u8))
+}
+
+// The keys of `x` move on by one update.
+fn advance(mut x: Side) {
+    x.gen += 1
+    x.acked = false
+    x.start = [0u8; 2]
+    x.low = [0u8; 2]
+}
+
+// Whether the keys numbered `tried` open a packet sealed with those numbered `sealed`.
+fn Keys.fits(m: Keys, tried: u8, sealed: u8) -> bool {
+    if sealed == FORGED { return false }
+    if m.mistake == .TwoKeys { tried & 1u8 == sealed & 1u8 } else { tried == sealed }
+}
+
+fn Keys.lowest(m: Keys, x: Side, q: u8) -> u8 {
+    let own = x.low[q.to_u64()]
+    if m.mistake != .OneLow { return own }
+    let other = x.low[(1u8 - q).to_u64()]
+    if own == 0u8 || (other != 0u8 && other < own) { other } else { own }
+}
+
+/// Which keys open a packet of path q with this number and phase bit, sealed with keys `sealed`:
+/// their number, or FORGED for none (RFC 9001 section 6.5).
+pub fn Keys.opens_with(m: Keys, x: Side, q: u8, pn: u8, bit: u8, sealed: u8) -> u8 {
+    let i = q.to_u64()
+    if bit == x.gen & 1u8 {
+        return if m.fits(x.gen, sealed) { x.gen } else { FORGED }
+    }
+    // Below all that the current keys opened on this path: the keys before.
+    let low = m.lowest(x, q)
+    let older = x.gen > 0u8 && m.mistake != .DropPrevious && (low == 0u8 || pn < low)
+    // The peer updates again only after an ACK for the current keys, so only after one of its
+    // packets with them was opened here. Its first update needs no ACK.
+    let newer = (x.gen == 0u8 || x.low[0] != 0u8 || x.low[1] != 0u8) && pn > x.big[i]
+    if older && m.fits(x.gen - 1u8, sealed) { return x.gen - 1u8 }
+    if newer && m.fits(x.gen + 1u8, sealed) { return x.gen + 1u8 }
+    FORGED
+}
+
+// Whether a packet of an attacker, with the phase bit of the other keys, would open.
+fn Keys.forged_opens(m: Keys, x: Side, q: u8, pn: u8) -> bool {
+    m.opens_with(x, q, pn, (x.gen & 1u8) ^ 1u8, FORGED) != FORGED
+}
+
+fn Keys.counts(m: Keys, x: Side, q: u64, ack: u8) -> bool {
+    if ack == 0u8 { return false }
+    if m.mistake == .AnyAck { return true }
+    if m.mistake == .FirstPathOnly && q != 0 { return false }
+    let first = x.start[q]
+    if m.mistake == .OneStart {
+        let other = x.start[1 - q]
+        if first == 0u8 || (other != 0u8 && other < first) { first = other }
+    }
+    first != 0u8 && ack >= first
+}
+
+/// The packet arrives at the other side.
+pub fn Keys.receive(m: Keys, mut s: State, p: Packet) {
+    let r = (1u8 - p.from).to_u64()
+    let q = p.path.to_u64()
+    let x = s.side[r]
+    let used = m.opens_with(x, p.path, p.pn, p.gen & 1u8, p.gen)
+    let in_time = x.gen <= p.gen + 1u8
+    if (used != FORGED) != in_time { s.bad |= BAD_LOST }
+    if used == FORGED { return }
+    if used != p.gen { s.bad |= BAD_OTHER_KEYS }
+    if used == x.gen + 1u8 { advance(mut x) }
+    if used == x.gen && (x.low[q] == 0u8 || p.pn < x.low[q]) { x.low[q] = p.pn }
+    if p.pn > x.big[q] { x.big[q] = p.pn }
+    for i: u64 in 0..2 {
+        if !s.open_path(i.to_u8()) { continue }
+        // What acknowledges a packet of the current keys was sealed with them.
+        if x.start[i] != 0u8 && p.ack[i] >= x.start[i] && p.gen < x.gen { s.bad |= BAD_OLD_ACK }
+        if m.counts(x, i, p.ack[i]) { x.acked = true }
+    }
+    s.side[r] = x
+}
+
+/// The next packet of a side on path q, after an update when `update`.
+pub fn Keys.send(m: Keys, mut s: State, from: u8, q: u8, update: bool) -> Packet {
+    let i = q.to_u64()
+    let x = s.side[from.to_u64()]
+    if update {
+        if !x.confirmed { s.bad |= BAD_EARLY }
+        advance(mut x)
+    }
+    let pn = x.sent[i] + 1u8
+    x.sent[i] = pn
+    // A nonce used before with these keys: the same number on the other path, if the path ID is
+    // not part of it.
+    let other = 1 - i
+    if m.mistake == .NoPathNonce && x.start[other] != 0u8 && pn >= x.start[other] && pn <= x.sent[other] {
+        s.bad |= BAD_NONCE
+    }
+    if x.start[i] == 0u8 { x.start[i] = pn }
+    let late = m.mistake == .LateSendKeys && !update && x.gen > 0u8 && x.sent[i] + x.sent[other] > 1u8
+        && x.start[i] == pn && x.start[other] == 0u8
+    s.side[from.to_u64()] = x
+    let gen = if late { x.gen - 1u8 } else { x.gen }
+    Packet { from, path: q, pn, gen, ack: x.big }
+}
+
+fn sort_net(mut s: State) {
+    for i: u64 in 1..SLOTS {
+        let j = i
+        while j > 0 && s.net[j - 1] < s.net[j] {
+            let t = s.net[j]
+            s.net[j] = s.net[j - 1]
+            s.net[j - 1] = t
+            j -= 1
+        }
+    }
+}
+
+pub fn State.in_flight(s: State, code: u16) -> bool {
+    s.net[0] == code || s.net[1] == code || s.net[2] == code
+}
+
+fn take(mut s: State, code: u16) {
+    for i: u64 in 0..SLOTS {
+        if s.net[i] == code {
+            s.net[i] = 0
+            break
+        }
+    }
+    sort_net(mut s)
+}
+
+pub fn Keys.has_room(m: Keys, s: State) -> bool { s.net[m.flight.to_u64() - 1] == 0u16 }
+
+fn Keys.may_send(m: Keys, s: State, side: u8, q: u8) -> bool {
+    let x = s.side[side.to_u64()]
+    let most = if side == A { m.send_a } else { m.send_b }
+    x.sent[0] + x.sent[1] < most && s.open_path(q) && m.has_room(s)
+}
+
+/// The sides hear each other: each sends twice on every open path and all of it arrives. Both
+/// then have the same keys and an ACK for them, so either may update again.
+fn Keys.converges(m: Keys, s: State) -> bool {
+    let t = s
+    for _ in 0..2 {
+        for side: u8 in 0..2u8 {
+            for q: u8 in 0..2u8 {
+                if !t.open_path(q) { continue }
+                let p = m.send(mut t, side, q, false)
+                m.receive(mut t, p)
+            }
+        }
+    }
+    t.side[0].gen == t.side[1].gen && t.side[0].acked && t.side[1].acked
+}
+
+impl verify.Model<State, Act> for Keys {
+    fn init(_m: Self, mut out: Vec<State>) { out.push(start()) }
+
+    fn actions(m: Self, s: State, mut out: Vec<Act>) {
+        for side: u8 in 0..2u8 {
+            if !s.side[side.to_u64()].confirmed { out.push(Act.Confirm { side }) }
+            for path: u8 in 0..2u8 {
+                if m.may_send(s, side, path) {
+                    out.push(Act.Send { side, path, update: false })
+                    // Offered also when the rules forbid it: the real code has to refuse.
+                    if s.side[side.to_u64()].gen < m.updates { out.push(Act.Send { side, path, update: true }) }
+                }
+                if m.forge && s.open_path(path) {
+                    out.push(Act.Forge { to: side, path, old: false })
+                    out.push(Act.Forge { to: side, path, old: true })
+                }
+            }
+        }
+        for i: u64 in 0..SLOTS {
+            let code = s.net[i]
+            if code == 0u16 || (i > 0 && code == s.net[i - 1]) { continue }
+            out.push(Act.Deliver { code })
+            out.push(Act.Lose { code })
+        }
+        if m.closes && s.closed == 0u8 {
+            out.push(Act.Close { path: 0 })
+            out.push(Act.Close { path: 1 })
+        }
+    }
+
+    fn step(m: Self, s: State, a: Act) -> Option<State> {
+        let t = s
+        match a {
+            .Confirm { side } => {
+                if s.side[side.to_u64()].confirmed { return .None }
+                t.side[side.to_u64()].confirmed = true
+            }
+            .Send { side, path, update } => {
+                if !m.may_send(s, side, path) { return .None }
+                if update && !m.may_update(s.side[side.to_u64()]) { return .None }
+                let p = m.send(mut t, side, path, update)
+                t.net[m.flight.to_u64() - 1] = p.code()
+                sort_net(mut t)
+            }
+            .Deliver { code } => {
+                if !s.in_flight(code) { return .None }
+                take(mut t, code)
+                m.receive(mut t, packet_of(code))
+            }
+            .Lose { code } => {
+                if !s.in_flight(code) { return .None }
+                take(mut t, code)
+            }
+            .Forge { to, path, old } => {
+                if !s.open_path(path) { return .None }
+                let x = s.side[to.to_u64()]
+                let pn = if old { 1u8 } else { x.big[path.to_u64()] + 1u8 }
+                if m.forged_opens(x, path, pn) { t.bad |= BAD_FORGED }
+                if m.mistake == .ForgedMoves && x.gen < m.updates && pn > x.big[path.to_u64()] {
+                    advance(mut t.side[to.to_u64()])
+                }
+                if t.side[to.to_u64()].gen != x.gen { t.bad |= BAD_FORGED }
+            }
+            .Close { path } => {
+                if !m.closes || s.closed != 0u8 { return .None }
+                t.closed = path + 1u8
+                // The engine forgets the closed path, and packets for it find no connection.
+                for side: u64 in 0..2 { t.side[side].start[path.to_u64()] = 0 }
+                for i: u64 in 0..SLOTS {
+                    if t.net[i] != 0u16 && packet_of(t.net[i]).path == path { t.net[i] = 0 }
+                }
+                sort_net(mut t)
+            }
+        }
+        .Some(t)
+    }
+
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        let names = [
+            "a packet that arrives in time does not open, or one out of time does",
+            "a packet opens with other keys than sealed it",
+            "a side updates before the handshake is confirmed",
+            "a nonce is used twice",
+            "an attacker's packet changes something",
+            "an acknowledgement comes with older keys than what it acknowledges",
+        ]
+        for i: u8 in 0..6u8 {
+            if (s.bad & (1u8 << i)) != 0u8 {
+                broken.push(verify.FailureId.invariant(names[i.to_u64()], .Custom("law")))
+            }
+        }
+        let a = s.side[0].gen
+        let b = s.side[1].gen
+        if a > b + 1u8 || b > a + 1u8 {
+            broken.push(verify.FailureId.invariant("a side updates while it may not", .Custom("law")))
+        }
+        for to: u8 in 0..2u8 {
+            for q: u8 in 0..2u8 {
+                let x = s.side[to.to_u64()]
+                if s.open_path(q) && (m.forged_opens(x, q, 1) || m.forged_opens(x, q, x.big[q.to_u64()] + 1u8)) {
+                    broken.push(verify.FailureId.invariant("an attacker's packet opens", .Custom("law")))
+                }
+            }
+        }
+        if m.converge && s.bad == 0u8 && !m.converges(s) {
+            broken.push(verify.FailureId.invariant("the sides do not find each other again", .Custom("law")))
+        }
+    }
+}
+
+pub fn who(side: u8) -> str { if side == A { "A" } else { "B" } }
+
+pub fn packet_name(p: Packet) -> str {
+    "${who(p.from)} #${p.pn} of path ${p.path}, keys ${p.gen}, ACK ${p.ack[0]}/${p.ack[1]}"
+}
+
+impl verify.Named<Act> for Keys {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Confirm { side } => "${who(side)} has the handshake confirmed",
+            .Send { side, path, update } => if update { "${who(side)} updates and sends on path ${path}" } else { "${who(side)} sends on path ${path}" },
+            .Deliver { code } => "arrives ${packet_name(packet_of(code))}",
+            .Lose { code } => "lost ${packet_name(packet_of(code))}",
+            .Forge { to, path, old } => {
+                let which = if old { "number 1" } else { "a new number" }
+                "forged packet for ${who(to)} on path ${path}, ${which}"
+            },
+            .Close { path } => "path ${path} is closed",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn model(mistake: Mistake) -> Keys {
+    Keys { mistake, eager: true, send_a: 3, send_b: 3, flight: 2, updates: 2, closes: true, forge: false, converge: false }
+}
+
+fn safety(m: Keys) -> verify.Proof<Act> {
+    let found = verify.spec<Keys, State, Act>(m).try_explore(.{ name: "keys" })
+    match found.verdict {
+        .Proved { stats: .Graph { states, edges, depth, .. } } => {
+            let _ = dbg("keys ${m.send_a}+${m.send_b} packets, ${m.flight} in flight: ${states} states, ${edges} edges, depth ${depth}")
+        }
+        .Violated { detail, witness, .. } => {
+            let _ = dbg(detail.clone())
+            if witness is .Trace { steps, .. } {
+                let _ = dbg("example of ${steps.len()} steps")
+                for a in steps { let _ = dbg(verify.Named.action_name(m, a)) }
+            }
+        }
+        _ => {}
+    }
+    found.verdict
+}
+
+@timeout(ms: 110_000)
+test "no order of events breaks a law of key updates" {
+    let m = model(.Correct)
+    m.converge = true
+    safety(m).assert_proved()
+}
+
+// One more packet in flight, without the closed path.
+@timeout(ms: 110_000)
+test "no order breaks a law with three packets in flight" {
+    let m = model(.Correct)
+    m.flight = 3
+    m.closes = false
+    safety(m).assert_proved()
+}
+
+// 4.5 million states, about a minute: run by hand.
+@skip("by hand: a fourth packet of one side")
+@timeout(ms: 600_000)
+test "no order breaks a law with a fourth packet of one side" {
+    let m = model(.Correct)
+    m.send_a = 4
+    m.converge = true
+    safety(m).assert_proved()
+}
+
+fn caught(mistake: Mistake, what: str) needs { std.test.Asserts } {
+    let m = model(mistake)
+    m.forge = mistake == .ForgedMoves
+    m.converge = mistake == .FirstPathOnly
+    let proof = safety(m)
+    verify.breaks(what, proof, .{ op: .Some(what.clone()) }).assert_caught()
+}
+
+@timeout(ms: 110_000)
+test "each law of key updates fails for its planted mistake" {
+    caught(.DropPrevious, "a packet that arrives in time does not open, or one out of time does")
+    caught(.OneLow, "a packet that arrives in time does not open, or one out of time does")
+    caught(.TwoKeys, "a packet opens with other keys than sealed it")
+    caught(.NoAckNeeded, "a side updates while it may not")
+    caught(.AnyAck, "a side updates while it may not")
+    caught(.OneStart, "a side updates while it may not")
+    caught(.Unconfirmed, "a side updates before the handshake is confirmed")
+    caught(.NoPathNonce, "a nonce is used twice")
+    caught(.ForgedMoves, "an attacker's packet changes something")
+    caught(.LateSendKeys, "an acknowledgement comes with older keys than what it acknowledges")
+    caught(.FirstPathOnly, "the sides do not find each other again")
+}
