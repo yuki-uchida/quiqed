@@ -163,6 +163,8 @@ def decided():
          lambda root, ca, server: server.extensions.append(made.Extension(made.POLICIES, made.seq(), True))),
         # docs/tls.md: unique identifiers, which no CA of the web writes (RFC 5280, 4.1.2.8), refuse.
         ("subjectUniqueID", "no", lambda root, ca, server: server.fields.update(ids=made.tlv(0x82, b"\0"))),
+        # docs/tls.md: only the signatures that the client offers (RFC 8446, 4.4.2.2 asks servers to keep to them).
+        ("ECDSA with SHA-512", "no", lambda root, ca, server: setattr(server, "algorithm", ("ecdsa", 512))),
     ]
     for name, answer, change in cases:
         yield f"decided, {name}", small(change), answer
