@@ -1,0 +1,89 @@
+namespace quiqed.crypto.field25519
+
+priv fn number(words: [u64; 4]) -> std.bigint.BigInt {
+    let out = std.bigint.BigInt.from_u64(0)
+    for i in 0..4u64 {
+        out = out.add(std.bigint.BigInt.from_u64(words[3 - i])).shl(if i == 3 { 0u64 } else { 64u64 })
+    }
+    out
+}
+
+priv fn value(a: Fe) -> std.bigint.BigInt {
+    let out = std.bigint.BigInt.from_u64(0)
+    for i in 0..5u64 {
+        out = out.add(std.bigint.BigInt.from_u64(a.limbs[4 - i])).shl(if i == 4 { 0u64 } else { 51u64 })
+    }
+    out
+}
+
+priv fn p() -> std.bigint.BigInt {
+    std.bigint.BigInt.from_u64(1).shl(255).sub(std.bigint.BigInt.from_u64(19))
+}
+
+/// Whether `got` is `want` modulo p, in the limbs that the functions promise.
+priv fn is(got: Fe, want: std.bigint.BigInt) -> bool fails { std.DivByZero } {
+    for limb in got.limbs {
+        if limb >> 52 != 0 {
+            return false
+        }
+    }
+    let rest = want.rem(p())?
+    let rest = if rest.is_neg() { rest.add(p()) } else { rest }
+    number(to_words(got)) == rest
+}
+
+/// Limbs anywhere below 2^52, often at the edges where carries start.
+priv fn element(mut t: std.Tape) -> Fe {
+    let limbs: [u64; 5] = [0; 5]
+    let kind = t.pick(6)
+    for i in 0..5 {
+        limbs[i] = if kind == 0 {
+            0xfffffffffffff
+        } else if kind == 1 {
+            LOW
+        } else if kind == 2 {
+            if i == 0 { LOW - 19 + t.pick(3) } else { LOW }
+        } else if kind == 3 {
+            if i == 0 { t.pick(2) } else { 0 }
+        } else {
+            t.draw<u64>() >> 12
+        }
+    }
+    Fe { limbs }
+}
+
+priv fn holds(a: Fe, b: Fe, c: Fe) -> bool fails { std.DivByZero } {
+    let (x, y) = (value(a), value(b))
+    let inverse = invert(b)
+    let back = mul(mul(a, b), inverse)
+    let zero = to_words(b) == to_words(Fe { limbs: [0; 5] })
+    is(add(a, b), x.add(y))? && is(sub(a, b), x.sub(y))? && is(mul(a, b), x.mul(y))?
+        && to_words(mul(a, add(b, c))) == to_words(add(mul(a, b), mul(a, c)))
+        && (zero || to_words(back) == to_words(a))
+}
+
+test "arithmetic agrees with big integers, also at the carry edges" {
+    verify.property(seed: 25519, trials: 400) { mut t =>
+        holds(element(mut t), element(mut t), element(mut t)) ?? false
+    }
+}
+
+test "p and what is above it have one representation" {
+    let p_limbs = Fe { limbs: [LOW - 18, LOW, LOW, LOW, LOW] }
+    let ones = Fe { limbs: [LOW, LOW, LOW, LOW, LOW] }
+    let zero: [u64; 4] = [0; 4]
+    let eighteen: [u64; 4] = [18, 0, 0, 0]
+    assert to_words(p_limbs) == zero
+    assert to_words(ones) == eighteen
+    let minus_one = sub(Fe { limbs: [0; 5] }, Fe { limbs: [1, 0, 0, 0, 0] })
+    let one: [u64; 4] = [1, 0, 0, 0]
+    assert to_words(mul(minus_one, minus_one)) == one
+    assert to_words(invert(p_limbs)) == zero
+}
+
+test "words and limbs are the same number" {
+    verify.property(seed: 51, trials: 200) { mut t =>
+        let words: [u64; 4] = [t.draw<u64>(), t.draw<u64>(), t.draw<u64>(), t.draw<u64>() >> 1]
+        value(from_words(words)) == number(words)
+    }
+}

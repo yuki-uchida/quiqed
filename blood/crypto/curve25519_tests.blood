@@ -1,0 +1,133 @@
+namespace quiqed.crypto.curve25519
+
+priv fn hex(text: str) -> Vec<u8> {
+    quiqed.answer.hex(text)
+}
+
+priv fn draw(mut t: std.Tape, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for _ in 0..len {
+        out.push(t.draw<u8>())
+    }
+    out
+}
+
+priv fn flipped(bytes: [u8], mut t: std.Tape) -> Vec<u8> {
+    let bit = t.pick(8 * bytes.len())
+    let out = bytes.to_vec()
+    out[bit / 8] ^= 1u8 << (bit % 8).to_u8()
+    out
+}
+
+priv fn agree(mut t: std.Tape) -> bool {
+    let a = draw(mut t, 32)
+    let b = draw(mut t, 32)
+    let .Some(of_a) = x25519_public(a) else { return false }
+    let .Some(of_b) = x25519_public(b) else { return false }
+    let .Some(left) = x25519(a, of_b) else { return false }
+    let .Some(right) = x25519(b, of_a) else { return false }
+    left == right
+}
+
+test "both sides of an exchange agree" {
+    verify.property(seed: 7748, trials: 40) { mut t => agree(mut t) }
+}
+
+// RFC 7748, 5.2 and 6.1.
+test "the exchange of RFC 7748" {
+    let a = hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    let b = hex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+    let of_a = hex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+    let of_b = hex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+    let shared = hex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+    assert (x25519_public(a) ?? Vec.new()) == of_a
+    assert (x25519_public(b) ?? Vec.new()) == of_b
+    assert (x25519(a, of_b) ?? Vec.new()) == shared
+    assert (x25519(b, of_a) ?? Vec.new()) == shared
+}
+
+test "1000 iterations of RFC 7748" {
+    let k = hex("0900000000000000000000000000000000000000000000000000000000000000")
+    let u = k.clone()
+    for i in 0..1000 {
+        let next = x25519(k, u) ?? Vec.new()
+        u = k
+        k = next
+        if i == 0 {
+            assert k == hex("422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079")
+        }
+    }
+    assert k == hex("684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51")
+}
+
+test "keys of small order and of a wrong length give nothing" {
+    let private: Vec<u8> = Vec.filled(32u64, 5u8)
+    let zero: Vec<u8> = Vec.filled(32u64, 0u8)
+    let one = zero.clone()
+    one[0] = 1
+    assert x25519(private, zero).is_none()
+    assert x25519(private, one).is_none()
+    assert x25519(private[1..], one).is_none()
+    assert x25519(private, private[1..]).is_none()
+    assert x25519_public(private[1..]).is_none()
+}
+
+/// Accepts what it signs, and nothing that differs in one bit. std.crypto signs the same.
+priv fn signs(mut t: std.Tape) -> bool {
+    let seed = draw(mut t, 32)
+    let message = draw(mut t, t.pick(200))
+    let .Some(public) = ed25519_public(seed) else { return false }
+    let .Some(signature) = ed25519_sign(seed, message) else { return false }
+    let other = std.crypto.ed25519_sign_slice(seed, message)
+    let changed = if message.is_empty() {
+        let one: Vec<u8> = [0]
+        one
+    } else {
+        flipped(message, mut t)
+    }
+    signature.view_of() == other
+        && ed25519_verify(public, message, signature)
+        && !ed25519_verify(public, message, flipped(signature, mut t))
+        && !ed25519_verify(flipped(public, mut t), message, signature)
+        && !ed25519_verify(public, changed, signature)
+}
+
+test "signatures are those of std.crypto, verify, and do not survive a flipped bit" {
+    verify.property(seed: 8032, trials: 30) { mut t => signs(mut t) }
+}
+
+// RFC 8032, 7.1, TEST 2.
+test "a signature of RFC 8032" {
+    let seed = hex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+    let public = hex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+    let message = hex("72")
+    let signature = hex("92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00")
+    assert (ed25519_public(seed) ?? Vec.new()) == public
+    assert (ed25519_sign(seed, message) ?? Vec.new()) == signature
+    assert ed25519_verify(public, message, signature)
+}
+
+test "wrong lengths are refused" {
+    let seed: Vec<u8> = Vec.filled(32u64, 5u8)
+    let public = ed25519_public(seed) ?? Vec.new()
+    let signature = ed25519_sign(seed, seed) ?? Vec.new()
+    assert ed25519_verify(public, seed, signature)
+    assert !ed25519_verify(public[1..], seed, signature)
+    assert !ed25519_verify(public, seed, signature[1..])
+    assert ed25519_sign(seed[1..], seed).is_none()
+    assert ed25519_public(seed[1..]).is_none()
+}
+
+test "a signature whose number has the group order added is refused" {
+    let seed: Vec<u8> = Vec.filled(32u64, 5u8)
+    let public = ed25519_public(seed) ?? Vec.new()
+    let signature = ed25519_sign(seed, seed) ?? Vec.new()
+    let order = bytes(ORDER)
+    let carry: u64 = 0
+    for i in 0..32u64 {
+        carry += signature[32 + i].to_u64() + order[i].to_u64()
+        signature[32 + i] = carry.to_u8()
+        carry >>= 8
+    }
+    assert !ed25519_verify(public, seed, signature)
+}

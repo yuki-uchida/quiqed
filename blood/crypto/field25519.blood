@@ -1,0 +1,155 @@
+// Integers modulo p = 2^255 - 19 in five limbs of 51 bits, lowest first.
+//
+// Every function takes limbs below 2^52 and returns such limbs. No time depends on them.
+namespace quiqed.crypto.field25519
+
+@derive(Copy)
+pub struct Fe {
+    limbs: [u64; 5]
+}
+
+const LOW: u64 = 0x7ffffffffffff
+
+/// Moves what is above 51 bits into the next limb and returns what is above the last one.
+priv fn settle(mut a: [u64; 5]) -> u64 {
+    for i in 0..4 {
+        a[i + 1] += a[i] >> 51
+        a[i] &= LOW
+    }
+    let over = a[4] >> 51
+    a[4] &= LOW
+    over
+}
+
+/// For limbs below 2^63.
+priv fn carry(limbs: [u64; 5]) -> Fe {
+    let a = limbs
+    // 2^255 is 19.
+    let over = settle(mut a)
+    a[0] += 19 * over
+    Fe { limbs: a }
+}
+
+pub fn add(a: Fe, b: Fe) -> Fe {
+    let out: [u64; 5] = [0; 5]
+    for i in 0..5 {
+        out[i] = a.limbs[i] + b.limbs[i]
+    }
+    carry(out)
+}
+
+pub fn sub(a: Fe, b: Fe) -> Fe {
+    // 4 p, so that no limb gets negative.
+    let p4: [u64; 5] = [0x1fffffffffffb4, 0x1ffffffffffffc, 0x1ffffffffffffc, 0x1ffffffffffffc, 0x1ffffffffffffc]
+    let out: [u64; 5] = [0; 5]
+    for i in 0..5 {
+        out[i] = a.limbs[i] + p4[i] - b.limbs[i]
+    }
+    carry(out)
+}
+
+/// `sum + x`, both of 128 bits.
+@inline(always)
+priv fn plus(sum: std.u64.Wide, x: std.u64.Wide) -> std.u64.Wide {
+    let (lo, over) = std.u64.add_carry(sum.lo, x.lo, 0)
+    std.u64.Wide { hi: sum.hi.wrapping_add(x.hi).wrapping_add(over), lo }
+}
+
+/// What is above the lowest 51 bits, when that fits in 64.
+@inline(always)
+priv fn above(x: std.u64.Wide) -> u64 {
+    x.hi << 13 | x.lo >> 51
+}
+
+@inline
+pub fn mul(a: Fe, b: Fe) -> Fe {
+    let a0 = a.limbs[0]
+    let a1 = a.limbs[1]
+    let a2 = a.limbs[2]
+    let a3 = a.limbs[3]
+    let a4 = a.limbs[4]
+    let b0 = b.limbs[0]
+    let b1 = b.limbs[1]
+    let b2 = b.limbs[2]
+    let b3 = b.limbs[3]
+    let b4 = b.limbs[4]
+    // 2^255 is 19: what passes the last limb comes back at the first, times 19.
+    let (c1, c2, c3, c4) = (19 * b1, 19 * b2, 19 * b3, 19 * b4)
+    let w0 = plus(plus(plus(plus(a0.mul_wide(b0), a1.mul_wide(c4)), a2.mul_wide(c3)), a3.mul_wide(c2)), a4.mul_wide(c1))
+    let w1 = plus(plus(plus(plus(a0.mul_wide(b1), a1.mul_wide(b0)), a2.mul_wide(c4)), a3.mul_wide(c3)), a4.mul_wide(c2))
+    let w2 = plus(plus(plus(plus(a0.mul_wide(b2), a1.mul_wide(b1)), a2.mul_wide(b0)), a3.mul_wide(c4)), a4.mul_wide(c3))
+    let w3 = plus(plus(plus(plus(a0.mul_wide(b3), a1.mul_wide(b2)), a2.mul_wide(b1)), a3.mul_wide(b0)), a4.mul_wide(c4))
+    let w4 = plus(plus(plus(plus(a0.mul_wide(b4), a1.mul_wide(b3)), a2.mul_wide(b2)), a3.mul_wide(b1)), a4.mul_wide(b0))
+    let w1 = plus(w1, std.u64.Wide { hi: 0, lo: above(w0) })
+    let w2 = plus(w2, std.u64.Wide { hi: 0, lo: above(w1) })
+    let w3 = plus(w3, std.u64.Wide { hi: 0, lo: above(w2) })
+    let w4 = plus(w4, std.u64.Wide { hi: 0, lo: above(w3) })
+    // The last sum has no factor 19. It is below 2^107, so this is below 2^61.
+    carry([(w0.lo & LOW) + 19 * above(w4), w1.lo & LOW, w2.lo & LOW, w3.lo & LOW, w4.lo & LOW])
+}
+
+/// a^(2^n).
+priv fn squares(a: Fe, n: u64) -> Fe {
+    let out = a
+    for _ in 0..n {
+        out = mul(out, out)
+    }
+    out
+}
+
+/// a^(2^250 - 1) and a^11.
+priv fn power(a: Fe) -> (Fe, Fe) {
+    let a2 = mul(a, a)
+    let a9 = mul(squares(a2, 2), a)
+    let a11 = mul(a9, a2)
+    let ones5 = mul(squares(a11, 1), a9)
+    let ones10 = mul(squares(ones5, 5), ones5)
+    let ones20 = mul(squares(ones10, 10), ones10)
+    let ones40 = mul(squares(ones20, 20), ones20)
+    let ones50 = mul(squares(ones40, 10), ones10)
+    let ones100 = mul(squares(ones50, 50), ones50)
+    let ones200 = mul(squares(ones100, 100), ones100)
+    (mul(squares(ones200, 50), ones50), a11)
+}
+
+/// a^(p - 2), the inverse. Zero for zero.
+pub fn invert(a: Fe) -> Fe {
+    let (ones250, a11) = power(a)
+    mul(squares(ones250, 5), a11)
+}
+
+/// a^((p - 5) / 8), which is most of a square root.
+pub fn root(a: Fe) -> Fe {
+    let (ones250, _) = power(a)
+    mul(squares(ones250, 2), a)
+}
+
+/// Little-endian. The highest bit does not count.
+pub fn from_words(w: [u64; 4]) -> Fe {
+    Fe {
+        limbs: [
+            w[0] & LOW,
+            (w[0] >> 51 | w[1] << 13) & LOW,
+            (w[1] >> 38 | w[2] << 26) & LOW,
+            (w[2] >> 25 | w[3] << 39) & LOW,
+            w[3] >> 12 & LOW,
+        ]
+    }
+}
+
+/// The one representation below p.
+pub fn to_words(x: Fe) -> [u64; 4] {
+    let a = carry(x.limbs).limbs
+    // Now a is below 2 p. If it is not below p, 19 more reach 2^255, and a + 19 without the bit
+    // above is a - p.
+    let more = a
+    more[0] += 19
+    a[0] += 19 * settle(mut more)
+    let _ = settle(mut a)
+    [
+        a[0] | a[1] << 51,
+        a[1] >> 13 | a[2] << 38,
+        a[2] >> 26 | a[3] << 25,
+        a[3] >> 39 | a[4] << 12,
+    ]
+}

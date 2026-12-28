@@ -1,0 +1,362 @@
+// X25519 (RFC 7748) and Ed25519 (RFC 8032).
+//
+// Private keys, seeds and all that is computed from them are secret, and the time does not
+// depend on them. The length of a message is not secret.
+namespace quiqed.crypto.curve25519
+
+const ZERO: quiqed.crypto.field25519.Fe = .{ limbs: [0, 0, 0, 0, 0] }
+const ONE: quiqed.crypto.field25519.Fe = .{ limbs: [1, 0, 0, 0, 0] }
+const NINE: quiqed.crypto.field25519.Fe = .{ limbs: [9, 0, 0, 0, 0] }
+const A24: quiqed.crypto.field25519.Fe = .{ limbs: [121665, 0, 0, 0, 0] }
+/// -121665 / 121666.
+const D: quiqed.crypto.field25519.Fe = .{ limbs: [929955233495203, 466365720129213, 1662059464998953, 2033849074728123, 1442794654840575] }
+/// The square root of -1.
+const I: quiqed.crypto.field25519.Fe = .{ limbs: [1718705420411056, 234908883556509, 2233514472574048, 2117202627021982, 765476049583133] }
+/// The number of points in the group that the base point generates.
+const ORDER: [u64; 4] = [0x5812631a5cf5d3ed, 0x14def9dea2f79cd6, 0, 0x1000000000000000]
+
+/// x = X / Z, y = Y / Z, x y = T / Z.
+@derive(Copy)
+priv struct Point {
+    x: quiqed.crypto.field25519.Fe
+    y: quiqed.crypto.field25519.Fe
+    z: quiqed.crypto.field25519.Fe
+    t: quiqed.crypto.field25519.Fe
+}
+
+const IDENTITY: Point = .{ x: ZERO, y: ONE, z: ONE, t: ZERO }
+const BASE: Point = .{
+    x: .{ limbs: [1738742601995546, 1146398526822698, 2070867633025821, 562264141797630, 587772402128613] },
+    y: .{ limbs: [1801439850948184, 1351079888211148, 450359962737049, 900719925474099, 1801439850948198] },
+    z: ONE,
+    t: .{ limbs: [1841354044333475, 16398895984059, 755974180946558, 900171276175154, 1821297809914039] },
+}
+
+priv struct Term {
+    scalar: [u64; 4]
+    point: Point
+}
+
+/// Little-endian.
+priv fn words(bytes: [u8], mut out: [u64]) {
+    for i in 0..8 * out.len() {
+        out[i / 8] |= bytes[i].to_u64() << (8 * (i % 8))
+    }
+}
+
+priv fn words4(bytes: [u8]) -> [u64; 4] {
+    let out: [u64; 4] = [0; 4]
+    words(bytes, mut out)
+    out
+}
+
+priv fn bytes(words: [u64; 4]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(32)
+    for i in 0..32u64 {
+        out.push((words[i / 8] >> (8 * (i % 8))).to_u8())
+    }
+    out
+}
+
+/// A multiple of 8, so that points of small order vanish, with a fixed highest bit.
+priv fn clamp(scalar: [u64; 4]) -> [u64; 4] {
+    let out = scalar
+    out[0] &= 0xfffffffffffffff8
+    out[3] = out[3] & 0x7fffffffffffffff | 0x4000000000000000
+    out
+}
+
+/// `a` for a mask with all bits set, `b` for one with none.
+@inline(always)
+priv fn select(mask: u64, a: quiqed.crypto.field25519.Fe, b: quiqed.crypto.field25519.Fe) -> quiqed.crypto.field25519.Fe {
+    let out: [u64; 5] = [0; 5]
+    for i in 0..5 {
+        out[i] = quiqed.crypto.montgomery.select(mask, a.limbs[i], b.limbs[i])
+    }
+    .{ limbs: out }
+}
+
+/// The u coordinate of a multiple of the point with coordinate `u`.
+priv fn ladder(scalar: [u64; 4], u: quiqed.crypto.field25519.Fe) -> Vec<u8> {
+    // x2 / z2 is the multiple by the bits so far, x3 / z3 the multiple by one more.
+    let x2 = ONE
+    let z2 = ZERO
+    let x3 = u
+    let z3 = ONE
+    let swapped: u64 = 0
+    for k in 0..255u64 {
+        let i = 254 - k
+        let bit = scalar[i / 64] >> (i % 64) & 1
+        let swap = quiqed.crypto.montgomery.mask(swapped ^ bit)
+        swapped = bit
+        let (x, z) = (select(swap, x3, x2), select(swap, z3, z2))
+        x3 = select(swap, x2, x3)
+        z3 = select(swap, z2, z3)
+        let a = quiqed.crypto.field25519.add(x, z)
+        let b = quiqed.crypto.field25519.sub(x, z)
+        let aa = quiqed.crypto.field25519.mul(a, a)
+        let bb = quiqed.crypto.field25519.mul(b, b)
+        let e = quiqed.crypto.field25519.sub(aa, bb)
+        let da = quiqed.crypto.field25519.mul(quiqed.crypto.field25519.sub(x3, z3), a)
+        let cb = quiqed.crypto.field25519.mul(quiqed.crypto.field25519.add(x3, z3), b)
+        let sum = quiqed.crypto.field25519.add(da, cb)
+        let difference = quiqed.crypto.field25519.sub(da, cb)
+        x3 = quiqed.crypto.field25519.mul(sum, sum)
+        z3 = quiqed.crypto.field25519.mul(u, quiqed.crypto.field25519.mul(difference, difference))
+        x2 = quiqed.crypto.field25519.mul(aa, bb)
+        z2 = quiqed.crypto.field25519.mul(e, quiqed.crypto.field25519.add(aa, quiqed.crypto.field25519.mul(e, A24)))
+    }
+    // The last bit of a clamped scalar is 0, so nothing is left swapped.
+    bytes(quiqed.crypto.field25519.to_words(quiqed.crypto.field25519.mul(x2, quiqed.crypto.field25519.invert(z2))))
+}
+
+/// `.None` when the private key does not have 32 bytes.
+pub fn x25519_public(private: [u8]) -> Option<Vec<u8>> {
+    if private.len() != 32 {
+        return .None
+    }
+    .Some(ladder(clamp(words4(private)), NINE))
+}
+
+/// `.None` for keys that do not have 32 bytes, and when the peer sent a point of small order,
+/// for which every private key gives zero.
+pub fn x25519(private: [u8], peer: [u8]) -> Option<Vec<u8>> {
+    if private.len() != 32 || peer.len() != 32 {
+        return .None
+    }
+    let u = quiqed.crypto.field25519.from_words(words4(peer))
+    let shared = ladder(clamp(words4(private)), u)
+    let any: u8 = 0
+    for byte in shared {
+        any |= byte
+    }
+    if quiqed.crypto.montgomery.is_zero(any.to_u64()) != 0 {
+        return .None
+    }
+    .Some(shared)
+}
+
+/// Right for all points, also for equal ones and the identity.
+priv fn plus(p: Point, q: Point) -> Point {
+    let a = quiqed.crypto.field25519.mul(quiqed.crypto.field25519.sub(p.y, p.x), quiqed.crypto.field25519.sub(q.y, q.x))
+    let b = quiqed.crypto.field25519.mul(quiqed.crypto.field25519.add(p.y, p.x), quiqed.crypto.field25519.add(q.y, q.x))
+    let c = quiqed.crypto.field25519.mul(quiqed.crypto.field25519.mul(p.t, q.t), quiqed.crypto.field25519.add(D, D))
+    let zz = quiqed.crypto.field25519.mul(p.z, q.z)
+    let d = quiqed.crypto.field25519.add(zz, zz)
+    let e = quiqed.crypto.field25519.sub(b, a)
+    let f = quiqed.crypto.field25519.sub(d, c)
+    let g = quiqed.crypto.field25519.add(d, c)
+    let h = quiqed.crypto.field25519.add(b, a)
+    .{
+        x: quiqed.crypto.field25519.mul(e, f),
+        y: quiqed.crypto.field25519.mul(g, h),
+        z: quiqed.crypto.field25519.mul(f, g),
+        t: quiqed.crypto.field25519.mul(e, h),
+    }
+}
+
+priv fn double(p: Point) -> Point {
+    let xx = quiqed.crypto.field25519.mul(p.x, p.x)
+    let yy = quiqed.crypto.field25519.mul(p.y, p.y)
+    let zz = quiqed.crypto.field25519.mul(p.z, p.z)
+    let sum = quiqed.crypto.field25519.add(p.x, p.y)
+    let h = quiqed.crypto.field25519.add(xx, yy)
+    let e = quiqed.crypto.field25519.sub(h, quiqed.crypto.field25519.mul(sum, sum))
+    let g = quiqed.crypto.field25519.sub(xx, yy)
+    let f = quiqed.crypto.field25519.add(quiqed.crypto.field25519.add(zz, zz), g)
+    .{
+        x: quiqed.crypto.field25519.mul(e, f),
+        y: quiqed.crypto.field25519.mul(g, h),
+        z: quiqed.crypto.field25519.mul(f, g),
+        t: quiqed.crypto.field25519.mul(e, h),
+    }
+}
+
+/// The sum of the points, each times its scalar.
+priv fn multiply(terms: [Term]) -> Point {
+    let tables: Vec<Point> = Vec.with_capacity(16 * terms.len())
+    for term in terms {
+        let multiple = IDENTITY
+        for _ in 0..16 {
+            tables.push(multiple)
+            multiple = plus(multiple, term.point)
+        }
+    }
+    let out = IDENTITY
+    for k in 0..64u64 {
+        let i = 63 - k
+        for _ in 0..4 {
+            out = double(out)
+        }
+        for n in 0..terms.len() {
+            let digit = terms[n].scalar[i / 16] >> (4 * (i % 16)) & 15
+            // Reads the whole table, since the place that is read could be seen in the cache.
+            let chosen = IDENTITY
+            for j in 0..16u64 {
+                let this = quiqed.crypto.montgomery.is_zero(digit ^ j)
+                let entry = tables[16 * n + j]
+                chosen = .{
+                    x: select(this, entry.x, chosen.x),
+                    y: select(this, entry.y, chosen.y),
+                    z: select(this, entry.z, chosen.z),
+                    t: select(this, entry.t, chosen.t),
+                }
+            }
+            out = plus(out, chosen)
+        }
+    }
+    out
+}
+
+priv fn times(scalar: [u64; 4], point: Point) -> Point {
+    let terms: [Term; 1] = [.{ scalar, point }]
+    multiply(terms)
+}
+
+priv fn encode(p: Point) -> Vec<u8> {
+    let z = quiqed.crypto.field25519.invert(p.z)
+    let y = quiqed.crypto.field25519.to_words(quiqed.crypto.field25519.mul(p.y, z))
+    y[3] |= quiqed.crypto.field25519.to_words(quiqed.crypto.field25519.mul(p.x, z))[0] << 63
+    bytes(y)
+}
+
+priv fn same(a: quiqed.crypto.field25519.Fe, b: quiqed.crypto.field25519.Fe) -> bool {
+    quiqed.crypto.field25519.to_words(a) == quiqed.crypto.field25519.to_words(b)
+}
+
+/// `.None` when the 32 bytes are not the one encoding of a point. The time depends on them.
+priv fn decode(encoded: [u8]) -> Option<Point> {
+    let wanted = words4(encoded)
+    let sign = wanted[3] >> 63
+    wanted[3] &= 0x7fffffffffffffff
+    let y = quiqed.crypto.field25519.from_words(wanted)
+    if quiqed.crypto.field25519.to_words(y) != wanted {
+        return .None
+    }
+    // x^2 = u / v
+    let yy = quiqed.crypto.field25519.mul(y, y)
+    let u = quiqed.crypto.field25519.sub(yy, ONE)
+    let v = quiqed.crypto.field25519.add(quiqed.crypto.field25519.mul(D, yy), ONE)
+    let v3 = quiqed.crypto.field25519.mul(quiqed.crypto.field25519.mul(v, v), v)
+    let v7 = quiqed.crypto.field25519.mul(quiqed.crypto.field25519.mul(v3, v3), v)
+    let x = quiqed.crypto.field25519.mul(
+        quiqed.crypto.field25519.mul(u, v3),
+        quiqed.crypto.field25519.root(quiqed.crypto.field25519.mul(u, v7)),
+    )
+    if !same(quiqed.crypto.field25519.mul(v, quiqed.crypto.field25519.mul(x, x)), u) {
+        x = quiqed.crypto.field25519.mul(x, I)
+        if !same(quiqed.crypto.field25519.mul(v, quiqed.crypto.field25519.mul(x, x)), u) {
+            return .None
+        }
+    }
+    let plain = quiqed.crypto.field25519.to_words(x)
+    let zero: [u64; 4] = [0; 4]
+    if plain == zero && sign == 1 {
+        return .None
+    }
+    if plain[0] & 1 != sign {
+        x = quiqed.crypto.field25519.sub(ZERO, x)
+    }
+    .Some(.{ x, y, z: ONE, t: quiqed.crypto.field25519.mul(x, y) })
+}
+
+/// Whether `x` is below ORDER, and `x - ORDER` in `out`.
+priv fn minus_order(x: [u64; 4], mut out: [u64; 4]) -> u64 {
+    quiqed.crypto.montgomery.minus(x, ORDER, mut out)
+}
+
+/// The remainder of `x / ORDER`, one bit after the other.
+priv fn reduce(x: [u64; 8]) -> [u64; 4] {
+    let rest: [u64; 4] = [0; 4]
+    for k in 0..512u64 {
+        let i = 511 - k
+        let bit = x[i / 64] >> (i % 64) & 1
+        for j in 0..4 {
+            let next = rest[j] >> 63
+            rest[j] = rest[j] << 1 | bit
+            bit = next
+        }
+        let less: [u64; 4] = [0; 4]
+        let negative = quiqed.crypto.montgomery.mask(minus_order(rest, mut less))
+        for j in 0..4 {
+            rest[j] = quiqed.crypto.montgomery.select(negative, rest[j], less[j])
+        }
+    }
+    rest
+}
+
+/// `(a b + c) mod ORDER`.
+priv fn multiply_add(a: [u64; 4], b: [u64; 4], c: [u64; 4]) -> [u64; 4] {
+    let wide: [u64; 8] = [c[0], c[1], c[2], c[3], 0, 0, 0, 0]
+    for i in 0..4 {
+        let carry: u64 = 0
+        for j in 0..4 {
+            let sum = quiqed.crypto.montgomery.mac(a[i], b[j], wide[i + j], carry)
+            wide[i + j] = sum.lo
+            carry = sum.hi
+        }
+        wide[i + 4] = carry
+    }
+    reduce(wide)
+}
+
+priv fn sha512(data: [u8]) -> Vec<u8> {
+    quiqed.crypto.hash_for_now.sha(.Sha512, data)
+}
+
+/// The hash of the parts one after the other, as a number modulo ORDER.
+priv fn challenge(first: [u8], second: [u8], third: [u8]) -> [u64; 4] {
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(first)
+    data.push_bytes(second)
+    data.push_bytes(third)
+    let wide: [u64; 8] = [0; 8]
+    words(sha512(data.view_of()), mut wide)
+    reduce(wide)
+}
+
+/// `.None` when the seed does not have 32 bytes.
+pub fn ed25519_public(seed: [u8]) -> Option<Vec<u8>> {
+    if seed.len() != 32 {
+        return .None
+    }
+    .Some(encode(times(clamp(words4(sha512(seed))), BASE)))
+}
+
+/// Computes the public key again: signing with a wrong one would give away the private key.
+pub fn ed25519_sign(seed: [u8], message: [u8]) -> Option<Vec<u8>> {
+    if seed.len() != 32 {
+        return .None
+    }
+    let secret = sha512(seed)
+    let scalar = clamp(words4(secret))
+    let public = encode(times(scalar, BASE))
+    let nonce = challenge(secret[32..], message, b"")
+    let out = encode(times(nonce, BASE))
+    let k = challenge(out, public, message)
+    for byte in bytes(multiply_add(k, scalar, nonce)) {
+        out.push(byte)
+    }
+    .Some(out)
+}
+
+pub fn ed25519_verify(public: [u8], message: [u8], signature: [u8]) -> bool {
+    if public.len() != 32 || signature.len() != 64 {
+        return false
+    }
+    let scalar = words4(signature[32..])
+    let unused: [u64; 4] = [0; 4]
+    if minus_order(scalar, mut unused) == 0 {
+        return false
+    }
+    let .Some(a) = decode(public) else { return false }
+    let negative = Point {
+        x: quiqed.crypto.field25519.sub(ZERO, a.x),
+        y: a.y,
+        z: a.z,
+        t: quiqed.crypto.field25519.sub(ZERO, a.t),
+    }
+    let k = challenge(signature[..32], public, message)
+    let terms: [Term; 2] = [.{ scalar, point: BASE }, .{ scalar: k, point: negative }]
+    encode(multiply(terms)).view_of() == signature[..32]
+}
