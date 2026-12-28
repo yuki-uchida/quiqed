@@ -24,8 +24,10 @@ def run(*command, cwd=ROOT, skipped=None, **env):
 CHECKS = {
     "Rattle modules": lambda: run(sys.executable, "rattle/check.py"),
     "contracts of the Rattle code": lambda: run(sys.executable, "rattle/prove.py", skipped=3),
-    "Rattle answers of the specifications": lambda: run(sys.executable, "spec/check.py", "rattle", "--only", "hash,aead,curve,rsa,mlkem,tls,x509"),
-    "Blood answers of the specifications": lambda: run(sys.executable, "spec/check.py", "blood", "--only", "hash,aead,curve,rsa,mlkem,tls,x509"),
+    "Rattle answers of the specifications": lambda: run(sys.executable, "spec/check.py", "rattle", "--only", "hash,aead,curve,rsa,mlkem,tls,x509,handshake"),
+    "Blood answers of the specifications": lambda: run(sys.executable, "spec/check.py", "blood", "--only", "hash,aead,curve,rsa,mlkem,tls,x509,handshake"),
+    "Rattle and Blood answer changed handshakes alike": lambda: run(
+        sys.executable, "spec/check.py", "rattle", "blood", "--random-handshake", "8000"),
     "Rattle and Blood give the same answers": lambda: run(sys.executable, "spec/check.py", "rattle", "blood", "--random", "4000"),
     "Rattle and Blood give the same answers on random certificates": lambda: run(sys.executable, "spec/check.py", "rattle", "blood", "--random-x509", "12000"),
     "Blood tests": lambda: run(TOOLS / "bin/blood.exe", "test", "--release", cwd=ROOT / "blood"),

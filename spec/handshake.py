@@ -1,0 +1,961 @@
+"""The questions of the group `handshake`: what the two handshakes say to what arrives.
+
+The other side is played here after RFC 8446. Its flights are signed and its Finished computed over
+what is really sent, so a change is answered by the rule that forbids it and not by a signature that
+no longer fits. An expected answer is the state at the end, with what was learned when it is done.
+An alert is named only where a text names it; "refused" takes any, and "" means that no text
+decides, so that the two languages are only compared with each other.
+"""
+import hashlib
+import hmac
+import random
+from pathlib import Path
+
+import random_x509 as made
+
+NOW = 1800000000
+NAME = b"server.test"
+ALPN = b"chat-1"
+SUITES, GROUPS = "1301,1302,1303", "11ec,001d,0017,0018"
+RETRY = hashlib.sha256(b"HelloRetryRequest").digest()  # RFC 8446, 4.1.3
+INITIAL, HANDSHAKE, ONE_RTT = 0, 1, 2
+EMPTY = hashlib.sha256(b"").digest()
+
+# How to ask a program one question; check.py sets it, for what depends on the bytes it writes.
+ASK = None
+
+
+def u8(n):
+    return bytes([n])
+
+
+def u16(n):
+    return n.to_bytes(2, "big")
+
+
+def u24(n):
+    return n.to_bytes(3, "big")
+
+
+def v8(data):
+    return u8(len(data)) + data
+
+
+def v16(data):
+    return u16(len(data)) + data
+
+
+def v24(data):
+    return u24(len(data)) + data
+
+
+def msg(kind, body):
+    return u8(kind) + v24(body)
+
+
+def u16list(numbers):
+    return v16(b"".join(map(u16, numbers)))
+
+
+def block(extensions):
+    return v16(b"".join(u16(kind) + v16(data) for kind, data in extensions))
+
+
+def protocols(*names):
+    return v16(b"".join(map(v8, names)))
+
+
+def server_name(host, kind=0):
+    return v16(u8(kind) + v16(host))
+
+
+def shares(*offered):
+    return v16(b"".join(u16(group) + v16(key) for group, key in offered))
+
+
+def replaced(extensions, kind, data):
+    """With this data for the extension, which is added at the end if there is none."""
+    if any(found == kind for found, _ in extensions):
+        return [(found, data if found == kind else old) for found, old in extensions]
+    return extensions + [(kind, data)]
+
+
+def without(extensions, kind):
+    return [(found, data) for found, data in extensions if found != kind]
+
+
+def messages(data):
+    out, at = [], 0
+    while at < len(data):
+        end = at + 4 + int.from_bytes(data[at + 1:at + 4], "big")
+        out.append(data[at:end])
+        at = end
+    return out
+
+
+def extensions_at(message):
+    """Where the extensions block of a message starts, for those that are changed here."""
+    body = message[4:]
+    if message[0] == 1:
+        at = 34 + 1 + body[34]
+        at += 2 + int.from_bytes(body[at:at + 2], "big")
+        return 4 + at + 1 + body[at]
+    if message[0] == 2:
+        return 4 + 34 + 1 + body[34] + 3
+    if message[0] == 4:
+        at = 8 + 1 + body[8]
+        return 4 + at + 2 + int.from_bytes(body[at:at + 2], "big")
+    return {8: 4, 13: 4 + 1 + body[0]}.get(message[0])
+
+
+def extensions_of(message):
+    at, end, out = extensions_at(message) + 2, len(message), []
+    while at < end:
+        size = int.from_bytes(message[at + 2:at + 4], "big")
+        out.append((int.from_bytes(message[at:at + 2], "big"), message[at + 4:at + 4 + size]))
+        at += 4 + size
+    return out
+
+
+def with_extensions(message, extensions):
+    return msg(message[0], message[4:extensions_at(message)] + block(extensions))
+
+
+# -- X25519 (RFC 7748, 5) --------------------------------------------------------------------------
+
+def x25519(scalar, point):
+    p = 2**255 - 19
+    k = int.from_bytes(scalar, "little") & (1 << 254) - 8 | 1 << 254
+    u = int.from_bytes(point, "little") & (1 << 255) - 1
+    x2, z2, x3, z3, swap = 1, 0, u, 1, 0
+    for bit in reversed(range(255)):
+        if swap != k >> bit & 1:
+            x2, z2, x3, z3 = x3, z3, x2, z2
+        swap = k >> bit & 1
+        a, b, c, d = x2 + z2, x2 - z2, x3 + z3, x3 - z3
+        aa, bb, da, cb = a * a, b * b, d * a, c * b
+        x3, z3 = (da + cb) ** 2 % p, u * (da - cb) ** 2 % p
+        x2, z2 = aa * bb % p, (aa - bb) * (aa + 121665 * (aa - bb)) % p
+    if swap:
+        x2, z2 = x3, z3
+    return (x2 * pow(z2, p - 2, p) % p).to_bytes(32, "little")
+
+
+# -- The key schedule (RFC 8446, 7.1), with SHA-256 ------------------------------------------------
+
+def mac(key, data):
+    return hmac.new(key, data, hashlib.sha256).digest()
+
+
+def expand(secret, label, context):
+    return mac(secret, u16(32) + v8(b"tls13 " + label) + v8(context) + b"\1")
+
+
+def handshake_secrets(shared, hellos):
+    """The client's and the server's, after the messages up to the ServerHello."""
+    early = mac(bytes(32), bytes(32))
+    secret = mac(expand(early, b"derived", EMPTY), shared)
+    transcript = hashlib.sha256(hellos).digest()
+    return expand(secret, b"c hs traffic", transcript), expand(secret, b"s hs traffic", transcript)
+
+
+def finished(secret, transcript):
+    return msg(20, mac(expand(secret, b"finished", b""), hashlib.sha256(transcript).digest()))
+
+
+def first_of_a_retry(hello):
+    """What stands for the first ClientHello after a HelloRetryRequest (4.4.1)."""
+    return msg(254, hashlib.sha256(hello).digest())
+
+
+# -- Certificates, keys and answers ----------------------------------------------------------------
+
+def certificate_of(key, subject, issuer=None):
+    """For the server's name, or for the root if there is no issuer."""
+    cert = made.Cert(subject, made.name_of(made.attribute(made.CN, subject)), key)
+    cert.issuer = issuer.subject if issuer else cert.subject
+    cert.signer, cert.algorithm = issuer.key if issuer else key, ("ed25519", 0)
+    cert.not_before, cert.not_after = NOW - 86400, NOW + 86400
+    if issuer:
+        cert.alternatives = [made.dns(NAME.decode())]
+        cert.put(made.SAN)
+    else:
+        cert.put(made.BASIC, made.basic(True), True)
+    return cert
+
+
+AUTHORITY = certificate_of(made.key("ed25519", 1), "root")
+ROOT = AUTHORITY.der()
+LEAF = certificate_of(made.key("ed25519", 2), "leaf", AUTHORITY).der()
+# The same Ed25519 key as the leaf's, in PKCS #8 (RFC 8410, 7).
+LEAF_KEY = bytes.fromhex("302e020100300506032b657004220420") + hashlib.sha256(b"ed25519 2").digest()
+
+
+def arriving(*steps):
+    return [f"{level}:{data.hex()}" for level, data in steps]
+
+
+def client(*steps, groups=GROUPS, suites=SUITES):
+    return ("handshake-client", 1, ROOT.hex(), NAME.hex(), NOW, ALPN.hex(), b"client params".hex(), suites, groups,
+            *arriving(*steps))
+
+
+def server(*steps, chain=LEAF, key=LEAF_KEY):
+    return ("handshake-server", 2, chain.hex(), key.hex(), ALPN.hex(), b"server params".hex(), SUITES, GROUPS,
+            *arriving(*steps))
+
+
+def pkcs8(algorithm, private):
+    return made.seq(made.integer(0), algorithm, made.octets(private))
+
+
+def other_keys():
+    """(name, certificate, private key) for the other kinds a server may have."""
+    for size, curve in [(256, "1.2.840.10045.3.1.7"), (384, "1.3.132.0.34")]:
+        key = made.key(f"p{size}", 3)
+        private = made.seq(made.integer(1), made.octets(key.secret.to_bytes(size // 8, "big")))
+        yield f"P-{size}", key, pkcs8(made.seq(made.oid("1.2.840.10045.2.1"), made.oid(curve)), private)
+    rsa = (Path(__file__).parent / "chains" / "random-rsa.der").read_bytes()
+    yield "RSA", made.key("rsa"), pkcs8(made.seq(made.oid("1.2.840.113549.1.1.1"), made.NULL), rsa)
+
+
+def read(answer):
+    """The writes before the first step and after each, then [state, ALPN, parameters, name].
+
+    Writes that follow one another at a level are one: how a stream is cut up means nothing.
+    """
+    groups = [[]]
+    for word in answer.split():
+        if word == "/":
+            groups.append([])
+        elif groups[-1] and word[1:2] == ":" and groups[-1][-1][:2] == word[:2]:
+            groups[-1][-1] += word[2:]
+        else:
+            groups[-1].append(word)
+    return groups[:-1], groups[-1]
+
+
+def written(question, step):
+    """What the program writes in this step, the first before anything arrives."""
+    writes = read(ASK(question))[0]
+    return [(int(word[0]), bytes.fromhex(word[2:].strip("-"))) for word in writes[step]]
+
+
+def meets(answer, expected):
+    state = read(answer)[1]
+    if len(state) != 4:
+        return False
+    if expected == "":
+        return True
+    if expected == "refused":
+        return state[0] not in ("done", "waiting")
+    if " " in expected:
+        return " ".join(state) == expected
+    return state[0] in expected.split("|")
+
+
+def alike(one, other, expected):
+    """"same", "alert" for two refusals that differ where no text names the alert, or "differ"."""
+    (writes, state), (others, another) = read(one), read(other)
+    if (writes, state) == (others, another):
+        return "same"
+    refusals = all(s and s[0] not in ("done", "waiting", "?") for s in (state, another))
+    named = expected not in ("", "refused") and "|" not in expected
+    if refusals and writes == others and state[1:] == another[1:] and not named:
+        return "alert"
+    return "differ"
+
+
+def done(params, name):
+    return f"done {ALPN.hex()} {params.hex()} {name.hex() if name else 'no'}"
+
+
+CLIENT_DONE = done(b"server params", None)
+SERVER_DONE = done(b"client params", NAME)
+
+
+# -- The server, played to our client --------------------------------------------------------------
+
+SERVER_PRIVATE = hashlib.sha256(b"server x25519").digest()
+SHARE = x25519(SERVER_PRIVATE, u8(9) + bytes(31))
+
+
+def p256_base():
+    x, y = made.curve(256).times(1)
+    return b"\4" + x.to_bytes(32, "big") + y.to_bytes(32, "big")
+
+
+def server_hello(extensions=None, random_=None, session=b"", suite=0x1301, compression=0, version=0x0303):
+    if extensions is None:
+        extensions = [(43, u16(0x0304)), (51, u16(0x001D) + v16(SHARE))]
+    body = u16(version) + (random_ or bytes(range(32))) + v8(session) + u16(suite) + u8(compression) + block(extensions)
+    return msg(2, body)
+
+
+def retry(*extensions, **fields):
+    return server_hello([(43, u16(0x0304)), *extensions], random_=RETRY, **fields)
+
+
+def encrypted(extensions=None):
+    return msg(8, block([(16, protocols(ALPN)), (0x39, b"server params")] if extensions is None else extensions))
+
+
+def certificate(entries=None, context=b""):
+    entries = [(LEAF, block([]))] if entries is None else entries
+    return msg(11, v8(context) + v24(b"".join(v24(der) + extensions for der, extensions in entries)))
+
+
+def request(extensions=((13, u16list([0x0403])),), context=b""):
+    return msg(13, v8(context) + block(extensions))
+
+
+def certificate_verify(transcript, scheme=0x0807, damage=0):
+    content = b" " * 64 + b"TLS 1.3, server CertificateVerify\0" + hashlib.sha256(transcript).digest()
+    signature = bytearray(made.key("ed25519", 2).sign(content))
+    signature[0] ^= damage
+    return msg(15, u16(scheme) + v16(bytes(signature)))
+
+
+class Peer:
+    """A server that has heard these ClientHellos of the client."""
+
+    def __init__(self, hello, before=b""):
+        self.before = before + hello
+        share = next(data for kind, data in extensions_of(hello) if kind == 51)
+        at = 2
+        while share[at:at + 2] != u16(0x001D):
+            at += 4 + int.from_bytes(share[at + 2:at + 4], "big")
+        self.shared = x25519(SERVER_PRIVATE, share[at + 4:at + 36])
+
+    def flight(self, hello=None, ee=None, cert=None, asked=None, verify=None, fin=None):
+        """The ServerHello and the messages behind it; `verify` and `fin` change the two that prove it."""
+        hello = hello or server_hello()
+        secret = handshake_secrets(self.shared, self.before + hello)[1]
+        sent = [ee or encrypted(), *([asked] if asked else []), cert or certificate()]
+        transcript = self.before + hello + b"".join(sent)
+        sent.append(verify(transcript) if verify else certificate_verify(transcript))
+        proof = finished(secret, self.before + hello + b"".join(sent))
+        sent.append(fin(proof) if fin else proof)
+        return hello, sent
+
+    def arrives(self, **changes):
+        hello, sent = self.flight(**changes)
+        return [(INITIAL, hello), (HANDSHAKE, b"".join(sent))]
+
+
+# -- The questions of the client -------------------------------------------------------------------
+
+# Extensions of RFC 8446, 4.2 (and QUIC's own), each with data that is in order somewhere.
+EXAMPLES = {
+    0: server_name(NAME), 1: u8(1), 5: u8(1) + u16(0) + u16(0), 10: u16list([0x001D]), 13: u16list([0x0807]),
+    14: u16list([1]) + v8(b""), 15: u8(1), 16: protocols(ALPN), 18: b"", 19: v8(b"\0"), 20: v8(b"\0"), 21: bytes(4),
+    41: v16(v16(b"i") + bytes(4)) + v16(v8(bytes(32))), 42: b"", 43: v8(u16(0x0304)), 44: v16(b"c"), 45: v8(b"\1"),
+    47: v16(v16(b"0\0")), 48: v16(b""), 49: b"", 50: u16list([0x0807]), 51: shares(), 0x39: b"params",
+}
+# The messages each may be in (the table of 4.2; RFC 9001, 8.2 for 0x39).
+PLACES = {
+    0: "CH EE", 1: "CH EE", 5: "CH CR CT", 10: "CH EE", 13: "CH CR", 14: "CH EE", 15: "CH EE", 16: "CH EE",
+    18: "CH CR CT", 19: "CH EE", 20: "CH EE", 21: "CH", 41: "CH SH", 42: "CH EE NST", 43: "CH SH HRR",
+    44: "CH HRR", 45: "CH", 47: "CH CR", 48: "CR", 49: "CH", 50: "CH CR", 51: "CH SH HRR", 0x39: "CH EE",
+}
+# Those a handshake here has reason to know, which it may not take for unknown where they do not belong.
+KNOWN = {0, 10, 13, 16, 41, 42, 43, 44, 45, 50, 51}
+UNKNOWN = 0x0A0A
+
+
+def unasked(kind, place, offered):
+    """The alert for an extension in an answer of the server (RFC 8446, 4.2); None if it may be there."""
+    allowed = place in PLACES.get(kind, "").split()
+    if kind in offered or kind == 44 and place == "HRR":
+        return None if allowed else "12f"
+    return "16e" if allowed or kind not in PLACES else "12f|16e"
+
+
+def client_cases():
+    hello = written(client(), 0)[0][1]
+    peer = Peer(hello)
+    offered = {kind for kind, _ in extensions_of(hello)}
+    true = peer.arrives()
+
+    def case(name, expected, *steps, **config):
+        yield f"client, {name}", client(*steps, **config), expected
+
+    def flight(name, expected, **changes):
+        yield from case(name, expected, *peer.arrives(**changes))
+
+    def hello_case(name, expected, **fields):
+        yield from case(name, expected, (INITIAL, server_hello(**fields)))
+
+    yield from case("the true flight", CLIENT_DONE, *true)
+    yield from case("its bytes one at a time", CLIENT_DONE, true[0],
+                    *[(HANDSHAKE, true[1][1][i:i + 1]) for i in range(len(true[1][1]))])
+    yield from case("ServerHello at the Handshake level", "refused", (HANDSHAKE, true[0][1]))
+    yield from case("flight at the Initial level", "refused", true[0], (INITIAL, true[1][1]))
+    yield from case("flight at the 1-RTT level", "refused", true[0], (ONE_RTT, true[1][1]))
+    # RFC 9001, 4.1.3: nothing may be left of a level when the next one's keys are there.
+    yield from case("a byte behind the ServerHello", "a", (INITIAL, true[0][1] + b"\x08"))
+
+    # -- other choices: what is written for them is compared
+    for groups in OTHER_GROUPS:
+        yield from case(f"groups {groups}", "waiting", groups=groups)
+    for groups, asked_for in [("001d,0017,0018", 0x0018), ("001d,0017,11ec", 0x11EC), ("0018,001d,0017", 0x0017)]:
+        yield from case(f"a retry for {asked_for:#06x} of groups {groups}", "waiting",
+                        (INITIAL, retry((51, u16(asked_for)))), groups=groups)
+    yield from case("one suite", "waiting", suites="1303")
+
+    # -- ServerHello
+    version, share = (43, u16(0x0304)), (51, u16(0x001D) + v16(SHARE))
+    yield from hello_case("legacy_version 0x0300", "146", version=0x0300)
+    yield from hello_case("legacy_version 0x0304", "", version=0x0304)
+    yield from hello_case("another session id", "12f", session=b"x")
+    yield from hello_case("a suite not offered", "12f", suite=0x1304)
+    yield from hello_case("compression", "refused", compression=1)
+    yield from hello_case("no supported_versions", "146", extensions=[share])
+    yield from hello_case("TLS 1.2 selected", "12f", extensions=[(43, u16(0x0303)), share])
+    yield from hello_case("downgrade mark", "12f|146", extensions=[share], random_=bytes(24) + b"DOWNGRD\1")
+    yield from hello_case("no key_share", "refused", extensions=[version])
+    for name, expected, data in [
+        ("of a group without a share", "12f", u16(0x0017) + v16(p256_base())),
+        ("of a group not offered", "12f", u16(0x0100) + v16(b"k")),
+        ("of one byte", "refused", u16(0x001D) + v16(b"k")),
+        ("of zeros", "refused", u16(0x001D) + v16(bytes(32))),
+        ("with a byte behind", "132", share[1] + b"\0"),
+        ("empty", "132", b""),
+    ]:
+        yield from hello_case(f"a share {name}", expected, extensions=[version, (51, data)])
+    yield from hello_case("supported_versions empty", "132", extensions=[(43, b""), share])
+    yield from hello_case("supported_versions twice", "refused", extensions=[version, version, share])
+    yield from hello_case("key_share twice", "refused", extensions=[version, share, share])
+    for kind in [*EXAMPLES, UNKNOWN]:
+        if kind not in (43, 51):
+            yield from hello_case(f"extension {kind} in ServerHello", unasked(kind, "SH", offered),
+                                  extensions=[version, share, (kind, EXAMPLES.get(kind, b""))])
+    yield from case("ServerHello with a byte behind", "132", (INITIAL, msg(2, server_hello()[4:] + b"\0")))
+    yield from case("ServerHello cut short", "132", (INITIAL, msg(2, b"\3\3")))
+
+    # -- HelloRetryRequest
+    def asked(name, expected, *extensions, **fields):
+        yield from case(f"retry {name}", expected, (INITIAL, retry(*extensions, **fields)))
+
+    p256 = (51, u16(0x0017))
+    yield from asked("that changes nothing", "12f")
+    yield from asked("for p256", "waiting", p256)
+    for group in [0x001D, 0x11EC, 0x0100]:
+        yield from asked(f"for group {group:#06x}", "12f", (51, u16(group)))
+    yield from asked("with a cookie", "waiting", (44, v16(b"c")))
+    for name, data in [("empty", v16(b"")), ("without data", b""), ("with a byte behind", v16(b"c") + b"\0")]:
+        yield from asked(f"with a cookie {name}", "132", (44, data))
+    # The second ClientHello is the first with the cookie, and a message here has 64 KiB at most
+    # (docs/tls.md), so this is the longest that fits.
+    most = 0x10000 - (len(hello) - 4) - 6
+    for length in [16382, 16383, 60000, most]:
+        yield from asked(f"with a cookie of {length} bytes", "waiting", (44, v16(bytes(length))))
+    yield from asked("with a cookie too long to return", "12f", (44, v16(bytes(most + 1))))
+    yield from asked("with two cookies", "refused", (44, v16(b"c")), (44, v16(b"c")))
+    yield from asked("with a suite not offered", "12f", p256, suite=0x1304)
+    yield from asked("with another session id", "12f", p256, session=b"x")
+    yield from asked("with compression", "refused", p256, compression=1)
+    yield from asked("of legacy_version 0x0300", "146", p256, version=0x0300)
+    yield from case("retry without supported_versions", "146", (INITIAL, server_hello([p256], random_=RETRY)))
+    yield from case("retry for TLS 1.2", "12f", (INITIAL, server_hello([(43, u16(0x0303)), p256], random_=RETRY)))
+    yield from asked("with half a key_share", "132", (51, b"\0"))
+    for kind in [*EXAMPLES, UNKNOWN]:
+        if kind not in (43, 44, 51):
+            yield from asked(f"with extension {kind}", unasked(kind, "HRR", offered), p256, (kind, EXAMPLES.get(kind, b"")))
+
+    first = (INITIAL, retry(p256))
+    good = [version, (51, u16(0x0017) + v16(p256_base()))]
+    for name, expected, second in [
+        ("a second retry", "10a", retry(p256)),
+        ("the group asked for", "waiting", server_hello(good)),
+        ("the group from before", "12f", server_hello()),
+        ("another suite", "12f", server_hello(good, suite=0x1302)),
+        ("another suite of the same hash", "12f", server_hello(good, suite=0x1303)),
+        ("no share", "refused", server_hello([version])),
+    ]:
+        yield from case(f"after a retry, {name}", expected, first, (INITIAL, second))
+    cookie = retry((44, v16(b"c")))
+    second = written(client((INITIAL, cookie)), 1)[0][1]
+    after = Peer(second, before=first_of_a_retry(hello) + cookie)
+    yield from case("after a retry with a cookie, the true flight", CLIENT_DONE, (INITIAL, cookie), *after.arrives())
+
+    # -- EncryptedExtensions
+    base = [(16, protocols(ALPN)), (0x39, b"server params")]
+    for kind in [*EXAMPLES, UNKNOWN]:
+        if kind not in (16, 0x39):
+            data = b"" if kind == 0 else EXAMPLES.get(kind, b"")
+            expected = unasked(kind, "EE", offered) or CLIENT_DONE
+            yield from flight(f"extension {kind} in EncryptedExtensions", expected, ee=encrypted(base + [(kind, data)]))
+    for name, expected, extensions in [
+        ("no ALPN", "178", without(base, 16)),  # RFC 9001, 8.1
+        ("no transport parameters", "16d", without(base, 0x39)),  # RFC 9001, 8.2
+        ("empty transport parameters", "", replaced(base, 0x39, b"")),
+        ("server_name with data", "refused", base + [(0, b"x")]),
+        ("supported_groups empty", "132", base + [(10, b"")]),
+        ("supported_groups of one byte", "132", base + [(10, b"\0")]),
+        ("supported_groups without a group", "132", base + [(10, u16list([]))]),
+        ("ALPN empty", "132", replaced(base, 16, b"")),
+        ("ALPN without a name", "132", replaced(base, 16, protocols())),
+        ("ALPN with an empty name", "132", replaced(base, 16, protocols(b""))),
+        ("ALPN with a byte behind", "132", replaced(base, 16, protocols(ALPN) + b"\0")),
+        ("ALPN with two names", "refused", replaced(base, 16, protocols(ALPN, b"h3"))),
+        ("ALPN with a name not offered", "refused", replaced(base, 16, protocols(b"h3"))),
+        ("ALPN twice", "refused", base + [base[0]]),
+        ("transport parameters twice", "refused", base + [base[1]]),
+        ("server_name twice", "refused", base + [(0, b""), (0, b"")]),
+    ]:
+        yield from flight(f"EncryptedExtensions, {name}", expected, ee=encrypted(extensions))
+    yield from flight("EncryptedExtensions with a byte behind", "132", ee=msg(8, encrypted()[4:] + b"\0"))
+    yield from flight("EncryptedExtensions without a body", "132", ee=msg(8, b""))
+
+    # -- Certificate and CertificateRequest
+    leaf = (LEAF, block([]))
+    for kind in [*EXAMPLES, UNKNOWN]:
+        entry = (LEAF, block([(kind, EXAMPLES.get(kind, b""))]))
+        yield from flight(f"extension {kind} in Certificate", unasked(kind, "CT", offered), cert=certificate([entry]))
+    for name, expected, message in [
+        ("with a context", "refused", certificate(context=b"c")),
+        ("without a certificate", "132", certificate([])),  # RFC 8446, 4.4.2.4
+        ("with an empty certificate", "132", certificate([(b"", block([]))])),
+        ("that is no certificate", "refused", certificate([(b"junk", block([]))])),
+        ("with a byte behind", "132", msg(11, certificate()[4:] + b"\0")),
+        ("with half an extension", "132", certificate([(LEAF, v16(b"\0"))])),
+        ("with junk behind the leaf", "", certificate([leaf, (b"junk", block([]))])),
+        ("of the root", "refused", certificate([(ROOT, block([]))])),
+    ]:
+        yield from flight(f"a Certificate {name}", expected, cert=message)
+
+    algorithms = (13, u16list([0x0403]))
+    yield from flight("a CertificateRequest", CLIENT_DONE, asked=request())
+    for name, expected, message in [
+        ("without signature_algorithms", "16d", request([])),
+        ("with a context", "refused", request(context=b"c")),
+        ("with an unknown extension", CLIENT_DONE, request([algorithms, (UNKNOWN, b"")])),
+        ("with an empty signature_algorithms", "132", request([(13, b"")])),
+        ("without a scheme", "132", request([(13, u16list([]))])),
+        ("with signature_algorithms twice", "refused", request([algorithms, algorithms])),
+        ("with a byte behind", "132", msg(13, request()[4:] + b"\0")),
+    ]:
+        yield from flight(f"a CertificateRequest {name}", expected, asked=message)
+    for kind, data in EXAMPLES.items():
+        if kind != 13:
+            allowed = "CR" in PLACES[kind].split()
+            expected = CLIENT_DONE if allowed else "12f" if kind in KNOWN else ""
+            yield from flight(f"extension {kind} in CertificateRequest", expected, asked=request([algorithms, (kind, data)]))
+
+    # -- CertificateVerify, Finished and their order
+    body = certificate_verify(b"")[4:]
+    for name, expected, verify in [
+        ("that does not fit", "133", lambda t: certificate_verify(t, damage=1)),  # decrypt_error, 4.4.3
+        ("of a scheme not offered", "refused", lambda t: certificate_verify(t, scheme=0x0201)),
+        ("of another kind of key", "refused", lambda t: certificate_verify(t, scheme=0x0403)),
+        ("empty", "132", lambda t: msg(15, b"")),
+        ("with a byte behind", "132", lambda t: msg(15, body + b"\0")),
+    ]:
+        yield from flight(f"a CertificateVerify {name}", expected, verify=verify)
+    for name, expected, fin in [
+        ("that does not fit", "133", lambda f: f[:-1] + u8(f[-1] ^ 1)),
+        ("a byte short", "132|133", lambda f: msg(20, f[4:-1])),
+        ("a byte long", "132|133", lambda f: msg(20, f[4:] + b"\0")),
+    ]:
+        yield from flight(f"a Finished {name}", expected, fin=fin)
+    ee, cert, cv, fin = peer.flight()[1]
+    for name, sent in [
+        ("without EncryptedExtensions", [cert, cv, fin]), ("EncryptedExtensions twice", [ee, ee, cert, cv, fin]),
+        ("without Certificate", [ee, cv, fin]), ("without CertificateVerify", [ee, cert, fin]),
+        ("Finished alone", [ee, fin]), ("Certificate twice", [ee, cert, cert, cv, fin]),
+        ("a CertificateRequest behind Certificate", [ee, cert, request(), cv, fin]),
+        ("two CertificateRequests", [ee, request(), request(), cert, cv, fin]),
+        ("a ticket in the handshake", [ee, msg(4, bytes(13)), cert, cv, fin]),
+        ("a ClientHello", [hello]), ("EndOfEarlyData", [msg(5, b"")]),
+        ("KeyUpdate", [ee, msg(24, b"\0")]),  # RFC 9001, 6
+    ]:
+        yield from case(f"order, {name}", "10a", true[0], (HANDSHAKE, b"".join(sent)))
+
+    # -- headers without their bodies
+    for level, before in [(INITIAL, []), (HANDSHAKE, true[:1])]:
+        where = "first" if level == INITIAL else "after ServerHello"
+        yield from case(f"{where}, part of a header", "waiting", *before, (level, b"\x02"))
+        yield from case(f"{where}, the header of a Finished", "10a", *before, (level, b"\x14\0\0\x20"))
+        kind = u8(2 if level == INITIAL else 8)
+        yield from case(f"{where}, a header of 64 KiB", "waiting", *before, (level, kind + u24(0x10000)))
+        yield from case(f"{where}, a header above 64 KiB", "refused", *before, (level, kind + u24(0x10001)))
+
+    # -- after the handshake
+    def later(name, expected, data, level=ONE_RTT):
+        yield from case(f"when done, {name}", expected, *true, (level, data))
+
+    def ticket(extensions=(), label=b"t"):
+        return msg(4, bytes(8) + v8(b"n") + v16(label) + block(extensions))
+
+    yield from later("a ticket", CLIENT_DONE, ticket())
+    yield from later("two tickets", CLIENT_DONE, ticket() * 2)
+    yield from later("a ticket for early data", CLIENT_DONE, ticket([(42, b"\xff" * 4)]))
+    yield from later("a ticket for less early data", "a", ticket([(42, u16(0) + u16(1))]))  # RFC 9001, 4.6.1
+    yield from later("a ticket with half early_data", "132", ticket([(42, b"\xff")]))
+    yield from later("an empty ticket", "132", ticket(label=b""))
+    yield from later("a ticket with an unknown extension", CLIENT_DONE, ticket([(UNKNOWN, b"")]))
+    yield from later("a ticket with an extension twice", "refused", ticket([(UNKNOWN, b""), (UNKNOWN, b"")]))
+    yield from later("a ticket with a byte behind", "132", msg(4, ticket()[4:] + b"\0"))
+    for kind in sorted(KNOWN - {42}):
+        yield from later(f"a ticket with extension {kind}", "12f", ticket([(kind, EXAMPLES[kind])]))
+    yield from later("KeyUpdate", "10a", msg(24, b"\0"))
+    yield from later("CertificateRequest", "a", request(context=b"c"))  # RFC 9001, 4.4
+    yield from later("Finished again", "10a", true[1][1][-36:])
+    yield from later("EndOfEarlyData", "10a", msg(5, b""))
+    yield from later("a ticket at the Handshake level", "refused", ticket(), HANDSHAKE)
+    yield from later("the header of a KeyUpdate", "10a", b"\x18\0\0\x20")
+
+
+# -- The questions of the server -------------------------------------------------------------------
+
+OTHER_GROUPS = ["11ec", "001d", "0017,001d", "0017,0018", "0018,0017,11ec"]
+
+PRIVATE = hashlib.sha256(b"client x25519").digest()
+OFFERED = [
+    (0, server_name(NAME)), (10, u16list([0x001D, 0x0017])), (13, u16list([0x0807, 0x0403, 0x0804])),
+    (16, protocols(ALPN)), (43, v8(u16(0x0304))), (51, shares((0x001D, x25519(PRIVATE, u8(9) + bytes(31))))),
+    (0x39, b"client params"),
+]
+
+
+def client_hello(extensions=OFFERED, version=0x0303, random_=bytes(range(32, 64)), session=b"",
+                 suites=(0x1301, 0x1302, 0x1303), compression=b"\0"):
+    body = u16(version) + random_ + v8(session) + u16list(suites) + v8(compression) + block(extensions)
+    return msg(1, body)
+
+
+def proof(answered, hellos, shared):
+    """The client's Finished for what the server wrote, whose own has to fit."""
+    hello, flight = answered[0][1], b"".join(data for level, data in answered if level == HANDSHAKE)
+    client_secret, server_secret = handshake_secrets(shared, hellos + hello)
+    sent = messages(flight)
+    transcript = hellos + hello + b"".join(sent[:-1])
+    assert sent[-1] == finished(server_secret, transcript), "the Finished of the server does not fit"
+    return finished(client_secret, hellos + hello + flight)
+
+
+def server_cases():
+    hello = client_hello()
+
+    def case(name, expected, *steps):
+        yield f"server, {name}", server(*steps), expected
+
+    def with_fields(name, expected, **fields):
+        yield from case(name, expected, (INITIAL, client_hello(**fields)))
+
+    def offering(name, expected, extensions):
+        yield from with_fields(name, expected, extensions=extensions)
+
+    answered = written(server((INITIAL, hello)), 1)
+    shared = x25519(PRIVATE, dict(extensions_of(answered[0][1]))[51][4:])
+    last = proof(answered, hello, shared)
+    true = [(INITIAL, hello), (HANDSHAKE, last)]
+    yield from case("a ClientHello", "waiting", true[0])
+    yield from case("the true handshake", SERVER_DONE, *true)
+    yield from case("the ClientHello in pieces", "waiting", *[(INITIAL, hello[i:i + 7]) for i in range(0, len(hello), 7)])
+
+    # -- hellos with other shares, and the server's other kinds of keys
+    for groups in [GROUPS, *OTHER_GROUPS]:
+        theirs = written(client(groups=groups), 0)[0][1]
+        yield from case(f"the ClientHello of a client with groups {groups}", "waiting", (INITIAL, theirs))
+    schemes = replaced(OFFERED, 13, u16list([0x0403, 0x0503, 0x0804, 0x0805, 0x0806]))
+    for name, key, private in other_keys():
+        chain = certificate_of(key, "leaf", AUTHORITY).der()
+        theirs = client_hello(schemes)
+        ours = server((INITIAL, theirs), chain=chain, key=private)
+        yield f"server, with a key of {name}", ours, "waiting"
+        answered = written(ours, 1)
+        proven = proof(answered, theirs, x25519(PRIVATE, dict(extensions_of(answered[0][1]))[51][4:]))
+        yield f"server, the true handshake with a key of {name}", server(
+            (INITIAL, theirs), (HANDSHAKE, proven), chain=chain, key=private), SERVER_DONE
+
+    # -- the fields
+    yield from with_fields("legacy_version 0x0300", "146", version=0x0300)
+    yield from with_fields("legacy_version 0x0304", "", version=0x0304)
+    yield from with_fields("a session id", "a", session=b"x")  # RFC 9001, 8.4
+    yield from with_fields("a session id of 33 bytes", "refused", session=bytes(33))
+    yield from with_fields("another compression", "12f", compression=b"\1")
+    yield from with_fields("two compressions", "12f", compression=b"\0\1")
+    yield from with_fields("no compression", "12f|132", compression=b"")
+    yield from with_fields("no suite it knows", "128|147", suites=(0x1304,))
+    yield from with_fields("no suite", "132", suites=())
+    yield from with_fields("an unknown suite first", "waiting", suites=(0x0A0A, 0x1303))
+    yield from case("no extensions", "146", (INITIAL, msg(1, hello[4:extensions_at(hello)])))
+    yield from case("a byte behind", "132", (INITIAL, msg(1, hello[4:] + b"\0")))
+    yield from case("a body of two bytes", "132", (INITIAL, msg(1, b"\3\3")))
+
+    # -- what has to be there (RFC 8446, 9.2; RFC 9001, 8)
+    for kind, expected in [(43, "146"), (10, "16d"), (51, "16d"), (13, "16d"), (16, "178"), (0x39, "16d"), (0, "waiting")]:
+        yield from offering(f"without extension {kind}", expected, without(OFFERED, kind))
+
+    # -- every extension
+    parsed = {0, 10, 13, 16, 43, 44, 45, 50, 51}
+    modes = (45, v8(b"\1"))
+    for kind in [*EXAMPLES, UNKNOWN]:
+        if kind in (41, 0x39):
+            continue
+        data = EXAMPLES.get(kind, b"")
+        base = without(OFFERED, kind)
+        if kind not in dict(OFFERED):
+            expected = "12f" if kind == 48 else "" if kind in (44, 51) else "waiting"
+            yield from offering(f"with extension {kind}", expected, OFFERED + [(kind, data)])
+        empty = "12f" if kind == 48 else "waiting" if kind in (21, 42) else "132" if kind in parsed else ""
+        yield from offering(f"extension {kind} empty", empty, replaced(OFFERED, kind, b""))
+        full = dict(OFFERED).get(kind, data)
+        wrong = "132" if kind in parsed | {42} else ""
+        yield from offering(f"extension {kind} with a byte behind", wrong, replaced(OFFERED, kind, full + b"\0"))
+        yield from offering(f"extension {kind} twice", "refused", base + [(kind, full), (kind, full)])
+    psk = (41, EXAMPLES[41])
+    for name, expected, extensions in [
+        ("a pre_shared_key with its modes", "waiting", OFFERED + [modes, psk]),
+        ("a pre_shared_key without modes", "16d", OFFERED + [psk]),
+        ("a pre_shared_key that is not last", "12f", [modes, psk] + OFFERED),
+        ("an empty pre_shared_key", "132", OFFERED + [modes, (41, b"")]),
+        ("a pre_shared_key with a byte behind", "132", OFFERED + [modes, (41, EXAMPLES[41] + b"\0")]),
+        ("a pre_shared_key twice", "refused", OFFERED + [modes, psk, psk]),
+        ("transport parameters twice", "refused", OFFERED + [OFFERED[-1]]),
+        ("empty transport parameters", "", replaced(OFFERED, 0x39, b"")),
+    ]:
+        yield from offering(name, expected, extensions)
+
+    # -- groups, shares, schemes, protocols and names
+    def groups(*listed):
+        return lambda *keys: replaced(replaced(OFFERED, 10, u16list(listed)), 51, shares(*keys))
+
+    key = dict(OFFERED)[51][6:]
+    for name, expected, extensions in [
+        ("no share", "waiting", replaced(OFFERED, 51, shares())),
+        ("a share of a group not listed", "", groups(0x0017)((0x001D, key))),
+        ("two shares of one group", "", groups(0x001D)((0x001D, key), (0x001D, key))),
+        ("a share of 31 bytes", "refused", groups(0x001D)((0x001D, key[:-1]))),
+        ("a share of zeros", "refused", groups(0x001D)((0x001D, bytes(32)))),
+        ("a share of p256", "waiting", groups(0x0017)((0x0017, p256_base()))),
+        ("a point off p256", "refused", groups(0x0017)((0x0017, b"\4" + bytes(64)))),
+        ("a compressed point", "refused", groups(0x0017)((0x0017, b"\2" + p256_base()[1:33]))),
+        ("a short hybrid share", "refused", groups(0x11EC)((0x11EC, bytes(1215)))),
+        ("a hybrid share of ones", "refused", groups(0x11EC)((0x11EC, b"\xff" * 1216))),
+        ("no group in common", "128|147", groups(0x0100)((0x0100, b"k"))),
+        ("no scheme for the key", "128", replaced(OFFERED, 13, u16list([0x0401]))),
+        ("another protocol", "178", replaced(OFFERED, 16, protocols(b"h3"))),
+        ("an empty protocol name", "132", replaced(OFFERED, 16, protocols(b"", ALPN))),
+        ("no protocol name", "132", replaced(OFFERED, 16, protocols())),
+        ("two host names", "refused", replaced(OFFERED, 0, v16((u8(0) + v16(b"a")) * 2))),
+        ("an empty host name", "132", replaced(OFFERED, 0, server_name(b""))),
+        ("a name of another type", "", replaced(OFFERED, 0, server_name(b"a", 1))),
+    ]:
+        yield from offering(name, expected, extensions)
+    for name, host in [("with a zero byte", b"a\0b"), ("with a space", b"a b"), ("that is not ASCII", b"\xff\xfe")]:
+        yield from offering(f"a host name {name}", "refused", replaced(OFFERED, 0, server_name(host)))
+    for name, host in [("with a dot at the end", b"server.test."), ("that is an address", b"127.0.0.1")]:
+        yield from offering(f"a host name {name}", "", replaced(OFFERED, 0, server_name(host)))
+
+    # -- headers, levels and other messages
+    yield from case("part of a header", "waiting", (INITIAL, b"\x01"))
+    yield from case("the header of a Finished first", "10a", (INITIAL, b"\x14\0\0\x20"))
+    yield from case("a header of 64 KiB", "waiting", (INITIAL, b"\x01" + u24(0x10000)))
+    yield from case("a header above 64 KiB", "refused", (INITIAL, b"\x01" + u24(0x10001)))
+    for level in [HANDSHAKE, ONE_RTT]:
+        yield from case(f"a ClientHello at level {level}", "refused", (level, hello))
+    yield from case("a byte behind the ClientHello", "a", (INITIAL, hello + b"\x01"))
+    yield from case("two ClientHellos at once", "a|10a", (INITIAL, hello + hello))
+    yield from case("a second ClientHello unasked", "refused", (INITIAL, hello), (INITIAL, hello))
+    for kind in [2, 4, 8, 11, 20, 24, 99, 254]:
+        yield from case(f"message {kind} first", "10a", (INITIAL, msg(kind, bytes(32))))
+
+    # -- the client's Finished, and after it
+    for name, expected, level, data in [
+        ("that does not fit", "133", HANDSHAKE, last[:-1] + u8(last[-1] ^ 1)),
+        ("a byte short", "132|133", HANDSHAKE, msg(20, last[4:-1])),
+        ("a byte long", "132|133", HANDSHAKE, msg(20, last[4:] + b"\0")),
+        ("behind an empty Certificate", "10a", HANDSHAKE, certificate([]) + last),
+        ("behind EndOfEarlyData", "10a", HANDSHAKE, msg(5, b"") + last),
+        ("at the Initial level", "refused", INITIAL, last),
+        ("at the 1-RTT level", "refused", ONE_RTT, last),
+        ("with a byte behind", "a", HANDSHAKE, last + b"\0"),
+        ("that is a header of another message", "10a", HANDSHAKE, b"\x0b\0\0\x20"),
+    ]:
+        yield from case(f"a Finished {name}", expected, true[0], (level, data))
+    for name, data in [("a ticket", msg(4, bytes(13))), ("KeyUpdate", msg(24, b"\0")), ("Finished again", last)]:
+        yield from case(f"when done, {name}", "10a", *true, (ONE_RTT, data))
+
+    yield from second_cases()
+
+
+def second_cases():
+    """After a HelloRetryRequest for p256, which a client with that group alone and no share gets."""
+    psk = lambda identity: (41, v16(v16(identity) + bytes(4)) + v16(v8(bytes(32))))
+    kept = replaced(replaced(OFFERED, 10, u16list([0x0017])), 51, shares()) + [(UNKNOWN, b"u"), (45, v8(b"\1"))]
+    first = client_hello(kept + [(42, b""), (21, bytes(2)), psk(b"a")])
+    # A share of the base point: the private key is 1, and the shared secret the server's own x.
+    good = replaced(kept, 51, shares((0x0017, p256_base()))) + [(21, bytes(2)), psk(b"a")]
+    second = client_hello(good)
+    steps = written(server((INITIAL, first), (INITIAL, second)), 2)
+    hellos = first_of_a_retry(first) + written(server((INITIAL, first)), 1)[0][1] + second
+    last = proof(steps, hellos, dict(extensions_of(steps[0][1]))[51][5:37])
+
+    def case(name, expected, *after):
+        yield f"server, after a retry, {name}", server((INITIAL, first), *after), expected
+
+    def changed(name, expected, extensions=good, **fields):
+        yield from case(name, expected, (INITIAL, client_hello(extensions, **fields)))
+
+    yield from case("the true handshake", SERVER_DONE, (INITIAL, second), (HANDSHAKE, last))
+    for name, extensions in [
+        ("padding gone", without(good, 21)), ("padding longer", replaced(good, 21, bytes(9))),
+        ("another key offered", replaced(good, 41, psk(b"b")[1])), ("no key offered", without(good, 41)),
+    ]:
+        yield from changed(name, "waiting", extensions)
+    for name, fields in [
+        ("another random", {"random_": bytes(32)}), ("other suites", {"suites": (0x1301,)}),
+        ("another legacy_version", {"version": 0x0302}), ("another compression", {"compression": b"\1"}),
+        ("a session id", {"session": b"x"}),
+    ]:
+        yield from changed(name, "refused", **fields)
+    for kind, data in [
+        (0, server_name(b"other.test")), (10, u16list([0x0017, 0x001D])), (13, u16list([0x0807])),
+        (16, protocols(ALPN, b"h3")), (43, v8(u16(0x0304) + u16(0x0303))), (45, v8(b"\0\1")), (0x39, b"others"),
+        (UNKNOWN, b"v"),
+    ]:
+        yield from changed(f"extension {kind} changed", "refused", replaced(good, kind, data))
+        yield from changed(f"extension {kind} gone", "refused", without(good, kind))
+    for kind, data in EXAMPLES.items():
+        if kind not in (21, 41) and kind not in dict(good):
+            yield from changed(f"extension {kind} added", "refused", good + [(kind, data)])
+    yield from changed("an unknown extension added", "refused", good + [(0x1A1A, b"")])
+    yield from changed("early_data kept", "refused", good + [(42, b"")])
+    for name, data in [
+        ("no share", shares()), ("a share of another group", shares((0x001D, dict(OFFERED)[51][6:]))),
+        ("two shares", shares((0x0017, p256_base()), (0x001D, dict(OFFERED)[51][6:]))),
+    ]:
+        yield from changed(name, "refused", replaced(good, 51, data))
+    yield from case("the first again", "refused", (INITIAL, first))
+    yield from case("the second in pieces", "waiting", (INITIAL, second[:3]), (INITIAL, second[3:]))
+    yield from case("Finished instead of the second", "10a", (INITIAL, last))
+    yield from case("the second at the Handshake level", "refused", (HANDSHAKE, second))
+
+
+def questions():
+    yield from client_cases()
+    yield from server_cases()
+
+
+# -- True flights with one change ------------------------------------------------------------------
+
+def changed_bytes(r, data):
+    """One change of a byte or of a length."""
+    data = bytearray(data)
+    at = r.randrange(len(data))
+    kind = r.randrange(5)
+    if kind == 0:
+        data[at] ^= 1 << r.randrange(8)
+    elif kind == 1:
+        data[at] = r.choice([0, 1, 2, 4, 0x7F, 0xFF])
+    elif kind == 2:
+        del data[at:at + r.choice([1, 2, 4])]
+    elif kind == 3:
+        data[at:at] = bytes(r.randrange(256) for _ in range(r.choice([1, 2, 4])))
+    else:
+        number = int.from_bytes(data[at:at + 2], "big") + r.choice([-2, -1, 1, 2])
+        data[at:at + 2] = u16(number & 0xFFFF)
+    return bytes(data)
+
+
+def changed_message(r, message):
+    """The message with one change, mostly with its header telling the new length."""
+    if extensions_at(message) is not None and r.random() < 0.4:
+        found = extensions_of(message)
+        if found:
+            at = r.randrange(len(found))
+            how = r.randrange(5)
+            if how == 0:
+                kind, data = found[at]
+                found[at] = kind, data[:r.randrange(len(data) + 1)] if data else b"\0"
+            elif how == 1:
+                del found[at]
+            elif how == 2:
+                found.insert(r.randrange(len(found) + 1), found[at])
+            elif how == 3:
+                found.insert(r.randrange(len(found)), found.pop(at))
+            else:
+                found[at] = r.choice([*EXAMPLES, UNKNOWN]), found[at][1]
+            return with_extensions(message, found)
+    if r.random() < 0.8 and len(message) > 4:
+        return msg(message[0], changed_bytes(r, message[4:]))
+    return changed_bytes(r, message)
+
+
+def changed_order(r, sent):
+    sent = list(sent)
+    at, other = r.randrange(len(sent)), r.randrange(len(sent))
+    how = r.randrange(3)
+    if how == 0 and at != other:
+        sent[at], sent[other] = sent[other], sent[at]
+    elif how == 1:
+        del sent[at]
+    else:
+        sent.insert(other, sent[at])
+    return sent
+
+
+def random_questions(count, seed):
+    """(description, question) for true flights with one change each."""
+    hello = written(client(), 0)[0][1]
+    peer = Peer(hello)
+    cookie, ask_p256 = retry((44, v16(b"c"))), retry((51, u16(0x0017)))
+    after = Peer(written(client((INITIAL, cookie)), 1)[0][1], before=first_of_a_retry(hello) + cookie)
+    offered = client_hello()
+    answered = written(server((INITIAL, offered)), 1)
+    last = proof(answered, offered, x25519(PRIVATE, dict(extensions_of(answered[0][1]))[51][4:]))
+    ticket = msg(4, bytes(8) + v8(b"n") + v16(b"t") + block([(42, b"\xff" * 4)]))
+    kept = replaced(replaced(OFFERED, 10, u16list([0x0017])), 51, shares())
+    first, second = client_hello(kept), client_hello(replaced(kept, 51, shares((0x0017, p256_base()))))
+
+    for number in range(count):
+        r = random.Random(f"{seed} {number}")
+        base = r.choice(["flight", "flight", "flight", "request", "cookie", "retry", "ticket", "hello", "finished", "second"])
+        if base in ("flight", "request", "cookie"):
+            server_side = after if base == "cookie" else peer
+            before = [cookie] if base == "cookie" else []
+            asked = request() if base == "request" else None
+            server_hello_, sent = server_side.flight(asked=asked)
+            if base == "cookie" and r.random() < 0.3:
+                before, what = [changed_message(r, cookie)], "the retry"
+                steps = [(INITIAL, before[0]), (INITIAL, server_hello_), (HANDSHAKE, b"".join(sent))]
+            else:
+                which = r.randrange(len(sent) + 2)
+                what = f"message {which}"
+                if which == 0:
+                    # Signed over the ServerHello as it is sent.
+                    server_hello_, sent = server_side.flight(changed_message(r, server_hello_), asked=asked)
+                elif which == len(sent) + 1:
+                    what, sent = "the order", changed_order(r, sent)
+                else:
+                    at = which - 1
+                    changed = changed_message(r, sent[at])
+                    names = {8: "ee", 11: "cert", 13: "asked"}
+                    if sent[at][0] in names:
+                        arguments = {"asked": asked, names[sent[at][0]]: changed}
+                        server_hello_, sent = server_side.flight(**arguments)
+                    elif sent[at][0] == 15:
+                        server_hello_, sent = server_side.flight(asked=asked, verify=lambda t: changed)
+                    else:
+                        sent[at] = changed
+                steps = [*[(INITIAL, m) for m in before], (INITIAL, server_hello_), (HANDSHAKE, b"".join(sent))]
+            question = client(*steps)
+        elif base == "retry":
+            what = "the retry"
+            question = client((INITIAL, changed_message(r, ask_p256)))
+        elif base == "ticket":
+            what = "the ticket"
+            question = client(*peer.arrives(), (ONE_RTT, changed_message(r, ticket)))
+        elif base == "hello":
+            what = "the ClientHello"
+            question = server((INITIAL, changed_message(r, offered)))
+        elif base == "finished":
+            what = "the Finished"
+            question = server((INITIAL, offered), (HANDSHAKE, changed_message(r, last)))
+        else:
+            what = "the second ClientHello"
+            question = server((INITIAL, first), (INITIAL, changed_message(r, second)))
+        yield f"{number}, {base}: {what} changed", question

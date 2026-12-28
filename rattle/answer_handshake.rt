@@ -1,0 +1,126 @@
+#![dialect(Rust)]
+// The group `handshake` of spec/README.md.
+use crate::crypto::hash::{digest, Alg};
+use crate::engine::crypto::{Crypto, Level};
+use crate::tls::client::Choices;
+use crate::tls::schedule::Suite;
+use crate::tls::session::{ClientConfig, ServerConfig, Tls};
+use crate::tls::signature::{Random, SigningKey};
+use crate::tls::x509::{Name, Trust};
+use crate::{hex, Answer};
+
+/// The random bytes of a question, as spec/README.md says how they come from its seed.
+struct Seeded {
+    seed: u64,
+    counter: u64,
+}
+
+impl Random for Seeded {
+    fn fill(&mut self, out: &mut [u8]) {
+        for part in out.chunks_mut(32) {
+            let mut input = self.seed.to_be_bytes().to_vec();
+            input.extend_from_slice(&self.counter.to_be_bytes());
+            let block = digest(Alg::Sha256, &input);
+            part.copy_from_slice(&block.as_slice()[..part.len()]);
+            self.counter += 1;
+        }
+    }
+}
+
+fn list(text: &str) -> Option<Vec<Vec<u8>>> {
+    if text == "-" {
+        return Some(Vec::new());
+    }
+    text.split(',').map(hex).collect()
+}
+
+fn choices(suites: &str, groups: &str) -> Option<Choices> {
+    let code = |text: &str| u16::from_str_radix(text, 16).ok();
+    let suites = suites.split(',').map(|text| code(text).and_then(Suite::from_code)).collect::<Option<Vec<Suite>>>()?;
+    let groups = groups.split(',').map(code).collect::<Option<Vec<u16>>>()?;
+    Some(Choices { suites, groups })
+}
+
+fn level(text: &str) -> Option<Level> {
+    match text {
+        "0" => Some(Level::Initial),
+        "1" => Some(Level::Handshake),
+        "2" => Some(Level::OneRtt),
+        _ => None,
+    }
+}
+
+fn push(line: &mut String, bytes: &[u8]) {
+    if bytes.is_empty() {
+        line.push('-');
+    }
+    for byte in bytes {
+        line.push_str(&format!("{:02x}", byte));
+    }
+}
+
+fn written(tls: &mut Tls<Seeded>, line: &mut String) {
+    while let Some((at, bytes)) = tls.write() {
+        line.push(match at {
+            Level::Initial => '0',
+            Level::Handshake => '1',
+            Level::OneRtt => '2',
+        });
+        line.push(':');
+        push(line, &bytes);
+        line.push(' ');
+    }
+}
+
+fn run(mut tls: Tls<Seeded>, arriving: &[&str]) -> Option<Answer> {
+    let mut line = String::new();
+    written(&mut tls, &mut line);
+    let mut refused = None;
+    for one in arriving {
+        let (at, data) = one.split_once(':')?;
+        refused = tls.read(level(at)?, &hex(data)?).err();
+        line.push_str("/ ");
+        written(&mut tls, &mut line);
+        if refused.is_some() {
+            break;
+        }
+    }
+    match refused {
+        Some(code) => line.push_str(&format!("/ {:x}", code)),
+        None => line.push_str(if tls.handshaking() { "/ waiting" } else { "/ done" }),
+    }
+    for learned in [tls.alpn().map(|name| name.to_vec()), tls.peer_params(), tls.server_name().map(|name| name.to_vec())] {
+        line.push(' ');
+        match learned {
+            Some(bytes) => push(&mut line, &bytes),
+            None => line.push_str("no"),
+        }
+    }
+    Some(Answer::Text(line))
+}
+
+pub fn answer(words: &[&str]) -> Option<Answer> {
+    let word = |i: usize| words.get(i).copied();
+    let seeded = Seeded { seed: word(1)?.parse().ok()?, counter: 0 };
+    let dcid = b"original";
+    match words[0] {
+        "handshake-client" => {
+            let config = ClientConfig {
+                trust: Trust::Roots(list(word(2)?)?),
+                name: Name::Dns(hex(word(3)?)?),
+                now: word(4)?.parse().ok()?,
+                alpn: list(word(5)?)?,
+            };
+            let params = hex(word(6)?)?;
+            let choices = choices(word(7)?, word(8)?)?;
+            run(Tls::client_with(&config, &choices, params, dcid, seeded), &words[9..])
+        }
+        "handshake-server" => {
+            let config = ServerConfig { chain: list(word(2)?)?, key: SigningKey::from_pkcs8(&hex(word(3)?)?)?, alpn: list(word(4)?)? };
+            let params = hex(word(5)?)?;
+            let choices = choices(word(6)?, word(7)?)?;
+            run(Tls::server_with(&config, &choices, params, dcid, seeded), &words[8..])
+        }
+        _ => None,
+    }
+}
