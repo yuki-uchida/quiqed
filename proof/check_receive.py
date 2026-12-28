@@ -21,7 +21,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / ".work"
-RATTLE = ROOT / ".tools" / "rattle-x86_64-windows" / "build.cmd"
+sys.path.insert(0, str(ROOT))
+import toolchain  # noqa: E402
+
+RATTLE = toolchain.RATTLE / "build.cmd"
 RANGES = ROOT / "rattle/engine" / "ranges.rt"
 
 SIZE = 24
