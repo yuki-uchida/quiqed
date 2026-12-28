@@ -78,6 +78,20 @@ priv fn refuse(alert: u8) -> () fails { quiqed.engine.crypto.CryptoError } {
     fail quiqed.tls.messages.alert(alert)
 }
 
+/// Whether a message of this kind may come now. The header says it, so that nothing that will be
+/// refused is collected.
+pub fn Server.expects(s: Server, kind: u8) -> () fails { quiqed.engine.crypto.CryptoError } {
+    let expected = match s.state {
+        .ClientHello | .SecondClientHello => kind == quiqed.tls.messages.CLIENT_HELLO,
+        .Finished => kind == quiqed.tls.messages.FINISHED,
+        // A client has nothing to say after the handshake: QUIC updates keys its own way.
+        .Connected => false,
+    }
+    if !expected {
+        refuse(quiqed.tls.messages.UNEXPECTED_MESSAGE)?
+    }
+}
+
 /// Takes one whole message, with its header.
 pub fn Server.receive<R: quiqed.tls.signature.Random>(
     mut s: Server,
@@ -85,12 +99,10 @@ pub fn Server.receive<R: quiqed.tls.signature.Random>(
     mut random: R,
     mut out: Vec<quiqed.tls.messages.Output>,
 ) -> () fails { quiqed.engine.crypto.CryptoError } {
-    let kind = message[0]
+    s.expects(message[0])?
     match s.state {
-        .ClientHello | .SecondClientHello if kind == quiqed.tls.messages.CLIENT_HELLO => {
-            s.client_hello(message, mut random, mut out)?
-        }
-        .Finished if kind == quiqed.tls.messages.FINISHED => {
+        .ClientHello | .SecondClientHello => s.client_hello(message, mut random, mut out)?,
+        .Finished => {
             let data = message[4..]
             if data.len() != s.expected.len {
                 refuse(quiqed.tls.messages.DECODE_ERROR)?
@@ -101,7 +113,7 @@ pub fn Server.receive<R: quiqed.tls.signature.Random>(
             s.wipe()
             s.state = .Connected
         }
-        _ => refuse(quiqed.tls.messages.UNEXPECTED_MESSAGE)?,
+        .Connected => {}
     }
 }
 
