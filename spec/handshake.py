@@ -230,13 +230,30 @@ def expand(secret, label, context, hash_=hashlib.sha256):
     return mac(secret, u16(hash_().digest_size) + v8(b"tls13 " + label) + v8(context) + b"\1", hash_)
 
 
+def handshake_secret(shared, hash_):
+    zeros = bytes(hash_().digest_size)
+    return mac(expand(mac(zeros, zeros, hash_), b"derived", hash_(b"").digest(), hash_), shared, hash_)
+
+
 def handshake_secrets(shared, hellos, hash_=hashlib.sha256):
     """The client's and the server's, after the messages up to the ServerHello."""
-    zeros = bytes(hash_().digest_size)
-    early = mac(zeros, zeros, hash_)
-    secret = mac(expand(early, b"derived", hash_(b"").digest(), hash_), shared, hash_)
-    transcript = hash_(hellos).digest()
+    secret, transcript = handshake_secret(shared, hash_), hash_(hellos).digest()
     return expand(secret, b"c hs traffic", transcript, hash_), expand(secret, b"s hs traffic", transcript, hash_)
+
+
+def application_secrets(shared, transcript, hash_=hashlib.sha256):
+    """The client's and the server's, after the messages up to the server's Finished."""
+    zeros, transcript = bytes(hash_().digest_size), hash_(transcript).digest()
+    secret = mac(expand(handshake_secret(shared, hash_), b"derived", hash_(b"").digest(), hash_), zeros, hash_)
+    return expand(secret, b"c ap traffic", transcript, hash_), expand(secret, b"s ap traffic", transcript, hash_)
+
+
+def first_packet(suite, secret):
+    """The packet that a finished handshake shows its keys with. `quic-seal`, which RFC 9001 and
+    Wycheproof have answers for, does the protection."""
+    cipher = {0x1301: "aes128gcm", 0x1302: "aes256gcm", 0x1303: "chacha20poly1305"}[suite]
+    packet = b"\x43" + b"\7" * 8 + bytes(4) + bytes(range(16))
+    return asked_once(ASK, ("quic-seal", cipher, HASHES[suite]().name, secret.hex(), "-", 0, 9, packet.hex()))
 
 
 def finished(secret, transcript, hash_=hashlib.sha256):
@@ -284,8 +301,8 @@ def arriving(*steps):
     return [f"{level}:{data.hex()}" for level, data in steps]
 
 
-def client(*steps, groups=GROUPS, suites=SUITES, alpn=(ALPN,)):
-    return ("handshake-client", 1, ROOT.hex(), NAME.hex(), NOW, ",".join(map(bytes.hex, alpn)), b"client params".hex(),
+def client(*steps, groups=GROUPS, suites=SUITES, alpn=(ALPN,), host=NAME):
+    return ("handshake-client", 1, ROOT.hex(), host.hex(), NOW, ",".join(map(bytes.hex, alpn)), b"client params".hex(),
             suites, groups, *arriving(*steps))
 
 
@@ -309,7 +326,7 @@ def other_keys():
 
 
 def read(answer):
-    """The writes before the first step and after each, then [state, ALPN, parameters, name].
+    """The writes before the first step and after each, then [state, ALPN, parameters, name, packet].
 
     Writes that follow one another at a level are one: how a stream is cut up means nothing.
     """
@@ -353,11 +370,11 @@ SAID = Counter()
 
 def meets(answer, expected):
     writes, state = read(answer)
-    if len(state) != 4:
+    if len(state) != 5:
         return False
     problem = None
     if isinstance(expected, Judged):
-        problem = written_wrongly(expected.question, list(map(parsed, writes)), state[0])
+        problem = written_wrongly(expected.question, list(map(parsed, writes)), state[0], state[4])
     if problem:
         SAID[problem] += 1
         if SAID[problem] <= 4:
@@ -372,7 +389,7 @@ def right_state(state, expected):
     if expected == "refused":
         return state[0] not in ("done", "waiting")
     if " " in expected:
-        return " ".join(state) == expected
+        return " ".join(state[:4]) == expected
     return state[0] in expected.split("|")
 
 
@@ -442,7 +459,18 @@ def certificate_verify(transcript, scheme=0x0807, damage=0, hash_=hashlib.sha256
     return msg(15, u16(scheme) + v16(bytes(signature)))
 
 
-# What the client has to write when a flight of the peer has arrived, by its ClientHello and the flight.
+# The kinds of signature behind the schemes of RFC 8446, 4.2.3, as random_x509 names them.
+SIGNATURES = {0x0403: ("ecdsa", 256), 0x0503: ("ecdsa", 384), 0x0804: ("pss", 256), 0x0805: ("pss", 384),
+              0x0806: ("pss", 512), 0x0401: ("rsa", 256)}
+
+
+def signed_by(key, scheme):
+    """The CertificateVerify of a server with this key, for `verify` of a flight."""
+    return lambda transcript: msg(15, u16(scheme) + v16(made.signature(key, SIGNATURES[scheme], signed_content(transcript))))
+
+
+# What the client has to write when a flight of the peer has arrived, by its ClientHello and the
+# flight, and what its first packet is protected with then: the suite and the secret.
 REPLIES = {}
 
 
@@ -472,8 +500,10 @@ class Peer:
         sent.append(fin(proof) if fin else proof)
         # Asked for a certificate, the client has none to give (4.4.2).
         empty = certificate([]) if asked else b""
-        transcript = self.before + hello + b"".join(sent) + empty
-        REPLIES[self.first, self.request + hello + b"".join(sent)] = empty + finished(client_secret, transcript, self.hash)
+        transcript = self.before + hello + b"".join(sent)
+        REPLIES[self.first, self.request + hello + b"".join(sent)] = (
+            empty + finished(client_secret, transcript + empty, self.hash),
+            (self.suite, application_secrets(self.shared, transcript, self.hash)[0]))
         return hello, sent
 
     def arrives(self, **changes):
@@ -555,8 +585,9 @@ def check_client_hello(data, seed, name, alpn, params, suites, groups, draw):
     must(compression == b"\0", "legacy_compression_methods")
     found = dict(extensions)
     must(len(found) == len(extensions), "an extension twice in the ClientHello")
+    # RFC 6066, 3: a name goes without the dot at its end.
     expected = {
-        0: server_name(name), 10: u16list(groups), 16: protocols(*alpn), 43: v8(u16(0x0304)), 51: shares(*keys),
+        0: server_name(name.removesuffix(b".")), 10: u16list(groups), 16: protocols(*alpn), 43: v8(u16(0x0304)), 51: shares(*keys),
         0x39: params,
     }
     must(set(found) == set(expected) | {13, 50}, f"the extensions {sorted(found)} in the ClientHello")
@@ -584,6 +615,7 @@ def check_second_hello(data, first, request, draw):
 
 
 def check_client(question, writes, refused):
+    """Gives what the client's packets are protected with, once a whole flight has arrived."""
     _, seed, _, name, _, alpn, params, suites, groups, *steps = question
     suites, groups = ([int(code, 16) for code in listed.split(",")] for listed in (suites, groups))
     alpn = [bytes.fromhex(one) for one in alpn.split(",")]
@@ -591,7 +623,7 @@ def check_client(question, writes, refused):
     must([level for level, _ in writes[0]] == [INITIAL], "no ClientHello at the start")
     first = writes[0][0][1]
     check_client_hello(first, seed, bytes.fromhex(name), alpn, bytes.fromhex(params), suites, groups, draw)
-    delivered, retried, replied = b"", False, False
+    delivered, retried, keys = b"", False, None
     for number, (step, written_) in enumerate(zip(steps, writes[1:]), 1):
         if number == refused:
             must(not written_, "something written while refusing")
@@ -607,11 +639,11 @@ def check_client(question, writes, refused):
         replies = [reply for (hello, flight), reply in REPLIES.items()
                    if hello == first and before < len(flight) <= len(delivered) and delivered.startswith(flight)]
         if replies:
-            replied = True
-            must(written_ == [(HANDSHAKE, replies[0])], "not the client's Finished for this flight (4.4.4)")
+            reply, keys = replies[0]
+            must(written_ == [(HANDSHAKE, reply)], "not the client's Finished for this flight (4.4.4)")
         else:
             must(not written_, "something written without a reason to")
-    return replied
+    return keys
 
 
 def verifies(key, scheme, content, signature):
@@ -655,7 +687,8 @@ def server_keys():
 
 
 def check_answer_to(hello, before, writes, seed, chain, key, alpn, params, suites, groups):
-    """What a server writes for a ClientHello it accepts. Gives the HelloRetryRequest, if it is one."""
+    """What a server writes for a ClientHello it accepts. Gives the HelloRetryRequest, if it is one,
+    and else what the server's packets are protected with."""
     _, _, _, offered, _, extensions = client_hello_fields(hello)
     extensions = dict(extensions)
     # docs/tls.md: the first suite of the client that the server takes.
@@ -679,7 +712,7 @@ def check_answer_to(hello, before, writes, seed, chain, key, alpn, params, suite
     if group not in keys:
         # 4.1.4; no cookie, since the connection keeps the state (docs/tls.md).
         must(random_ == RETRY and answered[51] == u16(group) and len(writes) == 1, "the HelloRetryRequest")
-        return message
+        return message, None
     draw = drawn(seed)
     public, shared = server_share(group, draw, keys[group])
     must(answered[51] == u16(group) + v16(public), "the server's key_share")
@@ -703,7 +736,7 @@ def check_answer_to(hello, before, writes, seed, chain, key, alpn, params, suite
     must(verifies(key, scheme, signed_content(transcript, hash_), signature), "the signature of CertificateVerify (4.4.3)")
     secret = handshake_secrets(shared, before + hello + message, hash_)[1]
     must(proof == finished(secret, transcript + verify, hash_), "the server's Finished (4.4.4)")
-    return None
+    return None, (suite, application_secrets(shared, transcript + verify + proof, hash_)[1])
 
 
 def check_server(question, writes, refused):
@@ -712,13 +745,13 @@ def check_server(question, writes, refused):
     chain, alpn = ([bytes.fromhex(one) for one in listed.split(",")] for listed in (chain, alpn))
     config = seed, chain, server_keys()[bytes.fromhex(key)], alpn, bytes.fromhex(params), suites, groups
     must(not writes[0], "something written before anything arrived")
-    buffer, before, answered = b"", b"", False
+    buffer, before, keys = b"", b"", None
     for number, (step, written_) in enumerate(zip(steps, writes[1:]), 1):
         if number == refused:
             must(not written_, "something written while refusing")
             break
         hello = None
-        if step[0] == "0" and not answered:
+        if step[0] == "0" and not keys:
             buffer += bytes.fromhex(step[2:])
             size = 4 + int.from_bytes(buffer[1:4], "big")
             if len(buffer) >= 4 and buffer[0] == 1 and size <= len(buffer):
@@ -726,20 +759,20 @@ def check_server(question, writes, refused):
         if hello is None:
             must(not written_, "something written without a ClientHello")
             continue
-        request = check_answer_to(hello, before, written_, *config)
+        request, keys = check_answer_to(hello, before, written_, *config)
         if request:
             before = first_of_a_retry(hello, HASHES[int.from_bytes(server_hello_fields(request)[3], "big")]) + request
-        answered = not request
+    return keys
 
 
-def written_wrongly(question, writes, state):
+def written_wrongly(question, writes, state, packet):
     """What is wrong with what our side wrote, or None."""
     refused = None if state in ("done", "waiting") else len(writes) - 1
     try:
-        if question[0] == "handshake-server":
-            check_server(question, writes, refused)
-        else:
-            must(check_client(question, writes, refused) or state != "done", "done without a whole flight of the peer")
+        keys = (check_server if question[0] == "handshake-server" else check_client)(question, writes, refused)
+        if state == "done":
+            must(keys, "done without a whole flight of the peer")
+            must(packet == first_packet(*keys), "the first 1-RTT packet (RFC 8446, 7.1, and RFC 9001, 5.1)")
     except Wrong as wrong:
         return str(wrong)
     except (IndexError, KeyError, ValueError):
@@ -806,6 +839,7 @@ def client_cases():
         yield from case(f"a retry for {asked_for:#06x} of groups {groups}", "waiting",
                         (INITIAL, retry((51, u16(asked_for)))), groups=groups)
     yield from case("one suite", "waiting", suites="1303")
+    yield from case("a name with a dot at the end", "waiting", host=NAME + b".")
 
     # -- ServerHello
     version, share = (43, u16(0x0304)), (51, u16(0x001D) + v16(SHARE))
@@ -813,6 +847,7 @@ def client_cases():
     yield from hello_case("legacy_version 0x0304", "", version=0x0304)
     yield from hello_case("another session id", "12f", session=b"x")
     yield from hello_case("a suite not offered", "12f", suite=0x1304)
+    yield from case("a known suite not offered", "12f", (INITIAL, server_hello(suite=0x1302)), suites="1301")
     yield from hello_case("compression", "refused", compression=1)
     yield from hello_case("no supported_versions", "146", extensions=[share])
     yield from hello_case("TLS 1.2 selected", "12f", extensions=[(43, u16(0x0303)), share])
@@ -846,6 +881,8 @@ def client_cases():
     yield from asked("for p256", "waiting", p256)
     for group in [0x001D, 0x11EC, 0x0100]:
         yield from asked(f"for group {group:#06x}", "12f", (51, u16(group)))
+    yield from case("a retry for a known group not offered", "12f", (INITIAL, retry((51, u16(0x0018)))), groups="001d,0017")
+    yield from case("a retry with a known suite not offered", "12f", (INITIAL, retry(p256, suite=0x1302)), suites="1301")
     yield from asked("with a cookie", "waiting", (44, v16(b"c")))
     for name, data in [("empty", v16(b"")), ("without data", b""), ("with a byte behind", v16(b"c") + b"\0")]:
         yield from asked(f"with a cookie {name}", "132", (44, data))
@@ -958,6 +995,30 @@ def client_cases():
         ("of the root", "refused", certificate([(ROOT, block([]))])),
     ]:
         yield from flight(f"a Certificate {name}", expected, cert=message)
+    # The alerts that RFC 8446, 6.2, has a meaning for. A signature that does not fit may be called a
+    # bad certificate, or one that no known authority has signed.
+    key = made.key("ed25519", 2)
+    late, early, damaged = (certificate_of(key, "leaf", AUTHORITY) for _ in range(3))
+    late.not_after, early.not_before = NOW - 1, NOW + 1
+    damaged.signature_change = lambda signature: signature[:9] + u8(signature[9] ^ 1) + signature[10:]
+    stranger = certificate_of(key, "leaf", certificate_of(made.key("ed25519", 9), "stranger"))
+    for name, expected, cert in [
+        ("of an unknown authority", "130", stranger), ("that has expired", "12d", late),
+        ("that is not valid yet", "12d", early), ("with a signature that does not fit", "12a|130", damaged),
+    ]:
+        yield from flight(f"a Certificate {name}", expected, cert=certificate([(cert.der(), block([]))]))
+
+    # -- servers with other keys
+    for name, key, _ in other_keys():
+        cert = certificate([(certificate_of(key, "leaf", AUTHORITY).der(), block([]))])
+        own = {"P-256": [0x0403], "P-384": [0x0503], "RSA": [0x0804, 0x0805, 0x0806]}[name]
+        for scheme in own:
+            yield from flight(f"a server with a key of {name} and scheme {scheme:#06x}", CLIENT_DONE,
+                              cert=cert, verify=signed_by(key, scheme))
+        # 4.2.3: a scheme names its curve, and RSASSA-PKCS1-v1_5 is for certificates only.
+        other = {"P-256": 0x0503, "P-384": 0x0403, "RSA": 0x0401}[name]
+        yield from flight(f"a server with a key of {name} and scheme {other:#06x}", "refused",
+                          cert=cert, verify=signed_by(key, other))
 
     algorithms = (13, u16list([0x0403]))
     yield from flight("a CertificateRequest", CLIENT_DONE, asked=request())
@@ -988,7 +1049,8 @@ def client_cases():
     ]:
         yield from flight(f"a CertificateVerify {name}", expected, verify=verify)
     for name, expected, fin in [
-        ("that does not fit", "133", lambda f: f[:-1] + u8(f[-1] ^ 1)),
+        ("with another last byte", "133", lambda f: f[:-1] + u8(f[-1] ^ 1)),
+        ("with another first byte", "133", lambda f: f[:4] + u8(f[4] ^ 1) + f[5:]),
         ("a byte short", "132|133", lambda f: msg(20, f[4:-1])),
         ("a byte long", "132|133", lambda f: msg(20, f[4:] + b"\0")),
     ]:
@@ -1241,7 +1303,8 @@ def server_cases():
 
     # -- the client's Finished, and after it
     for name, expected, level, data in [
-        ("that does not fit", "133", HANDSHAKE, last[:-1] + u8(last[-1] ^ 1)),
+        ("with another last byte", "133", HANDSHAKE, last[:-1] + u8(last[-1] ^ 1)),
+        ("with another first byte", "133", HANDSHAKE, last[:4] + u8(last[4] ^ 1) + last[5:]),
         ("a byte short", "132|133", HANDSHAKE, msg(20, last[4:-1])),
         ("a byte long", "132|133", HANDSHAKE, msg(20, last[4:] + b"\0")),
         ("behind an empty Certificate", "10a", HANDSHAKE, certificate([]) + last),

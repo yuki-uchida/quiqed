@@ -276,7 +276,7 @@ def compare_answers(languages, questions, answers):
         if question[0].startswith("handshake-"):
             found[how := handshake.alike(one, other, expected)] += 1
             if how == "differ" and found[how] <= 8:
-                print(f"{name}\n  {first} {' '.join(one.split()[-4:])[:80]}, {second} {' '.join(other.split()[-4:])[:80]}")
+                print(f"{name}\n  {first} {' '.join(one.split()[-5:])[:80]}, {second} {' '.join(other.split()[-5:])[:80]}")
     if found:
         print(f"handshake: {found['differ']} answered differently, {found['alert']} refused with another alert where none is named")
     return bool(found["differ"])
@@ -291,17 +291,17 @@ def compare_handshakes(programs, count, seed):
         answers = list(askers.map(lambda language: ask(programs[language], questions), programs))
     differences, alerts, states = [], Counter(), Counter()
     for (description, question, _), one, other in zip(questions, *answers):
-        states[one.split()[-4] if one != "?" else "?"] += 1
+        states[one.split()[-5] if one != "?" else "?"] += 1
         found = handshake.alike(one, other, "") if one != "?" else "differ"
         if found == "alert":
-            alerts[one.split()[-4], other.split()[-4]] += 1
+            alerts[one.split()[-5], other.split()[-5]] += 1
         elif found == "differ":
             differences.append((description, question, one, other))
     kinds = {}
     for case in differences:
-        kinds.setdefault((case[0].partition(", ")[2], case[2].split()[-4:][0], case[3].split()[-4:][0]), case)
+        kinds.setdefault((case[0].partition(", ")[2], case[2].split()[-5], case[3].split()[-5]), case)
     for description, question, one, other in list(kinds.values())[:20]:
-        print(f"{description}\n  {first} {' '.join(one.split()[-4:])[:60]}, {second} {' '.join(other.split()[-4:])[:60]}")
+        print(f"{description}\n  {first} {' '.join(one.split()[-5:])[:60]}, {second} {' '.join(other.split()[-5:])[:60]}")
     if differences:
         path = WORK / f"random-handshake-{seed}.txt"
         path.write_text("".join(f"# {description}\n# {first} {one}\n# {second} {other}\n{line(question)}\n"
@@ -382,7 +382,7 @@ def main():
         if options.random:
             questions = list(random_questions(options.random, options.seed))
         else:
-            # Some questions of the handshake are made from what a program writes.
+            # Some questions of the handshake, and answers to them, are made from what a program writes.
             handshake.ASK = lambda question: ask_one(programs[languages[0]], question)
             questions = []
             for name in options.only.split(","):
@@ -391,23 +391,23 @@ def main():
                     sys.exit(f"the group {name} has no questions")
                 questions += some
         answers = {language: ask(exe, questions) for language, exe in programs.items()}
-    for language in languages:
-        wrong = Counter()
-        for number_, (name, question, expected) in enumerate(questions):
-            expected = answers[languages[0]][number_] if options.random else expected
-            got = answers[language][number_]
-            if question[0].startswith("handshake-") and not options.random:
-                right = handshake.meets(got, expected)
-            else:
-                right = got == expected and got != "?"
-            if not right:
-                wrong[question[0]] += 1
-                if wrong[question[0]] <= 3:
-                    print(f"{language}: {name}\n  {line(question)[:300]}\n  expected {expected[:200]}\n  got      {got[:200]}")
-        print(f"{language}: {len(questions) - sum(wrong.values())} of {len(questions)} right" + "".join(f", {kind} {count} wrong" for kind, count in wrong.items()))
-        failed |= bool(wrong)
-    if len(languages) == 2 and not options.random:
-        failed |= compare_answers(languages, questions, answers)
+        for language in languages:
+            wrong = Counter()
+            for number_, (name, question, expected) in enumerate(questions):
+                expected = answers[languages[0]][number_] if options.random else expected
+                got = answers[language][number_]
+                if question[0].startswith("handshake-") and not options.random:
+                    right = handshake.meets(got, expected)
+                else:
+                    right = got == expected and got != "?"
+                if not right:
+                    wrong[question[0]] += 1
+                    if wrong[question[0]] <= 3:
+                        print(f"{language}: {name}\n  {line(question)[:300]}\n  expected {expected[:200]}\n  got      {got[:200]}")
+            print(f"{language}: {len(questions) - sum(wrong.values())} of {len(questions)} right" + "".join(f", {kind} {count} wrong" for kind, count in wrong.items()))
+            failed |= bool(wrong)
+        if len(languages) == 2 and not options.random:
+            failed |= compare_answers(languages, questions, answers)
     sys.exit(failed)
 
 
