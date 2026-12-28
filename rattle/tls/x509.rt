@@ -223,7 +223,17 @@ fn is_mask(mask: &[u8]) -> bool {
     true
 }
 
-/// The `GeneralNames` of a certificate. Every name in them must be in order.
+/// Whether a name of this kind can be compared. One that cannot matches nothing, and refuses the
+/// certificate only under a constraint on its kind.
+fn is_readable(tag: u8, name: &[u8]) -> bool {
+    match tag {
+        DNS_NAME => is_certificate_name(name),
+        IP_ADDRESS => name.len() == 4 || name.len() == 16,
+        _ => true,
+    }
+}
+
+/// The content of the `GeneralNames` of a certificate.
 fn alternative_names(value: &[u8]) -> Option<&[u8]> {
     let content = single(value, SEQUENCE)?;
     let mut names = Reader::new(content);
@@ -231,15 +241,7 @@ fn alternative_names(value: &[u8]) -> Option<&[u8]> {
         return None;
     }
     while !names.is_empty() {
-        let (tag, name, _) = names.element()?;
-        let good = match tag {
-            DNS_NAME => is_certificate_name(name),
-            IP_ADDRESS => name.len() == 4 || name.len() == 16,
-            _ => true,
-        };
-        if !good {
-            return None;
-        }
+        names.element()?;
     }
     Some(content)
 }
@@ -478,9 +480,9 @@ fn is_in_network(address: &[u8], network: &[u8]) -> bool {
     (0..address.len()).all(|i| (address[i] ^ base[i]) & mask[i] == 0)
 }
 
-/// Whether the constraints of a CA allow one name of a certificate below it. A name of a kind that
-/// is constrained but cannot be compared here is not allowed.
-fn name_is_allowed(constraints: &[u8], tag: u8, name: &[u8], comparisons: &mut usize) -> Option<bool> {
+/// Whether the constraints of a CA allow one name of a certificate below it; `None` is a name that
+/// cannot be read. A name of a kind that is constrained but cannot be compared here is not allowed.
+fn name_is_allowed(constraints: &[u8], tag: u8, name: Option<&[u8]>, comparisons: &mut usize) -> Option<bool> {
     let mut fields = Reader::new(constraints);
     let permitted = fields.optional(0xa0)?;
     let excluded = fields.optional(0xa1)?;
@@ -500,6 +502,9 @@ fn name_is_allowed(constraints: &[u8], tag: u8, name: &[u8], comparisons: &mut u
             if kind != tag {
                 continue;
             }
+            let Some(name) = name else {
+                return Some(false);
+            };
             let matches = match tag {
                 DNS_NAME if excluding => touches(name, base),
                 DNS_NAME => is_within(name, base),
@@ -524,7 +529,7 @@ fn name_is_allowed(constraints: &[u8], tag: u8, name: &[u8], comparisons: &mut u
 
 fn names_are_allowed(constraints: &[u8], certificate: &Certificate, comparisons: &mut usize) -> bool {
     if !certificate.subject.is_empty()
-        && name_is_allowed(constraints, DIRECTORY_NAME, certificate.subject, comparisons) != Some(true)
+        && name_is_allowed(constraints, DIRECTORY_NAME, Some(certificate.subject), comparisons) != Some(true)
     {
         return false;
     }
@@ -536,10 +541,7 @@ fn names_are_allowed(constraints: &[u8], certificate: &Certificate, comparisons:
         let Some((tag, name, _)) = names.element() else {
             return false;
         };
-        let name = if tag == DIRECTORY_NAME { single(name, SEQUENCE) } else { Some(name) };
-        let Some(name) = name else {
-            return false;
-        };
+        let name = if tag == DIRECTORY_NAME { single(name, SEQUENCE) } else { Some(name).filter(|name| is_readable(tag, name)) };
         if name_is_allowed(constraints, tag, name, comparisons) != Some(true) {
             return false;
         }
@@ -632,7 +634,12 @@ fn is_for(certificate: &Certificate, name: &Name) -> bool {
             }
             (DNS_NAME, wanted)
         }
-        Name::Ip(wanted) => (IP_ADDRESS, wanted.as_slice()),
+        Name::Ip(wanted) => {
+            if !is_readable(IP_ADDRESS, wanted) {
+                return false;
+            }
+            (IP_ADDRESS, wanted.as_slice())
+        }
     };
     let Some((names, _)) = certificate.names else {
         return false;
@@ -642,7 +649,7 @@ fn is_for(certificate: &Certificate, name: &Name) -> bool {
         let Some((kind, found, _)) = names.element() else {
             return false;
         };
-        if kind != tag {
+        if kind != tag || !is_readable(kind, found) {
             continue;
         }
         let matches = if tag == IP_ADDRESS {

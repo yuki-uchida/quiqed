@@ -160,6 +160,15 @@ def rsa_signed(kind, identifier):
     return change
 
 
+def constrained_to(permitted, *names, excluded=()):
+    """A root with these subtrees, and a server with these names beside its own."""
+    def change(root, ca, server):
+        root.permitted, root.excluded = permitted, list(excluded)
+        root.put(made.CONSTRAINTS, None, True)
+        server.alternatives += names
+    return change
+
+
 def decided():
     """Cases that random_x509.py found the languages to differ on, or that they both had wrong, with the answer of the
     RFC or of docs/tls.md."""
@@ -178,6 +187,9 @@ def decided():
         # as NULL or absent.
         ("PSS with hashes without NULL", "ok", rsa_signed("pss", made.seq(made.oid(made.PSS_OID), made.pss_parameters(256, 32, null=b"", mgf_null=b"")))),
         ("sha256WithRSAEncryption without NULL", "ok", rsa_signed("rsa", made.seq(made.oid(made.RSA_OIDS[256])))),
+        # docs/tls.md: a name that cannot be read matches nothing; a constraint on its kind refuses the certificate.
+        ("an unreadable name beside a good one", "ok", lambda root, ca, server: server.alternatives.append(made.dns("a_b.example.com"))),
+        ("an unreadable name under a constraint", "no", constrained_to([made.dns("example.com")], made.dns("a_b.example.com"))),
     ]
     for name, answer, change in cases:
         yield f"decided, {name}", small(change), answer
