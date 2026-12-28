@@ -723,16 +723,16 @@ fn test_restart() {
 }
 
 fn test_pacer() {
-    // 3 bytes per microsecond, and a burst of 10 ms of the window.
+    // 3 bytes per microsecond, and a burst of 20 ms of the window.
     let (window, rtt) = (120_000, 50_000);
     let mut pacer = Pacer::new(1_200);
     assert!(pacer.credit(7, window, rtt) == 12_021);
-    assert!(pacer.credit(1_000_000_000, window, rtt) == 24_000);
-    pacer.on_sent(24_000, 1_000_000, window, rtt);
+    assert!(pacer.credit(1_000_000_000, window, rtt) == 48_000);
+    pacer.on_sent(48_000, 1_000_000, window, rtt);
     assert!(pacer.credit(1_000_000, window, rtt) == 0);
     assert!(pacer.credit(1_000_399, window, rtt) == 1_197);
     assert!(pacer.credit(1_000_400, window, rtt) == 1_200);
-    assert!(pacer.ready_at(window, rtt) == 1_002_000);
+    assert!(pacer.ready_at(window, rtt) == 1_004_000);
     // More than there was, as probes may send, does not count against what follows.
     pacer.on_sent(50_000, 1_001_000, window, rtt);
     assert!(pacer.credit(1_001_000, window, rtt) == 0);
@@ -746,11 +746,11 @@ fn test_pacer() {
             sent += 1_200;
         } else {
             now = pacer.ready_at(window, rtt);
-            assert!(pacer.credit(now, window, rtt) >= 6_000);
-            assert!(pacer.credit(now - 1, window, rtt) < 6_000);
+            assert!(pacer.credit(now, window, rtt) >= 12_000);
+            assert!(pacer.credit(now - 1, window, rtt) < 12_000);
         }
     }
-    assert!(sent >= 150_000 && sent <= 24_000 + 150_000 + 6_000);
+    assert!(sent >= 150_000 && sent <= 48_000 + 150_000 + 12_000);
 
     // Bounds: ten packets on a slow path, 256 on a fast one.
     let later = u64::MAX;
@@ -766,7 +766,25 @@ fn test_pacer() {
     assert!(slow.ready_at(1, u64::MAX) > at);
 }
 
+// Windows ends a timed wait only every 15.6 ms. A burst has to hold what comes back in that time, or the
+// path stays below its window.
+fn test_coarse_timer() {
+    let (window, rtt, tick) = (200_000, 40_000, 15_625);
+    let mut pacer = Pacer::new(1_200);
+    pacer.on_sent(12_000, 0, window, rtt);
+    let (mut now, mut sent) = (0, 0);
+    while sent < 10 * window {
+        now += tick;
+        let bytes = pacer.credit(now, window, rtt);
+        pacer.on_sent(bytes, now, window, rtt);
+        sent += bytes;
+    }
+    // Ten windows within ten round trips.
+    assert!(now <= 10 * rtt);
+}
+
 fn main() {
+    test_coarse_timer();
     test_rtt();
     test_restart();
     test_pacer();
