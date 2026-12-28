@@ -7,6 +7,7 @@
 ## 構成
 
 ```text
+crypto/        自作の暗号
 rattle/        接続の処理。I/Oも時計も持たない
 blood_engine/  同じ処理をBloodに移植したもの
 proof/         AnTTの証明と、実行コードとの照合
