@@ -17,10 +17,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import tls
+import x509
 from toolchain import RATTLE, TOOLS, WORK
 
 HASHES = {"SHA-256": "sha256", "SHA-384": "sha384", "SHA-512": "sha512"}
-GROUPS = {}
+GROUPS = {"tls": tls.questions, "x509": x509.questions}
 
 
 def group(function):

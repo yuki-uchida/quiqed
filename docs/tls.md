@@ -1,0 +1,97 @@
+# TLS 1.3とパケット保護の設計
+
+`rattle/tls/`と`blood/tls/`の共通の設計。型と関数の名前をここで決め、中身は、互いのソースを見ずに仕様書から別々に書く。片方の読み違いが、もう片方との通信か共通の問題で見つかるようにするため。
+
+QUICの上のTLS 1.3だけを扱う。レコード層、TLS 1.2、0-RTT、セッションの再開、クライアント証明書は持たない。
+
+| 項目 | 対応するもの |
+|---|---|
+| 暗号スイート | `TLS_AES_128_GCM_SHA256`、`TLS_AES_256_GCM_SHA384`、`TLS_CHACHA20_POLY1305_SHA256` |
+| 鍵交換 | `X25519MLKEM768`、`x25519`、`secp256r1`、`secp384r1`。クライアントは最初の2つの鍵を最初から送る。残りは`HelloRetryRequest`で頼まれたら送る |
+| 署名 | `ecdsa_secp256r1_sha256`、`ecdsa_secp384r1_sha384`、`ed25519`、`rsa_pss_rsae_sha256/384/512`。証明書の中だけ`rsa_pkcs1_sha256/384/512`も |
+| 拡張 | `server_name`、`supported_groups`、`signature_algorithms`、`application_layer_protocol_negotiation`、`supported_versions`、`key_share`、`cookie`、`quic_transport_parameters` |
+| 証明書 | 信頼する証明書までの列をたどる方法と、本人の証明書のSHA-256を指定する方法（WebTransportの`serverCertificateHashes`と同じ条件） |
+
+## 分け方
+
+下のものほど、ほかに頼らない。どれもI/O、時計、乱数を持たず、呼び出し側から受け取る。
+
+| モジュール | 受け持つこと |
+|---|---|
+| `session` | ハンドシェイクと保護をまとめ、`engine/crypto`のトレイト`Crypto`を実装する |
+| `client`、`server` | ハンドシェイクの手順。メッセージを受け取り、返すメッセージと新しい秘密を出す |
+| `messages` | ハンドシェイクのメッセージの読み書き |
+| `protection` | パケットとヘッダーの保護、鍵の更新、経路ごとのnonce |
+| `schedule` | 秘密の導出 |
+| `x509` | 証明書を読み、信頼できるか決める |
+| `signature` | 公開鍵と秘密鍵、署名と検証 |
+| `der` | DERの読み取り |
+
+## シグネチャ
+
+Rattleの書き方で示す。Bloodでは、同じ名前と意味をBloodの普通の書き方（`fails`、`Option`、`u64`の長さ）に直す。
+
+```rust
+// signature
+pub trait Random { fn fill(&mut self, out: &mut [u8]); }        // 誰にも当てられないバイト列
+impl PublicKey {
+    pub fn from_spki(der: &[u8]) -> Option<PublicKey>;          // SubjectPublicKeyInfo
+    pub fn verify(&self, scheme: u16, message: &[u8], signature: &[u8]) -> bool; // schemeはTLSの番号。鍵と合わなければfalse
+}
+impl SigningKey {
+    pub fn from_pkcs8(der: &[u8]) -> Option<SigningKey>;        // P-256、P-384、Ed25519、RSA（2048ビット以上）
+    pub fn schemes(&self) -> &'static [u16];                    // 使える署名。好ましい順
+    pub fn sign<R: Random>(&self, scheme: u16, message: &[u8], random: &mut R) -> Option<Vec<u8>>;
+    pub fn public_key(&self) -> PublicKey;                      // 証明書と対になっているか確かめるため
+}
+
+// x509
+pub enum Trust { Roots(Vec<Vec<u8>>), Fingerprints(Vec<[u8; 32]>) }
+pub enum Name { Dns(Vec<u8>), Ip(Vec<u8>) }                     // Ipは4か16バイト
+pub fn verify_server(trust: &Trust, name: &Name, now: u64, chain: &[Vec<u8>]) -> Result<PublicKey, u8>; // ErrはTLSのアラート
+
+// schedule
+pub enum Suite { Aes128GcmSha256, Aes256GcmSha384, ChaCha20Poly1305Sha256 }  // code()、from_code()、hash()、key_len()
+pub struct Secrets { pub client: Digest, pub server: Digest }
+pub fn expand_label(alg: Alg, secret: &[u8], label: &[u8], context: &[u8], out: &mut [u8]) -> bool;
+pub fn initial(dcid: &[u8]) -> Secrets;
+impl Schedule {
+    pub fn new(alg: Alg) -> Schedule;
+    pub fn handshake(&mut self, shared: &[u8], transcript: &Digest) -> Secrets;
+    pub fn application(&mut self, transcript: &Digest) -> Secrets;
+}
+pub fn finished(alg: Alg, secret: &Digest, transcript: &Digest) -> Digest;
+pub fn next(alg: Alg, secret: &Digest) -> Digest;               // "quic ku"
+
+// protection。levelごとに両方向の鍵を持つ
+impl Protection {
+    pub fn new(side: Side, dcid: &[u8]) -> Protection;          // Initialの鍵だけがある
+    pub fn install(&mut self, level: Level, suite: Suite, secrets: &Secrets);
+    // 残りはCryptoの同じ名前の関数と同じ意味
+    pub fn ready(&self, level: Level) -> bool;
+    pub fn discard(&mut self, level: Level);
+    pub fn key_phase(&self) -> bool;
+    pub fn update_keys(&mut self);
+    pub fn seal(&mut self, level: Level, path: Option<u32>, pn: u64, pn_offset: usize, packet: &mut Vec<u8>) -> bool;
+    pub fn open(&mut self, level: Level, path: Option<u32>, largest: Option<u64>, pn_offset: usize, packet: &mut [u8]) -> Option<Opened>;
+}
+
+// session
+pub struct ClientConfig { pub trust: Trust, pub name: Name, pub alpn: Vec<Vec<u8>>, pub now: u64 }
+pub struct ServerConfig { pub chain: Vec<Vec<u8>>, pub key: SigningKey, pub alpn: Vec<Vec<u8>> }
+impl<R: Random> Tls<R> {                                        // Cryptoを実装する
+    pub fn client(config: &ClientConfig, params: Vec<u8>, dcid: &[u8], random: R) -> Tls<R>;
+    pub fn server(config: &ServerConfig, params: Vec<u8>, dcid: &[u8], random: R) -> Tls<R>;
+    pub fn alpn(&self) -> Option<&[u8]>;                        // 決まったもの
+    pub fn server_name(&self) -> Option<&[u8]>;                 // サーバー側: 相手が求めた名前
+}
+```
+
+## 決めたこと
+
+- 失敗は、QUICのエラー番号`0x100 + アラート`で返す。どの検査に落ちたかは、相手にも利用者にもアラートより詳しくは伝えない。
+- ALPNは必ず使う。合うものがなければ`no_application_protocol`（RFC 9001 8.1）。
+- TLSの`KeyUpdate`を受け取ったら`unexpected_message`。鍵の更新はQUICの仕組みで行う。
+- `NewSessionTicket`は形だけ確かめて捨てる。`CertificateRequest`には空の証明書を返す。
+- 使い終わった秘密は、上書きしてから捨てる。Rattleの最適化で消えないことは確かめられないので、約束はしない。
+- 鍵の更新では、1つ前の鍵を次の更新まで持つ（[設計](design.md)の「経路の数によらない規則」と同じ）。
