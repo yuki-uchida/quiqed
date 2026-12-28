@@ -2,6 +2,7 @@
 
 python spec/check.py [rattle] [blood] [--only GROUP,...]     compare with the answers of the specifications
 python spec/check.py rattle blood --random COUNT [--seed N]  compare the languages with each other
+python spec/check.py rattle blood --random-x509 COUNT [--seed N]  compare them on certificate chains
 """
 import argparse
 import json
@@ -12,11 +13,12 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import random_x509
 import tls
 import x509
 from toolchain import RATTLE, TOOLS, WORK
@@ -254,19 +256,60 @@ def ask(exe, questions):
     return answers
 
 
+def x509_chain(seed, number):
+    description, question, unchanged = random_x509.chain(seed, number)
+    return description(), question, unchanged
+
+
+def compare_chains(programs, count, seed):
+    """Asks all languages about random certificate chains and prints where they differ; says whether they did."""
+    size = 3000  # Chains in memory at a time.
+    accepted, differences, refused = 0, [], []
+    first, second = programs
+    with ProcessPoolExecutor(min(6, os.cpu_count())) as makers, ThreadPoolExecutor(2) as askers:
+        for start in range(0, count, size):
+            numbers = range(start, min(start + size, count))
+            chains = list(makers.map(x509_chain, [seed] * len(numbers), numbers, chunksize=50))
+            questions = [(description, question, None) for description, question, _ in chains]
+            answers = list(askers.map(lambda language: ask(programs[language], questions), programs))
+            for (description, question, unchanged), one, other in zip(chains, *answers):
+                accepted += one == "ok"
+                if one != other or one not in ("ok", "no"):
+                    differences.append((description, question, one, other))
+                elif unchanged and one != "ok":
+                    refused.append((description, question, one, other))
+    for title, found in [("differ", differences), ("are refused by both though nothing was changed", refused)]:
+        # One of each kind: what was changed, whatever the certificate and the numbers.
+        kinds = {}
+        for case in found:
+            kinds.setdefault(re.sub(r"leaf|root|ca\d|\d+", "", case[0].partition("; ")[2]), case)
+        for description, question, one, other in list(kinds.values())[:20]:
+            print(f"{description}\n  {first} {one}, {second} {other}: {line(question)[:100]}...")
+        if found:
+            print(f"{len(found)} chains {title}, {len(kinds)} kinds")
+    if differences or refused:
+        path = WORK / f"random-x509-{seed}.txt"
+        path.write_text("".join(f"# {description}\n# {first} {one}, {second} {other}\n{line(question)}\n"
+                                for description, question, one, other in differences + refused), encoding="utf-8")
+        print(f"all of them, with their questions: {path}")
+    print(f"{count} chains of seed {seed}: {len(differences)} differences, {accepted / count:.0%} accepted by {first}")
+    return bool(differences or refused)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("languages", nargs="*", choices=[[], *LANGUAGES], default=[])
     parser.add_argument("--only", default=",".join(GROUPS), help="groups: " + ", ".join(GROUPS))
     parser.add_argument("--random", type=int, default=0)
+    parser.add_argument("--random-x509", type=int, default=0)
     parser.add_argument("--seed", type=int, default=1)
     options = parser.parse_args()
     languages = options.languages or list(LANGUAGES)
-    if options.random and len(languages) < 2:
-        sys.exit("--random compares two languages")
+    if (options.random or options.random_x509) and len(languages) != 2:
+        sys.exit("--random and --random-x509 compare two languages")
     if options.random:
         questions = list(random_questions(options.random, options.seed))
-    else:
+    elif not options.random_x509:
         questions = []
         for name in options.only.split(","):
             some = [(f"{name}: {case}", question, expected) for case, question, expected in GROUPS[name]()]
@@ -280,6 +323,9 @@ def main():
         for language, (result, _) in zip(languages, built):
             if result.returncode:
                 sys.exit(f"{language} does not build\n{result.stdout[-3000:]}{result.stderr[-3000:]}")
+        if options.random_x509:
+            programs = {language: exe for language, (_, exe) in zip(languages, built)}
+            sys.exit(compare_chains(programs, options.random_x509, options.seed))
         answers = {language: ask(exe, questions) for language, (_, exe) in zip(languages, built)}
     for language in languages:
         wrong = Counter()

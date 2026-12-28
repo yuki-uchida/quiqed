@@ -8,7 +8,10 @@ python spec/limbo.py                 # 公開の証明書の列を.tools/x509-li
 python spec/check.py rattle blood    # 仕様の答えと比べる
 python spec/check.py rattle --only aead,hash
 python spec/check.py rattle blood --random 2000   # でたらめな入力で、2つの答えを互いに比べる
+python spec/check.py rattle blood --random-x509 3000 --seed 5   # でたらめな証明書の列で比べる
 ```
+
+`random_x509.py`は、両方が受け入れるはずの証明書の列を作り、0〜3か所を変えてから署名し直す。署名は正しいので、変えた所が答えを決める。答えが食い違うと、何を変えたかを添えて表示し、問題の全部を`.work/`に書く。同じ種と番号の列はいつも同じ。RSAの鍵`chains/random-rsa.der`は`openssl genpkey`で作った。
 
 言語ごとに「答えるプログラム」を1つ書く（`rattle/answer.rt`、`blood/answer/`）。標準入力の1行が1つの問題で、標準出力に1行ずつ答える。3つ目の言語を足すときも、このプログラムを書けば同じ問題で確かめられる。
 
