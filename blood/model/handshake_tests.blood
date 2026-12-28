@@ -1,0 +1,611 @@
+namespace quiqed.model.handshake
+
+// The TLS 1.3 handshake of client and server over QUIC, with an attacker on the link who drops,
+// repeats and reorders messages, and injects those it can make without the server's key. The two
+// automata are also what the real code is compared with (handshake_conform_tests.blood).
+//
+// What is left out:
+// - Bytes: a message is its kind, who made it and what it was computed over; a signature or MAC
+//   fits exactly when both are right. Encoding, limits and the cutting of the byte stream are
+//   tested on the real code.
+// - One run: one client and one server instance. Could hide a mix-up between two connections,
+//   which the random numbers in both hellos rule out.
+// - Suites and groups: one of each, and one group that needs a HelloRetryRequest (`hrr`).
+// - At most one HelloRetryRequest is followed, so transcripts stay short.
+// - The server does not ask for a certificate; the client's answer to a request is tested on the
+//   real code.
+
+// Kinds of messages. HRR is a ServerHello with a fixed random number.
+pub const CH: u8 = 1
+pub const SH: u8 = 2
+pub const HRR: u8 = 3
+pub const EE: u8 = 4
+pub const CR: u8 = 5
+pub const CERT: u8 = 6
+pub const CV: u8 = 7
+pub const FIN: u8 = 8
+pub const NST: u8 = 9
+pub const KU: u8 = 10
+
+pub const INITIAL: u8 = 0
+pub const HANDSHAKE: u8 = 1
+pub const ONE_RTT: u8 = 2
+
+pub const HONEST: u8 = 0
+pub const ATTACKER: u8 = 1
+
+// What a side waits for.
+pub const WAIT_HELLO: u8 = 0
+pub const WAIT_SECOND_HELLO: u8 = 1
+pub const WAIT_EE: u8 = 2
+pub const WAIT_CR: u8 = 3
+pub const WAIT_CERT: u8 = 4
+pub const WAIT_CV: u8 = 5
+pub const WAIT_FIN: u8 = 6
+pub const DONE: u8 = 7
+
+/// One planted mistake at a time, to show that no property holds for a trivial reason.
+@derive(Eq, Ord, Hash, Copy)
+pub enum Mistake {
+    Correct
+    // The client takes any certificate.
+    AnyCertificate
+    // The client takes a signature of another key than the certificate's.
+    AnySignature
+    // The signature is checked, but not what it is over.
+    UnboundSignature
+    // The client takes a Finished without a CertificateVerify before it.
+    NoProof
+    // The client does not answer a HelloRetryRequest.
+    NoSecondHello
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct Msg {
+    pub kind: u8
+    pub level: u8
+    /// Who made the content; a CertificateVerify is signed with this side's key.
+    pub from: u8
+    /// ClientHello: whether it has the share that the server wants.
+    pub share: bool
+    /// ClientHello: 0 the first, 1 the answer to the server's HelloRetryRequest, 2 to another.
+    pub answers: u8
+    /// EncryptedExtensions: 0 the protocol the server chooses, 1 another one that was offered,
+    /// 2 one that was not.
+    pub alpn: u8
+    /// CertificateVerify and Finished: the transcript they are computed over.
+    pub over: u64
+    /// The handshake keys a message of the Handshake level is protected with.
+    pub key: u64
+}
+
+pub fn msg(kind: u8, level: u8, from: u8) -> Msg {
+    Msg { kind, level, from, share: false, answers: 0, alpn: 0, over: 0, key: 0 }
+}
+
+// A transcript is the messages in 7 bits each, the last one lowest. Nine of them fit, which is
+// the longest handshake there is.
+pub fn then(transcript: u64, m: Msg) -> u64 {
+    let variant = m.from | (if m.share { 2u8 } else { 0u8 }) | (if m.alpn != 0 { 4u8 } else { 0u8 })
+    (transcript << 7) | (m.kind.to_u64() << 3) | variant.to_u64()
+}
+
+/// Whether the attacker has the keys of a transcript: one of the two hellos in it is its own.
+pub fn knows(transcript: u64) -> bool {
+    let rest = transcript
+    while rest != 0 {
+        let kind = (rest >> 3) & 15
+        if (kind == CH.to_u64() || kind == SH.to_u64()) && rest & 1 == 1 {
+            return true
+        }
+        rest >>= 7
+    }
+    false
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct Side {
+    pub wait: u8
+    /// The error the handshake ended with, 0 while it goes on.
+    pub error: u64
+    pub transcript: u64
+    /// The transcript up to the ServerHello, from which the handshake keys come.
+    pub key: u64
+    /// Client: 1 after the server's HelloRetryRequest, 2 after another. Server: 1 after its own.
+    pub retried: u8
+    /// The protocol, and on the client the certificate, both taken from the peer.
+    pub alpn: u8
+    pub certificate: u8
+    /// Who sent the parameters that this side holds, and on the server the first ClientHello.
+    pub peer: u8
+    /// The kinds of the messages taken so far, 4 bits each.
+    pub took: u64
+}
+
+pub fn side() -> Side {
+    Side { wait: WAIT_HELLO, error: 0, transcript: 0, key: 0, retried: 0, alpn: 0, certificate: 0, peer: 0, took: 0 }
+}
+
+pub fn client_level(c: Side) -> u8 {
+    if c.wait == WAIT_HELLO { INITIAL } else if c.wait == DONE { ONE_RTT } else { HANDSHAKE }
+}
+
+pub fn server_level(s: Side) -> u8 {
+    if s.wait == WAIT_HELLO || s.wait == WAIT_SECOND_HELLO { INITIAL } else if s.wait == DONE { ONE_RTT } else { HANDSHAKE }
+}
+
+priv fn wrong_level(got: u8, wanted: u8) -> u64 {
+    // RFC 9001, 4.1.3: old bytes break the protocol; early ones are not expected.
+    if got < wanted { 0x0a } else { 0x10a }
+}
+
+priv fn Side.counted(mut s: Side, m: Msg) {
+    s.transcript = then(s.transcript, m)
+    s.took = (s.took << 4) | m.kind.to_u64()
+}
+
+/// The client takes a message: RFC 8446, appendix A.1.
+pub fn client_takes(mistake: Mistake, mut c: Side, m: Msg) {
+    if c.error != 0 {
+        return
+    }
+    if m.level != client_level(c) {
+        c.error = wrong_level(m.level, client_level(c))
+        return
+    }
+    if c.wait == WAIT_HELLO && m.kind == SH {
+        c.counted(m)
+        c.key = c.transcript
+        c.wait = WAIT_EE
+    } else if c.wait == WAIT_HELLO && m.kind == HRR && c.retried == 0 {
+        c.retried = 1 + m.from
+        // The first ClientHello is counted here, where its form first matters.
+        c.counted(m)
+        if mistake != .NoSecondHello {
+            let second = second_hello(c.retried)
+            c.transcript = then(c.transcript, second)
+        }
+    } else if c.wait == WAIT_EE && m.kind == EE {
+        if m.alpn == 2 {
+            c.error = 0x100 + 120
+            return
+        }
+        c.alpn = m.alpn
+        c.peer = m.from
+        c.counted(m)
+        c.wait = WAIT_CR
+    } else if c.wait == WAIT_CR && m.kind == CR {
+        c.counted(m)
+        c.wait = WAIT_CERT
+    } else if (c.wait == WAIT_CR || c.wait == WAIT_CERT) && m.kind == CERT {
+        if m.from != HONEST && mistake != .AnyCertificate {
+            c.error = 0x100 + 48
+            return
+        }
+        c.certificate = m.from
+        c.counted(m)
+        c.wait = WAIT_CV
+    } else if c.wait == WAIT_CV && m.kind == CV {
+        if (m.from != c.certificate && mistake != .AnySignature) || (m.over != c.transcript && mistake != .UnboundSignature) {
+            c.error = 0x100 + 51
+            return
+        }
+        c.counted(m)
+        c.wait = WAIT_FIN
+    } else if (c.wait == WAIT_FIN || (c.wait == WAIT_CV && mistake == .NoProof)) && m.kind == FIN {
+        if m.over != c.transcript {
+            c.error = 0x100 + 51
+            return
+        }
+        c.counted(m)
+        c.wait = DONE
+    } else if c.wait == DONE && m.kind == NST {
+    } else if c.wait == DONE && m.kind == CR {
+        c.error = 0x0a
+    } else {
+        c.error = 0x100 + 10
+    }
+}
+
+/// The ClientHello that the client starts with; `hrr` is a server that wants another share.
+pub fn first_hello(hrr: bool) -> Msg {
+    let m = msg(CH, INITIAL, HONEST)
+    m.share = !hrr
+    m
+}
+
+pub fn second_hello(answers: u8) -> Msg {
+    let m = msg(CH, INITIAL, HONEST)
+    m.share = true
+    m.answers = answers
+    m
+}
+
+pub fn retry() -> Msg {
+    msg(HRR, INITIAL, HONEST)
+}
+
+/// The server's flight after the ClientHello it answers.
+pub struct Flight {
+    pub hello: Msg
+    pub encrypted: Msg
+    pub certificate: Msg
+    pub proof: Msg
+    pub finished: Msg
+}
+
+priv fn protected(s: Side, kind: u8) -> Msg {
+    let m = msg(kind, HANDSHAKE, HONEST)
+    m.key = s.key
+    m
+}
+
+/// The flight that goes with the server's transcript, which ends with its Finished.
+pub fn flight(s: Side) -> Flight {
+    let proof = protected(s, CV)
+    proof.over = s.transcript >> 14
+    let finished = protected(s, FIN)
+    finished.over = s.transcript >> 7
+    Flight { hello: msg(SH, INITIAL, HONEST), encrypted: protected(s, EE), certificate: protected(s, CERT), proof, finished }
+}
+
+priv fn Side.answers(mut s: Side, hello: Msg) {
+    s.counted(hello)
+    s.peer = hello.from
+    s.transcript = then(s.transcript, msg(SH, INITIAL, HONEST))
+    s.key = s.transcript
+    s.transcript = then(s.transcript, msg(EE, HANDSHAKE, HONEST))
+    s.transcript = then(s.transcript, msg(CERT, HANDSHAKE, HONEST))
+    s.transcript = then(s.transcript, msg(CV, HANDSHAKE, HONEST))
+    s.transcript = then(s.transcript, msg(FIN, HANDSHAKE, HONEST))
+    s.wait = WAIT_FIN
+}
+
+/// The server takes a message: RFC 8446, appendix A.2.
+pub fn server_takes(mut s: Side, m: Msg) {
+    if s.error != 0 {
+        return
+    }
+    if m.level != server_level(s) {
+        s.error = wrong_level(m.level, server_level(s))
+        return
+    }
+    if s.wait == WAIT_HELLO && m.kind == CH && m.share {
+        s.answers(m)
+    } else if s.wait == WAIT_HELLO && m.kind == CH {
+        s.peer = m.from
+        s.counted(m)
+        s.transcript = then(s.transcript, retry())
+        s.retried = 1
+        s.wait = WAIT_SECOND_HELLO
+    } else if s.wait == WAIT_SECOND_HELLO && m.kind == CH {
+        // RFC 8446, 4.1.2: the same hello but for the share. A cookie that we did not send, or
+        // another sender's random number, is a change.
+        if !m.share || m.from != s.peer || m.answers == 2 {
+            s.error = 0x100 + 47
+            return
+        }
+        s.answers(m)
+    } else if s.wait == WAIT_FIN && m.kind == FIN {
+        if m.over != s.transcript {
+            s.error = 0x100 + 51
+            return
+        }
+        s.took = (s.took << 4) | m.kind.to_u64()
+        s.wait = DONE
+    } else {
+        s.error = 0x100 + 10
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The two on a link
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Link {
+    pub mistake: Mistake
+    /// The client's first ClientHello lacks the share that the server wants.
+    pub hrr: bool
+    /// Without the attacker each side gets the other's messages once and in order.
+    pub attacker: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct State {
+    pub client: Side
+    pub server: Side
+    /// Messages that have arrived, on the undisturbed link.
+    pub to_client: u8
+    pub to_server: u8
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum Act {
+    ToClient { m: Msg }
+    ToServer { m: Msg }
+}
+
+// The client's own transcript starts with its ClientHello; `side().transcript` is empty.
+priv fn start(link: Link) -> State {
+    let client = side()
+    client.transcript = then(0, first_hello(link.hrr))
+    State { client, server: side(), to_client: 0, to_server: 0 }
+}
+
+// What the client has sent so far.
+priv fn Link.from_client(link: Link, s: State) -> Vec<Msg> {
+    let out: Vec<Msg> = [first_hello(link.hrr)]
+    if s.client.retried != 0 && link.mistake != .NoSecondHello {
+        out.push(second_hello(s.client.retried))
+    }
+    if s.client.wait == DONE {
+        let finished = msg(FIN, HANDSHAKE, HONEST)
+        finished.over = s.client.transcript
+        finished.key = s.client.key
+        out.push(finished)
+    }
+    out
+}
+
+priv fn from_server(s: State) -> Vec<Msg> {
+    let out: Vec<Msg> = []
+    if s.server.retried != 0 {
+        out.push(retry())
+    }
+    if s.server.wait == WAIT_FIN || s.server.wait == DONE {
+        let f = flight(s.server)
+        out.push(f.hello)
+        out.push(f.encrypted)
+        out.push(f.certificate)
+        out.push(f.proof)
+        out.push(f.finished)
+    }
+    out
+}
+
+// A packet opens only with the receiver's own keys.
+priv fn arrives(receiver: Side, m: Msg) -> bool {
+    m.level == INITIAL || (receiver.key != 0 && m.key == receiver.key)
+}
+
+// A message under the client's keys, computed over what the client has.
+priv fn keyed(c: Side, kind: u8, from: u8) -> Msg {
+    let m = msg(kind, client_level(c), from)
+    m.key = c.key
+    m.over = c.transcript
+    m
+}
+
+priv fn forged_for_client(s: State, mut out: Vec<Act>) {
+    for kind in [SH, HRR, EE, CERT, CV, FIN, NST] {
+        out.push(.ToClient(msg(kind, INITIAL, ATTACKER)))
+    }
+    let c = s.client
+    if c.key == 0 || !knows(c.key) {
+        return
+    }
+    for kind in [SH, HRR, CR, NST, KU, FIN] {
+        out.push(.ToClient(keyed(c, kind, ATTACKER)))
+    }
+    for alpn: u8 in 0..3 {
+        let encrypted = keyed(c, EE, ATTACKER)
+        encrypted.alpn = alpn
+        out.push(.ToClient(encrypted))
+    }
+    // The server's certificate is no secret, and the attacker has its own.
+    out.push(.ToClient(keyed(c, CERT, HONEST)))
+    out.push(.ToClient(keyed(c, CERT, ATTACKER)))
+    out.push(.ToClient(keyed(c, CV, ATTACKER)))
+    // A signature of the server, which the attacker got by talking to it itself.
+    if (s.server.wait == WAIT_FIN || s.server.wait == DONE) && knows(s.server.key) {
+        let proof = keyed(c, CV, HONEST)
+        proof.over = s.server.transcript >> 14
+        out.push(.ToClient(proof))
+    }
+}
+
+priv fn forged_for_server(s: State, mut out: Vec<Act>) {
+    for share in [false, true] {
+        let hello = msg(CH, INITIAL, ATTACKER)
+        hello.share = share
+        out.push(.ToServer(hello))
+    }
+    out.push(.ToServer(msg(FIN, INITIAL, ATTACKER)))
+    let server = s.server
+    if server.key == 0 || !knows(server.key) {
+        return
+    }
+    for kind in [CH, CERT, CV, FIN] {
+        let m = msg(kind, server_level(server), ATTACKER)
+        m.key = server.key
+        m.over = server.transcript
+        out.push(.ToServer(m))
+    }
+}
+
+impl verify.Model<State, Act> for Link {
+    fn init(link: Self, mut out: Vec<State>) {
+        out.push(start(link))
+    }
+
+    fn actions(link: Self, s: State, mut out: Vec<Act>) {
+        let client = link.from_client(s)
+        let server = from_server(s)
+        if !link.attacker {
+            let i = s.to_server.to_u64()
+            if i < client.len() && s.server.error == 0 && arrives(s.server, client[i]) {
+                out.push(.ToServer(client[i]))
+            }
+            let i = s.to_client.to_u64()
+            if i < server.len() && s.client.error == 0 && arrives(s.client, server[i]) {
+                out.push(.ToClient(server[i]))
+            }
+            return
+        }
+        // A side that has failed takes nothing more.
+        if s.server.error == 0 {
+            for m in client {
+                if arrives(s.server, m) {
+                    out.push(.ToServer(m))
+                }
+            }
+            forged_for_server(s, mut out)
+        }
+        if s.client.error == 0 {
+            for m in server {
+                if arrives(s.client, m) {
+                    out.push(.ToClient(m))
+                }
+            }
+            forged_for_client(s, mut out)
+        }
+    }
+
+    fn step(link: Self, s: State, a: Act) -> Option<State> {
+        let t = s
+        match a {
+            .ToClient { m } => {
+                let client = s.client
+                client_takes(link.mistake, mut client, m)
+                t.client = client
+                if !link.attacker {
+                    t.to_client += 1
+                }
+            }
+            .ToServer { m } => {
+                let server = s.server
+                server_takes(mut server, m)
+                t.server = server
+                if !link.attacker {
+                    t.to_server += 1
+                }
+            }
+        }
+        .Some(t)
+    }
+
+    fn check(link: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        let c = s.client
+        let v = s.server
+        if c.wait == DONE {
+            // The server, not the attacker, is at the other end.
+            if knows(c.key) || (v.wait != WAIT_FIN && v.wait != DONE) || v.transcript != c.transcript {
+                broken.push(verify.FailureId.invariant("the client finishes with another than the server", .Custom("authentic")))
+            }
+            if !client_order(c.took) {
+                broken.push(verify.FailureId.invariant("the client finishes after a message out of order", .Custom("client order")))
+            }
+        }
+        if v.wait == DONE {
+            if !server_order(v.took) {
+                broken.push(verify.FailureId.invariant("the server finishes after a message out of order", .Custom("server order")))
+            }
+            // Whoever made the ClientHello may finish with the server; if that was not the
+            // attacker, it was the client.
+            if !knows(v.key) && (c.wait != DONE || c.transcript != v.transcript) {
+                broken.push(verify.FailureId.invariant("the server finishes without the client", .Custom("same client")))
+            }
+        }
+        if c.wait == DONE && v.wait == DONE
+            && (c.transcript != v.transcript || c.alpn != 0 || c.peer != HONEST || v.peer != HONEST) {
+            broken.push(verify.FailureId.invariant("the two finish and do not agree", .Custom("agreement")))
+        }
+        if !link.attacker {
+            let next: Vec<Act> = []
+            verify.Model.actions(link, s, mut next)
+            if next.is_empty() && (c.wait != DONE || v.wait != DONE) {
+                broken.push(verify.FailureId.invariant("the undisturbed handshake does not finish", .Custom("finishes")))
+            }
+        }
+    }
+}
+
+// The orders of RFC 8446, section 2, written apart from the automata above: the client reads
+// [HelloRetryRequest] ServerHello EncryptedExtensions [CertificateRequest] Certificate
+// CertificateVerify Finished.
+priv fn client_order(took: u64) -> bool {
+    let kinds = list_of(took)
+    let i: u64 = 0
+    if at(kinds, i, HRR) {
+        i += 1
+    }
+    if !at(kinds, i, SH) || !at(kinds, i + 1, EE) {
+        return false
+    }
+    i += 2
+    if at(kinds, i, CR) {
+        i += 1
+    }
+    at(kinds, i, CERT) && at(kinds, i + 1, CV) && at(kinds, i + 2, FIN) && i + 3 == kinds.len()
+}
+
+priv fn at(kinds: [u8], i: u64, kind: u8) -> bool {
+    i < kinds.len() && kinds[i] == kind
+}
+
+// And the server: ClientHello [ClientHello] Finished.
+priv fn server_order(took: u64) -> bool {
+    let kinds = list_of(took)
+    (kinds.len() == 2 && kinds[0] == CH && kinds[1] == FIN)
+        || (kinds.len() == 3 && kinds[0] == CH && kinds[1] == CH && kinds[2] == FIN)
+}
+
+priv fn list_of(took: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i: u64 in 0..16 {
+        let kind = ((took >> (60 - 4 * i)) & 15).to_u8()
+        if kind != 0 {
+            out.push(kind)
+        }
+    }
+    out
+}
+
+impl verify.Named<Act> for Link {
+    fn action_name(_link: Self, a: Act) -> str {
+        match a {
+            .ToClient { m } => "the client takes ${named(m)}",
+            .ToServer { m } => "the server takes ${named(m)}",
+        }
+    }
+}
+
+priv fn named(m: Msg) -> str {
+    let kinds = ["", "ClientHello", "ServerHello", "HelloRetryRequest", "EncryptedExtensions", "CertificateRequest",
+        "Certificate", "CertificateVerify", "Finished", "NewSessionTicket", "KeyUpdate"]
+    let who = if m.from == HONEST { "" } else { " of the attacker" }
+    "${kinds[m.kind.to_u64()]}${who} at level ${m.level}"
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn explored(link: Link) -> verify.Proof<Act> {
+    let found = verify.spec<Link, State, Act>(link).try_explore(.{ name: "handshake" })
+    if found.verdict is .Proved { stats } && stats is .Graph { states, edges, depth, .. } {
+        let _ = dbg("hrr ${link.hrr}, attacker ${link.attacker}: ${states} states, ${edges} edges, depth ${depth}")
+    }
+    found.verdict
+}
+
+test "the undisturbed handshake finishes, with and without a HelloRetryRequest" {
+    for hrr in [false, true] {
+        explored(Link { mistake: .Correct, hrr, attacker: false }).assert_proved()
+    }
+}
+
+test "with an attacker on the link the two agree, and neither finishes out of order" {
+    for hrr in [false, true] {
+        explored(Link { mistake: .Correct, hrr, attacker: true }).assert_proved()
+    }
+}
+
+test "every planted mistake breaks a property" {
+    for mistake in [Mistake.AnyCertificate, Mistake.AnySignature, Mistake.UnboundSignature, Mistake.NoProof] {
+        let found = explored(Link { mistake, hrr: false, attacker: true })
+        assert found is .Violated { .. }
+    }
+    assert explored(Link { mistake: .NoSecondHello, hrr: true, attacker: false }) is .Violated { .. }
+}

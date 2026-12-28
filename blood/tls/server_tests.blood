@@ -224,20 +224,9 @@ priv fn split(bytes: [u8]) -> Vec<Vec<u8>> {
     out
 }
 
-/// Checks all that the server sends and installs in answer to a ClientHello that it accepts,
-/// and counts it. `.None` if anything of it is not as the puppet computes it.
-pub fn Caller.hears(mut c: Caller, out: [quiqed.tls.messages.Output]) -> Option<Flight> {
-    if out.len() != 4 {
-        return .None
-    }
-    let initial: Vec<u8> = []
-    let handshake: Vec<u8> = []
-    if out[0] is .Send(level, bytes) && level == .Initial {
-        initial = bytes.clone()
-    }
-    if out[2] is .Send(level, bytes) && level == .Handshake {
-        handshake = bytes.clone()
-    }
+/// Checks what the server sends in answer to a ClientHello that it accepts, and counts it.
+/// `.None` if anything of it is not as the puppet computes it.
+pub fn Caller.reads(mut c: Caller, initial: [u8], handshake: [u8]) -> Option<Flight> {
     if initial.len() < 4 || initial[0] != 2 {
         return .None
     }
@@ -253,9 +242,6 @@ pub fn Caller.hears(mut c: Caller, out: [quiqed.tls.messages.Output]) -> Option<
     c.transcript.push_bytes(initial)
     c.schedule = quiqed.tls.schedule.Schedule.new(c.suite.hash())
     c.secrets = c.schedule.handshake(shared, c.hash())
-    if !(out[1] is .Install(level, suite, secrets) && level == .Handshake && suite == c.suite && same(secrets, c.secrets)) {
-        return .None
-    }
 
     let messages = split(handshake)
     if messages.len() != 4 || messages[0][0] != 8 || messages[1][0] != 11 || messages[2][0] != 15 || messages[3][0] != 20 {
@@ -306,10 +292,26 @@ pub fn Caller.hears(mut c: Caller, out: [quiqed.tls.messages.Output]) -> Option<
     }
     c.transcript.push_bytes(messages[3])
     c.application = c.schedule.application(c.hash())
-    if !(out[3] is .Install(level, suite, secrets) && level == .OneRtt && suite == c.suite && same(secrets, c.application)) {
+    .Some(Flight { group: share.group, suite: c.suite, scheme, protocol: protocols[0].clone(), params })
+}
+
+/// The same, with the secrets that the server installs between the messages.
+pub fn Caller.hears(mut c: Caller, out: [quiqed.tls.messages.Output]) -> Option<Flight> {
+    if out.len() != 4 {
         return .None
     }
-    .Some(Flight { group: share.group, suite: c.suite, scheme, protocol: protocols[0].clone(), params })
+    let initial: Vec<u8> = []
+    let handshake: Vec<u8> = []
+    if out[0] is .Send(level, bytes) && level == .Initial {
+        initial = bytes.clone()
+    }
+    if out[2] is .Send(level, bytes) && level == .Handshake {
+        handshake = bytes.clone()
+    }
+    let flight = c.reads(initial, handshake)?
+    let handshakes = out[1] is .Install(level, suite, secrets) && level == .Handshake && suite == c.suite && same(secrets, c.secrets)
+    let applications = out[3] is .Install(level, suite, secrets) && level == .OneRtt && suite == c.suite && same(secrets, c.application)
+    if handshakes && applications { .Some(flight) } else { .None }
 }
 
 priv fn same(a: quiqed.tls.schedule.Secrets, b: quiqed.tls.schedule.Secrets) -> bool {

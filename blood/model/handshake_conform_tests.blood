@@ -1,0 +1,327 @@
+namespace quiqed.model.handshake_conform
+
+// The real client and server, as the engine drives them, next to the automata of
+// handshake_tests.blood: every sequence of messages of every kind at every level, each message as
+// an honest peer would make it at that point, is taken or refused with the same error by both.
+// A refusal ends a sequence. So does a second ticket, the only message that may come for ever.
+
+// The kinds that are offered. A ClientHello comes without and with the share the server wants.
+const HELLO_WITHOUT: u8 = 0
+const HELLO_WITH: u8 = 1
+const SERVER_HELLO: u8 = 2
+const RETRY: u8 = 3
+const ENCRYPTED: u8 = 4
+const REQUEST: u8 = 5
+const CERTIFICATE: u8 = 6
+const PROOF: u8 = 7
+const FINISHED: u8 = 8
+const TICKET: u8 = 9
+const KEY_UPDATE: u8 = 10
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct Step {
+    pub kind: u8
+    pub level: u8
+}
+
+/// What a side shows: whether it has the keys, is done and knows the peer, and its error.
+@derive(Eq, Ord, Hash, Copy)
+pub struct Seen {
+    /// The steps so far, 6 bits each.
+    pub steps: u64
+    pub count: u64
+    pub error: u64
+    pub handshake_keys: bool
+    pub application_keys: bool
+    pub handshaking: bool
+    pub peer: bool
+}
+
+@derive(Copy)
+pub struct Order {
+    pub client: bool
+    /// The server wants a share that the first ClientHello does not have.
+    pub hrr: bool
+}
+
+// ---------------------------------------------------------------------------
+// The model side
+// ---------------------------------------------------------------------------
+
+fn wire(kind: u8) -> u8 {
+    if kind == HELLO_WITHOUT || kind == HELLO_WITH { quiqed.model.handshake.CH }
+    else if kind == SERVER_HELLO { quiqed.model.handshake.SH }
+    else if kind == RETRY { quiqed.model.handshake.HRR }
+    else if kind == ENCRYPTED { quiqed.model.handshake.EE }
+    else if kind == REQUEST { quiqed.model.handshake.CR }
+    else if kind == CERTIFICATE { quiqed.model.handshake.CERT }
+    else if kind == PROOF { quiqed.model.handshake.CV }
+    else if kind == FINISHED { quiqed.model.handshake.FIN }
+    else if kind == TICKET { quiqed.model.handshake.NST }
+    else { quiqed.model.handshake.KU }
+}
+
+fn model_takes(order: Order, mut side: quiqed.model.handshake.Side, a: Step) {
+    let m = quiqed.model.handshake.msg(wire(a.kind), a.level, quiqed.model.handshake.HONEST)
+    m.over = side.transcript
+    if order.client {
+        quiqed.model.handshake.client_takes(.Correct, mut side, m)
+    } else {
+        m.share = a.kind == HELLO_WITH
+        m.answers = if side.wait == quiqed.model.handshake.WAIT_SECOND_HELLO { 1u8 } else { 0u8 }
+        quiqed.model.handshake.server_takes(mut side, m)
+    }
+}
+
+fn seen(order: Order, side: quiqed.model.handshake.Side, steps: u64, count: u64) -> Seen {
+    let fine = side.error == 0
+    let done = side.wait == quiqed.model.handshake.DONE
+    if order.client {
+        Seen {
+            steps,
+            count,
+            error: side.error,
+            handshake_keys: side.wait >= quiqed.model.handshake.WAIT_EE,
+            application_keys: done,
+            handshaking: !done || !fine,
+            peer: fine && side.wait >= quiqed.model.handshake.WAIT_CR,
+        }
+    } else {
+        // The server has all keys and the client's parameters with its flight.
+        let answered = side.wait >= quiqed.model.handshake.WAIT_FIN
+        Seen {
+            steps,
+            count,
+            error: side.error,
+            handshake_keys: answered,
+            application_keys: answered,
+            handshaking: !done || !fine,
+            peer: fine && answered,
+        }
+    }
+}
+
+fn step_of(code: u64) -> Step {
+    Step { kind: (code >> 2).to_u8(), level: (code & 3).to_u8() }
+}
+
+impl verify.Model<Seen, Step> for Order {
+    fn init(order: Self, mut out: Vec<Seen>) {
+        out.push(seen(order, quiqed.model.handshake.side(), 0, 0))
+    }
+
+    fn actions(order: Self, x: Seen, mut out: Vec<Step>) {
+        // That an error stays is tested in tls/session_tests.blood.
+        let tickets = x.count >= 2 && step_of(x.steps & 63).kind == TICKET && step_of((x.steps >> 6) & 63).kind == TICKET
+        if x.error != 0 || tickets {
+            return
+        }
+        let kinds: Vec<u8> = if order.client { [HELLO_WITH] } else { [HELLO_WITHOUT, HELLO_WITH] }
+        for kind: u8 in SERVER_HELLO..KEY_UPDATE + 1 {
+            kinds.push(kind)
+        }
+        for kind in kinds {
+            for level: u8 in 0..3 {
+                out.push(Step { kind, level })
+            }
+        }
+    }
+
+    fn step(order: Self, x: Seen, a: Step) -> Option<Seen> {
+        let side = quiqed.model.handshake.side()
+        for i in 0..x.count {
+            model_takes(order, mut side, step_of((x.steps >> (6 * (x.count - 1 - i))) & 63))
+        }
+        model_takes(order, mut side, a)
+        let code = (a.kind.to_u64() << 2) | a.level.to_u64()
+        .Some(seen(order, side, (x.steps << 6) | code, x.count + 1))
+    }
+
+    fn check(_order: Self, _x: Seen, mut _broken: Vec<verify.FailureId>) {}
+}
+
+impl verify.Named<Step> for Order {
+    fn action_name(_order: Self, a: Step) -> str {
+        let kinds = ["ClientHello without the share", "ClientHello", "ServerHello", "HelloRetryRequest",
+            "EncryptedExtensions", "CertificateRequest", "Certificate", "CertificateVerify", "Finished",
+            "NewSessionTicket", "KeyUpdate"]
+        "${kinds[a.kind.to_u64()]} at level ${a.level}"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The real side
+// ---------------------------------------------------------------------------
+
+/// A client or a server, and the hand-built peer that writes its messages.
+pub struct Real {
+    order: Order
+    tls: Vec<quiqed.tls.session.Tls<quiqed.tls.session.Dice>>
+    server: Vec<quiqed.tls.client.Puppet>
+    client: Vec<quiqed.tls.server.Caller>
+    steps: u64
+    count: u64
+    error: u64
+}
+
+// X25519 first, and P-256 to ask for: the hybrid would only make each replay slower.
+fn choices() -> quiqed.tls.messages.Choices {
+    let out = quiqed.tls.messages.Choices.all()
+    out.groups = [quiqed.tls.messages.X25519, quiqed.tls.messages.SECP256R1]
+    out
+}
+
+fn Real.start(mut r: Real) {
+    r.steps = 0
+    r.count = 0
+    r.error = 0
+    r.server = []
+    r.client = []
+    let dcid = std.bytes.of_str("original")
+    let random = quiqed.tls.session.Dice.new(3)
+    if r.order.client {
+        let tls = quiqed.tls.session.Tls.client_with(quiqed.tls.session.client_config(), choices(), std.bytes.of_str("client params"), dcid, move random)
+        let puppet = quiqed.tls.client.Puppet.new(.Aes128GcmSha256, quiqed.tls.messages.X25519, 0)
+        let .Some((_, hello)) = tls.write() else { assert false }
+        puppet.hears(hello)
+        r.tls = [move tls]
+        r.server = [move puppet]
+    } else {
+        let tls = quiqed.tls.session.Tls.server_with(quiqed.tls.session.server_config(0), choices(), std.bytes.of_str("server params"), dcid, move random)
+        let caller = quiqed.tls.server.Caller.new(0)
+        caller.set(10, .Some(quiqed.tls.server.numbers([quiqed.tls.messages.X25519])))
+        r.tls = [move tls]
+        r.client = [move caller]
+    }
+}
+
+// The message of this kind as the peer would make it now.
+fn Real.message(mut r: Real, kind: u8) -> Vec<u8> {
+    let other: [u8; 1] = [0]
+    if r.order.client {
+        if kind == SERVER_HELLO {
+            r.server[0].hello_back()
+        } else if kind == RETRY {
+            r.server[0].group = quiqed.tls.messages.SECP256R1
+            r.server[0].retry(quiqed.tls.messages.SECP256R1, b"")
+        } else if kind == HELLO_WITH || kind == KEY_UPDATE {
+            quiqed.tls.server.framed(if kind == HELLO_WITH { 1u8 } else { 24u8 }, other)
+        } else {
+            let types: [u8; 5] = [8, 13, 11, 15, 20]
+            r.server[0].build(if kind == TICKET { 4u8 } else { types[(kind - ENCRYPTED).to_u64()] })
+        }
+    } else if kind == HELLO_WITHOUT || kind == HELLO_WITH {
+        let none: [u16; 0] = []
+        let one: [u16; 1] = [quiqed.tls.messages.X25519]
+        if kind == HELLO_WITH {
+            r.client[0].offer(one)
+        } else {
+            r.client[0].offer(none)
+        }
+        r.client[0].send()
+    } else if kind == FINISHED {
+        r.client[0].finished()
+    } else {
+        let types: [u8; 11] = [0, 0, 2, 2, 8, 13, 11, 15, 20, 4, 24]
+        quiqed.tls.server.framed(types[kind.to_u64()], other)
+    }
+}
+
+// What follows from a message that was taken: the peer counts it and reads the answer.
+fn Real.follow(mut r: Real, kind: u8, message: [u8]) {
+    if r.order.client {
+        if kind >= ENCRYPTED && kind <= PROOF {
+            r.server[0].saw(message)
+        }
+        while r.tls[0].write() is .Some((level, bytes)) {
+            // The second ClientHello; the client's Finished is checked elsewhere.
+            if level == .Initial {
+                r.server[0].hears(bytes)
+            }
+        }
+    } else {
+        let initial: Vec<u8> = []
+        let handshake: Vec<u8> = []
+        while r.tls[0].write() is .Some((level, bytes)) {
+            if level == .Initial {
+                initial = move bytes
+            } else {
+                handshake = move bytes
+            }
+        }
+        if !initial.is_empty() && handshake.is_empty() {
+            assert r.client[0].retried(initial, .Aes128GcmSha256, quiqed.tls.messages.X25519)
+        } else if !initial.is_empty() {
+            assert r.client[0].reads(initial, handshake) is .Some(_)
+        }
+    }
+}
+
+impl verify.Sut<Seen, Step> for Real {
+    fn reset(mut r: Self) {
+        r.start()
+    }
+
+    fn apply(mut r: Self, a: Step) fails { verify.Refused } {
+        let message = r.message(a.kind)
+        let level: quiqed.engine.crypto.Level = if a.level == 0 { .Initial } else if a.level == 1 { .Handshake } else { .OneRtt }
+        let error: u64 = 0
+        try {
+            r.tls[0].read(level, message)?
+        } catch {
+            e => error = e.code
+        }
+        if error == 0 {
+            r.follow(a.kind, message)
+        }
+        r.error = error
+        r.steps = (r.steps << 6) | (a.kind.to_u64() << 2) | a.level.to_u64()
+        r.count += 1
+    }
+
+    fn observe(r: Self) -> Seen {
+        Seen {
+            steps: r.steps,
+            count: r.count,
+            error: r.error,
+            handshake_keys: r.tls[0].ready(.Handshake),
+            application_keys: r.tls[0].ready(.OneRtt),
+            handshaking: r.tls[0].handshaking(),
+            peer: r.tls[0].peer_params().is_some(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn conforms(order: Order) needs { std.test.Asserts } {
+    let spec = verify.spec<Order, Seen, Step>(order)
+    let found = spec.try_explore(.{ name: "handshake order" })
+    if found.verdict is .Proved { stats } && stats is .Graph { states, edges, depth, .. } {
+        let _ = dbg("client ${order.client}: ${states} states, ${edges} edges, depth ${depth}")
+    }
+    found.verdict.assert_proved()
+    let real = Real { order, tls: [], server: [], client: [], steps: 0, count: 0, error: 0 }
+    let proof = spec.try_conform(found.space, mut real, .{ name: "session" })
+    if proof is .Violated { detail, witness, .. } {
+        let _ = dbg(detail.clone())
+        if witness is .Edge { steps, .. } {
+            for a in steps {
+                let _ = dbg(verify.Named.action_name(order, a))
+            }
+        }
+    }
+    proof.assert_proved()
+}
+
+@timeout(ms: 300_000)
+test "the client takes and refuses every order of messages as the model does" {
+    conforms(Order { client: true, hrr: false })
+}
+
+@timeout(ms: 300_000)
+test "the server takes and refuses every order of messages as the model does" {
+    conforms(Order { client: false, hrr: false })
+}
