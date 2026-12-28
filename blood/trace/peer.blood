@@ -957,6 +957,37 @@ priv fn peer_handshake_rules(mut t: Trace) {
     // RFC 9001 section 4.1.3: no data past what TLS read at a level that it has left.
     peer_rule(mut t, "crypto-past-earlier-level", HS, false, 0, [0x06, 1000, 1, 7], 0x0a)
     peer_rule(mut t, "crypto-old-data", HS, false, 0, [0x06, 0, 1, 2], PEER_NONE)
+    // The same section: what TLS has not read of a level when the keys of the next one arrive.
+    let to_server = true
+    loop {
+        let p = peer_at(mut t, FRESH)
+        let gap = peer_hostile(0, peer_varints([0x06, 1000, 1, 7]))
+        let early = peer_strike(mut t, mut p, "crypto-gap", to_server, gap)
+        peer_verdict(mut t, "crypto-gap", early, PEER_NONE, PEER_NONE)
+        peer_steps(mut t, mut p, 60)
+        let code = peer_put_events(mut t, mut p, to_server, true)
+        peer_verdict(mut t, "crypto-unread-before-new-keys", code, 0x0a, 0x0a)
+        if !to_server {
+            break
+        }
+        to_server = false
+    }
+    // RFC 9001 section 6.4: old keys on a number above what new ones protected. A receiver that
+    // does not try them drops the packet.
+    let p = peer_at(mut t, OPEN)
+    let late = peer_hostile(2, peer_varints([0x01]))
+    late.pn = .Some(peer_next_pn(p.client, quiqed.engine.connection.SpaceId.Path(0)) + 10)
+    let old = peer_seal(mut p.client, late)
+    p.client.tls.update_keys()
+    peer_hit(mut t, mut p, "new-keys", true, peer_hostile(2, peer_varints([0x01])), PEER_NONE, PEER_NONE)
+    peer_header(mut t, "old-keys-on-a-later-number", true, late)
+    let before = peer_received(p, true)
+    peer_deliver(mut p, true, 0, mut old)
+    t.text("peer processed=")
+    t.boolean(peer_received(p, true) > before)
+    t.nl()
+    let code = peer_report(mut t, mut p, true, false)
+    peer_verdict(mut t, "old-keys-on-a-later-number", code, PEER_NONE, 0x0e)
     // A TLS message that nobody expects is for TLS to report: alert unexpected_message.
     peer_rule(mut t, "unexpected-tls-message", OPEN, true, 2, [0x06, 0, 4, 9, 0, 0, 0], 0x10a)
     peer_rule(mut t, "path-response-unasked", OPEN, true, 2, [0x1b, 1, 2, 3, 4, 5, 6, 7, 8], PEER_NONE)

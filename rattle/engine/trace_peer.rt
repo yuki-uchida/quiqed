@@ -832,6 +832,37 @@ fn handshake_rules(out: &mut String) {
     // RFC 9001 section 4.1.3: no data past what TLS read at a level that it has left.
     rule(out, "crypto-past-earlier-level", HS, false, 0, &[0x06, 1000, 1, 7], 0x0a);
     rule(out, "crypto-old-data", HS, false, 0, &[0x06, 0, 1, 2], NONE);
+    // The same section: what TLS has not read of a level when the keys of the next one arrive.
+    let mut to_server = true;
+    loop {
+        let mut p = at(out, FRESH);
+        let gap = hostile(0, varints(&[0x06, 1000, 1, 7]));
+        let early = strike(out, &mut p, "crypto-gap", to_server, &gap);
+        verdict(out, "crypto-gap", early, NONE, NONE);
+        steps(out, &mut p, 60);
+        let code = put_events(out, &mut p, to_server, true);
+        verdict(out, "crypto-unread-before-new-keys", code, 0x0a, 0x0a);
+        if !to_server {
+            break;
+        }
+        to_server = false;
+    }
+    // RFC 9001 section 6.4: old keys on a number above what new ones protected. A receiver that
+    // does not try them drops the packet.
+    let mut p = at(out, OPEN);
+    let mut late = hostile(2, varints(&[0x01]));
+    late.pn = Some(next_pn(&p.client, SpaceId::Path(0)) + 10);
+    let mut old = seal(&mut p.client, &late);
+    p.client.tls.update_keys();
+    hit(out, &mut p, "new-keys", true, hostile(2, varints(&[0x01])), NONE, NONE);
+    header(out, "old-keys-on-a-later-number", true, &late);
+    let before = received(&p, true);
+    deliver(&mut p, true, 0, &mut old);
+    out.push_str("peer processed=");
+    put_bool(out, received(&p, true) > before);
+    out.push('\n');
+    let code = report(out, &mut p, true, false);
+    verdict(out, "old-keys-on-a-later-number", code, NONE, 0x0e);
     // A TLS message that nobody expects is for TLS to report: alert unexpected_message.
     rule(out, "unexpected-tls-message", OPEN, true, 2, &[0x06, 0, 4, 9, 0, 0, 0], 0x10a);
     rule(out, "path-response-unasked", OPEN, true, 2, &[0x1b, 1, 2, 3, 4, 5, 6, 7, 8], NONE);
