@@ -38,6 +38,7 @@ use std::collections::BTreeMap;
 
 const SERVER: usize = 0;
 const SECOND: u64 = 1_000_000;
+const SEEDS: u64 = 100;
 
 fn config() -> Config {
     let mut c = Config::new();
@@ -916,6 +917,93 @@ fn own_timers() {
     assert!(endpoint.len() == 0 && endpoint.table_sizes() == [0; 9]);
 }
 
+// Anything that can happen to clients and their networks, in any order: paths opened and given up,
+// addresses changed by a NAT, lines cut, old or damaged datagrams sent again, connections closed.
+// `step` sees to it that the time goes on: a deadline that has passed is served or withdrawn.
+fn anything(seed: u64) {
+    let mut sim = Sim::new(seed);
+    let mut r = Rng::new(seed ^ 0x5555);
+    sim.delay = 1 + r.range(40_000);
+    sim.jitter = r.range(20_000);
+    sim.loss = r.range(150);
+    sim.dup = r.range(100);
+    let mut handles = Vec::new();
+    for _ in 0..1 + r.range(3) {
+        let node = sim.add(false, 1 + r.range(2) as usize, 1 + r.range(100_000) as usize);
+        for _ in 0..1 + r.range(2) {
+            handles.push((node, sim.connect(node)));
+        }
+    }
+    for _ in 0..300 {
+        let until = sim.now + 1 + r.range(200_000);
+        while sim.now < until {
+            sim.step(until);
+        }
+        let now = sim.now;
+        let (node, handle) = handles[r.range(handles.len() as u64) as usize];
+        match r.range(16) {
+            0 => {
+                let socket = 1 + r.range(3) as u32;
+                let _ = sim.nodes[node].endpoint.open_path(now, handle, socket, address(SERVER, 0));
+            }
+            1 => {
+                let at_server = r.range(2) == 0;
+                let path = r.range(4) as u32;
+                let served: Vec<u64> = sim.nodes[SERVER].talks.keys().cloned().collect();
+                let (node, handle) = if !at_server {
+                    (node, handle)
+                } else if served.is_empty() {
+                    continue;
+                } else {
+                    (SERVER, Handle(served[r.range(served.len() as u64) as usize]))
+                };
+                if let Some(conn) = sim.nodes[node].endpoint.connection(handle) {
+                    let _ = conn.abandon_path(now, path, 0);
+                }
+            }
+            2 => sim.cut.push((node, r.range(3) as u32)),
+            3 => sim.cut.clear(),
+            4 => {
+                let inside = address(node, r.range(3) as u32);
+                sim.nat = if r.range(3) == 0 {
+                    None
+                } else {
+                    Some((inside, address(node, 5 + r.range(3) as u32)))
+                };
+            }
+            5 => {
+                if let Some(conn) = sim.nodes[node].endpoint.connection(handle) {
+                    let _ = conn.set_path_status(r.range(3) as u32, r.range(2) == 0);
+                }
+            }
+            6 if r.range(8) == 0 => {
+                if let Some(conn) = sim.nodes[node].endpoint.connection(handle) {
+                    conn.close(now, 1, b"x");
+                }
+            }
+            7 if !sim.captured.is_empty() => {
+                let (to, socket, from, mut data) =
+                    sim.captured[r.range(sim.captured.len() as u64) as usize].clone();
+                let from = if r.range(2) == 0 { from } else { address(99, r.range(4) as u32) };
+                if r.range(2) == 0 {
+                    data.truncate(1 + r.range(data.len() as u64) as usize);
+                }
+                sim.nodes[to].endpoint.receive(now, socket, from, &mut data);
+            }
+            8 => sim.captured.clear(),
+            9 if handles.len() < 8 => handles.push((node, sim.connect(node))),
+            10 => sim.loss = r.range(400),
+            11 => sim.loss = 0,
+            _ => {}
+        }
+    }
+    sim.cut.clear();
+    sim.loss = 0;
+    sim.nat = None;
+    sim.check_routes();
+    sim.finish();
+}
+
 fn main() {
     many_clients();
     turns();
@@ -929,5 +1017,8 @@ fn main() {
     versions();
     damaged();
     own_timers();
+    for seed in 1..=SEEDS {
+        anything(seed);
+    }
     println!("net_endpoint ok");
 }
