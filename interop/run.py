@@ -31,6 +31,8 @@ SMALL = 100_000
 PURE = ["rattle", "blood"]
 SUITES = ["AES_128_GCM", "AES_256_GCM", "CHACHA20"]
 GROUPS = ["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"]
+# Seconds of data that wait in front of a line of limited rate; what comes on top of them is lost.
+QUEUE = 0.05
 
 
 def build(name, folder):
@@ -85,8 +87,10 @@ def certificates(folder):
 class Relay:
     """Forwards datagrams between the clients and one server. Every client address is a line of its own."""
 
-    def __init__(self, server, loss=0.0, delay=0.0, jitter=0.0, cut_after=None):
+    def __init__(self, server, loss=0.0, delay=0.0, jitter=0.0, cut_after=None, rate=None):
         self.server, self.loss, self.delay, self.jitter = server, loss, delay, jitter
+        # Bytes a second that a line takes in each direction, and when its queue is empty again.
+        self.rate, self.free = rate, {}
         # After so many bytes towards the clients, the busiest line is cut.
         self.cut_after = cut_after
         self.cut = None
@@ -112,7 +116,13 @@ class Relay:
     def forward(self, via, to, data):
         if self.random.random() < self.loss:
             return
-        at = time.perf_counter() + self.delay + self.random.random() * self.jitter
+        now = time.perf_counter()
+        if self.rate:
+            start = max(now, self.free.get((via, to), now))
+            if start - now > QUEUE:
+                return
+            now = self.free[via, to] = start + len(data) / self.rate
+        at = now + self.delay + self.random.random() * self.jitter
         heapq.heappush(self.waiting, (at, self.random.random(), via, to, data))
 
     def receive(self, opened):
@@ -263,9 +273,11 @@ CASES = {
     "wrong name": plain(refusal(name="example.org")),
     "wrong root": plain(refusal(root="stranger.der")),
 }
+# Lines of limited rate: over lines that take any amount, one of them alone may well carry everything.
+THREE = dict(delay=0.002, rate=3_000_000)
 MULTIPATH = {
-    "three paths": plain(three_lines, relay=dict(delay=0.002), server_args=["--paths", 4]),
-    "a path cut": plain(three_lines, relay=dict(delay=0.002, cut_after=2_000_000), server_args=["--paths", 4]),
+    "three paths": plain(three_lines, relay=THREE, server_args=["--paths", 4]),
+    "a path cut": plain(three_lines, relay=dict(THREE, cut_after=2_000_000), server_args=["--paths", 4]),
 }
 
 
