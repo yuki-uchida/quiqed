@@ -1,15 +1,22 @@
--- The goals of `src/packet.rt` about values: what `read_truncated_pn` reads.
+-- The goals of `src/packet.rt` about values: what `read_truncated_pn` reads, and that
+-- `decode_pn` rebuilds every number in the window of RFC 9000, appendix A.3.
 from RattleGenerated.Prelude use ThisTarget
 mod Packet ⦃this_target : ThisTarget⦄ where
 
 use Rattle.proved.crate.needs as needs
 from Rattle.proved.crate.proofs.Varint use or_byte
-from Rattle.proved.specs use number
-from Prim.Native.Nat use ℕ, bit_or, suc, zero, ◌*◌, ◌+◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.proved.specs use InWindow, expected_pn, number
+from Prim.Native.Nat use ℕ, bit_and, bit_or, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bits use
+    bit_and-div-two-pow, bit_and-mod-two-pow, bit_and-two-pow-sub-one, bit_and-zero,
+    bit_or-div-two-pow, bit_or-mod-two-pow, bit_or-zero, zero-bit_or
 from native.List use drop, get_elem?, length
-from native.Nat use pow-le-pow_right, pow-suc
+from native.Nat use div-add-mod, mod-eq_of_lt, mul-le-mul_left, pow-le-pow_right, pow-suc
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from RattleGenerated.Prelude use ltb
 from std.List use List, [], ◌∷◌
-from std.Option use some
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ---- read_truncated_pn
@@ -50,3 +57,294 @@ packet-read_truncated_pn-loop-i-preserved known =
     subst (λ x. x < 256 ^ (i + 1)) (sym next) (omega (inv.2, octet, power)),
     value) in
   subst Holds (sym known.i.is) goal
+
+-- ---- decode_pn
+
+-- `expected & !pn_mask` is the multiple of the window at or below `expected`.
+aligned : (e k j : ℕ)
+    → (18446744073709551616 - 2 ^ k) % 2 ^ k ≡ 0
+    → (18446744073709551616 - 2 ^ k) / 2 ^ k ≡ 2 ^ j - 1
+    → e / 2 ^ k < 2 ^ j
+    → bit_and e (18446744073709551616 - 2 ^ k) ≡ 2 ^ k * (e / 2 ^ k)
+aligned e k j low high small =
+  let mask = 18446744073709551616 - 2 ^ k in
+  let x = bit_and e mask in
+  let below : x % 2 ^ k ≡ 0 =
+    bit_and-mod-two-pow k e mask ∙ ap (bit_and (e % 2 ^ k)) low ∙ bit_and-zero (e % 2 ^ k) in
+  let above : x / 2 ^ k ≡ e / 2 ^ k =
+    bit_and-div-two-pow k e mask ∙ ap (bit_and (e / 2 ^ k)) high
+      ∙ bit_and-two-pow-sub-one j (e / 2 ^ k) ∙ mod-eq_of_lt small in
+  sym (div-add-mod x (2 ^ k)) ∙ (λ i. 2 ^ k * above i + below i) ∙ omega
+
+-- `|` with a number below the window adds it.
+joined : (q t k : ℕ)
+    → (2 ^ k * q) / 2 ^ k ≡ q → (2 ^ k * q) % 2 ^ k ≡ 0 → t / 2 ^ k ≡ 0 → t % 2 ^ k ≡ t
+    → bit_or (2 ^ k * q) t ≡ 2 ^ k * q + t
+joined q t k whole none_below gone kept =
+  let x = bit_or (2 ^ k * q) t in
+  let high : x / 2 ^ k ≡ q =
+    bit_or-div-two-pow k (2 ^ k * q) t ∙ ap (λ a. bit_or a (t / 2 ^ k)) whole
+      ∙ ap (bit_or q) gone ∙ bit_or-zero q in
+  let low : x % 2 ^ k ≡ t =
+    bit_or-mod-two-pow k (2 ^ k * q) t ∙ ap (λ a. bit_or a (t % 2 ^ k)) none_below
+      ∙ ap (bit_or 0) kept ∙ zero-bit_or t in
+  sym (div-add-mod x (2 ^ k)) ∙ (λ i. 2 ^ k * high i + low i)
+
+-- What depends on how large the window of `len` bytes is.
+record Window (len e t : ℕ) : Type 0 where
+  halved : 2 ^ (8 * len) ≡ 2 * 2 ^ (8 * len - 1)
+  positive : 0 < 2 ^ (8 * len - 1)
+  small : 2 ^ (8 * len) ≤ 4294967296
+  split : e % 2 ^ (8 * len) < 2 ^ (8 * len)
+  candidate : bit_or (bit_and e (18446744073709551616 - 2 ^ (8 * len))) t
+      ≡ 2 ^ (8 * len) * (e / 2 ^ (8 * len)) + t
+  congruent : (r c : ℕ) → (r ≡ c + 2 ^ (8 * len)) ⊎ ((r + 2 ^ (8 * len) ≡ c) ⊎ (r ≡ c))
+      → r % 2 ^ (8 * len) ≡ c % 2 ^ (8 * len)
+  repeats : (q : ℕ) → (2 ^ (8 * len) * q + t) % 2 ^ (8 * len) ≡ t
+
+window : (len e t : ℕ) → 1 ≤ len → len ≤ 4 → e < 18446744073709551616 → t < 2 ^ (8 * len)
+    → Window len e t
+window zero _ _ bad _ _ _ = absurd (omega only bad)
+window (suc zero) e t _ _ fits below = record {
+  halved = omega;
+  positive = omega;
+  small = omega;
+  split = omega;
+  candidate =
+    ap (λ a. bit_or a t) (aligned e 8 56 refl refl (omega only fits))
+      ∙ joined (e / 256) t 8 omega omega (omega only below) (omega only below);
+  congruent = λ r c shape. elim shape [ inl up ↦ omega only up
+    | inr rest ↦ elim rest [ inl down ↦ omega only down | inr same ↦ omega only same ] ];
+  repeats = λ q. omega only below;
+}
+window (suc (suc zero)) e t _ _ fits below = record {
+  halved = omega;
+  positive = omega;
+  small = omega;
+  split = omega;
+  candidate =
+    ap (λ a. bit_or a t) (aligned e 16 48 refl refl (omega only fits))
+      ∙ joined (e / 65536) t 16 omega omega (omega only below) (omega only below);
+  congruent = λ r c shape. elim shape [ inl up ↦ omega only up
+    | inr rest ↦ elim rest [ inl down ↦ omega only down | inr same ↦ omega only same ] ];
+  repeats = λ q. omega only below;
+}
+window (suc (suc (suc zero))) e t _ _ fits below = record {
+  halved = omega;
+  positive = omega;
+  small = omega;
+  split = omega;
+  candidate =
+    ap (λ a. bit_or a t) (aligned e 24 40 refl refl (omega only fits))
+      ∙ joined (e / 16777216) t 24 omega omega (omega only below) (omega only below);
+  congruent = λ r c shape. elim shape [ inl up ↦ omega only up
+    | inr rest ↦ elim rest [ inl down ↦ omega only down | inr same ↦ omega only same ] ];
+  repeats = λ q. omega only below;
+}
+window (suc (suc (suc (suc zero)))) e t _ _ fits below = record {
+  halved = omega;
+  positive = omega;
+  small = omega;
+  split = omega;
+  candidate =
+    ap (λ a. bit_or a t) (aligned e 32 32 refl refl (omega only fits))
+      ∙ joined (e / 4294967296) t 32 omega omega (omega only below) (omega only below);
+  congruent = λ r c shape. elim shape [ inl up ↦ omega only up
+    | inr rest ↦ elim rest [ inl down ↦ omega only down | inr same ↦ omega only same ] ];
+  repeats = λ q. omega only below;
+}
+window (suc (suc (suc (suc (suc _))))) _ _ _ four _ _ = absurd (omega only four)
+
+-- The three ways through the end of `decode_pn`: `e` expected, `c` the candidate, `w` the
+-- window, `h` half of it, `r` the result.
+abbrev Adjusted : (e c w h r : ℕ) → Type 0
+Adjusted e c w h r =
+    ((h ≤ e) × (c ≤ e - h) × (c < 4611686018427387904 - w) × (r ≡ c + w))
+  ⊎ ((((e < h) ⊎ ((e - h < c) ⊎ (4611686018427387904 - w ≤ c))) × (e + h < c) × (w ≤ c)
+          × (r ≡ c - w))
+    ⊎ (((e < h) ⊎ ((e - h < c) ⊎ (4611686018427387904 - w ≤ c))) × ((c ≤ e + h) ⊎ (c < w))
+          × (r ≡ c)))
+
+-- Where the number that was sent lies, seen from the candidate.
+abbrev Near : (w c pn : ℕ) → Type 0
+Near w c pn = (pn ≡ c + w) ⊎ ((pn ≡ c) ⊎ (pn + w ≡ c))
+
+times_next : (w p : ℕ) → w * (p + 1) ≡ w * p + w
+times_next w p = grind_qf
+
+times_apart : (w p q : ℕ) → p + 2 ≤ q → w * p + 2 * w ≤ w * q
+times_apart w p q apart =
+  let more : w * (p + 2) ≤ w * q = mul-le-mul_left w apart in
+  let spread : w * (p + 2) ≡ w * p + 2 * w = grind_qf in
+  omega only (more, spread)
+
+near : (w h e c pn t m p q : ℕ)
+    → w ≡ 2 * h → e ≡ w * q + m → m < w → t < w → c ≡ w * q + t → pn ≡ w * p + t
+    → e < pn + h → pn ≤ e + h
+    → Near w c pn
+near w h e c pn t m p q half expected low tail candidate sent above below =
+  by_bool (ltb p q)
+    (λ less.
+      by_bool (ltb (p + 1) q)
+        (λ far.
+          let apart : w * p + 2 * w ≤ w * q = times_apart w p q (grind only far) in
+          absurd (omega only (apart, half, expected, low, tail, sent, above, below)))
+        λ close.
+          let one : q ≡ p + 1 = grind only (less, close) in
+          let step : w * q ≡ w * p + w = ap (λ x. w * x) one ∙ times_next w p in
+          inr (inr (omega only (step, candidate, sent))))
+    λ not_less.
+      by_bool (ltb q p)
+        (λ more.
+          by_bool (ltb (q + 1) p)
+            (λ far.
+              let apart : w * q + 2 * w ≤ w * p = times_apart w q p (grind only far) in
+              absurd (omega only (apart, half, expected, low, tail, sent, above, below)))
+            λ close.
+              let one : p ≡ q + 1 = grind only (more, close) in
+              let step : w * p ≡ w * q + w = ap (λ x. w * x) one ∙ times_next w q in
+              inl (omega only (step, candidate, sent)))
+        λ not_more.
+          let same : p ≡ q = grind only (not_less, not_more) in
+          let step : w * p ≡ w * q = ap (λ x. w * x) same in
+          inr (inl (omega only (step, candidate, sent)))
+
+picked : (w h e c r pn : ℕ)
+    → w ≡ 2 * h → 0 < h → e < pn + h → pn ≤ e + h → pn < 4611686018427387904
+    → Near w c pn → Adjusted e c w h r → r ≡ pn
+picked w h e c r pn half pos above below limit (inl up) (inl a) =
+  omega only (up, a)
+picked w h e c r pn half pos above below limit (inl up) (inr (inl b)) =
+  absurd (omega only (half, pos, above, below, up, b))
+picked w h e c r pn half pos above below limit (inl up) (inr (inr s)) =
+  elim s.0
+    [ inl low ↦ absurd (omega only (half, below, up, low))
+    | inr rest ↦ elim rest
+        [ inl far ↦ absurd (omega only (half, below, up, far))
+        | inr top ↦ absurd (omega only (limit, up, top)) ] ]
+picked w h e c r pn half pos above below limit (inr (inl same)) (inl a) =
+  absurd (omega only (half, pos, above, same, a))
+picked w h e c r pn half pos above below limit (inr (inl same)) (inr (inl b)) =
+  absurd (omega only (below, same, b))
+picked w h e c r pn half pos above below limit (inr (inl same)) (inr (inr s)) =
+  omega only (same, s)
+picked w h e c r pn half pos above below limit (inr (inr down)) (inl a) =
+  absurd (omega only (half, pos, above, down, a))
+picked w h e c r pn half pos above below limit (inr (inr down)) (inr (inl b)) =
+  omega only (down, b)
+picked w h e c r pn half pos above below limit (inr (inr down)) (inr (inr s)) =
+  elim s.1
+    [ inl inside ↦ absurd (omega only (half, pos, above, down, inside))
+    | inr short ↦ absurd (omega only (down, short)) ]
+
+-- What the code has established when it reaches its last two `if`s.
+record Reached (len t e r : ℕ) (largest : Option ℕ) : Type 0 where
+  least : 1 ≤ len
+  most : len ≤ 4
+  expected : e ≡ expected_pn largest
+  bounded : e ≤ 4611686018427387904
+  tail : t < 2 ^ (8 * len)
+  adjusted : Adjusted e (2 ^ (8 * len) * (e / 2 ^ (8 * len)) + t) (2 ^ (8 * len))
+      (2 ^ (8 * len - 1)) r
+
+sizes : {len t e r : ℕ} {largest : Option ℕ} → (at : Reached len t e r largest)
+    → Window len e t
+sizes {len = len} {t = t} {e = e} at =
+  window len e t at.least at.most (omega only at.bounded) at.tail
+
+rebuilt : {len t e r : ℕ} {largest : Option ℕ} → Reached len t e r largest
+    → (pn : ℕ) → InWindow largest len pn → t ≡ pn % 2 ^ (8 * len) → r ≡ pn
+rebuilt {len = len} {t = t} {e = e} {r = r} at pn inside sent =
+  let w = 2 ^ (8 * len) in
+  let h = 2 ^ (8 * len - 1) in
+  let size = sizes at in
+  let c = w * (e / w) + t in
+  let above : e < pn + h = subst (λ x. x < pn + h) (sym at.expected) inside.4 in
+  let below : pn ≤ e + h = subst (λ x. pn ≤ x + h) (sym at.expected) inside.5 in
+  let where_e : e ≡ w * (e / w) + e % w = sym (div-add-mod e w) in
+  let where_pn : pn ≡ w * (pn / w) + t =
+    sym (div-add-mod pn w) ∙ ap (λ x. w * (pn / w) + x) (sym sent) in
+  picked w h e c r pn size.halved size.positive above below inside.2
+    (near w h e c pn t (e % w) (pn / w) (e / w) size.halved where_e size.split at.tail refl where_pn
+      above below)
+    at.adjusted
+
+-- Every result is congruent to the bytes that were read.
+kept : {len t e r : ℕ} {largest : Option ℕ} → Reached len t e r largest
+    → r % 2 ^ (8 * len) ≡ t
+kept {len = len} {t = t} {e = e} {r = r} at =
+  let w = 2 ^ (8 * len) in
+  let size = sizes at in
+  let c = w * (e / w) + t in
+  let shape : (r ≡ c + w) ⊎ ((r + w ≡ c) ⊎ (r ≡ c)) = elim at.adjusted
+    [ inl a ↦ inl a.3
+    | inr rest ↦ elim rest
+        [ inl b ↦ inr (inl (omega only (b.2, b.3)))
+        | inr s ↦ inr (inr s.2) ] ] in
+  size.congruent r c shape ∙ size.repeats (e / w)
+
+pub packet-decode_pn-prove {𝓁} : needs.packet-decode_pn-prove-goal {𝓁}
+packet-decode_pn-prove known =
+  let len = known.args.pn_len in
+  let t = known.args.truncated in
+  let e = known.match-largest.expected in
+  let r = known.after-if-expected-pn_hwin.result in
+  let cc = known.candidate.result in
+  let ww = known.pn_win.result in
+  let hh = known.pn_hwin.result in
+  let w = 2 ^ (8 * len) in
+  let h = 2 ^ (8 * len - 1) in
+  let least : 1 ≤ len = known.if-pn_len-lt1.is in
+  let most : len ≤ 4 = known.if-pn_len-gt4.is in
+  let few : w ≤ 2 ^ 32 = pow-le-pow_right omega {i = 8 * len} {j = 32} (omega only most) in
+  let wide : ww ≡ w = known.pn_win.is ∙ mod-eq_of_lt (omega (few)) ∙ omega in
+  let tail : t < w =
+    omega only (known.if-truncated-pn_mask.is, known.pn_mask.is, known.sub-pn_mask.passed, wide) in
+  let expected : e ≡ expected_pn known.args.largest = elim known.match-largest.branch
+    [ inl way ↦ way.expected-is ∙ sym (ap expected_pn way.in-None.is)
+    | inr way ↦ way.expected-is ∙ way.expected.is ∙ sym (ap expected_pn way.in-Some.is) ] in
+  let bounded : e ≤ 4611686018427387904 = elim known.match-largest.branch
+    [ inl way ↦ omega only way.expected-is
+    | inr way ↦ omega only (way.expected-is, way.expected.is, way.if-largest-gt4611686018427387903.is) ] in
+  let size = window len e t least most (omega only bounded) tail in
+  let half : hh ≡ h = omega (known.pn_hwin.is, wide, size.halved) in
+  let mask : (18446744073709551616 - 1) - known.pn_mask.result ≡ 18446744073709551616 - w =
+    omega only (known.pn_mask.is, known.sub-pn_mask.passed, wide, few) in
+  let candidate : cc ≡ w * (e / w) + t =
+    known.candidate.is ∙ ap (λ m. bit_or (bit_and e m) t) mask ∙ size.candidate in
+  let ran : Adjusted e cc ww hh r = elim known.after-if-expected-pn_hwin.branch
+    [ inl way ↦ inl (
+        way.if-expected-pn_hwin.is,
+        way.if-candidate-sub.is,
+        omega only way.if-candidate-sub-then-candidate-sub.is,
+        way.result-is)
+    | inr way ↦
+        let low : (e < hh) ⊎ ((e - hh < cc) ⊎ (4611686018427387904 - ww ≤ cc)) =
+          elim way.not-then-expected-pn_hwin.branch
+            [ inl a ↦ inl a.if-expected-pn_hwin.is
+            | inr rest ↦ elim rest
+                [ inl b ↦ inr (inl b.if-candidate-sub.is)
+                | inr c ↦ inr (inr (omega only c.if-candidate-sub-then-candidate-sub.is)) ] ] in
+        elim way.after-if-candidate-add.branch
+          [ inl down ↦ inr (inl (
+              low,
+              down.if-candidate-add.is,
+              down.if-candidate-pn_win.is,
+              way.result-is ∙ down.result-is))
+          | inr stay ↦
+              let high : (cc ≤ e + hh) ⊎ (cc < ww) = elim stay.not-then-candidate-add.branch
+                [ inl a ↦ inl a.if-candidate-add.is
+                | inr b ↦ inr b.if-candidate-pn_win.is ] in
+              inr (inr (low, high, way.result-is ∙ stay.result-is)) ] ] in
+  let adjusted : Adjusted e (w * (e / w) + t) w h r =
+    subst (λ x. Adjusted e x w h r) candidate
+      (subst (λ x. Adjusted e cc x h r) wide (subst (λ x. Adjusted e cc ww x r) half ran)) in
+  let at : Reached len t e r known.args.largest = record {
+    least = least;
+    most = most;
+    expected = expected;
+    bounded = bounded;
+    tail = tail;
+    adjusted = adjusted;
+  } in
+  (rebuilt at, kept at)

@@ -34,6 +34,10 @@ MUTATIONS = [
     ("src/packet.rt", "if num_unacked <= 128 {", "if num_unacked <= 129 {"),
     ("src/packet.rt", "|| out.len() < pn_len {", "|| out.len() + 1 < pn_len {"),
     ("src/packet.rt", "bytes.len() > 4 {", "bytes.len() > 5 {"),
+    ("src/packet.rt", "&& candidate <= expected - pn_hwin", "&& candidate < expected - pn_hwin"),
+    ("src/packet.rt", "if candidate > expected + pn_hwin &&", "if candidate >= expected + pn_hwin &&"),
+    ("src/packet.rt", "candidate < (1u64 << 62) - pn_win", "candidate <= (1u64 << 62) - pn_win"),
+    ("src/packet.rt", "if truncated > pn_mask {", "if truncated >= pn_mask {"),
 ]
 
 # Attributes and clauses that only the prover reads.
