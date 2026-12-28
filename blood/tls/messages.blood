@@ -1,0 +1,910 @@
+namespace quiqed.tls.messages
+
+// The handshake messages of TLS 1.3 (RFC 8446, section 4) as QUIC carries them, read strictly,
+// and what client and server both need to run them.
+//
+// Messages come from a stranger: every length must fit exactly, and reading is linear but for
+// sorting the extension types of a message.
+
+pub const CLIENT_HELLO: u8 = 1
+pub const SERVER_HELLO: u8 = 2
+pub const NEW_SESSION_TICKET: u8 = 4
+pub const ENCRYPTED_EXTENSIONS: u8 = 8
+pub const CERTIFICATE: u8 = 11
+pub const CERTIFICATE_REQUEST: u8 = 13
+pub const CERTIFICATE_VERIFY: u8 = 15
+pub const FINISHED: u8 = 20
+/// Only in a transcript (RFC 8446, 4.4.1).
+pub const MESSAGE_HASH: u8 = 254
+
+pub const SERVER_NAME: u16 = 0
+pub const SUPPORTED_GROUPS: u16 = 10
+pub const SIGNATURE_ALGORITHMS: u16 = 13
+pub const ALPN: u16 = 16
+pub const PADDING: u16 = 21
+pub const PRE_SHARED_KEY: u16 = 41
+pub const EARLY_DATA: u16 = 42
+pub const SUPPORTED_VERSIONS: u16 = 43
+pub const COOKIE: u16 = 44
+pub const PSK_KEY_EXCHANGE_MODES: u16 = 45
+pub const SIGNATURE_ALGORITHMS_CERT: u16 = 50
+pub const KEY_SHARE: u16 = 51
+pub const QUIC_TRANSPORT_PARAMETERS: u16 = 0x39
+
+pub const X25519MLKEM768: u16 = 0x11ec
+pub const X25519: u16 = 0x001d
+pub const SECP256R1: u16 = 0x0017
+pub const SECP384R1: u16 = 0x0018
+
+pub const TLS_1_3: u16 = 0x0304
+/// The version field of the hellos.
+pub const LEGACY_VERSION: u16 = 0x0303
+
+/// The longest body of a message (docs/tls.md).
+pub const MAX_MESSAGE: u64 = 1 << 16
+
+// Alerts (RFC 8446, 6.2).
+pub const UNEXPECTED_MESSAGE: u8 = 10
+pub const HANDSHAKE_FAILURE: u8 = 40
+pub const ILLEGAL_PARAMETER: u8 = 47
+pub const DECODE_ERROR: u8 = 50
+pub const DECRYPT_ERROR: u8 = 51
+pub const PROTOCOL_VERSION: u8 = 70
+pub const INTERNAL_ERROR: u8 = 80
+pub const MISSING_EXTENSION: u8 = 109
+pub const UNSUPPORTED_EXTENSION: u8 = 110
+pub const NO_APPLICATION_PROTOCOL: u8 = 120
+
+/// The error of QUIC itself for what RFC 9001 does not give to an alert.
+pub const PROTOCOL_VIOLATION: u64 = 0x0a
+
+/// The random of a ServerHello that is a HelloRetryRequest: SHA-256 of "HelloRetryRequest".
+pub const RETRY_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+]
+
+pub fn alert(description: u8) -> quiqed.engine.crypto.CryptoError {
+    quiqed.engine.crypto.CryptoError { code: 0x100 + description.to_u64() }
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+pub struct Extension {
+    pub kind: u16
+    pub data: Vec<u8>
+}
+
+/// The message that holds a list of extensions, which decides what may be in it.
+@derive(Copy, Eq)
+pub enum Place {
+    ClientHello
+    ServerHello
+    HelloRetryRequest
+    EncryptedExtensions
+    Certificate
+    CertificateRequest
+    NewSessionTicket
+}
+
+pub struct ClientHello {
+    pub version: u16
+    pub random: [u8; 32]
+    pub session_id: Vec<u8>
+    pub suites: Vec<u16>
+    pub compression: Vec<u8>
+    pub extensions: Vec<Extension>
+}
+
+/// Also a HelloRetryRequest.
+pub struct ServerHello {
+    pub version: u16
+    pub random: [u8; 32]
+    pub session_id: Vec<u8>
+    pub suite: u16
+    pub compression: u8
+    pub extensions: Vec<Extension>
+}
+
+pub struct CertificateRequest {
+    pub context: Vec<u8>
+    pub extensions: Vec<Extension>
+}
+
+pub struct CertificateEntry {
+    pub certificate: Vec<u8>
+    pub extensions: Vec<Extension>
+}
+
+pub struct Certificate {
+    pub context: Vec<u8>
+    pub entries: Vec<CertificateEntry>
+}
+
+pub struct CertificateVerify {
+    pub scheme: u16
+    pub signature: Vec<u8>
+}
+
+pub struct NewSessionTicket {
+    pub lifetime: u32
+    pub age_add: u32
+    pub nonce: Vec<u8>
+    pub ticket: Vec<u8>
+    pub extensions: Vec<Extension>
+}
+
+/// The data of the extension of this type, when there is one.
+pub fn find(extensions: [Extension], kind: u16) -> Option<Vec<u8>> {
+    for i in 0..extensions.len() {
+        if extensions[i].kind == kind {
+            return .Some(extensions[i].data.clone())
+        }
+    }
+    .None
+}
+
+/// The messages that RFC 8446, 4.2 allows an extension in. A type it does not list is not
+/// recognized, and every message may hold it here; who reads the message refuses or ignores it.
+priv fn allowed(kind: u16, place: Place) -> bool {
+    if kind == SERVER_NAME || kind == 1 || kind == SUPPORTED_GROUPS || kind == 14 || kind == 15
+        || kind == ALPN || kind == 19 || kind == 20 || kind == QUIC_TRANSPORT_PARAMETERS {
+        place == .ClientHello || place == .EncryptedExtensions
+    } else if kind == 5 || kind == 18 {
+        place == .ClientHello || place == .CertificateRequest || place == .Certificate
+    } else if kind == SIGNATURE_ALGORITHMS || kind == 47 || kind == SIGNATURE_ALGORITHMS_CERT {
+        place == .ClientHello || place == .CertificateRequest
+    } else if kind == PADDING || kind == PSK_KEY_EXCHANGE_MODES || kind == 49 {
+        place == .ClientHello
+    } else if kind == PRE_SHARED_KEY {
+        place == .ClientHello || place == .ServerHello
+    } else if kind == EARLY_DATA {
+        place == .ClientHello || place == .EncryptedExtensions || place == .NewSessionTicket
+    } else if kind == SUPPORTED_VERSIONS || kind == KEY_SHARE {
+        place == .ClientHello || place == .ServerHello || place == .HelloRetryRequest
+    } else if kind == COOKIE {
+        place == .ClientHello || place == .HelloRetryRequest
+    } else if kind == 48 {
+        place == .CertificateRequest
+    } else {
+        true
+    }
+}
+
+// A part is copied out, because a view cannot leave the reader that it came through.
+priv fn part(mut r: std.bytes.Reader, n: u64) -> Option<Vec<u8>> {
+    let bytes = r.take(n)?
+    .Some(bytes.to_vec())
+}
+
+priv fn vector8(mut r: std.bytes.Reader) -> Option<Vec<u8>> {
+    let n = r.u8()?
+    part(mut r, n.to_u64())
+}
+
+priv fn vector16(mut r: std.bytes.Reader) -> Option<Vec<u8>> {
+    let n = r.u16_be()?
+    part(mut r, n.to_u64())
+}
+
+priv fn vector24(mut r: std.bytes.Reader) -> Option<Vec<u8>> {
+    let high = r.u8()?
+    let low = r.u16_be()?
+    part(mut r, (high.to_u64() << 16) | low.to_u64())
+}
+
+priv fn u16_values(data: [u8]) -> Option<Vec<u16>> {
+    if data.len() < 2 || data.len() % 2 != 0 {
+        return .None
+    }
+    let out: Vec<u16> = Vec.with_capacity(data.len() / 2)
+    for i in 0..data.len() / 2 {
+        out.push((data[2 * i].to_u16() << 8) | data[2 * i + 1].to_u16())
+    }
+    .Some(out)
+}
+
+priv fn raw_extensions(list: [u8]) -> Option<Vec<Extension>> {
+    let r = std.bytes.Reader.new(list)
+    let out: Vec<Extension> = []
+    while !r.is_empty() {
+        let kind = r.u16_be()?
+        let data = vector16(mut r)?
+        out.push(Extension { kind, data })
+    }
+    .Some(out)
+}
+
+/// The extensions of a list without its length: none twice and none where it may not be.
+priv fn extensions_of(list: [u8], place: Place) -> Vec<Extension> fails { quiqed.engine.crypto.CryptoError } {
+    let .Some(all) = raw_extensions(list) else { fail alert(DECODE_ERROR) }
+    let kinds: Vec<u16> = Vec.with_capacity(all.len())
+    for e in all {
+        if !allowed(e.kind, place) {
+            fail alert(ILLEGAL_PARAMETER)
+        }
+        kinds.push(e.kind)
+    }
+    kinds.sort()
+    for i in 1..kinds.len() {
+        if kinds[i - 1] == kinds[i] {
+            fail alert(ILLEGAL_PARAMETER)
+        }
+    }
+    all
+}
+
+priv struct Hello {
+    version: u16
+    random: [u8; 32]
+    session_id: Vec<u8>
+}
+
+// The first three fields, which the two hellos share.
+priv fn hello_start(mut r: std.bytes.Reader) -> Option<Hello> {
+    let version = r.u16_be()?
+    let bytes = r.take(32)?
+    let random = [0u8; 32]
+    for i in 0..32 {
+        random[i] = bytes[i]
+    }
+    let session_id = vector8(mut r)?
+    if session_id.len() > 32 {
+        return .None
+    }
+    .Some(Hello { version, random, session_id })
+}
+
+// The list at the end of a hello, which a hello of an older TLS may leave out.
+priv fn last_list(mut r: std.bytes.Reader) -> Option<Vec<u8>> {
+    if r.is_empty() {
+        return .Some([])
+    }
+    let list = vector16(mut r)?
+    if !r.is_empty() {
+        return .None
+    }
+    .Some(list)
+}
+
+priv fn client_hello_fields(body: [u8]) -> Option<(ClientHello, Vec<u8>)> {
+    let r = std.bytes.Reader.new(body)
+    let start = hello_start(mut r)?
+    let suites = u16_values(vector16(mut r)?)?
+    let compression = vector8(mut r)?
+    if compression.is_empty() {
+        return .None
+    }
+    let list = last_list(mut r)?
+    let hello = ClientHello {
+        version: start.version,
+        random: start.random,
+        session_id: start.session_id.clone(),
+        suites,
+        compression,
+        extensions: [],
+    }
+    .Some((hello, list))
+}
+
+pub fn decode_client_hello(body: [u8]) -> ClientHello fails { quiqed.engine.crypto.CryptoError } {
+    let .Some((hello, list)) = client_hello_fields(body) else { fail alert(DECODE_ERROR) }
+    hello.extensions = extensions_of(list, .ClientHello)?
+    // Only the binders of a pre-shared key may follow it (RFC 8446, 4.2.11).
+    for i in 0..hello.extensions.len() {
+        if hello.extensions[i].kind == PRE_SHARED_KEY && i + 1 != hello.extensions.len() {
+            fail alert(ILLEGAL_PARAMETER)
+        }
+    }
+    hello
+}
+
+priv fn server_hello_fields(body: [u8]) -> Option<(ServerHello, Vec<u8>)> {
+    let r = std.bytes.Reader.new(body)
+    let start = hello_start(mut r)?
+    let suite = r.u16_be()?
+    let compression = r.u8()?
+    let list = last_list(mut r)?
+    let hello = ServerHello {
+        version: start.version,
+        random: start.random,
+        session_id: start.session_id.clone(),
+        suite,
+        compression,
+        extensions: [],
+    }
+    .Some((hello, list))
+}
+
+pub fn ServerHello.is_retry(h: ServerHello) -> bool {
+    h.random[..] == RETRY_RANDOM[..]
+}
+
+pub fn decode_server_hello(body: [u8]) -> ServerHello fails { quiqed.engine.crypto.CryptoError } {
+    let .Some((hello, list)) = server_hello_fields(body) else { fail alert(DECODE_ERROR) }
+    let place: Place = if hello.is_retry() { .HelloRetryRequest } else { .ServerHello }
+    hello.extensions = extensions_of(list, place)?
+    hello
+}
+
+priv fn only_list(body: [u8]) -> Option<Vec<u8>> {
+    let r = std.bytes.Reader.new(body)
+    let list = vector16(mut r)?
+    if !r.is_empty() {
+        return .None
+    }
+    .Some(list)
+}
+
+pub fn decode_encrypted_extensions(body: [u8]) -> Vec<Extension> fails { quiqed.engine.crypto.CryptoError } {
+    let .Some(list) = only_list(body) else { fail alert(DECODE_ERROR) }
+    extensions_of(list, .EncryptedExtensions)?
+}
+
+priv fn request_fields(body: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let r = std.bytes.Reader.new(body)
+    let context = vector8(mut r)?
+    let list = vector16(mut r)?
+    if !r.is_empty() {
+        return .None
+    }
+    .Some((context, list))
+}
+
+pub fn decode_certificate_request(body: [u8]) -> CertificateRequest fails { quiqed.engine.crypto.CryptoError } {
+    let .Some((context, list)) = request_fields(body) else { fail alert(DECODE_ERROR) }
+    CertificateRequest { context: context.clone(), extensions: extensions_of(list, .CertificateRequest)? }
+}
+
+pub fn decode_certificate(body: [u8]) -> Certificate fails { quiqed.engine.crypto.CryptoError } {
+    let r = std.bytes.Reader.new(body)
+    let .Some(context) = vector8(mut r) else { fail alert(DECODE_ERROR) }
+    let .Some(list) = vector24(mut r) else { fail alert(DECODE_ERROR) }
+    if !r.is_empty() {
+        fail alert(DECODE_ERROR)
+    }
+    let entries: Vec<CertificateEntry> = []
+    let each = std.bytes.Reader.new(list.view_of())
+    while !each.is_empty() {
+        let .Some(certificate) = vector24(mut each) else { fail alert(DECODE_ERROR) }
+        if certificate.is_empty() {
+            fail alert(DECODE_ERROR)
+        }
+        let .Some(extensions) = vector16(mut each) else { fail alert(DECODE_ERROR) }
+        entries.push(CertificateEntry { certificate, extensions: extensions_of(extensions, .Certificate)? })
+    }
+    Certificate { context, entries }
+}
+
+priv fn verify_fields(body: [u8]) -> Option<CertificateVerify> {
+    let r = std.bytes.Reader.new(body)
+    let scheme = r.u16_be()?
+    let signature = vector16(mut r)?
+    if !r.is_empty() {
+        return .None
+    }
+    .Some(CertificateVerify { scheme, signature })
+}
+
+pub fn decode_certificate_verify(body: [u8]) -> CertificateVerify fails { quiqed.engine.crypto.CryptoError } {
+    let .Some(out) = verify_fields(body) else { fail alert(DECODE_ERROR) }
+    out
+}
+
+priv fn ticket_fields(body: [u8]) -> Option<(NewSessionTicket, Vec<u8>)> {
+    let r = std.bytes.Reader.new(body)
+    let lifetime = r.u32_be()?
+    let age_add = r.u32_be()?
+    let nonce = vector8(mut r)?
+    let ticket = vector16(mut r)?
+    if ticket.is_empty() {
+        return .None
+    }
+    let list = vector16(mut r)?
+    if !r.is_empty() {
+        return .None
+    }
+    .Some((NewSessionTicket { lifetime, age_add, nonce, ticket, extensions: [] }, list))
+}
+
+pub fn decode_new_session_ticket(body: [u8]) -> NewSessionTicket fails { quiqed.engine.crypto.CryptoError } {
+    let .Some((ticket, list)) = ticket_fields(body) else { fail alert(DECODE_ERROR) }
+    ticket.extensions = extensions_of(list, .NewSessionTicket)?
+    ticket
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+//
+// The lengths written here fit: who builds a message keeps its parts short enough.
+// ---------------------------------------------------------------------------
+
+priv fn push_vector8(mut out: Vec<u8>, data: [u8]) {
+    out.push(data.len().to_u8())
+    out.push_bytes(data)
+}
+
+priv fn push_u16(mut out: Vec<u8>, value: u16) {
+    out.push((value >> 8).to_u8())
+    out.push(value.to_u8())
+}
+
+priv fn push_vector16(mut out: Vec<u8>, data: [u8]) {
+    push_u16(mut out, data.len().to_u16())
+    out.push_bytes(data)
+}
+
+priv fn push_u24(mut out: Vec<u8>, value: u64) {
+    out.push((value >> 16).to_u8())
+    push_u16(mut out, value.to_u16())
+}
+
+priv fn push_vector24(mut out: Vec<u8>, data: [u8]) {
+    push_u24(mut out, data.len())
+    out.push_bytes(data)
+}
+
+priv fn push_extensions(mut out: Vec<u8>, extensions: [Extension]) {
+    let list: Vec<u8> = []
+    for e in extensions {
+        push_u16(mut list, e.kind)
+        push_vector16(mut list, e.data)
+    }
+    push_vector16(mut out, list)
+}
+
+/// A message with its header.
+pub fn frame(kind: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(4 + body.len())
+    out.push(kind)
+    push_vector24(mut out, body)
+    out
+}
+
+pub fn encode_client_hello(h: ClientHello) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u16(mut out, h.version)
+    out.push_bytes(h.random)
+    push_vector8(mut out, h.session_id)
+    push_u16(mut out, (2 * h.suites.len()).to_u16())
+    for suite in h.suites {
+        push_u16(mut out, suite)
+    }
+    push_vector8(mut out, h.compression)
+    if !h.extensions.is_empty() {
+        push_extensions(mut out, h.extensions)
+    }
+    out
+}
+
+pub fn encode_server_hello(h: ServerHello) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u16(mut out, h.version)
+    out.push_bytes(h.random)
+    push_vector8(mut out, h.session_id)
+    push_u16(mut out, h.suite)
+    out.push(h.compression)
+    if !h.extensions.is_empty() {
+        push_extensions(mut out, h.extensions)
+    }
+    out
+}
+
+pub fn encode_encrypted_extensions(extensions: [Extension]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_extensions(mut out, extensions)
+    out
+}
+
+pub fn encode_certificate_request(r: CertificateRequest) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_vector8(mut out, r.context)
+    push_extensions(mut out, r.extensions)
+    out
+}
+
+pub fn encode_certificate(c: Certificate) -> Vec<u8> {
+    let list: Vec<u8> = []
+    for entry in c.entries {
+        push_vector24(mut list, entry.certificate)
+        push_extensions(mut list, entry.extensions)
+    }
+    let out: Vec<u8> = []
+    push_vector8(mut out, c.context)
+    push_vector24(mut out, list)
+    out
+}
+
+pub fn encode_certificate_verify(v: CertificateVerify) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u16(mut out, v.scheme)
+    push_vector16(mut out, v.signature)
+    out
+}
+
+pub fn encode_new_session_ticket(t: NewSessionTicket) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_be(t.lifetime)
+    out.push_u32_be(t.age_add)
+    push_vector8(mut out, t.nonce)
+    push_vector16(mut out, t.ticket)
+    push_extensions(mut out, t.extensions)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The data of extensions. `.None` means that it cannot be decoded.
+// ---------------------------------------------------------------------------
+
+/// A list of two-byte numbers with a length of two bytes: groups and signature schemes.
+pub fn decode_u16_list(data: [u8]) -> Option<Vec<u16>> {
+    let list = only_list(data)?
+    u16_values(list)
+}
+
+pub fn encode_u16_list(values: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u16(mut out, (2 * values.len()).to_u16())
+    for value in values {
+        push_u16(mut out, value)
+    }
+    out
+}
+
+/// The versions a client offers.
+pub fn decode_versions(data: [u8]) -> Option<Vec<u16>> {
+    let r = std.bytes.Reader.new(data)
+    let list = vector8(mut r)?
+    if !r.is_empty() {
+        return .None
+    }
+    u16_values(list)
+}
+
+pub fn encode_versions(versions: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = [(2 * versions.len()).to_u8()]
+    for version in versions {
+        push_u16(mut out, version)
+    }
+    out
+}
+
+/// One number: the selected version, and the selected group of a HelloRetryRequest.
+pub fn decode_u16(data: [u8]) -> Option<u16> {
+    if data.len() != 2 {
+        return .None
+    }
+    .Some((data[0].to_u16() << 8) | data[1].to_u16())
+}
+
+pub fn encode_u16(value: u16) -> Vec<u8> {
+    [(value >> 8).to_u8(), value.to_u8()]
+}
+
+/// The protocols of ALPN (RFC 7301).
+pub fn decode_protocols(data: [u8]) -> Option<Vec<Vec<u8>>> {
+    let list = only_list(data)?
+    let r = std.bytes.Reader.new(list.view_of())
+    let out: Vec<Vec<u8>> = []
+    while !r.is_empty() {
+        let name = vector8(mut r)?
+        if name.is_empty() {
+            return .None
+        }
+        out.push(name)
+    }
+    if out.is_empty() {
+        return .None
+    }
+    .Some(out)
+}
+
+pub fn encode_protocols(names: [Vec<u8>]) -> Vec<u8> {
+    let list: Vec<u8> = []
+    for name in names {
+        push_vector8(mut list, name)
+    }
+    let out: Vec<u8> = []
+    push_vector16(mut out, list)
+    out
+}
+
+/// The host name a client asks for (RFC 6066, 3), if it names one.
+pub fn decode_server_name(data: [u8]) -> Option<Vec<u8>> fails { quiqed.engine.crypto.CryptoError } {
+    let .Some(list) = only_list(data) else { fail alert(DECODE_ERROR) }
+    if list.is_empty() {
+        fail alert(DECODE_ERROR)
+    }
+    let r = std.bytes.Reader.new(list.view_of())
+    let seen = [false; 256]
+    let host: Option<Vec<u8>> = .None
+    while !r.is_empty() {
+        let .Some(kind) = r.u8() else { fail alert(DECODE_ERROR) }
+        // A name of any type, also one that is not defined yet, starts with its length.
+        let .Some(name) = vector16(mut r) else { fail alert(DECODE_ERROR) }
+        if seen[kind.to_u64()] {
+            fail alert(ILLEGAL_PARAMETER)
+        }
+        seen[kind.to_u64()] = true
+        if kind == 0 {
+            if name.is_empty() {
+                fail alert(DECODE_ERROR)
+            }
+            host = .Some(name.clone())
+        }
+    }
+    host
+}
+
+pub fn encode_server_name(host: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u16(mut out, (host.len() + 3).to_u16())
+    out.push(0)
+    push_vector16(mut out, host)
+    out
+}
+
+pub struct KeyShare {
+    pub group: u16
+    pub key: Vec<u8>
+}
+
+priv fn key_share(mut r: std.bytes.Reader) -> Option<KeyShare> {
+    let group = r.u16_be()?
+    let key = vector16(mut r)?
+    if key.is_empty() {
+        return .None
+    }
+    .Some(KeyShare { group, key })
+}
+
+/// The shares of a ClientHello.
+pub fn decode_client_shares(data: [u8]) -> Option<Vec<KeyShare>> {
+    let list = only_list(data)?
+    let r = std.bytes.Reader.new(list.view_of())
+    let out: Vec<KeyShare> = []
+    while !r.is_empty() {
+        out.push(key_share(mut r)?)
+    }
+    .Some(out)
+}
+
+pub fn encode_client_shares(shares: [KeyShare]) -> Vec<u8> {
+    let list: Vec<u8> = []
+    for share in shares {
+        push_u16(mut list, share.group)
+        push_vector16(mut list, share.key)
+    }
+    let out: Vec<u8> = []
+    push_vector16(mut out, list)
+    out
+}
+
+/// The share of a ServerHello.
+pub fn decode_server_share(data: [u8]) -> Option<KeyShare> {
+    let r = std.bytes.Reader.new(data)
+    let share = key_share(mut r)?
+    if !r.is_empty() {
+        return .None
+    }
+    .Some(share)
+}
+
+pub fn encode_server_share(share: KeyShare) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_u16(mut out, share.group)
+    push_vector16(mut out, share.key)
+    out
+}
+
+pub fn decode_cookie(data: [u8]) -> Option<Vec<u8>> {
+    let cookie = only_list(data)?
+    if cookie.is_empty() {
+        return .None
+    }
+    .Some(cookie)
+}
+
+pub fn encode_cookie(cookie: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_vector16(mut out, cookie)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// What the two sides share
+// ---------------------------------------------------------------------------
+
+/// The cipher suites and groups an endpoint uses, the preferred first.
+pub struct Choices {
+    pub suites: Vec<quiqed.tls.schedule.Suite>
+    pub groups: Vec<u16>
+}
+
+pub fn Choices.all() -> Choices {
+    Choices {
+        suites: [.Aes128GcmSha256, .Aes256GcmSha384, .ChaCha20Poly1305Sha256],
+        groups: [X25519MLKEM768, X25519, SECP256R1, SECP384R1],
+    }
+}
+
+/// What a side does after a message, in this order.
+pub enum Output {
+    Send(quiqed.engine.crypto.Level, Vec<u8>)
+    Install(quiqed.engine.crypto.Level, quiqed.tls.schedule.Suite, quiqed.tls.schedule.Secrets)
+}
+
+/// The messages of a handshake one after the other, which its secrets and proofs are bound to.
+/// They are kept whole because the hash is known only once the server has chosen a suite.
+pub struct Transcript {
+    bytes: Vec<u8>
+}
+
+pub fn Transcript.new() -> Transcript {
+    Transcript { bytes: [] }
+}
+
+pub fn Transcript.add(mut t: Transcript, message: [u8]) {
+    t.bytes.push_bytes(message)
+}
+
+pub fn Transcript.hash(t: Transcript, alg: quiqed.crypto.hash.Alg) -> quiqed.crypto.hash.Digest {
+    quiqed.crypto.hash.digest(alg, t.bytes)
+}
+
+/// Before a HelloRetryRequest is added: the first ClientHello gives way to a message with its
+/// hash (RFC 8446, 4.4.1).
+pub fn Transcript.retry(mut t: Transcript, alg: quiqed.crypto.hash.Alg) {
+    let first = t.hash(alg)
+    t.bytes = frame(MESSAGE_HASH, first.as_slice())
+}
+
+/// What a CertificateVerify of a server signs (RFC 8446, 4.4.3).
+pub fn server_signed_content(hash: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(64, 0x20u8)
+    out.push_bytes(b"TLS 1.3, server CertificateVerify")
+    out.push(0)
+    out.push_bytes(hash)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Key exchange (RFC 8446, 4.2.8; draft-ietf-tls-ecdhe-mlkem, section 4)
+// ---------------------------------------------------------------------------
+
+/// The private part of a key share.
+pub enum Private {
+    Hybrid(quiqed.crypto.mlkem.DecapsKey, Vec<u8>)
+    X25519(Vec<u8>)
+    Nist(quiqed.crypto.nist_curves.Curve, Vec<u8>)
+}
+
+priv fn curve_of(group: u16) -> Option<quiqed.crypto.nist_curves.Curve> {
+    if group == SECP256R1 {
+        .Some(.P256)
+    } else if group == SECP384R1 {
+        .Some(.P384)
+    } else {
+        .None
+    }
+}
+
+priv fn random32<R: quiqed.tls.signature.Random>(mut random: R) -> [u8; 32] {
+    let out = [0u8; 32]
+    random.fill(mut out)
+    out
+}
+
+/// A new key pair and the share to send. `.None` for a group that is not known here, and when
+/// the random bytes never make a key.
+pub fn key_pair<R: quiqed.tls.signature.Random>(group: u16, mut random: R) -> Option<(Private, Vec<u8>)> {
+    if group == X25519 || group == X25519MLKEM768 {
+        let scalar: Vec<u8> = Vec.filled(32, 0u8)
+        random.fill(mut scalar)
+        let public = quiqed.crypto.curve25519.x25519_public(scalar)?
+        if group == X25519 {
+            return .Some((Private.X25519(scalar), public))
+        }
+        let d = random32(mut random)
+        let z = random32(mut random)
+        let key = quiqed.crypto.mlkem.DecapsKey.from_seed(d, z)
+        std.mem.volatile_zero(mut d)
+        std.mem.volatile_zero(mut z)
+        // The ML-KEM key comes first, though the name of the group says otherwise.
+        let share = key.encaps_key()
+        share.push_bytes(public)
+        return .Some((Private.Hybrid(move key, scalar), share))
+    }
+    let curve = curve_of(group)?
+    let scalar: Vec<u8> = Vec.filled(curve.len(), 0u8)
+    // A number out of range has a probability below 2^-31.
+    for _ in 0..8 {
+        random.fill(mut scalar)
+        if quiqed.crypto.nist_curves.public(curve, scalar) is .Some(share) {
+            return .Some((Private.Nist(curve, scalar), share))
+        }
+    }
+    .None
+}
+
+/// The shared secret with the share of the other side, `.None` when the share is not valid. For
+/// the hybrid group this is the client's part, which decapsulates.
+pub fn Private.agree(p: Private, share: [u8]) -> Option<Vec<u8>> {
+    match p {
+        .Hybrid(key, scalar) => {
+            let ct_len = quiqed.crypto.mlkem.CIPHERTEXT_LEN
+            if share.len() != ct_len + 32 {
+                return .None
+            }
+            let secret = key.decaps(share[..ct_len])?
+            let other = quiqed.crypto.curve25519.x25519(scalar, share[ct_len..])?
+            let out = secret[..].to_vec()
+            out.push_bytes(other)
+            std.mem.volatile_zero(mut secret)
+            std.mem.volatile_zero(mut other)
+            .Some(out)
+        }
+        .X25519(scalar) => quiqed.crypto.curve25519.x25519(scalar, share),
+        .Nist(curve, scalar) => quiqed.crypto.nist_curves.ecdh(curve, scalar, share),
+    }
+}
+
+/// The server's part: the share to send back and the shared secret. `.None` when the client's
+/// share is not valid.
+pub fn respond<R: quiqed.tls.signature.Random>(group: u16, share: [u8], mut random: R) -> Option<(Vec<u8>, Vec<u8>)> {
+    if group != X25519MLKEM768 {
+        let (private, own) = key_pair(group, mut random)?
+        let shared = private.agree(share)
+        private.wipe()
+        return .Some((own, shared?))
+    }
+    let ek_len = quiqed.crypto.mlkem.ENCAPS_KEY_LEN
+    if share.len() != ek_len + 32 {
+        return .None
+    }
+    let message = random32(mut random)
+    let encapsulated = quiqed.crypto.mlkem.encaps(share[..ek_len], message)
+    std.mem.volatile_zero(mut message)
+    let (own, secret) = encapsulated?
+    let scalar = random32(mut random)
+    let public = quiqed.crypto.curve25519.x25519_public(scalar)?
+    let other = quiqed.crypto.curve25519.x25519(scalar, share[ek_len..])
+    std.mem.volatile_zero(mut scalar)
+    let other = other?
+    let shared = secret[..].to_vec()
+    shared.push_bytes(other)
+    own.push_bytes(public)
+    std.mem.volatile_zero(mut secret)
+    std.mem.volatile_zero(mut other)
+    .Some((own, shared))
+}
+
+/// Overwrites the private key.
+pub fn Private.wipe(move p: Private) {
+    match move p {
+        .Hybrid(key, scalar) => {
+            let key = key
+            for i in 0..key.secret.len() {
+                std.mem.volatile_zero_slice(mut key.secret[i])
+            }
+            std.mem.volatile_zero(mut key.z)
+            let scalar = scalar
+            std.mem.volatile_zero(mut scalar)
+        }
+        .X25519(scalar) => {
+            let scalar = scalar
+            std.mem.volatile_zero(mut scalar)
+        }
+        .Nist(_, scalar) => {
+            let scalar = scalar
+            std.mem.volatile_zero(mut scalar)
+        }
+    }
+}
+
+pub fn wipe_secrets(mut s: quiqed.tls.schedule.Secrets) {
+    std.mem.volatile_zero(mut s.client.bytes)
+    std.mem.volatile_zero(mut s.server.bytes)
+}
