@@ -1,0 +1,924 @@
+#![dialect(Rust)]
+// Endpoints over a simulated network in virtual time: delay, loss, reordering and duplicates,
+// all from one seed.
+
+// The list of rattle/engine.rt, with the stand-in for TLS that the library does not have.
+mod engine {
+    pub mod acks;
+    pub mod buffers;
+    pub mod cids;
+    pub mod connection;
+    pub mod connection_net;
+    mod connection_receive;
+    mod connection_send;
+    pub mod core;
+    pub mod crypto;
+    pub mod encode;
+    pub mod fake_crypto;
+    pub mod frames;
+    pub mod packet;
+    pub mod params;
+    pub mod path_frames;
+    pub mod ranges;
+    pub mod recovery;
+    pub mod stream;
+    pub mod streams;
+}
+mod net;
+
+use crate::engine::connection::{Close, Config, Event, Reason};
+use crate::engine::connection_net::{pattern, Rng};
+use crate::engine::crypto::Side;
+use crate::engine::fake_crypto::FakeCrypto;
+use crate::engine::streams::{Dir, Read, StreamEvent};
+use crate::net::endpoint::{
+    Address, Endpoint, Handle, MAX_ATTEMPTS, MAX_ATTEMPT_BYTES, MAX_ATTEMPT_DATAGRAMS, MAX_REPLIES,
+};
+use std::collections::BTreeMap;
+
+const SERVER: usize = 0;
+const SECOND: u64 = 1_000_000;
+
+fn config() -> Config {
+    let mut c = Config::new();
+    c.max_paths = 4;
+    c.params.max_idle_timeout = 30_000;
+    c
+}
+
+fn address(node: usize, socket: u32) -> Address {
+    let mut ip = [0u8; 16];
+    ip[10] = 0xff;
+    ip[11] = 0xff;
+    ip[12] = 10;
+    ip[14] = (node >> 8) as u8;
+    ip[15] = node as u8;
+    Address {
+        ip,
+        port: 4000 + socket as u16,
+    }
+}
+
+fn node_of(a: Address) -> usize {
+    ((a.ip[14] as usize) << 8) | a.ip[15] as usize
+}
+
+// What the server makes of the bytes of a stream.
+fn echo(data: &[u8]) -> Vec<u8> {
+    let mut out = data.to_vec();
+    for b in &mut out {
+        *b ^= 0x5a;
+    }
+    out
+}
+
+struct Flow {
+    out: Vec<u8>,
+    sent: usize,
+    finished: bool,
+    got: Vec<u8>,
+    ended: bool,
+}
+
+impl Flow {
+    fn new(out: Vec<u8>) -> Flow {
+        Flow {
+            out,
+            sent: 0,
+            finished: false,
+            got: Vec::new(),
+            ended: false,
+        }
+    }
+}
+
+struct Talk {
+    flows: BTreeMap<u64, Flow>,
+    connected: bool,
+    reason: Option<Reason>,
+    drained: bool,
+    path_available: bool,
+}
+
+impl Talk {
+    fn new() -> Talk {
+        Talk {
+            flows: BTreeMap::new(),
+            connected: false,
+            reason: None,
+            drained: false,
+            path_available: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Policy {
+    Accept,
+    Refuse,
+    Ignore,
+}
+
+struct Node {
+    endpoint: Endpoint<FakeCrypto>,
+    server: bool,
+    policy: Policy,
+    talks: BTreeMap<u64, Talk>,
+    // What a client sends on each connection.
+    streams: usize,
+    size: usize,
+    attempts: usize,
+}
+
+struct Flight {
+    to: usize,
+    socket: u32,
+    from: Address,
+    data: Vec<u8>,
+}
+
+struct Sim {
+    nodes: Vec<Node>,
+    flights: BTreeMap<(u64, u64), Flight>,
+    next_flight: u64,
+    now: u64,
+    rng: Rng,
+    seeds: u64,
+    delay: u64,
+    jitter: u64,
+    loss: u64,
+    dup: u64,
+    // Sockets whose datagrams vanish, in both directions.
+    cut: Vec<(usize, u32)>,
+    // A NAT on the way: the network sees the second address where the node has the first.
+    nat: Option<(Address, Address)>,
+    // The first datagrams that arrived, for the check of damaged ones.
+    captured: Vec<(usize, u32, Address, Vec<u8>)>,
+    server_bytes: u64,
+    // Steps since the time last moved.
+    stuck: u32,
+}
+
+impl Sim {
+    fn new(seed: u64) -> Sim {
+        let mut sim = Sim {
+            nodes: Vec::new(),
+            flights: BTreeMap::new(),
+            next_flight: 0,
+            now: 0,
+            rng: Rng::new(seed),
+            seeds: seed * 1000,
+            delay: 5_000,
+            jitter: 0,
+            loss: 0,
+            dup: 0,
+            cut: Vec::new(),
+            nat: None,
+            captured: Vec::new(),
+            server_bytes: 0,
+            stuck: 0,
+        };
+        sim.add(true, 0, 0);
+        sim
+    }
+
+    fn add(&mut self, server: bool, streams: usize, size: usize) -> usize {
+        let endpoint = Endpoint::new(if server { Some(config()) } else { None });
+        self.nodes.push(Node {
+            endpoint,
+            server,
+            policy: Policy::Accept,
+            talks: BTreeMap::new(),
+            streams,
+            size,
+            attempts: 0,
+        });
+        self.nodes.len() - 1
+    }
+
+    fn cid(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for _ in 0..8 {
+            out.push(self.rng.next() as u8);
+        }
+        out
+    }
+
+    fn connect(&mut self, node: usize) -> Handle {
+        let local = self.cid();
+        let original = self.cid();
+        self.seeds += 1;
+        let start = Endpoint::<FakeCrypto>::prepare(&config(), local, original);
+        let crypto = FakeCrypto::new(
+            Side::Client,
+            start.params.clone(),
+            &start.original,
+            self.seeds,
+        );
+        let now = self.now;
+        let n = &mut self.nodes[node];
+        let handle = n
+            .endpoint
+            .connect(config(), start, crypto, 0, address(SERVER, 0), now);
+        n.talks.insert(handle.0, Talk::new());
+        handle
+    }
+
+    fn pump(&mut self, node: usize) {
+        let now = self.now;
+        if self.nodes[node].server {
+            loop {
+                let local = self.cid();
+                self.seeds += 1;
+                let seed = self.seeds;
+                let n = &mut self.nodes[node];
+                let attempt = match n.endpoint.incoming(local) {
+                    Some(attempt) => attempt,
+                    None => break,
+                };
+                n.attempts += 1;
+                if n.policy == Policy::Ignore {
+                    continue;
+                }
+                let crypto = FakeCrypto::new(
+                    Side::Server,
+                    attempt.params.clone(),
+                    &attempt.original,
+                    seed,
+                );
+                if n.policy == Policy::Refuse {
+                    n.endpoint.refuse(attempt, crypto, now);
+                } else {
+                    let handle = n.endpoint.accept(attempt, crypto, now);
+                    n.talks.insert(handle.0, Talk::new());
+                }
+            }
+        }
+        let n = &mut self.nodes[node];
+        while let Some((handle, event)) = n.endpoint.event() {
+            let talk = n
+                .talks
+                .get_mut(&handle.0)
+                .expect("an event of an unknown connection");
+            match event {
+                Event::Connected => {
+                    talk.connected = true;
+                    if !n.server {
+                        let conn = n.endpoint.connection(handle).unwrap();
+                        for i in 0..n.streams {
+                            let id = conn.streams().open(Dir::Bi).expect("a stream");
+                            let data =
+                                pattern(handle.0 * 31 + i as u64 + node as u64 * 977, n.size);
+                            talk.flows.insert(id, Flow::new(data));
+                        }
+                    }
+                }
+                Event::Closed(reason) => talk.reason = Some(reason),
+                Event::Drained => {
+                    talk.drained = true;
+                    assert!(
+                        n.endpoint.connection(handle).is_none(),
+                        "a drained connection is still there"
+                    );
+                }
+                Event::PathAvailable => talk.path_available = true,
+                Event::Stream(StreamEvent::Opened(dir)) => {
+                    if let Some(conn) = n.endpoint.connection(handle) {
+                        while let Some(id) = conn.streams().accept(dir) {
+                            talk.flows.insert(id, Flow::new(Vec::new()));
+                        }
+                    }
+                }
+                Event::CidIssued(_) | Event::CidRetired(_) => {
+                    panic!("connection IDs are the business of the endpoint")
+                }
+                _ => {}
+            }
+            let conn = match n.endpoint.connection(handle) {
+                Some(conn) => conn,
+                None => continue,
+            };
+            let ids: Vec<u64> = talk.flows.keys().cloned().collect();
+            for id in ids {
+                let flow = talk.flows.get_mut(&id).unwrap();
+                let mut buffer = [0u8; 4096];
+                while !flow.ended {
+                    match conn.streams().read(id, &mut buffer) {
+                        Ok(Read::Data(read)) => flow.got.extend_from_slice(&buffer[..read]),
+                        Ok(Read::Finished) => flow.ended = true,
+                        _ => break,
+                    }
+                }
+                if n.server && flow.ended && flow.out.is_empty() {
+                    flow.out = echo(&flow.got);
+                }
+                while flow.sent < flow.out.len() {
+                    match conn.streams().write(id, &flow.out[flow.sent..]) {
+                        Ok(written) if written > 0 => flow.sent += written,
+                        _ => break,
+                    }
+                }
+                if !flow.out.is_empty() && flow.sent == flow.out.len() && !flow.finished {
+                    flow.finished = conn.streams().finish(id).is_ok();
+                }
+            }
+        }
+    }
+
+    fn send(&mut self, from: usize, socket: u32, to: Address, data: &[u8]) {
+        let mut source = address(from, socket);
+        let mut to = to;
+        if let Some((inside, outside)) = self.nat {
+            if source == inside {
+                source = outside;
+            }
+            if to == outside {
+                to = inside;
+            }
+        }
+        let target = node_of(to);
+        let target_socket = (to.port - 4000) as u32;
+        if self.cut.contains(&(from, socket)) || self.cut.contains(&(target, target_socket)) {
+            return;
+        }
+        if self.rng.range(1000) < self.loss {
+            return;
+        }
+        let copies = if self.rng.range(1000) < self.dup {
+            2
+        } else {
+            1
+        };
+        for _ in 0..copies {
+            let at = self.now + self.delay + self.rng.range(self.jitter + 1);
+            self.next_flight += 1;
+            self.flights.insert(
+                (at, self.next_flight),
+                Flight {
+                    to: target,
+                    socket: target_socket,
+                    from: source,
+                    data: data.to_vec(),
+                },
+            );
+        }
+    }
+
+    // Does everything that is due now, then goes on to the next time something happens, but no
+    // further than `until`.
+    fn step(&mut self, until: u64) {
+        while let Some(key) = self.flights.keys().next().cloned() {
+            if key.0 > self.now {
+                break;
+            }
+            let flight = self.flights.remove(&key).unwrap();
+            if flight.to >= self.nodes.len() {
+                continue;
+            }
+            if flight.to == SERVER {
+                self.server_bytes += flight.data.len() as u64;
+            }
+            if self.captured.len() < 40 {
+                self.captured
+                    .push((flight.to, flight.socket, flight.from, flight.data.clone()));
+            }
+            let mut data = flight.data;
+            self.nodes[flight.to]
+                .endpoint
+                .receive(self.now, flight.socket, flight.from, &mut data);
+        }
+        for node in 0..self.nodes.len() {
+            let now = self.now;
+            let endpoint = &mut self.nodes[node].endpoint;
+            if endpoint.timeout().map_or(false, |at| at <= now) {
+                endpoint.on_timeout(now);
+            }
+            self.pump(node);
+        }
+        let mut out = Vec::new();
+        for node in 0..self.nodes.len() {
+            let mut calls = 0;
+            while let Some((socket, to)) = self.nodes[node].endpoint.transmit(self.now, &mut out) {
+                assert!(!out.is_empty() && out.len() <= 1200);
+                self.send(node, socket, to, &out);
+                calls += 1;
+                assert!(calls < 100_000, "transmit does not stop");
+            }
+        }
+        let mut next = self.flights.keys().next().map_or(until, |key| key.0);
+        for node in &self.nodes {
+            let sizes = node.endpoint.table_sizes();
+            assert!(sizes[2] <= sizes[0], "timers of connections that are gone");
+            // A deadline may be past already, when an ACK has just shortened a probe timeout.
+            if let Some(at) = node.endpoint.timeout() {
+                next = next.min(at);
+            }
+        }
+        let next = next.min(until).max(self.now);
+        self.stuck = if next == self.now { self.stuck + 1 } else { 0 };
+        assert!(self.stuck < 20, "the time stands still");
+        self.now = next;
+    }
+
+    fn run(&mut self, seconds: u64, done: fn(&Sim) -> bool) -> bool {
+        let until = self.now + seconds * SECOND;
+        let mut steps = 0;
+        loop {
+            self.step(until);
+            if done(self) {
+                return true;
+            }
+            if self.now >= until {
+                return false;
+            }
+            steps += 1;
+            assert!(steps < 2_000_000, "the network does not settle");
+        }
+    }
+
+    // All connections of all clients have everything back, as sent.
+    fn transferred(&self) -> bool {
+        self.nodes.iter().filter(|n| !n.server).all(|n| {
+            n.talks.values().all(|t| {
+                t.flows.len() == n.streams
+                    && t.flows.values().all(|f| f.ended && f.got == echo(&f.out))
+            })
+        })
+    }
+
+    fn all_connected(&self) -> bool {
+        self.nodes
+            .iter()
+            .all(|n| n.talks.values().all(|t| t.connected))
+    }
+
+    fn forgotten(&self) -> bool {
+        self.nodes
+            .iter()
+            .all(|n| n.endpoint.table_sizes() == [0; 9])
+    }
+
+    // Each endpoint routes exactly the connection IDs that its connections accept, and a server
+    // the first choice of each client besides.
+    fn check_routes(&mut self) {
+        for node in &mut self.nodes {
+            let handles: Vec<u64> = node.talks.keys().cloned().collect();
+            let mut expected = 0;
+            for handle in handles {
+                if let Some(conn) = node.endpoint.connection(Handle(handle)) {
+                    expected += conn.local_cids.len() + if node.server { 1 } else { 0 };
+                }
+            }
+            let routed = node.endpoint.table_sizes()[1];
+            assert!(
+                routed == expected,
+                "{} connection IDs routed, {} in use",
+                routed,
+                expected
+            );
+        }
+    }
+
+    fn close_all(&mut self) {
+        let now = self.now;
+        for node in &mut self.nodes {
+            if node.server {
+                continue;
+            }
+            let handles: Vec<u64> = node.talks.keys().cloned().collect();
+            for handle in handles {
+                if let Some(conn) = node.endpoint.connection(Handle(handle)) {
+                    conn.close(now, 7, b"done");
+                }
+            }
+        }
+    }
+
+    // After the end nothing is left anywhere.
+    fn finish(&mut self) {
+        self.close_all();
+        assert!(
+            self.run(100, Sim::forgotten),
+            "connections or table entries stay"
+        );
+        for node in &self.nodes {
+            assert!(node.endpoint.len() == 0);
+        }
+    }
+}
+
+// 200 clients at once on one server, each with streams both ways.
+fn many_clients() {
+    let mut sim = Sim::new(1);
+    sim.jitter = 3_000;
+    sim.loss = 20;
+    sim.dup = 10;
+    for _ in 0..10 {
+        let node = sim.add(false, 2, 6_000);
+        for _ in 0..20 {
+            sim.connect(node);
+        }
+    }
+    assert!(
+        sim.run(60, |s| s.all_connected() && s.transferred()),
+        "200 transfers"
+    );
+    assert!(sim.nodes[SERVER].endpoint.len() == 200);
+    // A retransmitted Initial belongs to the connection that it started.
+    assert!(
+        sim.nodes[SERVER].attempts == 200,
+        "{} attempts",
+        sim.nodes[SERVER].attempts
+    );
+    sim.check_routes();
+    sim.finish();
+}
+
+// A connection that has much to send does not keep another one waiting.
+fn turns() {
+    let mut sim = Sim::new(2);
+    let a = sim.add(false, 0, 0);
+    let b = sim.add(false, 0, 0);
+    sim.connect(a);
+    sim.connect(b);
+    assert!(!sim.run(2, |_| false));
+    let handles: Vec<u64> = sim.nodes[SERVER].talks.keys().cloned().collect();
+    assert!(handles.len() == 2);
+    for handle in handles {
+        let conn = sim.nodes[SERVER]
+            .endpoint
+            .connection(Handle(handle))
+            .unwrap();
+        let id = conn.streams().open(Dir::Uni).unwrap();
+        assert!(conn.streams().write(id, &pattern(handle, 200_000)) == Ok(200_000));
+    }
+    let mut out = Vec::new();
+    let mut to = Vec::new();
+    while let Some((_, peer)) = sim.nodes[SERVER].endpoint.transmit(sim.now, &mut out) {
+        to.push(node_of(peer));
+        assert!(to.len() < 1000);
+    }
+    assert!(to.len() >= 16);
+    for i in 1..16 {
+        assert!(to[i] != to[i - 1], "turns: {:?}", &to[..16]);
+    }
+}
+
+// A second path on another socket, and the first one cut in the middle of a transfer.
+fn two_paths() {
+    let mut sim = Sim::new(3);
+    sim.delay = 10_000;
+    sim.jitter = 1_000;
+    let client = sim.add(false, 1, 600_000);
+    let handle = sim.connect(client);
+    assert!(sim.run(10, |s| s.nodes[1].talks.values().all(|t| t.path_available)));
+    let now = sim.now;
+    let path = sim.nodes[client]
+        .endpoint
+        .open_path(now, handle, 1, address(SERVER, 0))
+        .unwrap();
+    assert!(sim.run(10, |s| s.server_bytes > 200_000));
+    assert!(!sim.transferred());
+    sim.cut.push((client, 0));
+    assert!(sim.run(20, Sim::transferred), "over the second path");
+    let conn = sim.nodes[client].endpoint.connection(handle).unwrap();
+    let second = conn.paths().into_iter().find(|p| p.id == path).unwrap();
+    assert!(second.validated && second.bytes_sent > 200_000);
+    sim.check_routes();
+    // Closing the dead path retires its connection IDs and brings new ones for another path.
+    let conn = sim.nodes[client].endpoint.connection(handle).unwrap();
+    let old: Vec<Vec<u8>> = conn
+        .local_cids
+        .iter()
+        .filter(|(_, p)| **p == 0)
+        .map(|(id, _)| id.clone())
+        .collect();
+    assert!(conn.abandon_path(sim.now, 0, 0) == Ok(()));
+    assert!(!sim.run(10, |_| false));
+    let conn = sim.nodes[client].endpoint.connection(handle).unwrap();
+    assert!(conn.paths().len() == 1);
+    assert!(old.iter().all(|id| !conn.local_cids.contains_key(id)));
+    sim.check_routes();
+    sim.step(sim.now);
+    // A short packet to a retired ID finds nobody.
+    let mut stale = vec![0x40];
+    stale.extend_from_slice(&old[0]);
+    stale.extend_from_slice(&[7; 40]);
+    let now = sim.now;
+    sim.nodes[client]
+        .endpoint
+        .receive(now, 0, address(SERVER, 0), &mut stale);
+    assert!(
+        sim.nodes[client].endpoint.table_sizes()[4] == 0
+            && sim.nodes[client].endpoint.table_sizes()[3] == 0
+    );
+    sim.finish();
+}
+
+// The address of a client changes in the middle of a transfer, and a stranger uses its ID.
+fn addresses() {
+    let mut sim = Sim::new(4);
+    let client = sim.add(false, 1, 300_000);
+    let handle = sim.connect(client);
+    assert!(sim.run(10, |s| s.server_bytes > 100_000));
+    assert!(!sim.transferred());
+    sim.nat = Some((address(client, 0), address(client, 5)));
+    assert!(sim.run(30, Sim::transferred), "after the address changed");
+    let server_handle = Handle(*sim.nodes[SERVER].talks.keys().next().unwrap());
+    let conn = sim.nodes[SERVER]
+        .endpoint
+        .connection(server_handle)
+        .unwrap();
+    let cid = conn.local_cids.keys().next().unwrap().clone();
+    let id = conn.streams().open(Dir::Uni).unwrap();
+    assert!(conn.streams().write(id, &[1; 20_000]) == Ok(20_000));
+    let mut stranger = vec![0x40];
+    stranger.extend_from_slice(&cid);
+    stranger.extend_from_slice(&[9; 60]);
+    let now = sim.now;
+    let server = &mut sim.nodes[SERVER].endpoint;
+    server.receive(now, 0, address(99, 0), &mut stranger);
+    let mut out = Vec::new();
+    let mut sent = 0;
+    while let Some((_, peer)) = server.transmit(now, &mut out) {
+        assert!(peer == address(client, 5), "sent to a stranger");
+        sent += 1;
+    }
+    assert!(sent > 0);
+    // Many strangers do not make the table of addresses grow without end.
+    for port in 0..200 {
+        let mut again = stranger.clone();
+        server.receive(now, 0, address(99, port), &mut again);
+    }
+    assert!(sim.nodes[client].endpoint.connection(handle).is_some());
+    sim.finish();
+}
+
+// Every byte that arrives for a connection counts once, also what waited for `accept`.
+fn counted() {
+    let mut sim = Sim::new(5);
+    sim.dup = 300;
+    sim.jitter = 4_000;
+    let client = sim.add(false, 1, 40_000);
+    sim.connect(client);
+    assert!(sim.run(10, Sim::transferred));
+    let handle = Handle(*sim.nodes[SERVER].talks.keys().next().unwrap());
+    let received = sim.nodes[SERVER]
+        .endpoint
+        .connection(handle)
+        .unwrap()
+        .stats()
+        .received_bytes;
+    assert!(
+        received == sim.server_bytes,
+        "{} of {}",
+        received,
+        sim.server_bytes
+    );
+    sim.finish();
+}
+
+fn refused() {
+    let mut sim = Sim::new(6);
+    sim.nodes[SERVER].policy = Policy::Refuse;
+    let client = sim.add(false, 1, 1000);
+    let handle = sim.connect(client);
+    assert!(sim.run(5, |s| s.nodes[1].talks.values().all(|t| t.reason.is_some())));
+    let expected = Reason::Peer(Close {
+        application: false,
+        code: 2,
+        frame_type: Some(0),
+        reason: Vec::new(),
+    });
+    assert!(sim.nodes[client].talks[&handle.0].reason == Some(expected));
+    assert!(sim.nodes[SERVER].endpoint.len() == 0 && sim.nodes[SERVER].attempts == 1);
+    assert!(sim.run(30, Sim::forgotten));
+}
+
+fn ignored() {
+    let mut sim = Sim::new(7);
+    sim.nodes[SERVER].policy = Policy::Ignore;
+    let client = sim.add(false, 1, 1000);
+    let handle = sim.connect(client);
+    assert!(!sim.run(20, |_| false));
+    // The client keeps asking, and the application hears of it once.
+    assert!(sim.nodes[SERVER].attempts == 1 && sim.nodes[SERVER].endpoint.len() == 0);
+    assert!(sim.nodes[SERVER].endpoint.table_sizes()[7] == 1);
+    assert!(sim.run(100, |s| s.nodes[1].talks.values().all(|t| t.drained)));
+    assert!(sim.nodes[client].talks[&handle.0].reason == Some(Reason::TimedOut));
+    assert!(sim.run(100, Sim::forgotten), "the attempt stays");
+}
+
+fn unfinished() {
+    let mut sim = Sim::new(8);
+    let client = sim.add(false, 1, 1000);
+    sim.connect(client);
+    // Only the first datagrams get through.
+    while sim.nodes[SERVER].endpoint.len() == 0 {
+        sim.step(SECOND);
+    }
+    sim.cut.push((client, 0));
+    assert!(sim.run(100, Sim::forgotten), "a handshake that never ends");
+    let server = sim.nodes[SERVER].talks.values().next().unwrap();
+    assert!(server.drained && !server.connected && server.reason == Some(Reason::TimedOut));
+}
+
+// A first datagram of a client, to make others from.
+fn first_initial() -> Vec<u8> {
+    let mut sim = Sim::new(9);
+    let client = sim.add(false, 0, 0);
+    sim.connect(client);
+    let mut out = Vec::new();
+    assert!(sim.nodes[client].endpoint.transmit(0, &mut out).is_some());
+    assert!(out.len() == 1200 && out[5] == 8);
+    out
+}
+
+fn with_original(initial: &[u8], n: u64) -> Vec<u8> {
+    let mut out = initial.to_vec();
+    out[6..14].copy_from_slice(&n.to_be_bytes());
+    out
+}
+
+fn limits() {
+    let initial = first_initial();
+    let peer = address(1, 0);
+    let mut server: Endpoint<FakeCrypto> = Endpoint::new(Some(config()));
+    for n in 0..MAX_ATTEMPTS as u64 + 100 {
+        server.receive(0, 0, peer, &mut with_original(&initial, n));
+    }
+    assert!(server.table_sizes()[7] == MAX_ATTEMPTS && server.table_sizes()[8] == MAX_ATTEMPTS);
+    let mut taken = 0;
+    while server.incoming(vec![1; 8]).is_some() {
+        taken += 1;
+    }
+    assert!(taken == MAX_ATTEMPTS);
+    server.on_timeout(31 * SECOND);
+    assert!(server.table_sizes() == [0; 9]);
+    // Too short, not an Initial, a short original: no attempt.
+    server.receive(0, 0, peer, &mut initial[..1199].to_vec());
+    let mut handshake = initial.clone();
+    handshake[0] = 0xe0;
+    server.receive(0, 0, peer, &mut handshake);
+    let mut short = initial.clone();
+    short[5] = 7;
+    server.receive(0, 0, peer, &mut short);
+    assert!(server.table_sizes() == [0; 9]);
+    // How much one attempt holds: first by bytes, then by datagrams.
+    let small = initial[..40].to_vec();
+    for (more, held) in [
+        (&initial, (MAX_ATTEMPT_BYTES / 1200 * 1200) as u64),
+        (&small, 1200 + (MAX_ATTEMPT_DATAGRAMS as u64 - 1) * 40),
+    ] {
+        let mut server: Endpoint<FakeCrypto> = Endpoint::new(Some(config()));
+        server.receive(0, 0, peer, &mut initial.clone());
+        for _ in 0..100 {
+            server.receive(0, 0, peer, &mut more.clone());
+        }
+        let attempt = server.incoming(vec![2; 8]).unwrap();
+        assert!(attempt.peer == peer);
+        assert!(server.incoming(vec![2; 8]).is_none());
+        let crypto = FakeCrypto::new(Side::Server, attempt.params.clone(), &attempt.original, 1);
+        let handle = server.accept(attempt, crypto, 0);
+        let received = server.connection(handle).unwrap().stats().received_bytes;
+        assert!(received == held, "{} held, {} expected", received, held);
+    }
+}
+
+// A long header of a version that nobody has, with IDs longer than version 1 allows.
+fn unknown_version(version: u32, len: usize) -> Vec<u8> {
+    let mut out = vec![0x80];
+    out.extend_from_slice(&version.to_be_bytes());
+    out.push(30);
+    out.extend_from_slice(&[0xd1; 30]);
+    out.push(25);
+    out.extend_from_slice(&[0x51; 25]);
+    out.resize(len, 0);
+    out
+}
+
+fn versions() {
+    let peer = address(1, 3);
+    let mut server: Endpoint<FakeCrypto> = Endpoint::new(Some(config()));
+    let mut out = Vec::new();
+    server.receive(0, 2, peer, &mut unknown_version(0x1a2a_3a4a, 1200));
+    assert!(server.timeout() == Some(0));
+    assert!(server.transmit(0, &mut out) == Some((2, peer)));
+    let mut expected = vec![0xc0, 0, 0, 0, 0, 25];
+    expected.extend_from_slice(&[0x51; 25]);
+    expected.push(30);
+    expected.extend_from_slice(&[0xd1; 30]);
+    expected.extend_from_slice(&[0, 0, 0, 1]);
+    assert!(out == expected);
+    // Nothing for a small datagram, for a Version Negotiation packet, or from a client.
+    server.receive(0, 2, peer, &mut unknown_version(0x1a2a_3a4a, 1199));
+    server.receive(0, 2, peer, &mut unknown_version(0, 1200));
+    server.receive(0, 2, peer, &mut out.clone());
+    assert!(server.transmit(0, &mut out).is_none());
+    let mut client: Endpoint<FakeCrypto> = Endpoint::new(None);
+    client.receive(0, 0, peer, &mut unknown_version(0x1a2a_3a4a, 1200));
+    client.receive(0, 0, peer, &mut first_initial());
+    assert!(client.transmit(0, &mut out).is_none() && client.table_sizes() == [0; 9]);
+    for _ in 0..MAX_REPLIES + 20 {
+        server.receive(0, 2, peer, &mut unknown_version(5, 1200));
+    }
+    assert!(server.table_sizes()[5] == MAX_REPLIES);
+    while server.transmit(0, &mut out).is_some() {}
+    assert!(server.table_sizes() == [0; 9]);
+}
+
+// Truncated and changed copies of real datagrams and plain noise, at both ends, while two
+// other connections go on.
+fn damaged() {
+    let mut sim = Sim::new(10);
+    let a = sim.add(false, 2, 100_000);
+    let b = sim.add(false, 2, 100_000);
+    sim.connect(a);
+    sim.connect(b);
+    assert!(sim.run(10, |s| s.server_bytes > 50_000));
+    let captured = sim.captured.clone();
+    assert!(captured.len() == 40);
+    assert!(captured.iter().any(|c| c.0 == SERVER) && captured.iter().any(|c| c.0 != SERVER));
+    for (i, (to, socket, from, data)) in captured.iter().enumerate() {
+        let now = sim.now;
+        let endpoint = &mut sim.nodes[*to].endpoint;
+        for len in 0..data.len() {
+            let source = if len % 2 == 0 { *from } else { address(99, 1) };
+            endpoint.receive(now, *socket, source, &mut data[..len].to_vec());
+        }
+        for round in 0..300 {
+            let mut bad = data.clone();
+            for _ in 0..1 + sim.rng.range(4) {
+                // The header matters most.
+                let reach = if round % 2 == 0 {
+                    bad.len().min(32)
+                } else {
+                    bad.len()
+                };
+                let at = sim.rng.range(reach as u64) as usize;
+                bad[at] ^= 1 << sim.rng.range(8);
+            }
+            let source = if round % 3 == 0 {
+                address(99, 2)
+            } else {
+                *from
+            };
+            endpoint.receive(now, *socket, source, &mut bad);
+        }
+        for _ in 0..100 {
+            let mut noise = vec![0u8; 1 + sim.rng.range(1300) as usize];
+            for byte in &mut noise {
+                *byte = sim.rng.next() as u8;
+            }
+            // Half of them reach a connection.
+            if i % 2 == 0 && noise.len() > 9 {
+                noise[0] &= 0x7f;
+                noise[1..9].copy_from_slice(&data[data.len() - 8..]);
+                if data[0] & 0x80 == 0 {
+                    noise[1..9].copy_from_slice(&data[1..9]);
+                }
+            }
+            endpoint.receive(now, *socket, *from, &mut noise);
+        }
+        sim.step(now + 1000);
+    }
+    assert!(sim.run(30, Sim::transferred), "the transfers go on");
+    for node in [a, b] {
+        assert!(sim.nodes[node].talks.values().all(|t| t.reason.is_none()));
+    }
+    // What damaged first datagrams started times out.
+    sim.finish();
+}
+
+// An application that runs the timers of a connection itself leaves no timer behind.
+fn own_timers() {
+    let mut sim = Sim::new(11);
+    let client = sim.add(false, 0, 0);
+    let handle = sim.connect(client);
+    assert!(!sim.run(1, |_| false));
+    let now = sim.now;
+    let endpoint = &mut sim.nodes[client].endpoint;
+    assert!(endpoint.table_sizes()[2] == 1);
+    endpoint
+        .connection(handle)
+        .unwrap()
+        .on_timeout(now + 100 * SECOND);
+    while endpoint.event().is_some() {}
+    assert!(endpoint.len() == 0 && endpoint.table_sizes() == [0; 9]);
+}
+
+fn main() {
+    many_clients();
+    turns();
+    two_paths();
+    addresses();
+    counted();
+    refused();
+    ignored();
+    unfinished();
+    limits();
+    versions();
+    damaged();
+    own_timers();
+    println!("net_endpoint ok");
+}

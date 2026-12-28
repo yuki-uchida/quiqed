@@ -1,0 +1,639 @@
+// Many connections on several sockets: routes datagrams by connection ID, takes turns when
+// sending and keeps one timer per connection. No I/O, no clock, no randomness.
+// See docs/endpoint.md.
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use crate::engine::connection::{Close, Config, Connection, Event, Ids, PathError};
+use crate::engine::crypto::{Crypto, Side};
+use crate::engine::packet::{self, PacketType, MAX_CID_LEN, VERSION_1};
+use crate::engine::params;
+
+// Attempts that are not accepted yet, and what is kept for each of them.
+pub const MAX_ATTEMPTS: usize = 1024;
+pub const MAX_ATTEMPT_DATAGRAMS: usize = 64;
+pub const MAX_ATTEMPT_BYTES: usize = 65536;
+// Answers that belong to no connection and wait for `transmit`.
+pub const MAX_REPLIES: usize = 64;
+const MIN_INITIAL: usize = 1200;
+// RFC 9000 section 7.2.
+const MIN_ORIGINAL_LEN: usize = 8;
+const CONNECTION_REFUSED: u64 = 0x2;
+
+// An IPv4 address has the form ::ffff:a.b.c.d.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Address {
+    pub ip: [u8; 16],
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Handle(pub u64);
+
+// What a client decides before its TLS exists.
+pub struct Start {
+    pub params: Vec<u8>,
+    pub original: Vec<u8>,
+    local: Vec<u8>,
+}
+
+// A client that asks for a connection.
+pub struct Attempt {
+    pub params: Vec<u8>,
+    pub original: Vec<u8>,
+    pub peer: Address,
+    socket: u32,
+    local: Vec<u8>,
+    peer_scid: Vec<u8>,
+}
+
+struct Datagram {
+    socket: u32,
+    peer: Address,
+    data: Vec<u8>,
+}
+
+struct Pending {
+    original: Vec<u8>,
+    peer_scid: Vec<u8>,
+    datagrams: Vec<Datagram>,
+    bytes: usize,
+    // Forgotten then, so that an attempt which the application ignores does not stay for ever.
+    deadline: u64,
+}
+
+struct Entry<C: Crypto> {
+    conn: Connection<C>,
+    // The socket and address of every route number of the connection.
+    routes: Vec<(u32, Address)>,
+    // The connection IDs that lead here.
+    cids: BTreeSet<Vec<u8>>,
+    // Its key in `timers`.
+    timer: Option<u64>,
+    // In `ready`.
+    queued: bool,
+    // In `touched`.
+    touched: bool,
+}
+
+impl<C: Crypto> Entry<C> {
+    fn route(&mut self, socket: u32, peer: Address) -> u32 {
+        let wanted = (socket, peer);
+        if let Some(at) = self.routes.iter().position(|r| *r == wanted) {
+            return at as u32;
+        }
+        // A number that the connection does not use any more stands for the new address.
+        let mut at = 0;
+        while at < self.routes.len() && self.conn.uses_route(at as u32) {
+            at += 1;
+        }
+        if at == self.routes.len() {
+            self.routes.push(wanted);
+        } else {
+            self.routes[at] = wanted;
+        }
+        at as u32
+    }
+}
+
+// Destination connection ID to connection.
+struct Table {
+    cids: BTreeMap<Vec<u8>, u64>,
+    // How many IDs have each length: a short header does not say how long its ID is.
+    lengths: [usize; MAX_CID_LEN + 1],
+}
+
+impl Table {
+    // An ID that already leads to a connection stays with it.
+    fn add(&mut self, handle: u64, id: Vec<u8>, owned: &mut BTreeSet<Vec<u8>>) {
+        if !self.cids.contains_key(&id) {
+            self.lengths[id.len()] += 1;
+            owned.insert(id.clone());
+            self.cids.insert(id, handle);
+        }
+    }
+
+    fn remove(&mut self, id: &[u8]) {
+        if self.cids.remove(id).is_some() {
+            self.lengths[id.len()] -= 1;
+        }
+    }
+
+    fn find(&self, datagram: &[u8]) -> Option<u64> {
+        if datagram[0] & 0x80 != 0 {
+            let (_, dcid, _) = invariants(datagram)?;
+            return self.cids.get(dcid).copied();
+        }
+        let mut len = MAX_CID_LEN + 1;
+        while len > 0 {
+            len -= 1;
+            if self.lengths[len] == 0 {
+                continue;
+            }
+            if let Some(handle) = datagram.get(1..1 + len).and_then(|id| self.cids.get(id)) {
+                return Some(*handle);
+            }
+        }
+        None
+    }
+}
+
+// The fields of a long header that every version of QUIC has (RFC 8999 section 5.1):
+// version, destination and source connection ID.
+fn invariants(datagram: &[u8]) -> Option<(u32, &[u8], &[u8])> {
+    let version = datagram.get(1..5)?;
+    let version = ((version[0] as u32) << 24)
+        | ((version[1] as u32) << 16)
+        | ((version[2] as u32) << 8)
+        | version[3] as u32;
+    let dcid_end = 6 + *datagram.get(5)? as usize;
+    let dcid = datagram.get(6..dcid_end)?;
+    let scid_end = dcid_end + 1 + *datagram.get(dcid_end)? as usize;
+    let scid = datagram.get(dcid_end + 1..scid_end)?;
+    Some((version, dcid, scid))
+}
+
+pub struct Endpoint<C: Crypto> {
+    server: Option<Config>,
+    connections: BTreeMap<u64, Entry<C>>,
+    next_handle: u64,
+    table: Table,
+    timers: BTreeSet<(u64, u64)>,
+    // Connections that may have something to send, in the order of their turns.
+    ready: VecDeque<u64>,
+    // Connections that the application has had in its hands since they were last looked at.
+    touched: Vec<u64>,
+    replies: VecDeque<Datagram>,
+    events: VecDeque<(Handle, Event)>,
+    // By order of arrival, which is also the order of their deadlines.
+    attempts: BTreeMap<u64, Pending>,
+    originals: BTreeMap<Vec<u8>, u64>,
+    next_attempt: u64,
+    // `incoming` has returned every attempt below this number.
+    handed_out: u64,
+}
+
+impl<C: Crypto> Endpoint<C> {
+    pub fn new(server: Option<Config>) -> Endpoint<C> {
+        Endpoint {
+            server,
+            connections: BTreeMap::new(),
+            next_handle: 0,
+            table: Table {
+                cids: BTreeMap::new(),
+                lengths: [0; MAX_CID_LEN + 1],
+            },
+            timers: BTreeSet::new(),
+            ready: VecDeque::new(),
+            touched: Vec::new(),
+            replies: VecDeque::new(),
+            events: VecDeque::new(),
+            attempts: BTreeMap::new(),
+            originals: BTreeMap::new(),
+            next_attempt: 0,
+            handed_out: 0,
+        }
+    }
+
+    pub fn prepare(config: &Config, local: Vec<u8>, original: Vec<u8>) -> Start {
+        assert!(
+            local.len() <= MAX_CID_LEN
+                && original.len() >= MIN_ORIGINAL_LEN
+                && original.len() <= MAX_CID_LEN
+        );
+        let ids = Ids {
+            local,
+            original,
+            peer: None,
+        };
+        Start {
+            params: params::encode(&config.params_for(Side::Client, &ids)),
+            original: ids.original,
+            local: ids.local,
+        }
+    }
+
+    pub fn connect(
+        &mut self,
+        config: Config,
+        start: Start,
+        crypto: C,
+        socket: u32,
+        peer: Address,
+        now: u64,
+    ) -> Handle {
+        let ids = Ids {
+            local: start.local,
+            original: start.original,
+            peer: None,
+        };
+        let local = ids.local.clone();
+        let conn = Connection::client(config, crypto, ids, 0, now);
+        let handle = self.insert(conn, local, socket, peer);
+        self.look_at(handle);
+        Handle(handle)
+    }
+
+    pub fn incoming(&mut self, local: Vec<u8>) -> Option<Attempt> {
+        assert!(local.len() <= MAX_CID_LEN);
+        let config = self.server.as_ref()?;
+        let (number, pending) = self.attempts.range(self.handed_out..).next()?;
+        self.handed_out = *number + 1;
+        let first = &pending.datagrams[0];
+        let ids = Ids {
+            local,
+            original: pending.original.clone(),
+            peer: Some(pending.peer_scid.clone()),
+        };
+        Some(Attempt {
+            params: params::encode(&config.params_for(Side::Server, &ids)),
+            original: ids.original,
+            peer: first.peer,
+            socket: first.socket,
+            local: ids.local,
+            peer_scid: pending.peer_scid.clone(),
+        })
+    }
+
+    pub fn accept(&mut self, attempt: Attempt, crypto: C, now: u64) -> Handle {
+        let pending = self.take_attempt(&attempt.original);
+        let local = attempt.local.clone();
+        let original = attempt.original.clone();
+        let (socket, peer) = (attempt.socket, attempt.peer);
+        let conn = self.server_connection(attempt, crypto, now);
+        let handle = self.insert(conn, local, socket, peer);
+        // The client goes on sending to its own choice until it has heard from us.
+        if let Some(entry) = self.connections.get_mut(&handle) {
+            self.table.add(handle, original, &mut entry.cids);
+        }
+        if let Some(pending) = pending {
+            for mut datagram in pending.datagrams {
+                self.deliver(
+                    handle,
+                    now,
+                    datagram.socket,
+                    datagram.peer,
+                    &mut datagram.data,
+                );
+            }
+        }
+        self.look_at(handle);
+        Handle(handle)
+    }
+
+    pub fn refuse(&mut self, attempt: Attempt, crypto: C, now: u64) {
+        self.take_attempt(&attempt.original);
+        let (socket, peer) = (attempt.socket, attempt.peer);
+        let mut conn = self.server_connection(attempt, crypto, now);
+        // RFC 9000 section 8.1: the Initial of the client pays for the answer.
+        if let Some(path) = conn.paths.get_mut(&0) {
+            path.bytes_received = MIN_INITIAL as u64;
+        }
+        conn.begin_close(
+            now,
+            Close {
+                application: false,
+                code: CONNECTION_REFUSED,
+                frame_type: None,
+                reason: Vec::new(),
+            },
+        );
+        let mut data = Vec::new();
+        if conn.transmit(now, &mut data).is_some() {
+            self.reply(socket, peer, data);
+        }
+    }
+
+    pub fn receive(&mut self, now: u64, socket: u32, peer: Address, datagram: &mut [u8]) {
+        if datagram.is_empty() {
+            return;
+        }
+        match self.table.find(datagram) {
+            Some(handle) => self.deliver(handle, now, socket, peer, datagram),
+            None => self.receive_unknown(now, socket, peer, datagram),
+        }
+    }
+
+    pub fn transmit(&mut self, now: u64, out: &mut Vec<u8>) -> Option<(u32, Address)> {
+        out.clear();
+        if let Some(reply) = self.replies.pop_front() {
+            out.extend_from_slice(&reply.data);
+            return Some((reply.socket, reply.peer));
+        }
+        self.look_at_touched();
+        while let Some(handle) = self.ready.pop_front() {
+            let entry = match self.connections.get_mut(&handle) {
+                Some(entry) => entry,
+                None => continue,
+            };
+            entry.queued = false;
+            let sent = entry.conn.transmit(now, out);
+            let to = sent.and_then(|route| entry.routes.get(route as usize).copied());
+            self.collect(handle);
+            if to.is_some() {
+                // One datagram a turn, so that no connection makes the others wait.
+                self.queue(handle);
+                return to;
+            }
+            self.set_timer(handle);
+        }
+        out.clear();
+        None
+    }
+
+    // Some(0) while something waits for `transmit`.
+    pub fn timeout(&self) -> Option<u64> {
+        if !self.replies.is_empty() || !self.ready.is_empty() || !self.touched.is_empty() {
+            return Some(0);
+        }
+        let connection = self.timers.iter().next().map(|(at, _)| *at);
+        let attempt = self.attempts.values().next().map(|p| p.deadline);
+        match (connection, attempt) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    pub fn on_timeout(&mut self, now: u64) {
+        while let Some(original) = self
+            .attempts
+            .values()
+            .next()
+            .filter(|p| p.deadline <= now)
+            .map(|p| p.original.clone())
+        {
+            self.take_attempt(&original);
+        }
+        // All that are due now, taken first: one that stays due does not hold up this call.
+        let mut due = Vec::new();
+        while let Some((at, handle)) = self.timers.iter().next().copied() {
+            if at > now {
+                break;
+            }
+            self.timers.remove(&(at, handle));
+            due.push(handle);
+        }
+        for handle in due {
+            if let Some(entry) = self.connections.get_mut(&handle) {
+                entry.timer = None;
+                entry.conn.on_timeout(now);
+            }
+            self.look_at(handle);
+        }
+    }
+
+    pub fn event(&mut self) -> Option<(Handle, Event)> {
+        if self.events.is_empty() {
+            self.look_at_touched();
+        }
+        self.events.pop_front()
+    }
+
+    // How many events wait, for a driver that must not sleep on new ones.
+    pub fn waiting_events(&self) -> usize {
+        self.events.len()
+    }
+
+    pub fn connection(&mut self, handle: Handle) -> Option<&mut Connection<C>> {
+        let entry = self.connections.get_mut(&handle.0)?;
+        if !entry.touched {
+            entry.touched = true;
+            self.touched.push(handle.0);
+        }
+        Some(&mut entry.conn)
+    }
+
+    pub fn open_path(
+        &mut self,
+        now: u64,
+        handle: Handle,
+        socket: u32,
+        peer: Address,
+    ) -> Result<u32, PathError> {
+        let entry = self
+            .connections
+            .get_mut(&handle.0)
+            .ok_or(PathError::Unavailable)?;
+        let route = entry.route(socket, peer);
+        let path = entry.conn.open_path(now, route)?;
+        self.look_at(handle.0);
+        Ok(path)
+    }
+
+    pub fn len(&self) -> usize {
+        self.connections.len()
+    }
+
+    // Entries of every table, for the check that nothing stays behind: connections, connection
+    // IDs, timers, turns, borrowed connections, replies, events, attempts and their IDs.
+    pub fn table_sizes(&self) -> [usize; 9] {
+        let lengths: usize = self.table.lengths.iter().sum();
+        assert!(lengths == self.table.cids.len());
+        [
+            self.connections.len(),
+            self.table.cids.len(),
+            self.timers.len(),
+            self.ready.len(),
+            self.touched.len(),
+            self.replies.len(),
+            self.events.len(),
+            self.attempts.len(),
+            self.originals.len(),
+        ]
+    }
+
+    fn server_connection(&self, attempt: Attempt, crypto: C, now: u64) -> Connection<C> {
+        let config = self
+            .server
+            .clone()
+            .expect("only a server endpoint gives attempts");
+        let ids = Ids {
+            local: attempt.local,
+            original: attempt.original,
+            peer: Some(attempt.peer_scid),
+        };
+        Connection::server(config, crypto, ids, 0, now)
+    }
+
+    fn insert(&mut self, conn: Connection<C>, local: Vec<u8>, socket: u32, peer: Address) -> u64 {
+        let handle = self.next_handle;
+        self.next_handle += 1;
+        let mut entry = Entry {
+            conn,
+            routes: vec![(socket, peer)],
+            cids: BTreeSet::new(),
+            timer: None,
+            queued: false,
+            touched: false,
+        };
+        self.table.add(handle, local, &mut entry.cids);
+        self.connections.insert(handle, entry);
+        handle
+    }
+
+    fn deliver(&mut self, handle: u64, now: u64, socket: u32, peer: Address, datagram: &mut [u8]) {
+        if let Some(entry) = self.connections.get_mut(&handle) {
+            let route = entry.route(socket, peer);
+            entry.conn.receive(now, route, datagram);
+        }
+        self.look_at(handle);
+    }
+
+    fn receive_unknown(&mut self, now: u64, socket: u32, peer: Address, datagram: &[u8]) {
+        let config = match &self.server {
+            Some(config) => config,
+            None => return,
+        };
+        if datagram[0] & 0x80 == 0 {
+            return;
+        }
+        let (version, dcid, scid) = match invariants(datagram) {
+            Some(fields) => fields,
+            None => return,
+        };
+        if version != VERSION_1 {
+            // RFC 9000 section 6.1: a Version Negotiation packet is never answered with one.
+            if version != 0 && datagram.len() >= MIN_INITIAL {
+                let mut data = vec![0xc0, 0, 0, 0, 0];
+                data.push(scid.len() as u8);
+                data.extend_from_slice(scid);
+                data.push(dcid.len() as u8);
+                data.extend_from_slice(dcid);
+                data.extend_from_slice(&[0, 0, 0, VERSION_1 as u8]);
+                self.reply(socket, peer, data);
+            }
+            return;
+        }
+        let copy = Datagram {
+            socket,
+            peer,
+            data: datagram.to_vec(),
+        };
+        if let Some(number) = self.originals.get(dcid) {
+            if let Some(pending) = self.attempts.get_mut(number) {
+                if pending.datagrams.len() < MAX_ATTEMPT_DATAGRAMS
+                    && pending.bytes + datagram.len() <= MAX_ATTEMPT_BYTES
+                {
+                    pending.bytes += datagram.len();
+                    pending.datagrams.push(copy);
+                }
+            }
+            return;
+        }
+        let initial =
+            packet::parse(datagram, 0, 0).map_or(false, |h| h.kind == PacketType::Initial);
+        if !initial
+            || datagram.len() < MIN_INITIAL
+            || datagram.len() > MAX_ATTEMPT_BYTES
+            || dcid.len() < MIN_ORIGINAL_LEN
+            || self.attempts.len() >= MAX_ATTEMPTS
+        {
+            return;
+        }
+        let idle = match config.params.max_idle_timeout {
+            0 => 30_000,
+            ms => ms,
+        };
+        let number = self.next_attempt;
+        self.next_attempt += 1;
+        self.originals.insert(dcid.to_vec(), number);
+        self.attempts.insert(
+            number,
+            Pending {
+                original: dcid.to_vec(),
+                peer_scid: scid.to_vec(),
+                datagrams: vec![copy],
+                bytes: datagram.len(),
+                deadline: now.saturating_add(idle.saturating_mul(1000)),
+            },
+        );
+    }
+
+    fn take_attempt(&mut self, original: &[u8]) -> Option<Pending> {
+        let number = self.originals.remove(original)?;
+        self.attempts.remove(&number)
+    }
+
+    fn reply(&mut self, socket: u32, peer: Address, data: Vec<u8>) {
+        if self.replies.len() < MAX_REPLIES {
+            self.replies.push_back(Datagram { socket, peer, data });
+        }
+    }
+
+    fn look_at_touched(&mut self) {
+        for handle in std::mem::take(&mut self.touched) {
+            self.look_at(handle);
+        }
+    }
+
+    // After a connection has done something: take what it reports and give it a turn.
+    fn look_at(&mut self, handle: u64) {
+        if self.collect(handle) {
+            self.queue(handle);
+        }
+    }
+
+    // Takes the events of a connection. False once it is gone.
+    fn collect(&mut self, handle: u64) -> bool {
+        let entry = match self.connections.get_mut(&handle) {
+            Some(entry) => entry,
+            None => return false,
+        };
+        entry.touched = false;
+        let mut drained = false;
+        while let Some(event) = entry.conn.event() {
+            match event {
+                Event::CidIssued(id) => self.table.add(handle, id, &mut entry.cids),
+                Event::CidRetired(id) => {
+                    if entry.cids.remove(&id) {
+                        self.table.remove(&id);
+                    }
+                }
+                Event::Drained => {
+                    drained = true;
+                    self.events.push_back((Handle(handle), Event::Drained));
+                }
+                event => self.events.push_back((Handle(handle), event)),
+            }
+        }
+        if drained {
+            self.remove(handle);
+        }
+        !drained
+    }
+
+    fn remove(&mut self, handle: u64) {
+        if let Some(entry) = self.connections.remove(&handle) {
+            for id in &entry.cids {
+                self.table.remove(id);
+            }
+            if let Some(deadline) = entry.timer {
+                self.timers.remove(&(deadline, handle));
+            }
+        }
+    }
+
+    fn queue(&mut self, handle: u64) {
+        if let Some(entry) = self.connections.get_mut(&handle) {
+            if !entry.queued {
+                entry.queued = true;
+                self.ready.push_back(handle);
+            }
+        }
+    }
+
+    fn set_timer(&mut self, handle: u64) {
+        if let Some(entry) = self.connections.get_mut(&handle) {
+            let at = entry.conn.timeout();
+            if at == entry.timer {
+                return;
+            }
+            if let Some(old) = entry.timer {
+                self.timers.remove(&(old, handle));
+            }
+            if let Some(new) = at {
+                self.timers.insert((new, handle));
+            }
+            entry.timer = at;
+        }
+    }
+}
