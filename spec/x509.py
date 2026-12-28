@@ -147,8 +147,8 @@ def small(change):
         cert.put(made.BASIC, made.basic(True), True)
     server.alternatives = [made.dns("a.example.com")]
     server.put(made.SAN)
-    change(root, ca, server)
-    return "x509", AT, "dns", b"a.example.com".hex(), root.der().hex(), f"{server.der().hex()},{ca.der().hex()}"
+    wanted = change(root, ca, server) or "a.example.com"
+    return "x509", AT, "dns", wanted.encode().hex(), root.der().hex(), f"{server.der().hex()},{ca.der().hex()}"
 
 
 def rsa_signed(kind, identifier):
@@ -166,6 +166,14 @@ def constrained_to(permitted, *names, excluded=()):
         root.permitted, root.excluded = permitted, list(excluded)
         root.put(made.CONSTRAINTS, None, True)
         server.alternatives += names
+    return change
+
+
+def named(name, wanted=None):
+    """A server with this name only, asked for it unless another is wanted."""
+    def change(root, ca, server):
+        server.alternatives = [made.dns(name)]
+        return wanted or name
     return change
 
 
@@ -190,6 +198,8 @@ def decided():
         # docs/tls.md: a name that cannot be read matches nothing; a constraint on its kind refuses the certificate.
         ("an unreadable name beside a good one", "ok", lambda root, ca, server: server.alternatives.append(made.dns("a_b.example.com"))),
         ("an unreadable name under a constraint", "no", constrained_to([made.dns("example.com")], made.dns("a_b.example.com"))),
+        # RFC 1034, 3.5 and RFC 1123, 2.1, the syntax of RFC 5280, 4.2.1.6: no hyphen first or last in a label.
+        ("a label that ends with a hyphen", "no", named("a-.example.com")),
     ]
     for name, answer, change in cases:
         yield f"decided, {name}", small(change), answer
