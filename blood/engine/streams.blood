@@ -101,6 +101,8 @@ priv struct SendSide {
 priv struct RecvSide {
     buffer: quiqed.engine.buffers.RecvBuffer
     limit: u64
+    // The highest limit in a frame that left, which is what binds the peer.
+    told: u64
     reset: Option<u64>
     stopped: Option<u64>
     final_size: Option<u64>
@@ -143,6 +145,7 @@ priv fn RecvSide.new(limit: u64) -> RecvSide {
     RecvSide {
         buffer: quiqed.engine.buffers.RecvBuffer.new(),
         limit,
+        told: limit,
         reset: .None,
         stopped: .None,
         final_size: .None,
@@ -158,6 +161,7 @@ pub struct Streams {
     next_peer: [u64; 2]
     accept_next: [u64; 2]
     announced_streams: [u64; 2]
+    told_streams: [u64; 2]
     open_blocked: [bool; 2]
     streams_blocked_at: [Option<u64>; 2]
     local_bidi_local: u64
@@ -171,6 +175,7 @@ pub struct Streams {
     conn_received: u64
     conn_consumed: u64
     announced_data: u64
+    told_data: u64
     conn_window: u64
     data_blocked_at: Option<u64>
     buffered: u64
@@ -224,6 +229,7 @@ pub fn Streams.new(side: quiqed.engine.crypto.Side, local: quiqed.engine.params.
         next_peer: [0, 0],
         accept_next: [0, 0],
         announced_streams: announced,
+        told_streams: announced,
         open_blocked: [false, false],
         streams_blocked_at: [.None, .None],
         local_bidi_local: local.initial_max_stream_data_bidi_local,
@@ -237,6 +243,7 @@ pub fn Streams.new(side: quiqed.engine.crypto.Side, local: quiqed.engine.params.
         conn_received: 0,
         conn_consumed: 0,
         announced_data: local.initial_max_data,
+        told_data: local.initial_max_data,
         conn_window: local.initial_max_data,
         data_blocked_at: .None,
         buffered: 0,
@@ -547,7 +554,8 @@ priv fn Streams.resolve(mut s: Streams, id: u64) -> bool fails { FrameError } {
         }
         return s.has_stream(id)
     }
-    if seq >= s.announced_streams[idx] {
+    // RFC 9000 section 4: only a limit that the peer was told can be broken or kept.
+    if seq >= s.told_streams[idx] {
         fail FrameError { code: 0x04 }
     }
     if seq >= s.next_peer[idx] {
@@ -823,7 +831,7 @@ priv fn Streams.handle_stream(mut s: Streams, f: quiqed.engine.stream.StreamFram
         fail FrameError { code: 0x05 }
     }
     let old_received = s.conn_received
-    let max_data = s.announced_data
+    let max_data = s.told_data
     let growth: u64 = 0
     let release: u64 = 0
     let readable = false
@@ -836,7 +844,7 @@ priv fn Streams.handle_stream(mut s: Streams, f: quiqed.engine.stream.StreamFram
         fail FrameError { code: 0x06 }
     }
     let potential = std.u64.saturating_sub(end, s.streams[cut].recv.buffer.highest())
-    if end > s.streams[cut].recv.limit || potential > std.u64.saturating_sub(max_data, old_received) {
+    if end > s.streams[cut].recv.told || potential > std.u64.saturating_sub(max_data, old_received) {
         fail FrameError { code: 0x03 }
     }
     let old_readable = s.streams[cut].recv.buffer.readable()
@@ -884,7 +892,7 @@ priv fn Streams.handle_reset(mut s: Streams, id: u64, code: u64, final_size: u64
         fail FrameError { code: 0x05 }
     }
     let old_received = s.conn_received
-    let max_data = s.announced_data
+    let max_data = s.told_data
     let growth: u64 = 0
     let release: u64 = 0
     let readable = false
@@ -896,7 +904,7 @@ priv fn Streams.handle_reset(mut s: Streams, id: u64, code: u64, final_size: u64
         fail FrameError { code: 0x06 }
     }
     let potential = std.u64.saturating_sub(final_size, s.streams[cut].recv.buffer.highest())
-    if final_size > s.streams[cut].recv.limit || potential > std.u64.saturating_sub(max_data, old_received) {
+    if final_size > s.streams[cut].recv.told || potential > std.u64.saturating_sub(max_data, old_received) {
         fail FrameError { code: 0x03 }
     }
     let was_ended = s.streams[cut].recv.ended
@@ -1034,6 +1042,7 @@ priv fn Streams.emit_controls(mut s: Streams, mut out: Vec<u8>, limit: u64, mut 
                 if !quiqed.engine.encode.numbers(mut out, limit, values) {
                     return
                 }
+                s.told_data = s.announced_data
                 s.control_remove(next)
                 sent.push(StreamRecord.MaxData)
             }
@@ -1044,6 +1053,7 @@ priv fn Streams.emit_controls(mut s: Streams, mut out: Vec<u8>, limit: u64, mut 
                 if !quiqed.engine.encode.numbers(mut out, limit, values) {
                     return
                 }
+                s.told_streams[idx] = s.announced_streams[idx]
                 s.control_remove(next)
                 sent.push(StreamRecord.MaxStreams(dir))
             }
@@ -1063,6 +1073,9 @@ priv fn Streams.emit_controls(mut s: Streams, mut out: Vec<u8>, limit: u64, mut 
                     let values: [u64; 3] = [0x11, id, v]
                     if !quiqed.engine.encode.numbers(mut out, limit, values) {
                         return
+                    }
+                    if s.stream_index(id) is .Some(idx) {
+                        s.streams[idx].recv.told = v
                     }
                     s.control_remove(next)
                     sent.push(StreamRecord.MaxStreamData(id))

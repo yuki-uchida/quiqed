@@ -2368,6 +2368,45 @@ fn a_broken_preferred_address_is_refused() {
     }
 }
 
+// RFC 9000 section 4: what binds the peer is a limit it was sent, not one still to be sent.
+fn a_limit_not_yet_sent_does_not_bind() {
+    // The connection and stream windows, what the server reads first, the frame that breaks the
+    // old limit and the code for it.
+    for (max_data, window, size, frame, code) in [
+        (100_000, 1000, 0, vec![0x0au64, 10, 1], 0x04),
+        (100_000, 1000, 600, vec![0x0e, 2, 1000, 1], 0x03),
+        (1000, 100_000, 600, vec![0x0e, 6, 500, 1], 0x03),
+    ] {
+        let mut server = config(526);
+        server.params.initial_max_data = max_data;
+        server.params.initial_max_stream_data_uni = window;
+        server.params.initial_max_streams_uni = 2;
+        let mut p = pair_with(config(526), server, 526);
+        let mut net = Net::new(527);
+        let mut now = 0u64;
+        settle(&mut p, &mut net, &mut now, 500_000);
+        let mut payload: Vec<u8> = Vec::new();
+        assert!(encode::numbers(&mut payload, 1100, &[0x0a, 2, size]));
+        payload.resize(payload.len() + size as usize, 7);
+        let mut first = crafted(&mut p.client, crypto::Level::OneRtt, &[], &payload);
+        p.server.receive(now, 0, &mut first);
+        if size == 0 {
+            // A reset frees the stream.
+            let mut reset = crafted(&mut p.client, crypto::Level::OneRtt, &[], &[0x04, 2, 0, 0]);
+            p.server.receive(now, 0, &mut reset);
+        }
+        let mut buf = [0u8; 1000];
+        let read = p.server.streams().read(2, &mut buf);
+        assert!(read.is_ok() != (size == 0));
+        let mut payload: Vec<u8> = Vec::new();
+        assert!(encode::numbers(&mut payload, 100, &frame));
+        payload.push(7);
+        let mut beyond = crafted(&mut p.client, crypto::Level::OneRtt, &[], &payload);
+        p.server.receive(now, 0, &mut beyond);
+        assert!(local_close(&mut p.server) == Some(code), "{:?}", frame);
+    }
+}
+
 // A peer that never acknowledges our data but keeps asking for ACKs.
 fn ack_only_packets_are_not_kept() {
     let (mut p, mut now) = finished_pair(522);
@@ -2750,6 +2789,7 @@ fn main() {
     ack_only_packets_are_not_kept();
     no_new_id_for_an_empty_one();
     a_broken_preferred_address_is_refused();
+    a_limit_not_yet_sent_does_not_bind();
     far_crypto_data_is_refused();
     a_level_that_was_left_has_no_more_bytes();
     discarding_keys_ends_the_backoff();
