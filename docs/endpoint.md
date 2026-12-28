@@ -69,10 +69,10 @@ impl<C: Crypto> Driver<C> {
 
 ## 相互接続の試験に使うプログラム
 
-言語ごとに同じ使い方のプログラムを1つずつ置く（`rattle/peer.rt`、`blood/peer/`）。Quinnを使う同じプログラムは`interop/`に置く。やり取りはQUIC Interop Runnerの`hq-interop`と同じで、ALPNは`hq-interop`。クライアントは双方向ストリームごとに`GET /大きさ`と改行を送って閉じ、サーバーはその大きさのデータを返して閉じる。データの`i`バイト目は、`i`を251で割った余り。
+言語ごとに同じ使い方のプログラムを1つずつ置く（`rattle/peer.rt`、`blood/peer/`）。Quinnとrustlsを使う同じプログラムは`interop/quinn/`にあり、`--suite`と`--group`で暗号スイートと鍵交換を1つに絞れる。`python interop/run.py`が、すべての組み合わせを動かして表にする。やり取りはQUIC Interop Runnerの`hq-interop`と同じで、ALPNは`hq-interop`。クライアントは双方向ストリームごとに`GET /大きさ`と改行を送って閉じ、サーバーはその大きさのデータを返して閉じる。データの`i`バイト目は、`i`を251で割った余り。
 
 ```text
-peer server 127.0.0.1:0 CERTIFICATE.der KEY.der [--paths N]
+peer server 127.0.0.1:0 CERTIFICATE.der[,ISSUER.der...] KEY.der [--paths N]
     最初に`listening 127.0.0.1:PORT`と1行書く。標準入力が閉じたら終わる
 peer client 127.0.0.1:PORT NAME ROOT.der STREAMS SIZE [--local ADDRESS]...
     STREAMS本で、それぞれSIZEバイトを受け取る。中身がすべて正しければ`ok 全バイト数 ミリ秒`と書き、0で終わる

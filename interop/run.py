@@ -1,0 +1,313 @@
+"""Lets the programs `peer` of docs/endpoint.md talk to each other: every client with every server.
+
+python interop/run.py [--servers rattle,blood,quinn] [--clients rattle,blood,quinn] [--only CASE,...]
+
+Prints a table of the cases and ends with 1 if one failed. Between the two programs stands a relay in
+the cases that lose, delay or reorder datagrams or cut a line.
+"""
+import argparse
+import heapq
+import random
+import selectors
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from toolchain import RATTLE, ROOT, TOOLS, WORK
+
+TIMEOUT = 60
+PURE = ["rattle", "blood"]
+SUITES = ["AES_128_GCM", "AES_256_GCM", "CHACHA20"]
+GROUPS = ["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"]
+
+
+def build(name, folder):
+    exe = folder / f"{name}.exe"
+    if name == "rattle":
+        command, cwd = [RATTLE / "build.cmd", ROOT / "rattle/peer.rt", exe, "-O3"], ROOT
+    elif name == "blood":
+        command, cwd = [TOOLS / "bin/blood.exe", "build", "quiqed.peer.main", "--release", "-o", exe], ROOT / "blood"
+    else:
+        command, cwd = ["cargo", "build", "--locked"], ROOT / "interop/quinn"
+    done = subprocess.run([str(c) for c in command], cwd=cwd, capture_output=True, encoding="utf-8", errors="replace")
+    if done.returncode:
+        sys.exit(f"{name} does not build\n{done.stdout[-3000:]}{done.stderr[-3000:]}")
+    if name == "quinn":
+        shutil.copy(ROOT / "interop/quinn/target/debug/quiqed-peer-quinn.exe", exe)
+    return exe
+
+
+def certificates(folder):
+    """A root, an intermediate and a server for each kind of key, as DER, all for `localhost`."""
+    def openssl(*args):
+        done = subprocess.run(["openssl", *map(str, args)], cwd=folder, capture_output=True, text=True)
+        if done.returncode:
+            sys.exit(f"openssl {' '.join(map(str, args))}\n{done.stderr}")
+
+    def certificate(name, kind, issuer, extensions):
+        openssl("genpkey", *kind, "-out", f"{name}.pem")
+        openssl("pkcs8", "-topk8", "-nocrypt", "-in", f"{name}.pem", "-outform", "DER", "-out", f"{name}.key.der")
+        (folder / f"{name}.ext").write_text("\n".join(extensions) + "\n")
+        openssl("req", "-new", "-key", f"{name}.pem", "-subj", f"/CN={name}", "-out", f"{name}.csr")
+        signer = ["-signkey", f"{name}.pem"] if issuer is None else ["-CA", f"{issuer}.crt", "-CAkey", f"{issuer}.pem", "-CAcreateserial"]
+        openssl("x509", "-req", "-in", f"{name}.csr", *signer, "-days", 3650, "-extfile", f"{name}.ext", "-out", f"{name}.crt")
+        openssl("x509", "-in", f"{name}.crt", "-outform", "DER", "-out", f"{name}.der")
+
+    p256 = ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"]
+    authority = ["basicConstraints=critical,CA:TRUE", "keyUsage=critical,keyCertSign,cRLSign", "subjectKeyIdentifier=hash"]
+    server = ["basicConstraints=critical,CA:FALSE", "keyUsage=critical,digitalSignature", "extendedKeyUsage=serverAuth",
+              "subjectAltName=DNS:localhost,IP:127.0.0.1", "authorityKeyIdentifier=keyid"]
+    certificate("root", p256, None, authority)
+    certificate("stranger", p256, None, authority)
+    certificate("intermediate", p256, "root", [*authority, "authorityKeyIdentifier=keyid"])
+    for name, kind in {
+        "p256": p256,
+        "p384": ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384"],
+        "ed25519": ["-algorithm", "ED25519"],
+        "rsa": ["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"],
+    }.items():
+        certificate(name, kind, "root", server)
+    certificate("chained", p256, "intermediate", server)
+
+
+class Relay:
+    """Forwards datagrams between the clients and one server. Every client address is a line of its own."""
+
+    def __init__(self, server, loss=0.0, delay=0.0, jitter=0.0, cut_after=None):
+        self.server, self.loss, self.delay, self.jitter = server, loss, delay, jitter
+        # After so many bytes towards the clients, the busiest line is cut.
+        self.cut_after = cut_after
+        self.cut = None
+        self.bytes = Counter()
+        self.lines = {}
+        self.waiting = []
+        self.random = random.Random(1)
+        self.selector = selectors.DefaultSelector()
+        self.front = self.open()
+        self.front.bind(("127.0.0.1", 0))
+        self.address = "127.0.0.1:%d" % self.front.getsockname()[1]
+        self.running = True
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def open(self):
+        opened = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        opened.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 22)
+        opened.setblocking(False)
+        self.selector.register(opened, selectors.EVENT_READ)
+        return opened
+
+    def forward(self, via, to, data):
+        if self.random.random() < self.loss:
+            return
+        at = time.perf_counter() + self.delay + self.random.random() * self.jitter
+        heapq.heappush(self.waiting, (at, self.random.random(), via, to, data))
+
+    def receive(self, opened):
+        for _ in range(64):
+            try:
+                data, source = opened.recvfrom(65536)
+            except BlockingIOError:
+                return
+            except ConnectionResetError:  # Windows: nobody listens where an earlier datagram went.
+                continue
+            if opened is self.front:
+                if source not in self.lines:
+                    self.lines[source] = self.open()
+                    self.lines[source].bind(("127.0.0.1", 0))
+                if source != self.cut:
+                    self.forward(self.lines[source], self.server, data)
+                continue
+            client = next(address for address, line in self.lines.items() if line is opened)
+            if client == self.cut:
+                continue
+            self.bytes[client] += len(data)
+            self.forward(self.front, client, data)
+            if self.cut is None and self.cut_after and sum(self.bytes.values()) >= self.cut_after:
+                self.cut = self.bytes.most_common(1)[0][0]
+                self.at_cut = Counter(self.bytes)
+
+    def run(self):
+        while self.running:
+            now = time.perf_counter()
+            while self.waiting and self.waiting[0][0] <= now:
+                _, _, via, to, data = heapq.heappop(self.waiting)
+                try:
+                    via.sendto(data, to)
+                except OSError:
+                    pass
+            pause = max(0.0, self.waiting[0][0] - now) if self.waiting else 0.05
+            for key, _ in self.selector.select(min(pause, 0.05)):
+                self.receive(key.fileobj)
+
+    def close(self):
+        self.running = False
+        self.thread.join()
+        for opened in [self.front, *self.lines.values()]:
+            opened.close()
+        self.selector.close()
+
+
+class Server:
+    def __init__(self, exe, *args):
+        self.process = subprocess.Popen([str(exe), "server", "127.0.0.1:0", *map(str, args)], stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        first = self.process.stdout.readline().split()
+        if len(first) != 2 or first[0] != "listening":
+            self.process.kill()
+            raise RuntimeError("the server does not start: " + self.process.communicate()[1][-500:])
+        self.address = first[1]
+
+    def close(self):
+        try:
+            _, errors = self.process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.communicate()
+            raise RuntimeError("the server does not end when its input ends")
+        if self.process.returncode:
+            raise RuntimeError(f"the server ended with {self.process.returncode}: {errors[-500:]}")
+
+
+def client(exe, address, *args, streams=1, size=100_000, name="localhost", root="root.der", folder):
+    done = subprocess.run([str(exe), "client", address, name, folder / root, str(streams), str(size), *args],
+                          capture_output=True, text=True, timeout=TIMEOUT)
+    if done.returncode == 0 and done.stdout.split()[:2] != ["ok", str(streams * size)]:
+        raise RuntimeError(f"the client printed {done.stdout!r}")
+    return done
+
+
+def works(done):
+    if done.returncode:
+        raise RuntimeError(f"the client ended with {done.returncode}: {done.stderr.strip()[-500:]}")
+    return done.stdout.split()[2] + " ms"
+
+
+def refuses(done):
+    if done.returncode == 0:
+        raise RuntimeError("the client accepted the server")
+    if not done.stderr.strip():
+        raise RuntimeError("the client gave no reason")
+
+
+# A case gets the two programs, their names and the folder of the certificates, and gives a remark or
+# raises. `plain` makes one from a function that needs no more than a running server.
+
+def plain(function, certificate="p256", relay=None, server_args=()):
+    def case(server_exe, client_exe, folder):
+        chain = folder / "chained.der", folder / "intermediate.der"
+        files = ",".join(map(str, chain)) if certificate == "chained" else folder / f"{certificate}.der"
+        server = Server(server_exe, files, folder / f"{certificate}.key.der", *server_args)
+        line = None
+        try:
+            if relay:
+                host, port = server.address.rsplit(":", 1)
+                line = Relay((host, int(port)), **relay)
+            remark = function(client_exe, line.address if line else server.address, folder, line)
+        finally:
+            if line:
+                line.close()
+            server.close()
+        return remark
+    return case
+
+
+def transfer(streams, size, *args):
+    return lambda exe, address, folder, line: works(client(exe, address, *args, streams=streams, size=size, folder=folder))
+
+
+def refusal(**wrong):
+    def run(exe, address, folder, line):
+        refuses(client(exe, address, folder=folder, **wrong))
+        # The server goes on for others.
+        return works(client(exe, address, folder=folder))
+    return run
+
+
+def two_lines(exe, address, folder, line):
+    size = 6_000_000
+    remark = works(client(exe, address, "--local", "127.0.0.2:0", "--local", "127.0.0.3:0", size=size, folder=folder))
+    if len(line.lines) < 2 or min(line.bytes.values()) < 50_000:
+        raise RuntimeError(f"not both lines were used: {dict(line.bytes)}")
+    if line.cut_after and line.cut is None:
+        raise RuntimeError("the line was never cut")
+    return remark
+
+
+CASES = {
+    "one stream": plain(transfer(1, 10_000_000)),
+    "many streams": plain(transfer(300, 10_000)),
+    "empty": plain(transfer(3, 0)),
+    "losses": plain(transfer(2, 200_000), relay=dict(loss=0.03, delay=0.005, jitter=0.005)),
+    "P-384": plain(transfer(1, 1000), "p384"),
+    "Ed25519": plain(transfer(1, 1000), "ed25519"),
+    "RSA": plain(transfer(1, 1000), "rsa"),
+    "chain": plain(transfer(1, 1000), "chained"),
+    "wrong name": plain(refusal(name="example.org")),
+    "wrong root": plain(refusal(root="stranger.der")),
+}
+MULTIPATH = {
+    "two paths": plain(two_lines, relay=dict(delay=0.002), server_args=["--paths", 4]),
+    "a path cut": plain(two_lines, relay=dict(delay=0.002, cut_after=2_000_000), server_args=["--paths", 4]),
+}
+
+
+def forced(server, option, value):
+    """A small transfer where Quinn offers or accepts nothing else."""
+    if server == "quinn":
+        return plain(transfer(1, 1000), server_args=[option, value])
+    return plain(transfer(1, 1000, option, value))
+
+
+def cases(server, client_):
+    yield from CASES.items()
+    if server in PURE and client_ in PURE:
+        yield from MULTIPATH.items()
+    if "quinn" in (server, client_):
+        for value in SUITES:
+            yield value, forced(server, "--suite", value)
+        for value in GROUPS:
+            yield value, forced(server, "--group", value)
+
+
+def main():
+    present = [name for name, path in {"rattle": "rattle/peer.rt", "blood": "blood/peer/main.blood", "quinn": "interop/quinn"}.items()
+               if (ROOT / path).exists()]
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--servers", default=",".join(present))
+    parser.add_argument("--clients", default=",".join(present))
+    parser.add_argument("--only", help="names of cases")
+    options = parser.parse_args()
+    servers, clients = options.servers.split(","), options.clients.split(",")
+    WORK.mkdir(exist_ok=True)
+    failed = False
+    with tempfile.TemporaryDirectory(dir=WORK) as folder, ThreadPoolExecutor(4) as pool:
+        folder = Path(folder)
+        names = sorted({*servers, *clients})
+        made = pool.submit(certificates, folder)
+        exes = dict(zip(names, pool.map(lambda name: build(name, folder), names)))
+        made.result()
+        jobs = [(server, client_, name, pool.submit(case, exes[server], exes[client_], folder))
+                for server in servers for client_ in clients for name, case in cases(server, client_)
+                if options.only is None or name in options.only.split(",")]
+        for server, client_, name, job in jobs:
+            try:
+                print(f"ok    {client_:6} -> {server:6}  {name:16} {job.result()}")
+            except Exception as error:
+                failed = True
+                print(f"FAIL  {client_:6} -> {server:6}  {name:16} {error}")
+    if not jobs:
+        sys.exit("no such case")
+    sys.exit(failed)
+
+
+if __name__ == "__main__":
+    main()
