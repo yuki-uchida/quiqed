@@ -199,6 +199,14 @@ test "another writing of the same parameters says the same" {
                 list.insert(t.pick(list.len() + 1), e) ?? ()
             }
         }
+        // A preferred address is checked and not used. Section 18.2: a server with a connection ID of
+        // no bytes must not send one.
+        let forbidden = false
+        if t.bool() {
+            let id_len = 1 + t.pick(20)
+            list.push(Entry { id: 0x0d, value: preferred(41 + id_len, id_len) })
+            forbidden = p.initial_source_cid is .Some(id) && id.is_empty()
+        }
         // Any order.
         for i in 0..list.len() {
             let j = i + t.pick(list.len() - i)
@@ -206,8 +214,20 @@ test "another writing of the same parameters says the same" {
         }
         let data = wire(list.view_of(), mut t, true)
         t.show("bytes", quiqed.engine.gen.hex(data.view_of()))
-        read(data.view_of(), false) is .Ok(back) && same(back, p)
+        if forbidden {
+            refused(data.view_of(), .Invalid)
+        } else {
+            read(data.view_of(), false) is .Ok(back) && same(back, p)
+        }
     }
+}
+
+// RFC 9000 figure 22: two addresses of 6 and 18 bytes, the length of the connection ID, the ID and
+// a token of 16 bytes. The ID has 1 to 20 bytes.
+priv fn preferred(len: u64, id_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(len, 0u8)
+    out[24] = id_len.to_u8()
+    out
 }
 
 priv fn broken_number(which: u64) -> Vec<u8> {
@@ -229,7 +249,7 @@ test "a value outside its limits, a second copy and a part of an entry are refus
     verify.property(seed: 182, trials: 3000) { mut t =>
         let p = draw(mut t)
         let list = entries(p, mut t, false)
-        let bad = match t.pick(10) {
+        let bad = match t.pick(11) {
             0 => Entry { id: 0x03, value: integer(mut t, if t.bool() { 1199 } else { t.pick(1200) }, false) },
             1 => Entry { id: [0x08u64, 0x09][t.pick(2)], value: integer(mut t, MAX_STREAMS + 1 + t.pick(2), false) },
             2 => Entry { id: 0x0a, value: integer(mut t, 21 + t.pick(2), false) },
@@ -239,6 +259,11 @@ test "a value outside its limits, a second copy and a part of an entry are refus
             6 => Entry { id: 0x02, value: quiqed.engine.gen.filled(mut t, [0u64, 15, 17][t.pick(3)]) },
             7 => Entry { id: [0x00u64, 0x0f, 0x10][t.pick(3)], value: quiqed.engine.gen.filled(mut t, 21 + t.pick(2)) },
             8 => Entry { id: 0x0c, value: [0] },
+            9 => {
+                let id_len = [0u64, 21, 4][t.pick(3)]
+                let len = if id_len == 4 { [44u64, 46][t.pick(2)] } else { 41 + id_len }
+                Entry { id: 0x0d, value: preferred(len, id_len) }
+            }
             // A number that does not fill its entry, or does not fit in it.
             _ => Entry {
                 id: [0x01u64, 0x04, 0x05, 0x06, 0x07, 0x20][t.pick(6)],
