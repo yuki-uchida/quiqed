@@ -19,6 +19,8 @@ pub struct Chunk {
 // lost ranges and FIN that still need to go back on the wire.
 pub struct SendBuffer {
     data: Vec<u8>
+    // Offset of data[0]. What lies below `base` is acknowledged and dropped later.
+    start: u64
     base: u64
     final_size: Option<u64>
     sent: u64
@@ -32,6 +34,7 @@ pub struct SendBuffer {
 pub fn SendBuffer.new() -> SendBuffer {
     SendBuffer {
         data: Vec.new(),
+        start: 0,
         base: 0,
         final_size: .None,
         sent: 0,
@@ -105,7 +108,7 @@ pub fn SendBuffer.poll(mut s: SendBuffer, max: u64, limit: u64) -> Option<Chunk>
 
 // Named `copy_to` because Blood reserves `copy` as a method name.
 pub fn SendBuffer.copy_to(s: SendBuffer, offset: u64, mut out: [u8]) {
-    let at = offset - s.base
+    let at = offset - s.start
     let i: u64 = 0
     while i < out.len() {
         out[i] = s.data[at + i]
@@ -135,7 +138,6 @@ pub fn SendBuffer.acked(mut s: SendBuffer, chunk: Chunk) {
                 if start <= s.base {
                     let up = mn(stop, s.end())
                     if up > s.base {
-                        s.data.drop_front(up - s.base)
                         s.base = up
                     }
                     s.acked.remove(start, stop)
@@ -145,6 +147,11 @@ pub fn SendBuffer.acked(mut s: SendBuffer, chunk: Chunk) {
             }
             .None => go = false,
         }
+    }
+    // Shifting on every acknowledgment would move the whole window once per packet.
+    if (s.base - s.start) * 2 >= s.data.len() {
+        s.data.drop_front(s.base - s.start)
+        s.start = s.base
     }
 }
 
@@ -187,7 +194,7 @@ pub fn SendBuffer.pending(s: SendBuffer, limit: u64) -> bool {
 }
 
 pub fn SendBuffer.end(s: SendBuffer) -> u64 {
-    s.base + s.data.len()
+    s.start + s.data.len()
 }
 
 pub fn SendBuffer.sent(s: SendBuffer) -> u64 {
@@ -195,7 +202,7 @@ pub fn SendBuffer.sent(s: SendBuffer) -> u64 {
 }
 
 pub fn SendBuffer.buffered(s: SendBuffer) -> u64 {
-    s.data.len()
+    s.end() - s.base
 }
 
 pub fn SendBuffer.done(s: SendBuffer) -> bool {
