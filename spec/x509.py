@@ -208,6 +208,8 @@ def decided():
         ("cA written as FALSE", "no", lambda root, ca, server: server.put(made.BASIC, made.seq(made.FALSE))),
         # X.690, 11.2.2: a BIT STRING of named bits is written without the zeros at its end.
         ("keyUsage with zeros at its end", "no", lambda root, ca, server: server.put(made.KEY_USAGE, made.bits(b"\x80"))),
+        # RFC 5280, 4.2.1.9: no pathLenConstraint without cA and keyCertSign.
+        ("a path length on a server", "no", lambda root, ca, server: server.put(made.BASIC, made.basic(False, 0), True)),
     ]
     for name, answer, change in cases:
         yield f"decided, {name}", small(change), answer
