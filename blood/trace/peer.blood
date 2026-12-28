@@ -1204,6 +1204,72 @@ priv fn peer_path_rules(mut t: Trace) {
     peer_hit(mut t, mut p, "leaving-stream-on-the-path", true, move h, PEER_NONE, PEER_NONE)
 }
 
+priv fn peer_expect(mut t: Trace, p: PeerPair, what: str, holds: bool, is_server: bool) {
+    if !holds {
+        peer_violation(mut t, what, p.now, is_server)
+    }
+}
+
+// Whether the peer of this side asked for path 1 to be a backup path only.
+priv fn peer_backup(c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> bool {
+    match c.path_index(1) {
+        .Some(i) => c.paths[i].peer_backup,
+        .None => false,
+    }
+}
+
+priv fn peer_validated(c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> bool {
+    match c.path_index(1) {
+        .Some(i) => c.paths[i].validated,
+        .None => false,
+    }
+}
+
+// Gives up the first path of the client; returns why it could not.
+priv fn peer_give_up_first(mut p: PeerPair) -> Option<quiqed.engine.connection.PathError> {
+    let now = p.now
+    let refused: Option<quiqed.engine.connection.PathError> = .None
+    try {
+        p.client.abandon_path(now, 0, 0)?
+    } catch {
+        e => { refused = .Some(e) }
+    }
+    refused
+}
+
+// What frames that break no rule must bring about, and what they must leave as it is.
+priv fn peer_path_effects(mut t: Trace) {
+    // Draft-21 section 4.6: a MAX_PATH_ID that does not raise the limit is ignored.
+    let p = peer_at(mut t, PATHS)
+    let _ = peer_strike(mut t, mut p, "max-path-id-late", true, peer_hostile(2, peer_varints([0x3e7a, 9, 0x3e7a, 4])))
+    peer_expect(mut t, p, "the path limit is not the highest one received", p.server.peer_max_path_id == 9, true)
+    // Section 4.3: a status with a number that is not above all earlier ones is ignored.
+    p = peer_at(mut t, PATHS)
+    let _ = peer_strike(mut t, mut p, "path-status-first", true, peer_hostile(2, peer_varints([0x3e76, 1, 5])))
+    peer_expect(mut t, p, "the first path status was not taken", peer_backup(p.server), true)
+    let _ = peer_strike(mut t, mut p, "path-status-lower", true, peer_hostile(2, peer_varints([0x3e77, 1, 3])))
+    peer_expect(mut t, p, "an older path status was taken", peer_backup(p.server), true)
+    let _ = peer_strike(mut t, mut p, "path-status-equal", true, peer_hostile(2, peer_varints([0x3e77, 1, 5])))
+    peer_expect(mut t, p, "a path status with a used number was taken", peer_backup(p.server), true)
+    let _ = peer_strike(mut t, mut p, "path-status-higher", true, peer_hostile(2, peer_varints([0x3e77, 1, 6])))
+    peer_expect(mut t, p, "a newer path status was not taken", !peer_backup(p.server), true)
+    // RFC 9000 section 8.2.3: only the data of the challenge validates a path. Until then the
+    // other path is the last one, which cannot be given up.
+    p = peer_at_setup(mut t, OPEN, peer_setup(3))
+    peer_open_path(mut p)
+    peer_flush(mut p, false, true)
+    let h = peer_hostile(2, peer_varints([0x1b, 0, 0, 0, 0, 0, 0, 0, 0]))
+    h.path = 1
+    let _ = peer_strike(mut t, mut p, "path-response-other-data", false, h)
+    peer_expect(mut t, p, "a path was validated by other data", !peer_validated(p.client), false)
+    let refused = peer_give_up_first(mut p)
+    peer_expect(mut t, p, "the last validated path was given up", refused == .Some(quiqed.engine.connection.PathError.LastPath), false)
+    peer_flush(mut p, true, true)
+    peer_expect(mut t, p, "the answer did not validate the path", peer_validated(p.client), false)
+    refused = peer_give_up_first(mut p)
+    peer_expect(mut t, p, "one of two validated paths could not be given up", refused.is_none(), false)
+}
+
 // A transport parameter with these bytes.
 priv fn peer_raw_param(mut wire: Vec<u8>, id: u64, value: [u8]) {
     let head = peer_varints([id, value.len()])
@@ -1372,6 +1438,7 @@ priv fn peer_table(mut t: Trace) {
     peer_cid_rules(mut t)
     peer_packet_rules(mut t)
     peer_path_rules(mut t)
+    peer_path_effects(mut t)
     peer_param_rules(mut t)
 }
 
