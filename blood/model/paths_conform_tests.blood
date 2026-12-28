@@ -1,0 +1,637 @@
+namespace quiqed.model.paths_conform
+
+// The real engine, client and server, next to the frame model of paths_tests.blood.
+//
+// The engine packs frames into packets and chooses itself what to send, so it cannot be driven
+// frame by frame. It is compared after each step once the network is quiet. A step here is one
+// call of the application, one timer or one loss of packets, and the model's next state is what
+// its own frame transitions come to when everything due is delivered.
+//
+// Not compared: the orders of frames in between (the frame model checks those), idle timeouts,
+// keep-alive, migration, suspect and backup paths, and path IDs above 3, where the model ends:
+// MAX_PATH_ID is capped at 3 and nothing is opened once all four IDs are used.
+
+const C: u8 = 0
+const S: u8 = 1
+const IDS: u8 = 4
+const NOBODY: u8 = 2
+
+// What both ends can show of a quiet connection.
+@derive(Eq, Ord, Hash, Copy)
+pub struct Seen {
+    // Index side * 4 + path ID, as in the frame model.
+    pub st: [u8; 8]
+    // Bit per path ID that the client holds.
+    pub line: u8
+    pub local: [u8; 2]
+    pub peer: [u8; 2]
+    pub dead: bool
+    // Something the model has no word for: ends of one path on different lines, or timers that
+    // never stop.
+    pub odd: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum Step {
+    Open { line: u8 }
+    Close { side: u8, p: u8 }
+    // The client closes p while the server closes q.
+    Cross { p: u8, q: u8 }
+    // Every timer runs out.
+    Expire
+    // A side closes a path and hears nothing until the other end has dropped it.
+    Unheard { side: u8, p: u8 }
+    // The client opens a path on a line that loses everything.
+    DeadOpen { line: u8 }
+}
+
+@derive(Copy)
+pub struct Quiet { pub m: quiqed.model.paths.Paths }
+
+fn quiet_model() -> Quiet {
+    // With `good` naming both lines, the frame model marks every frame that moves the connection
+    // on.
+    Quiet { m: quiqed.model.paths.Paths { mistake: .Correct, good: 3, strict: false } }
+}
+
+// ---------------------------------------------------------------------------
+// The model side
+// ---------------------------------------------------------------------------
+
+fn see(q: Quiet, s: quiqed.model.paths.State) -> Seen {
+    if s.dead {
+        return Seen { st: [0u8; 8], line: 0, local: [0u8; 2], peer: [0u8; 2], dead: true, odd: false }
+    }
+    let line: u8 = 0
+    for p: u8 in 0..IDS {
+        if s.holds(C, p) { line |= s.line_of(p) << p }
+    }
+    Seen {
+        st: s.st,
+        line,
+        local: [q.m.limit(s, C), q.m.limit(s, S)],
+        peer: s.peer,
+        dead: false,
+        odd: false,
+    }
+}
+
+// The frame state with nothing in flight that looks like `s`.
+fn frame_state(q: Quiet, s: Seen) -> quiqed.model.paths.State {
+    let t = quiqed.model.paths.start()
+    t.st = s.st
+    t.line = s.line
+    t.peer = s.peer
+    t.cid = 0
+    for side: u8 in 0..2u8 {
+        for p: u8 in 0..IDS {
+            let v = t.status(side, p)
+            let bit = 1u8 << (side * IDS + p)
+            if v >= quiqed.model.paths.CLOSING { t.shut |= bit }
+            let mine = q.m.limit(t, side)
+            let top = if mine < t.peer[side.to_u64()] { mine } else { t.peer[side.to_u64()] }
+            let ready = v == quiqed.model.paths.UNUSED && p <= top
+            if ready || v == quiqed.model.paths.VALIDATING || v == quiqed.model.paths.OPEN { t.cid |= bit }
+        }
+    }
+    t
+}
+
+fn apply_act(q: Quiet, mut s: quiqed.model.paths.State, a: quiqed.model.paths.Act) -> bool {
+    let .Some(t) = verify.Model.step(q.m, s, a) else { return false }
+    s = t
+    true
+}
+
+// The next frame event when nothing of `lost`'s gets through: its frames are lost, others
+// arrive, what cannot arrive goes away, and what is due is sent.
+fn next_frame(q: Quiet, s: quiqed.model.paths.State, lost: u8) -> Option<quiqed.model.paths.Act> {
+    let acts: Vec<quiqed.model.paths.Act> = Vec.new()
+    verify.Model.actions(q.m, s, mut acts)
+    for a in acts {
+        match a {
+            .Lose { msg } => if quiqed.model.paths.msg_of(msg).from == lost { return .Some(a) },
+            _ => {}
+        }
+    }
+    for a in acts {
+        match a {
+            .Deliver { .. } => return .Some(a),
+            _ => {}
+        }
+    }
+    for a in acts {
+        match a {
+            .Lose { .. } => return .Some(a),
+            _ => {}
+        }
+    }
+    for a in acts {
+        match a {
+            .Send { msg, fair } => if fair && quiqed.model.paths.msg_of(msg).from != lost { return .Some(a) },
+            _ => {}
+        }
+    }
+    .None
+}
+
+fn settle(q: Quiet, mut s: quiqed.model.paths.State, lost: u8) {
+    loop {
+        let .Some(a) = next_frame(q, s, lost) else { break }
+        if !apply_act(q, mut s, a) { break }
+    }
+}
+
+fn expire(q: Quiet, mut s: quiqed.model.paths.State) {
+    loop {
+        let dropped = false
+        for side: u8 in 0..2u8 {
+            for p: u8 in 0..IDS {
+                if apply_act(q, mut s, quiqed.model.paths.Act.Drop { side, p }) { dropped = true }
+            }
+        }
+        settle(q, mut s, NOBODY)
+        if !dropped { break }
+    }
+}
+
+fn client_on(s: quiqed.model.paths.State, line: u8) -> bool {
+    for p: u8 in 0..IDS {
+        if live(s, C, p) && s.line_of(p) == line { return true }
+    }
+    false
+}
+
+fn live(s: quiqed.model.paths.State, side: u8, p: u8) -> bool {
+    let v = s.status(side, p)
+    v == quiqed.model.paths.VALIDATING || v == quiqed.model.paths.OPEN
+}
+
+impl verify.Model<Seen, Step> for Quiet {
+    fn init(q: Self, mut out: Vec<Seen>) { out.push(see(q, quiqed.model.paths.start())) }
+
+    fn actions(q: Self, x: Seen, mut out: Vec<Step>) {
+        if x.dead { return }
+        let s = frame_state(q, x)
+        // Illegal closes and opens are offered too: the engine has to refuse them.
+        let ids_left = false
+        for p: u8 in 0..IDS {
+            if s.status(C, p) == quiqed.model.paths.UNUSED { ids_left = true }
+        }
+        for line: u8 in 0..2u8 {
+            if ids_left && !client_on(s, line) {
+                out.push(Step.Open { line })
+                if verify.Model.step(q, x, Step.DeadOpen { line }) is .Some(_) { out.push(Step.DeadOpen { line }) }
+            }
+        }
+        let draining = false
+        for side: u8 in 0..2u8 {
+            for p: u8 in 0..IDS {
+                if s.status(side, p) == quiqed.model.paths.DRAINING { draining = true }
+                if !live(s, side, p) { continue }
+                out.push(Step.Close { side, p })
+                if verify.Model.step(q, x, Step.Unheard { side, p }) is .Some(_) { out.push(Step.Unheard { side, p }) }
+            }
+        }
+        for p: u8 in 0..IDS {
+            for r: u8 in 0..IDS {
+                if verify.Model.step(q, x, Step.Cross { p, q: r }) is .Some(_) { out.push(Step.Cross { p, q: r }) }
+            }
+        }
+        if draining { out.push(Step.Expire) }
+    }
+
+    fn step(q: Self, x: Seen, a: Step) -> Option<Seen> {
+        if x.dead { return .None }
+        let s = frame_state(q, x)
+        match a {
+            .Open { line } => {
+                if !apply_act(q, mut s, quiqed.model.paths.Act.Open { line, fair: false }) { return .None }
+                settle(q, mut s, NOBODY)
+            }
+            .Close { side, p } => {
+                if !apply_act(q, mut s, quiqed.model.paths.Act.Close { side, p }) { return .None }
+                settle(q, mut s, NOBODY)
+            }
+            .Cross { p, q: r } => {
+                if !apply_act(q, mut s, quiqed.model.paths.Act.Close { side: C, p }) { return .None }
+                if !apply_act(q, mut s, quiqed.model.paths.Act.Close { side: S, p: r }) { return .None }
+                settle(q, mut s, NOBODY)
+            }
+            .Expire => expire(q, mut s),
+            .Unheard { side, p } => {
+                if !apply_act(q, mut s, quiqed.model.paths.Act.Close { side, p }) { return .None }
+                let other = 1u8 - side
+                settle(q, mut s, other)
+                let _ = apply_act(q, mut s, quiqed.model.paths.Act.Drop { side: other, p })
+                settle(q, mut s, other)
+                settle(q, mut s, NOBODY)
+                expire(q, mut s)
+            }
+            .DeadOpen { line } => {
+                let before = s
+                if !apply_act(q, mut s, quiqed.model.paths.Act.Open { line, fair: false }) { return .None }
+                for p: u8 in 0..IDS {
+                    if s.status(C, p) != before.status(C, p) {
+                        if !apply_act(q, mut s, quiqed.model.paths.Act.GiveUp { side: C, p }) { return .None }
+                    }
+                }
+                settle(q, mut s, NOBODY)
+                expire(q, mut s)
+            }
+        }
+        .Some(see(q, s))
+    }
+
+    fn check(_q: Self, _s: Seen, mut _broken: Vec<verify.FailureId>) {}
+}
+
+fn who(side: u8) -> str { if side == C { "client" } else { "server" } }
+
+impl verify.Named<Step> for Quiet {
+    fn action_name(_q: Self, a: Step) -> str {
+        match a {
+            .Open { line } => "client opens on line ${line}",
+            .Close { side, p } => "${who(side)} closes path ${p}",
+            .Cross { p, q } => "client closes path ${p} while the server closes path ${q}",
+            .Expire => "every timer runs out",
+            .Unheard { side, p } => "${who(side)} closes path ${p} and hears nothing until the peer dropped it",
+            .DeadOpen { line } => "client opens on dead line ${line}",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The engine side
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+enum Cut {
+    None
+    From { side: u8 }
+    Line { line: u8 }
+}
+
+@derive(Copy)
+enum Until {
+    Quiet
+    Gone { side: u8, p: u8 }
+    Abandoned { p: u8 }
+}
+
+pub struct Pair {
+    client: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>
+    server: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>
+    now: u64
+    // Bit side * 4 + path ID: held now; was held and is not any more.
+    held: u8
+    gone: u8
+    stuck: bool
+}
+
+fn cid(seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i: u8 in 0..8u8 { out.push(seed.wrapping_mul(31).wrapping_add(i).wrapping_add(1)) }
+    out
+}
+
+// An idle timeout of 0 milliseconds is none.
+fn config(idle: u64) -> quiqed.engine.connection.Config {
+    let c = quiqed.engine.connection.Config.new()
+    c.params.max_idle_timeout = idle
+    c.params.active_connection_id_limit = 4
+    c.max_paths = 2
+    c
+}
+
+fn new_pair(idle: u64) -> Pair {
+    let client_ids = quiqed.engine.connection.Ids { local: cid(1), original: cid(2), peer: .None }
+    let server_ids = quiqed.engine.connection.Ids { local: cid(3), original: cid(2), peer: .Some(cid(1)) }
+    let client_config = config(idle)
+    let server_config = config(idle)
+    let cp = client_config.params_for(.Client, client_ids)
+    let sp = server_config.params_for(.Server, server_ids)
+    let cp_wire = quiqed.engine.params.encode(cp)
+    let sp_wire = quiqed.engine.params.encode(sp)
+    let cc = quiqed.engine.fake_crypto.FakeCrypto.new(.Client, move cp_wire, client_ids.original.view_of(), 7)
+    let sc = quiqed.engine.fake_crypto.FakeCrypto.new(.Server, move sp_wire, server_ids.original.view_of(), 7)
+    let pair = Pair {
+        client: quiqed.engine.connection.Connection.client(move client_config, move cc, move client_ids, 0, 0),
+        server: quiqed.engine.connection.Connection.server(move server_config, move sc, move server_ids, 0, 0),
+        now: 0,
+        held: 0,
+        gone: 0,
+        stuck: false,
+    }
+    // With an idle timeout there is always a timer, so running until none would end in it.
+    if idle == 0 { pair.run(.None, .Quiet) } else { pair.settle() }
+    pair
+}
+
+fn Pair.note(mut pair: Pair) {
+    let held: u8 = 0
+    for p: u8 in 0..IDS {
+        if pair.client.path_index(p.to_u32()) is .Some(_) { held |= 1u8 << p }
+        if pair.server.path_index(p.to_u32()) is .Some(_) { held |= 1u8 << (IDS + p) }
+    }
+    pair.gone |= pair.held & ~held
+    pair.held = held
+}
+
+// Delivers everything both ends have to send now. Whether there was anything.
+fn Pair.exchange(mut pair: Pair, cut: Cut) -> bool {
+    let sent = false
+    let out: Vec<u8> = Vec.new()
+    for _ in 0..64 {
+        out.clear()
+        let .Some(route) = pair.client.transmit(pair.now, mut out) else { break }
+        sent = true
+        let lost = match cut { .None => false, .From { side } => side == C, .Line { line } => route == line.to_u32() }
+        if !lost { pair.server.receive(pair.now, route, mut out) }
+        pair.note()
+    }
+    for _ in 0..64 {
+        out.clear()
+        let .Some(route) = pair.server.transmit(pair.now, mut out) else { break }
+        sent = true
+        let lost = match cut { .None => false, .From { side } => side == S, .Line { line } => route == line.to_u32() }
+        if !lost { pair.client.receive(pair.now, route, mut out) }
+        pair.note()
+    }
+    sent
+}
+
+fn Pair.next_timer(pair: Pair) -> Option<u64> {
+    match (pair.client.timeout(), pair.server.timeout()) {
+        (.Some(a), .Some(b)) => .Some(if a < b { a } else { b }),
+        (.Some(a), .None) => .Some(a),
+        (.None, b) => b,
+    }
+}
+
+fn Pair.fire(mut pair: Pair, t: u64) {
+    if t > pair.now { pair.now = t }
+    if pair.client.timeout() is .Some(d) && d <= pair.now { pair.client.on_timeout(pair.now) }
+    if pair.server.timeout() is .Some(d) && d <= pair.now { pair.server.on_timeout(pair.now) }
+    pair.note()
+}
+
+// When the first closed path is due to be dropped.
+fn Pair.next_drop(pair: Pair) -> Option<u64> {
+    let first: Option<u64> = .None
+    for p: u8 in 0..IDS {
+        for side: u8 in 0..2u8 {
+            let due: Option<u64> = if side == C {
+                match pair.client.path_index(p.to_u32()) { .Some(i) => pair.client.paths[i].abandon_deadline, .None => .None }
+            } else {
+                match pair.server.path_index(p.to_u32()) { .Some(i) => pair.server.paths[i].abandon_deadline, .None => .None }
+            }
+            if due is .Some(t) {
+                let earlier = match first { .Some(f) => t < f, .None => true }
+                if earlier { first = .Some(t) }
+            }
+        }
+    }
+    first
+}
+
+fn Pair.reached(pair: Pair, until: Until) -> bool {
+    match until {
+        .Quiet => false,
+        .Gone { side, p } => (pair.held & (1u8 << (side * IDS + p))) == 0u8,
+        .Abandoned { p } => match pair.client.path_index(p.to_u32()) {
+            .Some(i) => pair.client.paths[i].abandon_code.is_some(),
+            .None => true,
+        },
+    }
+}
+
+// Runs until `until`, or until no timer is left.
+fn Pair.run(mut pair: Pair, cut: Cut, until: Until) {
+    for _ in 0..2000 {
+        if pair.reached(until) { return }
+        if pair.exchange(cut) { continue }
+        let .Some(t) = pair.next_timer() else { return }
+        pair.fire(t)
+    }
+    pair.stuck = true
+}
+
+// Runs the network for `span` microseconds.
+fn Pair.run_for(mut pair: Pair, cut: Cut, span: u64) {
+    let end = pair.now + span
+    for _ in 0..2000 {
+        if pair.exchange(cut) { continue }
+        let .Some(t) = pair.next_timer() else { break }
+        if t >= end { break }
+        pair.fire(t)
+    }
+    pair.now = end
+}
+
+// Exchanges what is due and waits for delayed sends, but stays short of the next path drop.
+fn Pair.settle(mut pair: Pair) {
+    let start = pair.now
+    for _ in 0..2000 {
+        if pair.exchange(.None) { continue }
+        let .Some(t) = pair.next_timer() else { return }
+        if t > start + 40_000 { return }
+        if pair.next_drop() is .Some(d) && t >= d { return }
+        pair.fire(t)
+    }
+    pair.stuck = true
+}
+
+fn Pair.status(pair: Pair, side: u8, p: u8) -> u8 {
+    let id = p.to_u32()
+    let found: Option<(bool, bool, bool)> = if side == C {
+        match pair.client.path_index(id) {
+            .Some(i) => .Some((pair.client.paths[i].validated, pair.client.paths[i].abandon_code.is_some(), pair.client.paths[i].abandon_deadline.is_some())),
+            .None => .None,
+        }
+    } else {
+        match pair.server.path_index(id) {
+            .Some(i) => .Some((pair.server.paths[i].validated, pair.server.paths[i].abandon_code.is_some(), pair.server.paths[i].abandon_deadline.is_some())),
+            .None => .None,
+        }
+    }
+    let .Some((validated, abandoned, draining)) = found else {
+        return if (pair.gone & (1u8 << (side * IDS + p))) != 0u8 { quiqed.model.paths.GONE } else { quiqed.model.paths.UNUSED }
+    }
+    if !abandoned {
+        if validated { quiqed.model.paths.OPEN } else { quiqed.model.paths.VALIDATING }
+    } else if draining {
+        quiqed.model.paths.DRAINING
+    } else {
+        quiqed.model.paths.CLOSING
+    }
+}
+
+impl verify.Sut<Seen, Step> for Pair {
+    fn reset(mut pair: Self) {
+        pair = new_pair(0)
+    }
+
+    fn apply(mut pair: Self, a: Step) fails { verify.Refused } {
+        match a {
+            .Open { line } => {
+                if pair.open(line) is .None { fail verify.Refused {} }
+                pair.settle()
+            }
+            .Close { side, p } => {
+                if !pair.close(side, p) { fail verify.Refused {} }
+                pair.settle()
+            }
+            .Cross { p, q } => {
+                if !pair.close(C, p) || !pair.close(S, q) { fail verify.Refused {} }
+                pair.settle()
+            }
+            .Expire => pair.run(.None, .Quiet),
+            .Unheard { side, p } => {
+                if !pair.close(side, p) { fail verify.Refused {} }
+                let other = 1u8 - side
+                pair.run(.From { side: other }, .Gone { side: other, p })
+                pair.run(.None, .Quiet)
+            }
+            .DeadOpen { line } => {
+                let .Some(path) = pair.open(line) else { fail verify.Refused {} }
+                pair.run(.Line { line }, .Abandoned { p: path.to_u8() })
+                pair.run(.None, .Quiet)
+            }
+        }
+    }
+
+    fn observe(pair: Self) -> Seen {
+        let up = pair.client.state is .Connected && pair.server.state is .Connected
+        if !up {
+            return Seen { st: [0u8; 8], line: 0, local: [0u8; 2], peer: [0u8; 2], dead: true, odd: pair.stuck }
+        }
+        let st: [u8; 8] = [0u8; 8]
+        for side: u8 in 0..2u8 {
+            for p: u8 in 0..IDS { st[(side * IDS + p).to_u64()] = pair.status(side, p) }
+        }
+        let line: u8 = 0
+        let odd = pair.stuck
+        for p: u8 in 0..IDS {
+            if pair.client.path_index(p.to_u32()) is .Some(i) {
+                if pair.client.paths[i].route == 1u32 { line |= 1u8 << p }
+                if pair.server.path_index(p.to_u32()) is .Some(j) {
+                    let both = pair.client.paths[i].abandon_code.is_none() && pair.server.paths[j].abandon_code.is_none()
+                    if both && pair.client.paths[i].route != pair.server.paths[j].route { odd = true }
+                }
+            }
+        }
+        Seen {
+            st,
+            line,
+            local: [capped(pair.client.local_max_path_id), capped(pair.server.local_max_path_id)],
+            peer: [capped(pair.client.peer_max_path_id), capped(pair.server.peer_max_path_id)],
+            dead: false,
+            odd,
+        }
+    }
+}
+
+fn capped(id: u32) -> u8 { if id < 3u32 { id.to_u8() } else { 3u8 } }
+
+fn Pair.open(mut pair: Pair, line: u8) -> Option<u32> {
+    let path: u32 = 0
+    let opened = try { path = pair.client.open_path(pair.now, line.to_u32())?; true } catch { _ => false }
+    if opened { .Some(path) } else { .None }
+}
+
+fn Pair.close(mut pair: Pair, side: u8, p: u8) -> bool {
+    let id = p.to_u32()
+    if side == C {
+        try { pair.client.abandon_path(pair.now, id, 0)?; true } catch { _ => false }
+    } else {
+        try { pair.server.abandon_path(pair.now, id, 0)?; true } catch { _ => false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test
+// ---------------------------------------------------------------------------
+
+// What each end shows, for reading a difference.
+fn describe(x: Seen) -> str {
+    let names = ["unused", "validating", "open", "closing", "draining", "gone"]
+    let text = if x.dead { "connection closed" } else { "" }
+    for side: u8 in 0..2u8 {
+        if x.dead { break }
+        text = "${text} ${who(side)}[max ${x.local[side.to_u64()]}, peer's ${x.peer[side.to_u64()]}:"
+        for p: u8 in 0..IDS {
+            let v = x.st[(side * IDS + p).to_u64()]
+            if v != 0u8 { text = "${text} ${p}=${names[v.to_u64()]}" }
+        }
+        text = "${text}]"
+    }
+    if x.odd { text = "${text} odd" }
+    text
+}
+
+// Replays the counterexample on a fresh pair and in the model, one line per step.
+fn show(q: Quiet, proof: verify.Proof<Step>) {
+    let .Violated { detail, witness, .. } = proof else { return }
+    let _ = dbg(detail.clone())
+    let .Edge { steps, .. } = witness else { return }
+    let pair = new_pair(0)
+    let s = see(q, quiqed.model.paths.start())
+    for a in steps {
+        let _ = dbg(verify.Named.action_name(q, a))
+        let accepted = try { verify.Sut.apply(mut pair, a)?; true } catch { verify.Refused { .. } => false }
+        let next = verify.Model.step(q, s, a)
+        if !accepted { let _ = dbg("  engine refuses") }
+        match next {
+            .Some(t) => s = t,
+            .None => { let _ = dbg("  model refuses") }
+        }
+        let _ = dbg("  engine: ${describe(verify.Sut.observe(pair))}")
+        let _ = dbg("  model:  ${describe(s)}")
+    }
+}
+
+@timeout(ms: 110_000)
+test "once the network is quiet, the engine is where the model is, after every step from every state" {
+    let q = quiet_model()
+    let spec = verify.spec<Quiet, Seen, Step>(q)
+    let found = spec.try_explore(.{ name: "quiet paths" })
+    match found.verdict {
+        .Proved { stats: .Graph { states, edges, depth, .. } } => {
+            let _ = dbg("quiet states: ${states} states, ${edges} edges, depth ${depth}")
+        }
+        _ => {}
+    }
+    found.verdict.assert_proved()
+    let pair = new_pair(0)
+    let proof = spec.try_conform(found.space, mut pair, .{ name: "engine" })
+    show(q, proof)
+    proof.assert_proved()
+}
+
+// The client opens on line 1, closes path 0, and line 1 dies `grace` microseconds later while
+// line 0 stays up. Whether the client gets a path on line 0 within a minute.
+fn reopens(grace: u64) -> bool needs { std.test.Asserts } {
+    let pair = new_pair(30_000)
+    assert(pair.open(1) is .Some(_))
+    pair.settle()
+    assert(pair.close(C, 0))
+    pair.run_for(.None, grace)
+    for _ in 0..60 {
+        pair.run_for(.Line { line: 1 }, 1_000_000)
+        if pair.open(0) is .Some(_) { return true }
+    }
+    false
+}
+
+test "a path closed well before the other line dies is replaced on the line that is up" {
+    assert(reopens(1_000_000))
+}
+
+// The shortest way into the state that the frame model calls "cut off". design.md lets the
+// application close a path while another validated one exists, and MAX_PATH_ID rises only once
+// the closed path is dropped, which needs a frame to get through on that other path.
+@skip("found: stranded until the idle timeout; needs a spare path ID or a change to design.md")
+test "a path closed just before the other line dies is replaced on the line that is up" {
+    assert(reopens(0))
+}

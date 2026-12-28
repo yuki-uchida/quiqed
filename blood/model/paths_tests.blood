@@ -1,0 +1,892 @@
+namespace quiqed.model.paths
+
+// Paths of one multipath connection, frame by frame: two endpoints and a network that loses,
+// delays, reorders and repeats. max_paths = 2, path IDs 0 to 3, two lines.
+//
+// What is left out, and why it cannot hide a mistake (or could):
+// - Handshake, streams, data, congestion: the model starts with path 0 open on line 0 and the
+//   connection IDs of path 1 exchanged. Could hide: a frame that waits for the congestion window.
+// - Packets: each message is one frame. A packet is several frames lost together, which is one
+//   of the orders here.
+// - Acknowledgements: a delivered frame is never sent again, except by `Repeat` (a lost ACK).
+//   The one thing an acknowledgement does to paths, starting the drop timer of an acknowledged
+//   PATH_ABANDON, happens when the frame arrives. Could hide a mistake in how the ACK gets back.
+// - Timers: every timeout may fire whenever its state is there, so all real timings are among
+//   the runs. Could hide nothing for safety; liveness states which timers must fire.
+// - Lines: any frame on any line may be lost or held back at any time, which is every way of
+//   cutting and restoring a line. `good` names the lines that stay up from some moment on; only
+//   the fairness of the liveness check reads it, so one set of states serves every choice.
+// - Suspect and backup paths: they only choose among the open paths, and here the choice is free.
+// - Connection IDs: one bit per path ID, "the peer gave me one". No rotation or retirement.
+// - At most `SLOTS` frames in flight. Could hide a mistake that needs more.
+// - No migration: a path keeps its line.
+
+const C: u8 = 0
+const S: u8 = 1
+const IDS: u8 = 4
+pub const SLOTS: u64 = 2
+
+// State of a path ID on one side.
+pub const UNUSED: u8 = 0
+pub const VALIDATING: u8 = 1
+pub const OPEN: u8 = 2
+// We sent PATH_ABANDON and wait for the peer's.
+pub const CLOSING: u8 = 3
+// The peer's PATH_ABANDON is here, or ours is acknowledged; the state is dropped after three PTOs.
+pub const DRAINING: u8 = 4
+pub const GONE: u8 = 5
+
+// Frame kinds.
+const HELLO: u8 = 1 // PATH_CHALLENGE of the client on the new path
+const REPLY: u8 = 2 // PATH_RESPONSE with the server's PATH_CHALLENGE
+const CONFIRM: u8 = 3 // PATH_RESPONSE of the client
+const CID: u8 = 4 // PATH_NEW_CONNECTION_ID
+const ABANDON: u8 = 5 // PATH_ABANDON
+const LIMIT: u8 = 6 // MAX_PATH_ID; the value is in `p`
+
+/// Bits of `bad`.
+const BAD_CLOSED_LAST: u8 = 1
+const BAD_NOT_GIVEN: u8 = 2
+
+/// One planted mistake per property, to show that no property holds for a trivial reason.
+@derive(Eq, Ord, Hash, Copy)
+pub enum Mistake {
+    Correct
+    // A dropped path ID goes back to the unused ones.
+    Reuse
+    // MAX_PATH_ID rises when the closing starts, not when the path is dropped.
+    EarlyLimit
+    // abandon_path does not ask for another validated path.
+    CloseLast
+    // The client opens a path ID for which the server gave no connection ID.
+    OpenWithoutId
+    // The receiver of PATH_ABANDON acknowledges it and keeps the path.
+    Ignore
+    // A lost PATH_ABANDON is not sent again.
+    NoResend
+    // No connection IDs for the path IDs that MAX_PATH_ID newly allows.
+    NoNewIds
+    // Dropping a path does not tell the peer the higher MAX_PATH_ID.
+    NoMaxPathId
+}
+
+@derive(Copy)
+pub struct Paths {
+    pub mistake: Mistake
+    // Bit per line that stays up from some moment on.
+    pub good: u8
+    // Whether liveness is asked even of a side that owes the peer a frame and has no way to it.
+    pub strict: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct State {
+    // Index side * 4 + path ID.
+    pub st: [u8; 8]
+    // Bit per path ID.
+    pub line: u8
+    // Bit side * 4 + path ID: has a connection ID of the peer; must send one; must send
+    // PATH_ABANDON; has closed the ID at some time.
+    pub cid: u8
+    pub cid_due: u8
+    pub ab_due: u8
+    pub shut: u8
+    // Highest path ID that the peer allows, as far as each side knows.
+    pub peer: [u8; 2]
+    // Bit per side: MAX_PATH_ID waits to be sent.
+    pub lim_due: u8
+    // Frames in flight, sorted, 0 for none.
+    pub net: [u16; 2]
+    // The connection was closed.
+    pub dead: bool
+    pub bad: u8
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct Msg {
+    pub kind: u8
+    pub from: u8
+    // The path the frame is about, or the value of MAX_PATH_ID.
+    pub p: u8
+    // The path whose packet carries it.
+    pub q: u8
+}
+
+pub fn Msg.code(m: Msg) -> u16 {
+    m.kind.to_u16() | (m.from.to_u16() << 3u16) | (m.p.to_u16() << 4u16) | (m.q.to_u16() << 6u16)
+}
+
+pub fn msg_of(code: u16) -> Msg {
+    Msg {
+        kind: (code & 7u16).to_u8(),
+        from: ((code >> 3u16) & 1u16).to_u8(),
+        p: ((code >> 4u16) & 3u16).to_u8(),
+        q: ((code >> 6u16) & 3u16).to_u8(),
+    }
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum Act {
+    Open { line: u8, fair: bool }
+    Send { msg: u16, fair: bool }
+    Deliver { msg: u16, fair: bool }
+    // Delivered, and the same frame stays in flight: it was sent once more.
+    Repeat { msg: u16 }
+    Lose { msg: u16 }
+    Close { side: u8, p: u8 }
+    // Idle timeout of a path while another one is open.
+    Silent { side: u8, p: u8 }
+    // Three PTOs without an answer to the validation.
+    GiveUp { side: u8, p: u8 }
+    // Three PTOs after the peer's PATH_ABANDON, or after the acknowledgement of ours.
+    Drop { side: u8, p: u8 }
+}
+
+fn bit(side: u8, p: u8) -> u8 { 1u8 << (side * IDS + p) }
+
+fn has(set: u8, side: u8, p: u8) -> bool { set & bit(side, p) != 0u8 }
+
+pub fn State.status(s: State, side: u8, p: u8) -> u8 { s.st[(side * IDS + p).to_u64()] }
+
+fn State.set_status(mut s: State, side: u8, p: u8, v: u8) {
+    s.st[(side * IDS + p).to_u64()] = v
+}
+
+// The paths that the engine holds in `paths`.
+pub fn State.holds(s: State, side: u8, p: u8) -> bool {
+    let v = s.status(side, p)
+    v >= VALIDATING && v <= DRAINING
+}
+
+// Held and not abandoned.
+fn State.live(s: State, side: u8, p: u8) -> bool {
+    let v = s.status(side, p)
+    v == VALIDATING || v == OPEN
+}
+
+fn State.count(s: State, side: u8, from: u8) -> u8 {
+    let n: u8 = 0
+    for p: u8 in 0..IDS {
+        if s.status(side, p) >= from && s.status(side, p) <= GONE { n += 1 }
+    }
+    n
+}
+
+// MAX_PATH_ID that a side allows: max_paths - 1, plus one for each path it dropped.
+pub fn Paths.limit(m: Paths, s: State, side: u8) -> u8 {
+    let dropped = if m.mistake == .EarlyLimit { s.count(side, CLOSING) } else { s.count(side, GONE) }
+    if dropped >= 2u8 { 3u8 } else { 1u8 + dropped }
+}
+
+// The highest path ID for which the side has given connection IDs.
+fn Paths.prepared(m: Paths, s: State, side: u8) -> u8 {
+    let mine = m.limit(s, side)
+    let theirs = s.peer[side.to_u64()]
+    if mine < theirs { mine } else { theirs }
+}
+
+// The limits moved: connection IDs are due for what they newly allow.
+fn Paths.issue(m: Paths, mut s: State, side: u8, before: u8) {
+    if m.mistake == .NoNewIds { return }
+    let now = m.prepared(s, side)
+    for p: u8 in 0..IDS {
+        if p > before && p <= now && s.status(side, p) == UNUSED { s.cid_due |= bit(side, p) }
+    }
+}
+
+fn State.in_flight(s: State, code: u16) -> bool { s.net[0] == code || s.net[1] == code }
+
+fn State.has_room(s: State) -> bool { s.net[0] == 0u16 || s.net[1] == 0u16 }
+
+fn sort_net(mut s: State) {
+    if s.net[0] < s.net[1] {
+        let t = s.net[0]
+        s.net[0] = s.net[1]
+        s.net[1] = t
+    }
+}
+
+// Puts a frame in flight. One that finds no room is lost.
+fn State.put(mut s: State, code: u16) {
+    if s.in_flight(code) { return }
+    if s.net[1] == 0u16 {
+        s.net[1] = code
+        sort_net(mut s)
+    }
+}
+
+fn State.take(mut s: State, code: u16) {
+    if s.net[0] == code {
+        s.net[0] = 0
+    } else if s.net[1] == code {
+        s.net[1] = 0
+    }
+    sort_net(mut s)
+}
+
+// PATH_ABANDON of a side's own: nothing more is sent on the path.
+fn Paths.abandon(m: Paths, mut s: State, side: u8, p: u8, by_peer: bool) {
+    let before = m.prepared(s, side)
+    let limit = m.limit(s, side)
+    if s.status(side, p) <= OPEN {
+        s.ab_due |= bit(side, p)
+        s.cid &= ~bit(side, p)
+        s.cid_due &= ~bit(side, p)
+        s.shut |= bit(side, p)
+        s.set_status(side, p, CLOSING)
+    }
+    if by_peer {
+        s.set_status(side, p, DRAINING)
+    }
+    // Only the planted mistake moves a limit here.
+    if m.limit(s, side) != limit {
+        s.lim_due |= 1u8 << side
+        m.issue(mut s, side, before)
+    }
+}
+
+fn close_connection(mut s: State) {
+    let bad = s.bad
+    s = State {
+        st: [UNUSED; 8], line: 0, cid: 0, cid_due: 0, ab_due: 0, shut: 0, peer: [0u8; 2],
+        lim_due: 0, net: [0u16; 2], dead: true, bad,
+    }
+}
+
+// The packet of a frame reaches its peer only if that side still knows the carrying path. A
+// server creates the path from the first packet on an ID it has given a connection ID for.
+fn Paths.accepts(m: Paths, s: State, x: Msg) -> bool {
+    let r = 1u8 - x.from
+    if s.holds(r, x.q) { return true }
+    r == S && s.status(S, x.q) == UNUSED && x.q <= m.prepared(s, S)
+}
+
+// What the frame does on arrival, and the answer that it causes at once (0 for none).
+fn Paths.deliver(m: Paths, mut s: State, x: Msg) -> u16 {
+    let r = 1u8 - x.from
+    if !s.holds(r, x.q) {
+        s.set_status(r, x.q, VALIDATING)
+        s.cid_due &= ~bit(r, x.q)
+    }
+    let p = x.p
+    if x.kind == HELLO {
+        if s.live(r, p) && has(s.cid, r, p) {
+            return Msg { kind: REPLY, from: r, p, q: p }.code()
+        }
+    } else if x.kind == REPLY {
+        if s.live(C, p) {
+            s.set_status(C, p, OPEN)
+            return Msg { kind: CONFIRM, from: C, p, q: p }.code()
+        }
+    } else if x.kind == CONFIRM {
+        if s.status(S, p) == VALIDATING { s.set_status(S, p, OPEN) }
+    } else if x.kind == CID {
+        if s.status(r, p) <= OPEN { s.cid |= bit(r, p) }
+    } else if x.kind == LIMIT {
+        if p > s.peer[r.to_u64()] {
+            let before = m.prepared(s, r)
+            s.peer[r.to_u64()] = p
+            m.issue(mut s, r, before)
+        }
+    } else {
+        // PATH_ABANDON. Its acknowledgement starts the sender's drop timer, so that a peer which
+        // never sends its own does not hold the path for ever.
+        if s.status(x.from, p) == CLOSING { s.set_status(x.from, p, DRAINING) }
+        if m.mistake == .Ignore { return 0 }
+        // If no other path is left, the connection closes.
+        let last = !any_live(s, r, p)
+        if last && s.holds(r, p) {
+            close_connection(mut s)
+        } else if s.status(r, p) == UNUSED {
+            if p <= m.prepared(s, r) { m.abandon(mut s, r, p, true) }
+        } else if s.status(r, p) != GONE {
+            m.abandon(mut s, r, p, true)
+        }
+    }
+    0
+}
+
+fn any_live(s: State, side: u8, except: u8) -> bool {
+    for p: u8 in 0..IDS {
+        if p != except && s.live(side, p) { return true }
+    }
+    false
+}
+
+fn has_other_open(s: State, side: u8, except: u8) -> bool {
+    for p: u8 in 0..IDS {
+        if p != except && s.status(side, p) == OPEN { return true }
+    }
+    false
+}
+
+// What both ends keep for good: everything except the frames in flight and what waits to be sent.
+fn same_core(a: State, b: State) -> bool {
+    for i: u64 in 0..8 {
+        if a.st[i] != b.st[i] { return false }
+    }
+    a.cid == b.cid && a.peer[0] == b.peer[0] && a.peer[1] == b.peer[1] && a.dead == b.dead
+}
+
+// Whether the frame's arrival, or that of the answer to it, moves the connection on.
+fn Paths.progresses(m: Paths, s: State, code: u16) -> bool {
+    let x = msg_of(code)
+    if !m.accepts(s, x) { return false }
+    let after = s
+    after.take(code)
+    let answer = m.deliver(mut after, x)
+    if !same_core(s, after) { return true }
+    if answer == 0u16 { return false }
+    after.put(answer)
+    m.progresses(after, answer)
+}
+
+// Whether the sender may send this frame now.
+fn Paths.may_send(m: Paths, s: State, x: Msg) -> bool {
+    let side = x.from
+    // A frame goes out in a packet of path q, with a connection ID the peer gave for q.
+    if !has(s.cid, side, x.q) && !(m.mistake == .OpenWithoutId && side == C) { return false }
+    if x.kind == HELLO {
+        return side == C && x.q == x.p && s.status(C, x.p) == VALIDATING
+    }
+    if x.kind == REPLY {
+        return side == S && x.q == x.p && s.status(S, x.p) == VALIDATING
+    }
+    if x.kind == CID {
+        if !has(s.cid_due, side, x.p) { return false }
+        // Held paths send their own, unused IDs go on any open path.
+        if s.holds(side, x.p) { return x.q == x.p && s.live(side, x.q) }
+        return s.status(side, x.q) == OPEN
+    }
+    if x.kind == ABANDON {
+        return has(s.ab_due, side, x.p) && s.status(side, x.q) == OPEN
+    }
+    (s.lim_due & (1u8 << side)) != 0u8 && x.p == m.limit(s, side) && s.status(side, x.q) == OPEN
+}
+
+// A send of a due frame. It is one that fairness counts if the line is good and it gets on.
+fn Paths.offer(m: Paths, s: State, x: Msg, mut out: Vec<Act>) {
+    let code = x.code()
+    if s.in_flight(code) || !m.may_send(s, x) { return }
+    let fair = m.good_line(s.line_of(x.q)) && {
+        let after = s
+        mark_sent(mut after, x)
+        after.put(code)
+        m.progresses(after, code)
+    }
+    out.push(Act.Send { msg: code, fair })
+}
+
+fn mark_sent(mut s: State, x: Msg) {
+    if x.kind == CID { s.cid_due &= ~bit(x.from, x.p) }
+    if x.kind == ABANDON { s.ab_due &= ~bit(x.from, x.p) }
+    if x.kind == LIMIT { s.lim_due &= ~(1u8 << x.from) }
+}
+
+// The sender learns that the frame was lost, and sends what it still has state for again.
+fn Paths.lose(m: Paths, mut s: State, x: Msg) {
+    let side = x.from
+    if x.kind == CID {
+        if s.status(side, x.p) <= OPEN && x.p <= m.prepared(s, side) { s.cid_due |= bit(side, x.p) }
+    } else if x.kind == ABANDON {
+        if s.holds(side, x.p) && m.mistake != .NoResend { s.ab_due |= bit(side, x.p) }
+    } else if x.kind == LIMIT {
+        if x.p == m.limit(s, side) { s.lim_due |= 1u8 << side }
+    }
+}
+
+// The state of a closed path is dropped.
+fn Paths.drop_path(m: Paths, mut s: State, side: u8, p: u8) {
+    let before = m.prepared(s, side)
+    let limit = m.limit(s, side)
+    // What travels in packets of this path is handed back for sending.
+    for i: u64 in 0..SLOTS {
+        let code = s.net[i]
+        if code != 0u16 && msg_of(code).from == side && msg_of(code).q == p {
+            m.lose(mut s, msg_of(code))
+        }
+    }
+    s.set_status(side, p, if m.mistake == .Reuse { UNUSED } else { GONE })
+    s.cid &= ~bit(side, p)
+    s.cid_due &= ~bit(side, p)
+    s.ab_due &= ~bit(side, p)
+    if m.limit(s, side) != limit && m.mistake != .NoMaxPathId {
+        s.lim_due |= 1u8 << side
+        m.issue(mut s, side, before)
+    }
+}
+
+// The lowest path ID that the client can open now.
+fn Paths.next_path(m: Paths, s: State) -> Option<u8> {
+    let top = m.prepared(s, C)
+    for p: u8 in 0..IDS {
+        if s.status(C, p) != UNUSED { continue }
+        if m.mistake == .OpenWithoutId {
+            if p <= m.limit(s, C) { return .Some(p) }
+        } else if p <= top && has(s.cid, C, p) {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+pub fn State.line_of(s: State, p: u8) -> u8 { (s.line >> p) & 1u8 }
+
+// An application that keeps one path for each line.
+fn has_path_on(s: State, line: u8) -> bool {
+    for p: u8 in 0..IDS {
+        if s.live(C, p) && s.line_of(p) == line { return true }
+    }
+    false
+}
+
+fn Paths.good_line(m: Paths, line: u8) -> bool { (m.good >> line) & 1u8 == 1u8 }
+
+pub fn start() -> State {
+    let s = State {
+        st: [UNUSED; 8], line: 0, cid: 0, cid_due: 0, ab_due: 0, shut: 0, peer: [1u8; 2],
+        lim_due: 0, net: [0u16; 2], dead: false, bad: 0,
+    }
+    for side: u8 in 0..2u8 {
+        s.set_status(side, 0, OPEN)
+        s.cid |= bit(side, 0) | bit(side, 1)
+    }
+    s
+}
+
+impl verify.Model<State, Act> for Paths {
+    fn init(_m: Self, mut out: Vec<State>) { out.push(start()) }
+
+    fn actions(m: Self, s: State, mut out: Vec<Act>) {
+        if s.dead { return }
+        for line: u8 in 0..2u8 { out.push(Act.Open { line, fair: m.good_line(line) }) }
+        if s.has_room() {
+            for side: u8 in 0..2u8 {
+                for p: u8 in 0..IDS {
+                    if s.status(side, p) == VALIDATING {
+                        let kind = if side == C { HELLO } else { REPLY }
+                        m.offer(s, Msg { kind, from: side, p, q: p }, mut out)
+                    }
+                    let cid = has(s.cid_due, side, p)
+                    let abandon = has(s.ab_due, side, p)
+                    let limit = p >= 2u8 && p == m.limit(s, side) && (s.lim_due & (1u8 << side)) != 0u8
+                    if !cid && !abandon && !limit { continue }
+                    for q: u8 in 0..IDS {
+                        if cid { m.offer(s, Msg { kind: CID, from: side, p, q }, mut out) }
+                        if abandon && p != q { m.offer(s, Msg { kind: ABANDON, from: side, p, q }, mut out) }
+                        if limit { m.offer(s, Msg { kind: LIMIT, from: side, p, q }, mut out) }
+                    }
+                }
+            }
+        }
+        for i: u64 in 0..SLOTS {
+            let code = s.net[i]
+            if code == 0u16 { continue }
+            let x = msg_of(code)
+            out.push(Act.Lose { msg: code })
+            if m.accepts(s, x) {
+                let fair = m.good_line(s.line_of(x.q)) && m.progresses(s, code)
+                out.push(Act.Deliver { msg: code, fair })
+                out.push(Act.Repeat { msg: code })
+            }
+        }
+        for side: u8 in 0..2u8 {
+            for p: u8 in 0..IDS {
+                if !s.holds(side, p) { continue }
+                out.push(Act.Close { side, p })
+                out.push(Act.Silent { side, p })
+                out.push(Act.GiveUp { side, p })
+                out.push(Act.Drop { side, p })
+            }
+        }
+    }
+
+    fn step(m: Self, s: State, a: Act) -> Option<State> {
+        if s.dead { return .None }
+        let t = s
+        match a {
+            .Open { line, .. } => {
+                if has_path_on(s, line) { return .None }
+                let .Some(p) = m.next_path(s) else { return .None }
+                t.set_status(C, p, VALIDATING)
+                t.line = (t.line & ~(1u8 << p)) | (line << p)
+            }
+            .Send { msg, .. } => {
+                let x = msg_of(msg)
+                if s.in_flight(msg) || !s.has_room() || !m.may_send(s, x) { return .None }
+                if !has(s.cid, x.from, x.q) { t.bad |= BAD_NOT_GIVEN }
+                mark_sent(mut t, x)
+                t.put(msg)
+            }
+            .Deliver { msg, .. } => {
+                let x = msg_of(msg)
+                if !s.in_flight(msg) || !m.accepts(s, x) { return .None }
+                t.take(msg)
+                let answer = m.deliver(mut t, x)
+                if answer != 0u16 { t.put(answer) }
+            }
+            .Repeat { msg } => {
+                let x = msg_of(msg)
+                if !s.in_flight(msg) || !m.accepts(s, x) { return .None }
+                let answer = m.deliver(mut t, x)
+                if answer != 0u16 && !t.dead { t.put(answer) }
+                if t == s { return .None }
+            }
+            .Lose { msg } => {
+                if !s.in_flight(msg) { return .None }
+                t.take(msg)
+                m.lose(mut t, msg_of(msg))
+            }
+            .Close { side, p } => {
+                // abandon_path: another validated path must stay.
+                if !s.live(side, p) { return .None }
+                let other = has_other_open(s, side, p)
+                if !other && m.mistake != .CloseLast { return .None }
+                if s.status(side, p) == OPEN && !other { t.bad |= BAD_CLOSED_LAST }
+                m.abandon(mut t, side, p, false)
+            }
+            .Silent { side, p } => {
+                if s.status(side, p) != OPEN { return .None }
+                if !has_other_open(s, side, p) { return .None }
+                m.abandon(mut t, side, p, false)
+            }
+            .GiveUp { side, p } => {
+                if s.status(side, p) != VALIDATING { return .None }
+                if any_live(s, side, p) {
+                    m.abandon(mut t, side, p, false)
+                } else if p != 0u8 {
+                    close_connection(mut t)
+                } else {
+                    return .None
+                }
+            }
+            .Drop { side, p } => {
+                if s.status(side, p) != DRAINING { return .None }
+                m.drop_path(mut t, side, p)
+            }
+        }
+        .Some(t)
+    }
+
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if (s.bad & BAD_CLOSED_LAST) != 0u8 {
+            broken.push(verify.FailureId.invariant("a side closes its last usable path", .Custom("last path")))
+        }
+        if (s.bad & BAD_NOT_GIVEN) != 0u8 {
+            broken.push(verify.FailureId.invariant("a frame uses a connection ID that was not given", .Custom("cid")))
+        }
+        if s.dead { return }
+        for side: u8 in 0..2u8 {
+            let peer = 1u8 - side
+            let held: u8 = 0
+            for p: u8 in 0..IDS {
+                if s.holds(side, p) { held += 1 }
+                let v = s.status(side, p)
+                // Closed by itself, then not closed any more; or unused at the client after the server closed it.
+                if (has(s.shut, side, p) && v < CLOSING) || (side == C && v == UNUSED && has(s.shut, peer, p)) {
+                    broken.push(verify.FailureId.invariant("a closed path ID is used again", .Custom("reuse")))
+                }
+                if s.live(side, p) && (p > m.limit(s, peer) || (side == C && !has(s.cid, C, p))) {
+                    broken.push(verify.FailureId.invariant("a path uses what the peer did not give", .Custom("not given")))
+                }
+            }
+            if held > 2u8 {
+                broken.push(verify.FailureId.invariant("more paths than max_paths", .Custom("max_paths")))
+            }
+            if !any_live(s, side, IDS) {
+                broken.push(verify.FailureId.invariant("a side is left without a path", .Custom("no path")))
+            }
+        }
+    }
+}
+
+fn kind_name(x: Msg) -> str {
+    let k = if x.kind == HELLO { "PATH_CHALLENGE" }
+        else if x.kind == REPLY { "PATH_RESPONSE+CHALLENGE" }
+        else if x.kind == CONFIRM { "PATH_RESPONSE" }
+        else if x.kind == CID { "PATH_NEW_CONNECTION_ID" }
+        else if x.kind == ABANDON { "PATH_ABANDON" }
+        else { "MAX_PATH_ID" }
+    "${who(x.from)} ${k}(${x.p}) on path ${x.q}"
+}
+
+fn who(side: u8) -> str { if side == C { "client" } else { "server" } }
+
+impl verify.Named<Act> for Paths {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Open { line, .. } => "client opens on line ${line}",
+            .Send { msg, .. } => "send ${kind_name(msg_of(msg))}",
+            .Deliver { msg, .. } => "arrives ${kind_name(msg_of(msg))}",
+            .Repeat { msg } => "arrives and stays in flight ${kind_name(msg_of(msg))}",
+            .Lose { msg } => "lost ${kind_name(msg_of(msg))}",
+            .Close { side, p } => "${who(side)} closes path ${p}",
+            .Silent { side, p } => "${who(side)} gives up silent path ${p}",
+            .GiveUp { side, p } => "${who(side)} validation of path ${p} times out",
+            .Drop { side, p } => "${who(side)} drops the state of path ${p}",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Liveness
+// ---------------------------------------------------------------------------
+
+// What must hold again and again. A closed connection satisfies all of them.
+@derive(Copy, Eq)
+pub enum Goal {
+    // No abandonment is left unfinished on either side.
+    Finished
+    // A path on this line is open on both sides.
+    Opens { line: u8 }
+    // Both sides hold the same paths.
+    Agree
+    // The client has both its paths or can open one.
+    Replenished
+}
+
+// Strong for `Arrives`, `Sends` and `Opens`: a good line lets a frame through if it is offered
+// again and again, and the client tries again (as an application would every few seconds). These only mark steps
+// that move the connection on. Weak for the rest: a frame in flight arrives or is found lost in
+// the end, and a running timer fires.
+@derive(Copy, Eq)
+pub enum Law {
+    Arrives
+    Sends
+    Opens
+    Leaves
+    GivesUp
+    Drops
+}
+
+fn owes(s: State, side: u8) -> bool {
+    for p: u8 in 0..IDS {
+        if s.status(side, p) == CLOSING || s.status(side, p) == DRAINING { return true }
+    }
+    false
+}
+
+fn Paths.can_open_good(m: Paths, s: State) -> bool {
+    m.next_path(s) is .Some(_)
+        && ((m.good_line(0) && !has_path_on(s, 0)) || (m.good_line(1) && !has_path_on(s, 1)))
+}
+
+fn Paths.way(m: Paths, s: State, side: u8) -> bool {
+    for p: u8 in 0..IDS {
+        if s.live(side, p) && m.good_line(s.line_of(p)) { return true }
+    }
+    false
+}
+
+// A side holds no path on a line that stays up, and the client has no path ID and connection ID
+// with which to open one there: what has to reach the peer may only have dead lines to go over.
+// The client is stuck so whatever it waits for, the server only while an abandonment is unfinished.
+// With both lines good this is never true.
+pub fn Paths.stranded(m: Paths, s: State) -> bool {
+    !m.can_open_good(s) && (!m.way(s, C) || (owes(s, S) && !m.way(s, S)))
+}
+
+// The client has used all four path IDs; a longer connection would get more.
+fn exhausted(s: State) -> bool {
+    for p: u8 in 0..IDS {
+        if s.status(C, p) == UNUSED { return false }
+    }
+    true
+}
+
+impl verify.Temporal<State, Act, Goal, Law> for Paths {
+    fn holds(m: Self, g: Goal, s: State) -> bool {
+        if s.dead || (!m.strict && m.stranded(s)) { return true }
+        match g {
+            .Finished => {
+                for side: u8 in 0..2u8 {
+                    for p: u8 in 0..IDS {
+                        let v = s.status(side, p)
+                        if v == CLOSING || v == DRAINING { return false }
+                    }
+                }
+                true
+            }
+            .Opens { line } => {
+                for p: u8 in 0..IDS {
+                    if s.line_of(p) == line && s.status(C, p) == OPEN && s.status(S, p) == OPEN { return true }
+                }
+                exhausted(s)
+            }
+            .Agree => {
+                for p: u8 in 0..IDS {
+                    if s.holds(C, p) != s.holds(S, p) { return false }
+                }
+                true
+            }
+            .Replenished => {
+                let live: u8 = 0
+                for p: u8 in 0..IDS {
+                    if s.live(C, p) { live += 1 }
+                }
+                live == 2u8 || m.next_path(s) is .Some(_) || exhausted(s)
+            }
+        }
+    }
+
+    fn law(_m: Self, a: Act) -> Option<Law> {
+        match a {
+            .Deliver { fair, .. } => if fair { .Some(Law.Arrives) } else { .Some(Law.Leaves) },
+            .Lose { .. } => .Some(Law.Leaves),
+            .Send { fair, .. } => if fair { .Some(Law.Sends) } else { .None },
+            .Open { fair, .. } => if fair { .Some(Law.Opens) } else { .None },
+            .GiveUp { .. } => .Some(Law.GivesUp),
+            .Drop { .. } => .Some(Law.Drops),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, l: Law) -> u8 {
+        match l {
+            .Arrives => 0
+            .Sends => 1
+            .Opens => 2
+            .Leaves => 3
+            .GivesUp => 4
+            .Drops => 5
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn model(mistake: Mistake, good: u8) -> Paths {
+    Paths { mistake, good, strict: false }
+}
+
+fn safety(m: Paths) -> verify.Proof<Act> {
+    let found = verify.spec<Paths, State, Act>(m).try_explore(.{ name: "paths" })
+    match found.verdict {
+        .Proved { stats: .Graph { states, edges, depth, .. } } => {
+            let _ = dbg("safety: ${states} states, ${edges} edges, depth ${depth}")
+        }
+        _ => {}
+    }
+    found.verdict
+}
+
+// The states do not depend on `good`, so one walk serves every choice of it.
+fn space(m: Paths) -> verify.Space<State, Act, verify.Exact<Paths, State>> needs { std.test.Asserts } {
+    let found = verify.spec<Paths, State, Act>(m).try_explore(.{ name: "paths" })
+    found.verdict.assert_proved()
+    found.space
+}
+
+fn liveness(m: Paths, g: verify.Space<State, Act, verify.Exact<Paths, State>>, goals: Vec<Goal>) -> verify.Proof<Act> {
+    let props: Vec<verify.Property<Goal>> = Vec.new()
+    for goal in goals { props.push(verify.Property.AlwaysEventually { pred: goal }) }
+    let fair: Vec<verify.Fairness<Law>> = [
+        verify.Fairness.Strong { law: Law.Arrives },
+        verify.Fairness.Strong { law: Law.Sends },
+        verify.Fairness.Strong { law: Law.Opens },
+        verify.Fairness.Weak { law: Law.Leaves },
+        verify.Fairness.Weak { law: Law.GivesUp },
+        verify.Fairness.Weak { law: Law.Drops },
+    ]
+    verify.spec<Paths, State, Act>(m).try_liveness_of(g, props, fair, .{ name: "paths" })
+}
+
+// The counterexample, one line per step.
+fn show(m: Paths, proof: verify.Proof<Act>) {
+    match proof {
+        .Violated { detail, witness, .. } => {
+            let _ = dbg(detail.clone())
+            match witness {
+                .Trace { steps, .. } => {
+                    for a in steps { let _ = dbg(verify.Named.action_name(m, a)) }
+                }
+                .Lasso { stem, cycle, .. } => {
+                    for a in stem { let _ = dbg(verify.Named.action_name(m, a)) }
+                    let _ = dbg("then for ever:")
+                    for a in cycle { let _ = dbg(verify.Named.action_name(m, a)) }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+fn all_goals(good: u8) -> Vec<Goal> {
+    let goals: Vec<Goal> = [Goal.Finished, Goal.Agree, Goal.Replenished]
+    for line: u8 in 0..2u8 {
+        if (good >> line) & 1u8 == 1u8 { goals.push(Goal.Opens { line }) }
+    }
+    goals
+}
+
+@timeout(ms: 110_000)
+test "no order of events breaks a safety property" {
+    safety(model(.Correct, 0)).assert_proved()
+}
+
+@timeout(ms: 110_000)
+test "while one line or both stay up, every liveness property holds unless the client is cut off" {
+    let g = space(model(.Correct, 0))
+    for good: u8 in 1..4u8 {
+        let proof = liveness(model(.Correct, good), g, all_goals(good))
+        show(model(.Correct, good), proof)
+        proof.assert_proved()
+    }
+}
+
+// The same model, asked for the shortest way into the state that the liveness exemption covers.
+@derive(Copy)
+struct CutOff { m: Paths }
+
+impl verify.Model<State, Act> for CutOff {
+    fn init(c: Self, mut out: Vec<State>) { verify.Model.init(c.m, mut out) }
+    fn actions(c: Self, s: State, mut out: Vec<Act>) { verify.Model.actions(c.m, s, mut out) }
+    fn step(c: Self, s: State, a: Act) -> Option<State> { verify.Model.step(c.m, s, a) }
+    fn check(c: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if !s.dead && c.m.stranded(s) {
+            broken.push(verify.FailureId.invariant("the client is cut off", .Custom("cut off")))
+        }
+    }
+}
+
+@timeout(ms: 110_000)
+test "found: closing the only path that works strands the connection" {
+    let m = Paths { mistake: .Correct, good: 1, strict: true }
+    let shortest = verify.spec<CutOff, State, Act>(CutOff { m }).try_explore(.{ name: "paths" }).verdict
+    show(m, shortest)
+    shortest.assert_violated()
+    let proof = liveness(m, space(m), [Goal.Opens { line: 0 }])
+    proof.assert_violated()
+}
+
+fn caught_safety(mistake: Mistake, what: str) needs { std.test.Asserts } {
+    let m = model(mistake, 0)
+    let proof = verify.spec<Paths, State, Act>(m).try_explore(.{ name: "paths" }).verdict
+    verify.breaks(what, proof, .{ op: .Some(what.clone()) }).assert_caught()
+}
+
+@timeout(ms: 110_000)
+test "each safety property fails for its planted mistake" {
+    caught_safety(.Reuse, "a closed path ID is used again")
+    caught_safety(.EarlyLimit, "more paths than max_paths")
+    caught_safety(.CloseLast, "a side closes its last usable path")
+    caught_safety(.OpenWithoutId, "a path uses what the peer did not give")
+}
+
+fn caught_liveness(mistake: Mistake, goal: Goal, what: str) needs { std.test.Asserts } {
+    let g = space(model(mistake, 0))
+    // Both lines up: nothing is exempt.
+    let proof = liveness(model(mistake, 3), g, [goal])
+    verify.breaks(what, proof, .{ kind: .Some(.Liveness) }).assert_caught()
+}
+
+@timeout(ms: 110_000)
+test "each liveness property fails for its planted mistake" {
+    caught_liveness(.NoResend, Goal.Finished, "a lost PATH_ABANDON is not sent again")
+    caught_liveness(.Ignore, Goal.Agree, "PATH_ABANDON is acknowledged and ignored")
+    caught_liveness(.NoNewIds, Goal.Opens { line: 0 }, "no connection IDs for new path IDs")
+    caught_liveness(.NoMaxPathId, Goal.Replenished, "MAX_PATH_ID is not sent")
+}
