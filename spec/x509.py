@@ -1,7 +1,8 @@
 """The questions of the group `x509`: whether to trust a certificate.
 
-They are the server cases of x509-limbo (spec/limbo.py), and certificates that are trusted by their
-fingerprint under the conditions of https://www.w3.org/TR/webtransport/#custom-certificate-requirements.
+They are the server cases of x509-limbo (spec/limbo.py), chains under a constrained CA that openssl judged
+(spec/make_chains.py), and certificates that are trusted by their fingerprint under the conditions of
+https://www.w3.org/TR/webtransport/#custom-certificate-requirements.
 """
 import base64
 import calendar
@@ -20,8 +21,6 @@ LEFT_OUT = [
     ("revocation, which the library does not check", lambda case: case["crls"] or "has-crl" in case["features"]),
     ("ML-DSA, which is no signature of docs/tls.md", lambda case: "has-mldsa" in case["features"]),
     ("policy constraints, as policies are not processed", lambda case: "has-policy-constraints" in case["features"]),
-    ("constraints on directory names, which the library does not compare",
-     lambda case: "name-constraint-dn" in case["features"]),
     ("a greatest depth that the caller sets, for which there is no setting", lambda case: case["max_chain_depth"] is not None),
 ]
 
@@ -30,10 +29,12 @@ def cases(reason, *names):
     return dict.fromkeys(names, reason)
 
 
-STRICTER = cases(
-    "a certificate of a CA is not one of a server, as CABF 7.1.2.7 and rustls-webpki have it; the corpus refuses it too in "
-    "webpki::ca-as-leaf",
-    "rfc5280::ca-as-leaf", "pathlen::validation-ignores-pathlen-in-leaf")
+STRICTER = {
+    **cases("a certificate of a CA is not one of a server, as CABF 7.1.2.7 and rustls-webpki have it; the corpus refuses it "
+            "too in webpki::ca-as-leaf",
+            "rfc5280::ca-as-leaf", "pathlen::validation-ignores-pathlen-in-leaf"),
+    **cases("the certificate has no name of a server, so there is none to ask for", "rfc5280::nc::permitted-dn-match"),
+}
 
 LAXER = {
     **cases("authorityKeyIdentifier and subjectKeyIdentifier only help to find an issuer and are not read; that they are "
@@ -116,8 +117,23 @@ def pinned():
         yield f"pinned, {name}", ("x509-pinned", time_, ",".join(hashes), ",".join(der.hex() for der in chain)), answer
 
 
+def constrained():
+    """The chains of spec/make_chains.py with the verdicts of openssl 3.1.2."""
+    read = lambda name: (Path(__file__).parent / "chains" / f"{name}.der").read_bytes().hex()
+    for name, authority, server, answer in [
+        ("inside", "ca-directory", "a.example.com", "ok"),
+        ("outside", "ca-directory", "a.example.com", "no"),
+        ("other-order", "ca-directory", "a.example.com", "no"),
+        ("second-inside", "ca-directory", "a.example.com", "ok"),
+        ("second-outside", "ca-directory", "a.example.com", "no"),
+    ]:
+        chain = f"{read(name)},{read(authority)}"
+        yield f"constrained, {name}", ("x509", 1798488341, "dns", server.encode().hex(), read("root"), chain), answer
+
+
 def questions():
     yield from pinned()
+    yield from constrained()
     cases = [case for case in json.loads(load())["testcases"] if case["validation_kind"] == "SERVER"]
     expected = {case["id"]: "ok" if case["expected_result"] == "SUCCESS" else "no" for case in cases}
     for table, ours in [(STRICTER, "no"), (LAXER, "ok")]:

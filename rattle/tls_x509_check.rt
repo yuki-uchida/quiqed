@@ -238,12 +238,11 @@ fn joined(parts: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-/// A name of one common name, or the empty one.
-fn name_of(common: &str) -> Vec<u8> {
-    if common.is_empty() {
-        return seq(&[]);
-    }
-    seq(&[&tlv(0x31, &[&seq(&[&[6, 3, 0x55, 4, 3], &tlv(0x0c, &[common.as_bytes()])])])])
+/// A name of common names with a slash between them, or the empty one.
+fn name_of(commons: &str) -> Vec<u8> {
+    let part = |common: &str| tlv(0x31, &[&seq(&[&[6, 3, 0x55, 4, 3], &tlv(0x0c, &[common.as_bytes()])])]);
+    let parts: Vec<Vec<u8>> = commons.split('/').filter(|common| !common.is_empty()).map(part).collect();
+    seq(&[&joined(&parts)])
 }
 
 fn extension(id: &[u8], critical: bool, value: &[u8]) -> Vec<u8> {
@@ -629,9 +628,34 @@ fn name_rules(keys: &Keys) {
     assert!(!ip_allows(&[ip_name(&[0; 32])], &[]), "only IPv6 is permitted");
     // A constraint on one kind of name says nothing about the others.
     assert!(ip_allows(&[dns_name("example.com")], &[]));
-    // Names of a kind that cannot be compared: the subject is a directory name.
-    let directory = tlv(0xa4, &[&name_of("leaf")]);
-    assert!(!good(keys, &with(root(), constraints(&[directory], &[])), &middle(), &leaf()));
+    let directory = |name: &str| tlv(0xa4, &[&name_of(name)]);
+    // The constraint is on the intermediate; the other names are those of the leaf.
+    let directory_allows = |permitted: &[Vec<u8>], excluded: &[Vec<u8>], subject: &'static str, more: &[Vec<u8>]| {
+        let mut list = vec![dns_name("a.example.com")];
+        list.extend_from_slice(more);
+        // Without a subject the names have to be critical (RFC 5280, 4.2.1.6).
+        let names = extension(&[0x55, 0x1d, 0x11], subject.is_empty(), &seq(&[&joined(&list)]));
+        let leaf = Make { subject, extensions: vec![names], ..leaf() };
+        good(keys, &root(), &with(middle(), constraints(permitted, excluded)), &leaf)
+    };
+    assert!(directory_allows(&[directory("org")], &[], "org/leaf", &[]));
+    assert!(directory_allows(&[directory("org")], &[], "org", &[]));
+    assert!(directory_allows(&[directory("other"), directory("org")], &[], "org/leaf", &[]));
+    assert!(directory_allows(&[directory("org")], &[], "", &[]), "no directory name, nothing to compare");
+    assert!(!directory_allows(&[directory("org")], &[], "leaf/org", &[]));
+    assert!(!directory_allows(&[directory("org")], &[], "orga/leaf", &[]));
+    assert!(!directory_allows(&[directory("org/leaf")], &[], "org", &[]));
+    assert!(directory_allows(&[directory("org")], &[], "org/leaf", &[directory("org/a")]));
+    assert!(!directory_allows(&[directory("org")], &[], "org/leaf", &[directory("leaf")]));
+    // What is excluded may be written in another way, which is not compared.
+    assert!(!directory_allows(&[], &[directory("other")], "org/leaf", &[]));
+    assert!(directory_allows(&[], &[directory("other")], "", &[]));
+    // Certificates of CAs below are held to it as well.
+    assert!(!good(keys, &with(root(), constraints(&[directory("leaf")], &[])), &middle(), &leaf()));
+    let below = Make { subject: "org/middle", ..middle() };
+    let of_below = Make { subject: "org/leaf", issuer: "org/middle", ..leaf() };
+    assert!(good(keys, &with(root(), constraints(&[directory("org")], &[])), &below, &of_below));
+    // Names of a kind that cannot be compared.
     let mail = tlv(0x81, &[b"example.com"]);
     assert!(good(keys, &with(root(), constraints(&[mail.clone()], &[])), &middle(), &leaf()));
     let with_mail = named(&[dns_name("a.example.com"), tlv(0x81, &[b"a@example.com"])]);
