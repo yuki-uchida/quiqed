@@ -88,7 +88,41 @@ pub fn value(bytes: Option<Vec<u8>>) -> Option<Answer> {
     })
 }
 
-// None for a question that is not in the list, or not of the right form.
+/// Sealing gives the ciphertext and the tag, opening takes them.
+fn aead(seal: bool, name: &str, key: &[u8], nonce: &[u8], header: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    let nonce = array::<12>(nonce)?;
+    let size = if seal { data.len() } else { data.len().checked_sub(16)? };
+    let (data, tag) = data.split_at(size);
+    let mut data = data.to_vec();
+    if seal {
+        let tag = if name == "chacha20poly1305" {
+            ChaCha20Poly1305::new(key)?.seal(&nonce, header, &mut data)
+        } else {
+            AesGcm::new(key)?.seal(&nonce, header, &mut data)
+        };
+        data.extend_from_slice(&tag);
+        return Some(data);
+    }
+    let good = if name == "chacha20poly1305" {
+        ChaCha20Poly1305::new(key)?.open(&nonce, header, &mut data, tag)
+    } else {
+        AesGcm::new(key)?.open(&nonce, header, &mut data, tag)
+    };
+    if good { Some(data) } else { None }
+}
+
+/// The five bytes that protect a QUIC header (RFC 9001, section 5.4).
+fn mask(name: &str, key: &[u8], sample: &[u8]) -> Option<Vec<u8>> {
+    let mut sample = array::<16>(sample)?;
+    if name == "chacha20" {
+        let counter = u32::from_le_bytes(array::<4>(&sample[..4])?);
+        return Some(block(&array::<32>(key)?, counter, &array::<12>(&sample[4..])?)[..5].to_vec());
+    }
+    Aes::new(key)?.encrypt(&mut sample);
+    Some(sample[..5].to_vec())
+}
+
+// None for a question that is not in the list.
 fn answer(words: &[&str]) -> Option<Answer> {
     let mut args: Vec<Vec<u8>> = Vec::new();
     // What is not hex, such as the name of a curve, is left out here and read from `words`.
@@ -113,54 +147,26 @@ fn answer(words: &[&str]) -> Option<Answer> {
             let good = hkdf::expand(alg, key.as_slice(), arg(3), &mut out);
             value(if good { Some(out) } else { None })
         }
-        "seal" => {
-            let nonce = array::<12>(arg(2))?;
-            let mut data = arg(4).to_vec();
-            let tag = match name {
-                "chacha20poly1305" => ChaCha20Poly1305::new(arg(1))?.seal(&nonce, arg(3), &mut data),
-                "aes128gcm" | "aes256gcm" => AesGcm::new(arg(1))?.seal(&nonce, arg(3), &mut data),
-                _ => return None,
-            };
-            data.extend_from_slice(&tag);
-            value(Some(data))
-        }
-        "open" => {
-            let nonce = array::<12>(arg(2))?;
-            if arg(4).len() < 16 {
-                return Some(Answer::No);
+        "seal" | "open" => match name {
+            "chacha20poly1305" | "aes128gcm" | "aes256gcm" => {
+                value(aead(words[0] == "seal", name, arg(1), arg(2), arg(3), arg(4)))
             }
-            let (data, tag) = arg(4).split_at(arg(4).len() - 16);
-            let mut data = data.to_vec();
-            let good = match name {
-                "chacha20poly1305" => ChaCha20Poly1305::new(arg(1))?.open(&nonce, arg(3), &mut data, tag),
-                "aes128gcm" | "aes256gcm" => AesGcm::new(arg(1))?.open(&nonce, arg(3), &mut data, tag),
-                _ => return None,
-            };
-            value(if good { Some(data) } else { None })
-        }
-        "mask" => {
-            let sample = array::<16>(arg(2))?;
-            let mask = match name {
-                "chacha20" => {
-                    let counter = u32::from_le_bytes(array::<4>(&sample[..4])?);
-                    block(&array::<32>(arg(1))?, counter, &array::<12>(&sample[4..])?)[..5].to_vec()
-                }
-                "aes128" | "aes256" => {
-                    let mut block = sample;
-                    Aes::new(arg(1))?.encrypt(&mut block);
-                    block[..5].to_vec()
-                }
-                _ => return None,
-            };
-            value(Some(mask))
-        }
-        "x25519-public" => value(Some(x25519_public(&array::<32>(arg(0))?).to_vec())),
-        "x25519" => value(x25519(&array::<32>(arg(0))?, &array::<32>(arg(1))?).map(|secret| secret.to_vec())),
-        "ed25519-sign" => value(Some(ed25519_sign(&array::<32>(arg(0))?, arg(1)).to_vec())),
-        "ed25519-verify" => match array::<64>(arg(2)) {
-            Some(signature) => verdict(ed25519_verify(&array::<32>(arg(0))?, arg(1), &signature)),
-            None => Some(Answer::No),
+            _ => None,
         },
+        "mask" => match name {
+            "chacha20" | "aes128" | "aes256" => value(mask(name, arg(1), arg(2))),
+            _ => None,
+        },
+        "x25519-public" => value(array::<32>(arg(0)).map(|private| x25519_public(&private).to_vec())),
+        "x25519" => value(match (array::<32>(arg(0)), array::<32>(arg(1))) {
+            (Some(private), Some(peer)) => x25519(&private, &peer).map(|secret| secret.to_vec()),
+            _ => None,
+        }),
+        "ed25519-sign" => value(array::<32>(arg(0)).map(|seed| ed25519_sign(&seed, arg(1)).to_vec())),
+        "ed25519-verify" => verdict(match (array::<32>(arg(0)), array::<64>(arg(2))) {
+            (Some(public), Some(signature)) => ed25519_verify(&public, arg(1), &signature),
+            _ => false,
+        }),
         "ecdh-public" => value(public(curve(name)?, arg(1))),
         "ecdh" => value(ecdh(curve(name)?, arg(1), arg(2))),
         "ecdsa-sign" => {
@@ -188,12 +194,14 @@ fn answer(words: &[&str]) -> Option<Answer> {
                 key.verify_pkcs1(alg, digest.as_slice(), arg(4))
             })
         }
-        "mlkem768-public" => value(Some(decaps_key(arg(0))?.encaps_key().to_vec())),
-        "mlkem768-encaps" => value(encaps(Size::K768, arg(0), &array::<32>(arg(1))?).map(|(mut ciphertext, secret)| {
-            ciphertext.extend_from_slice(&secret);
-            ciphertext
-        })),
-        "mlkem768-decaps" => value(decaps_key(arg(0))?.decaps(arg(1)).map(|secret| secret.to_vec())),
+        "mlkem768-public" => value(decaps_key(arg(0)).map(|key| key.encaps_key().to_vec())),
+        "mlkem768-encaps" => value(array::<32>(arg(1)).and_then(|random| encaps(Size::K768, arg(0), &random)).map(
+            |(mut ciphertext, secret)| {
+                ciphertext.extend_from_slice(&secret);
+                ciphertext
+            },
+        )),
+        "mlkem768-decaps" => value(decaps_key(arg(0)).and_then(|key| key.decaps(arg(1))).map(|secret| secret.to_vec())),
         _ => answer_tls::answer(words).or_else(|| answer_x509::answer(words)),
     }
 }

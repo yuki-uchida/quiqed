@@ -23,6 +23,7 @@ from toolchain import RATTLE, TOOLS, WORK
 
 HASHES = {"SHA-256": "sha256", "SHA-384": "sha384", "SHA-512": "sha512"}
 GROUPS = {"tls": tls.questions, "x509": x509.questions}
+TIMEOUT = 600  # A program that hangs must not hang the check.
 
 
 def group(function):
@@ -45,6 +46,16 @@ def number(text):
 
 def answer(value, good=True):
     return (value or "-") if good else "no"
+
+
+def wrong_lengths(kind, *arguments):
+    """Each argument in brackets a byte longer, a byte shorter and empty, which is refused."""
+    for i, argument in enumerate(arguments):
+        if isinstance(argument, list):
+            for wrong in [argument[0] + "00", argument[0][2:], ""]:
+                words = [word[0] if isinstance(word, list) else word for word in arguments]
+                words[i] = wrong
+                yield f"{kind}, argument {i + 1} of {len(wrong) // 2} bytes", (kind, *words), "no"
 
 
 # Every group yields (name, question, answer).
@@ -87,6 +98,11 @@ def aead():
     yield "ChaCha20", ("mask", "chacha20", "25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4", "5e5cd55c41f69080575d7999c25a5bfb"), "aefefe7d03"
     # FIPS 197, C.3.
     yield "AES-256", ("mask", "aes256", "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "00112233445566778899aabbccddeeff"), "8ea2b7ca51"
+    for kind in ["seal", "open"]:
+        for cipher, size in [("aes128gcm", 16), ("aes256gcm", 32), ("chacha20poly1305", 32)]:
+            yield from wrong_lengths(kind, cipher, ["11" * size], ["22" * 12], "33", "44" * 20)
+    for cipher, size in [("aes128", 16), ("aes256", 32), ("chacha20", 32)]:
+        yield from wrong_lengths("mask", cipher, ["11" * size], ["22" * 16])
 
 
 @group
@@ -112,6 +128,14 @@ def curve():
         for tests, test, name in vectors(f"ecdsa_{name_}_sha{curve[1:]}_p1363"):
             yield name, ("ecdsa-verify", curve, f"sha{curve[1:]}", tests["publicKey"]["uncompressed"], test["msg"], test["sig"]), (
                 answer("ok", test["result"] == "valid"))
+    key = "09" * 32
+    yield from wrong_lengths("x25519-public", [key])
+    yield from wrong_lengths("x25519", [key], [key])
+    yield from wrong_lengths("ed25519-sign", [key], "00")
+    # RFC 8032, 7.1, test 1.
+    yield from wrong_lengths(
+        "ed25519-verify", ["d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"], "",
+        ["e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"])
 
 
 @group
@@ -134,6 +158,10 @@ def mlkem():
     for _, test, name in vectors("mlkem_768"):
         if len(test["seed"]) == 128:
             yield name, ("mlkem768-decaps", test["seed"], test["c"]), answer(test["K"], test["result"] == "valid")
+    yield from wrong_lengths("mlkem768-public", ["11" * 64])
+    public = next(test["ek"] for _, test, _ in vectors("mlkem_768_encaps") if test["result"] == "valid")
+    yield from wrong_lengths("mlkem768-encaps", [public], ["22" * 32])
+    yield from wrong_lengths("mlkem768-decaps", ["11" * 64], ["33" * 1088])
 
 
 def random_questions(count, seed):
@@ -208,7 +236,11 @@ def ask(exe, questions):
     parts = 6
 
     def part(number_):
-        done = subprocess.run([str(exe)], input="\n".join(lines[number_::parts]) + "\n", capture_output=True, encoding="utf-8")
+        try:
+            done = subprocess.run([str(exe)], input="\n".join(lines[number_::parts]) + "\n", capture_output=True, encoding="utf-8",
+                                  timeout=TIMEOUT)
+        except subprocess.TimeoutExpired:
+            sys.exit(f"{exe.name} gave no answers for {TIMEOUT} seconds")
         answers = done.stdout.split("\n")[:-1]
         if done.returncode or len(answers) != len(lines[number_::parts]):
             stopped = lines[number_::parts][len(answers)] if len(answers) < len(lines[number_::parts]) else ""
