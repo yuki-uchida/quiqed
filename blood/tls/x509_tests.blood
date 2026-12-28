@@ -122,6 +122,8 @@ priv struct Draft {
     excluded: Vec<GeneralName>
     unknown_critical: bool
     twice: bool
+    /// The subjectAltName is not critical though the subject is empty.
+    lax_names: bool
     /// What stands between the key and the extensions.
     ids: Vec<u8>
     /// The serial number, with its tag.
@@ -145,6 +147,7 @@ priv fn draft(move key: quiqed.tls.signature.SigningKey, subject: str, issuer: s
         excluded: [],
         unknown_critical: false,
         twice: false,
+        lax_names: false,
         ids: [],
         serial: [0x02, 0x01, 0x01],
     }
@@ -246,7 +249,7 @@ priv fn extensions_of(d: Draft) -> Vec<u8> {
         out.push(extension(EXTENDED_KEY_USAGE[..], false, sequence([list.view_of()])))
     }
     if d.names.len() != 0 {
-        out.push(extension(SUBJECT_ALT_NAME[..], d.subject.is_empty(), sequence([general(d.names).view_of()])))
+        out.push(extension(SUBJECT_ALT_NAME[..], d.subject.is_empty() && !d.lax_names, sequence([general(d.names).view_of()])))
     }
     if d.permitted.len() != 0 || d.excluded.len() != 0 {
         let permitted = bases(0xa0, d.permitted)
@@ -829,6 +832,120 @@ test "a certificate with a unique identifier is refused" {
         w.drafts[0].ids = element(tag, [b"\x00\x01"[..]])
         assert judged(w) == .Some(BAD_CERTIFICATE)
     }
+}
+
+test "name constraints hold for a leaf that has the name of its issuer" {
+    let w = plain(0)
+    w.drafts[0].subject = "c1".clone()
+    assert judged(w).is_none()
+    w.drafts[1].permitted = [dns("example.net")]
+    assert judged(w) == .Some(UNKNOWN_CA)
+}
+
+test "a permitted IPv6 subtree does not permit an IPv4 address" {
+    let w = plain(0)
+    w.drafts[0].names = [address(b"\x0a\x00\x00\x01")]
+    w.host = [10, 0, 0, 1]
+    w.address = true
+    assert judged(w).is_none()
+    w.drafts[1].permitted = [prefix(b"\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", 32)]
+    assert judged(w) == .Some(UNKNOWN_CA)
+}
+
+test "a certificate that an authority issued to itself does not count in its path length" {
+    // RFC 5280, 6.1.4 (l): a new key of an authority, signed with its old one.
+    let old = ed(2u8)
+    let new = ed(3u8)
+    let root = draft(ed(1u8), "root", "root")
+    root.ca = true
+    let limited = draft(old.clone(), "ca", "root")
+    limited.ca = true
+    limited.path_len = .Some(0)
+    let renewed = draft(new.clone(), "ca", "ca")
+    renewed.ca = true
+    let leaf = draft(ed(4u8), "leaf", "ca")
+    leaf.names = [dns("www.example.com")]
+    let chain: Vec<Vec<u8>> = [write(leaf, new), write(renewed, old), write(limited, root.key)]
+    let s = Sent { chain, roots: [write(root, root.key)] }
+    assert verdict(s, .Dns(std.bytes.of_str("www.example.com")), NOW).is_none()
+}
+
+test "a wanted name that is no host name is no name of any certificate" {
+    let w = plain(0)
+    w.drafts[0].names = [dns("*.example.com")]
+    assert judged(w).is_none()
+    for bad in ["a_b.example.com", "-a.example.com", "a b.example.com"] {
+        w.host = std.bytes.of_str(bad)
+        assert judged(w) == .Some(BAD_CERTIFICATE)
+    }
+}
+
+test "an empty subject needs a critical subjectAltName" {
+    // RFC 5280, 4.2.1.6.
+    let w = plain(0)
+    w.drafts[0].subject = "".clone()
+    assert judged(w).is_none()
+    w.drafts[0].lax_names = true
+    assert judged(w) == .Some(BAD_CERTIFICATE)
+}
+
+test "keyCertSign is for authorities only" {
+    // RFC 5280, 4.2.1.3.
+    let w = plain(0)
+    w.drafts[0].key_usage = .Some(DIGITAL_SIGNATURE)
+    assert judged(w).is_none()
+    w.drafts[0].key_usage = .Some(DIGITAL_SIGNATURE | KEY_CERT_SIGN)
+    assert judged(w) == .Some(BAD_CERTIFICATE)
+}
+
+test "an extension that writes out that it is not critical is not DER" {
+    let key = ed(5u8)
+    let .Some(c) = parse(write(draft(key.clone(), "leaf", "root"), key)) else {
+        assert false
+        return
+    }
+    let value = octets(sequence([]))
+    let absent: [u8; 0] = []
+    let written: [u8; 3] = [1, 1, 0]
+    for (flag, fine) in [(absent[..], true), (written[..], false)] {
+        let list = sequence([oid(PRIVATE_EXTENSION[..]).view_of(), flag, value.view_of()])
+        let critical = false
+        assert extensions(mut c, list, mut critical) == fine
+    }
+}
+
+// The alert for a certificate that is trusted by its fingerprint, 0 when it is taken.
+priv fn pin(d: Draft) -> u8 {
+    let der = write(d, d.key)
+    let digest = quiqed.crypto.hash.digest(.Sha256, der)
+    let hash = [0u8; 32]
+    for i in 0..32 {
+        hash[i] = digest.bytes[i]
+    }
+    match verify_server(.Fingerprints([hash]), .Dns(std.bytes.of_str("elsewhere.test")), NOW, [der]) {
+        .Ok(_) => 0,
+        .Err(alert) => alert,
+    }
+}
+
+test "a pinned certificate is current, lasts 14 days at most and has no RSA key" {
+    // NOW is 270115080000Z.
+    for (before, after, wanted) in [
+        ("270110000000Z", "270120000000Z", 0u8),
+        ("270101000000Z", "270110000000Z", CERTIFICATE_EXPIRED),
+        ("270116000000Z", "270120000000Z", CERTIFICATE_EXPIRED),
+        ("270110000000Z", "270124000000Z", 0),
+        ("270110000000Z", "270124000001Z", BAD_CERTIFICATE),
+    ] {
+        let leaf = draft(ed(2u8), "leaf", "leaf")
+        leaf.not_before = before.clone()
+        leaf.not_after = after.clone()
+        assert pin(leaf) == wanted
+    }
+    let rsa = draft(quiqed.tls.session.key_of(3), "leaf", "leaf")
+    rsa.not_before = "270110000000Z".clone()
+    rsa.not_after = "270120000000Z".clone()
+    assert pin(rsa) == UNSUPPORTED_CERTIFICATE
 }
 
 /// A name of one common name in each of its parts.
