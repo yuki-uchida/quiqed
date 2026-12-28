@@ -1,0 +1,226 @@
+#![dialect(Rust)]
+// Answers the questions of spec/README.md, one line for each line of the standard input.
+mod crypto;
+
+use crate::crypto::chacha::{block, ChaCha20Poly1305};
+use crate::crypto::curve25519::{ed25519_sign, ed25519_verify, x25519, x25519_public};
+use crate::crypto::hash::{digest, Alg};
+use crate::crypto::hmac::Hmac;
+use crate::crypto::mlkem::{encaps, DecapsKey, Size};
+use crate::crypto::nist_curves::{ecdh, ecdsa_sign, ecdsa_verify, public, Curve};
+use crate::crypto::rsa::PublicKey;
+use crate::crypto::hkdf;
+use std::io::{BufRead, Write};
+
+enum Answer {
+    Bytes(Vec<u8>),
+    Yes,
+    No,
+    Unknown,
+}
+
+fn hex(text: &str) -> Option<Vec<u8>> {
+    let text = text.as_bytes();
+    let mut out = Vec::new();
+    if text == b"-" {
+        return Some(out);
+    }
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    let mut at = 0;
+    while at < text.len() {
+        let mut byte = 0;
+        for c in [text[at], text[at + 1]] {
+            byte = byte << 4
+                | match c {
+                    b'0'..=b'9' => c - b'0',
+                    b'a'..=b'f' => c - b'a' + 10,
+                    _ => return None,
+                };
+        }
+        out.push(byte);
+        at += 2;
+    }
+    Some(out)
+}
+
+fn array<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
+    if bytes.len() != N {
+        return None;
+    }
+    let mut out = [0; N];
+    out.copy_from_slice(bytes);
+    Some(out)
+}
+
+fn alg(name: &str) -> Option<Alg> {
+    match name {
+        "sha256" => Some(Alg::Sha256),
+        "sha384" => Some(Alg::Sha384),
+        "sha512" => Some(Alg::Sha512),
+        _ => None,
+    }
+}
+
+fn curve(name: &str) -> Option<Curve> {
+    match name {
+        "p256" => Some(Curve::P256),
+        "p384" => Some(Curve::P384),
+        _ => None,
+    }
+}
+
+fn verdict(good: bool) -> Option<Answer> {
+    Some(if good { Answer::Yes } else { Answer::No })
+}
+
+fn value(bytes: Option<Vec<u8>>) -> Option<Answer> {
+    Some(match bytes {
+        Some(bytes) => Answer::Bytes(bytes),
+        None => Answer::No,
+    })
+}
+
+// None for a question that is not in the list, or not of the right form.
+fn answer(words: &[&str]) -> Option<Answer> {
+    let mut args: Vec<Vec<u8>> = Vec::new();
+    // What is not hex, such as the name of a curve, is left out here and read from `words`.
+    for word in &words[1..] {
+        args.push(hex(word).unwrap_or(Vec::new()));
+    }
+    let arg = |i: usize| -> &[u8] {
+        if i < args.len() { &args[i] } else { &[] }
+    };
+    let name = if words.len() > 1 { words[1] } else { "" };
+    match words[0] {
+        "hash" => value(Some(digest(alg(name)?, arg(1)).as_slice().to_vec())),
+        "hmac" => {
+            let mut mac = Hmac::new(alg(name)?, arg(1));
+            mac.update(arg(2));
+            value(Some(mac.finish().as_slice().to_vec()))
+        }
+        "hkdf" => {
+            let alg = alg(name)?;
+            let mut out = vec![0; words.get(5)?.parse::<usize>().ok()?];
+            let key = hkdf::extract(alg, arg(2), arg(1));
+            let good = hkdf::expand(alg, key.as_slice(), arg(3), &mut out);
+            value(if good { Some(out) } else { None })
+        }
+        "seal" => {
+            let nonce = array::<12>(arg(2))?;
+            let mut data = arg(4).to_vec();
+            let tag = match name {
+                "chacha20poly1305" => ChaCha20Poly1305::new(arg(1))?.seal(&nonce, arg(3), &mut data),
+                _ => return None,
+            };
+            data.extend_from_slice(&tag);
+            value(Some(data))
+        }
+        "open" => {
+            let nonce = array::<12>(arg(2))?;
+            if arg(4).len() < 16 {
+                return Some(Answer::No);
+            }
+            let (data, tag) = arg(4).split_at(arg(4).len() - 16);
+            let mut data = data.to_vec();
+            let good = match name {
+                "chacha20poly1305" => ChaCha20Poly1305::new(arg(1))?.open(&nonce, arg(3), &mut data, tag),
+                _ => return None,
+            };
+            value(if good { Some(data) } else { None })
+        }
+        "mask" => {
+            let sample = array::<16>(arg(2))?;
+            let mask = match name {
+                "chacha20" => {
+                    let counter = u32::from_le_bytes(array::<4>(&sample[..4])?);
+                    block(&array::<32>(arg(1))?, counter, &array::<12>(&sample[4..])?)[..5].to_vec()
+                }
+                _ => return None,
+            };
+            value(Some(mask))
+        }
+        "x25519-public" => value(Some(x25519_public(&array::<32>(arg(0))?).to_vec())),
+        "x25519" => value(x25519(&array::<32>(arg(0))?, &array::<32>(arg(1))?).map(|secret| secret.to_vec())),
+        "ed25519-sign" => value(Some(ed25519_sign(&array::<32>(arg(0))?, arg(1)).to_vec())),
+        "ed25519-verify" => match array::<64>(arg(2)) {
+            Some(signature) => verdict(ed25519_verify(&array::<32>(arg(0))?, arg(1), &signature)),
+            None => Some(Answer::No),
+        },
+        "ecdh-public" => value(public(curve(name)?, arg(1))),
+        "ecdh" => value(ecdh(curve(name)?, arg(1), arg(2))),
+        "ecdsa-sign" => {
+            let digest = digest(alg(words.get(2)?)?, arg(3));
+            value(ecdsa_sign(curve(name)?, arg(2), digest.as_slice(), arg(4)))
+        }
+        "ecdsa-verify" => {
+            let curve = curve(name)?;
+            let digest = digest(alg(words.get(2)?)?, arg(3));
+            if arg(4).len() != 2 * curve.len() {
+                return Some(Answer::No);
+            }
+            let (r, s) = arg(4).split_at(curve.len());
+            verdict(ecdsa_verify(curve, arg(2), digest.as_slice(), r, s))
+        }
+        "rsa-pkcs1-verify" | "rsa-pss-verify" => {
+            let alg = alg(name)?;
+            let digest = digest(alg, arg(3));
+            let Some(key) = PublicKey::new(arg(1), arg(2)) else {
+                return Some(Answer::No);
+            };
+            verdict(if words[0] == "rsa-pss-verify" {
+                key.verify_pss(alg, digest.as_slice(), arg(4))
+            } else {
+                key.verify_pkcs1(alg, digest.as_slice(), arg(4))
+            })
+        }
+        "mlkem768-public" => value(Some(decaps_key(arg(0))?.encaps_key().to_vec())),
+        "mlkem768-encaps" => value(encaps(Size::K768, arg(0), &array::<32>(arg(1))?).map(|(mut ciphertext, secret)| {
+            ciphertext.extend_from_slice(&secret);
+            ciphertext
+        })),
+        "mlkem768-decaps" => value(decaps_key(arg(0))?.decaps(arg(1)).map(|secret| secret.to_vec())),
+        _ => None,
+    }
+}
+
+fn decaps_key(seed: &[u8]) -> Option<DecapsKey> {
+    if seed.len() != 64 {
+        return None;
+    }
+    Some(DecapsKey::from_seed(Size::K768, &array::<32>(&seed[..32])?, &array::<32>(&seed[32..])?))
+}
+
+fn main() {
+    let input = std::io::stdin();
+    let output = std::io::stdout();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if input.lock().read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if words.is_empty() {
+            continue;
+        }
+        let mut out: Vec<u8> = Vec::new();
+        match answer(&words).unwrap_or(Answer::Unknown) {
+            Answer::Bytes(bytes) => {
+                for byte in &bytes {
+                    out.push(b"0123456789abcdef"[(byte >> 4) as usize]);
+                    out.push(b"0123456789abcdef"[(byte & 15) as usize]);
+                }
+                if bytes.is_empty() {
+                    out.push(b'-');
+                }
+            }
+            Answer::Yes => out.extend_from_slice(b"ok"),
+            Answer::No => out.extend_from_slice(b"no"),
+            Answer::Unknown => out.push(b'?'),
+        }
+        out.push(b'\n');
+        output.lock().write_all(&out).unwrap();
+    }
+}

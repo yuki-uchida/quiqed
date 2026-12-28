@@ -1,0 +1,254 @@
+"""Asks the programs of both languages the questions of spec/README.md.
+
+python spec/check.py [rattle] [blood] [--only GROUP,...]     compare with the answers of the specifications
+python spec/check.py rattle blood --random COUNT [--seed N]  compare the languages with each other
+"""
+import argparse
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from toolchain import RATTLE, TOOLS, WORK
+
+HASHES = {"SHA-256": "sha256", "SHA-384": "sha384", "SHA-512": "sha512"}
+GROUPS = {}
+
+
+def group(function):
+    GROUPS[function.__name__] = function
+    return function
+
+
+def vectors(name):
+    file = json.loads((TOOLS / "wycheproof" / f"{name}_test.json").read_text(encoding="utf-8"))
+    for tests in file["testGroups"]:
+        for test in tests["tests"]:
+            yield tests, test, f"{name} {test['tcId']}"
+
+
+def number(text):
+    """A number in hex without the zeros in front."""
+    text = text.lstrip("0")
+    return "0" * (len(text) % 2) + text
+
+
+def answer(value, good=True):
+    return (value or "-") if good else "no"
+
+
+# Every group yields (name, question, answer).
+
+@group
+def hash():
+    # FIPS 180-4, examples of NIST.
+    for alg, empty, abc in [
+        ("sha256", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+        ("sha384", "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b",
+         "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"),
+        ("sha512", "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e",
+         "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"),
+    ]:
+        yield f"{alg} of nothing", ("hash", alg, "-"), empty
+        yield f"{alg} of abc", ("hash", alg, "616263"), abc
+    for alg in ["sha256", "sha384", "sha512"]:
+        for _, test, name in vectors(f"hmac_{alg}"):
+            if test["result"] == "valid" and len(test["tag"]) == 2 * int(alg[3:]) // 8:
+                yield name, ("hmac", alg, test["key"], test["msg"]), test["tag"]
+        for _, test, name in vectors(f"hkdf_{alg}"):
+            yield name, ("hkdf", alg, test["ikm"], test["salt"], test["info"], test["size"]), answer(test["okm"], test["result"] == "valid")
+
+
+@group
+def aead():
+    for file in ["aes_gcm", "chacha20_poly1305"]:
+        for tests, test, name in vectors(file):
+            alg = "chacha20poly1305" if file[0] == "c" else f"aes{tests['keySize']}gcm"
+            if (tests["ivSize"], tests["tagSize"]) != (96, 128) or alg == "aes192gcm":
+                continue  # TLS has nothing else
+            valid, common = test["result"] == "valid", (alg, test["key"], test["iv"], test["aad"])
+            yield f"{name} open", ("open", *common, test["ct"] + test["tag"]), answer(test["msg"], valid)
+            if valid:
+                yield f"{name} seal", ("seal", *common, test["msg"]), test["ct"] + test["tag"]
+    # RFC 9001, A.2, A.3 and A.5.
+    yield "client Initial", ("mask", "aes128", "9f50449e04a0e810283a1e9933adedd2", "d1b1c98dd7689fb8ec11d242b123dc9b"), "437b9aec36"
+    yield "server Initial", ("mask", "aes128", "c206b8d9b9f0f37644430b490eeaa314", "2cd0991cd25b0aac406a5816b6394100"), "2ec0d8356a"
+    yield "ChaCha20", ("mask", "chacha20", "25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4", "5e5cd55c41f69080575d7999c25a5bfb"), "aefefe7d03"
+    # FIPS 197, C.3.
+    yield "AES-256", ("mask", "aes256", "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "00112233445566778899aabbccddeeff"), "8ea2b7ca51"
+
+
+@group
+def curve():
+    for _, test, name in vectors("x25519"):
+        # RFC 8446 forbids the secret zero, which the vectors call acceptable.
+        yield name, ("x25519", test["private"], test["public"]), answer(test["shared"], test["shared"].strip("0"))
+    # RFC 7748, 6.1.
+    yield "RFC 7748", ("x25519-public", "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"), (
+        "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+    for tests, test, name in vectors("ed25519"):
+        if test["result"] != "acceptable":
+            yield name, ("ed25519-verify", tests["publicKey"]["pk"], test["msg"], test["sig"]), answer("ok", test["result"] == "valid")
+    # RFC 8032, 7.1.
+    yield "RFC 8032", ("ed25519-sign", "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", "-"), (
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+    for curve, name_ in [("p256", "secp256r1"), ("p384", "secp384r1")]:
+        size = int(curve[1:]) // 4
+        for _, test, name in vectors(f"ecdh_{name_}_ecpoint"):
+            # Compressed keys are acceptable, but TLS 1.3 forbids them.
+            private = test["private"].lstrip("0").rjust(size, "0")
+            yield name, ("ecdh", curve, private, test["public"]), answer(test["shared"], test["result"] == "valid")
+        for tests, test, name in vectors(f"ecdsa_{name_}_sha{curve[1:]}_p1363"):
+            yield name, ("ecdsa-verify", curve, f"sha{curve[1:]}", tests["publicKey"]["uncompressed"], test["msg"], test["sig"]), (
+                answer("ok", test["result"] == "valid"))
+
+
+@group
+def rsa():
+    pss = ["2048_sha256_mgf1_32", "2048_sha384_mgf1_48", "3072_sha256_mgf1_32", "4096_sha256_mgf1_32", "4096_sha384_mgf1_48", "4096_sha512_mgf1_64"]
+    for kind, names in [("pkcs1", [f"rsa_signature_{size}_sha{bits}" for size in [2048, 3072, 4096] for bits in [256, 384, 512]]),
+                        ("pss", [f"rsa_pss_{name}" for name in pss])]:
+        for tests, test, name in (vector for file in names for vector in vectors(file)):
+            key = [number(tests["publicKey"][part]) for part in ["modulus", "publicExponent"]]
+            # Acceptable is a header without its NULL, which RFC 8017 does not allow.
+            yield name, (f"rsa-{kind}-verify", HASHES[tests["sha"]], *key, test["msg"], test["sig"]), answer("ok", test["result"] == "valid")
+
+
+@group
+def mlkem():
+    for _, test, name in vectors("mlkem_768_keygen_seed"):
+        yield name, ("mlkem768-public", test["seed"]), test["ek"]
+    for _, test, name in vectors("mlkem_768_encaps"):
+        yield name, ("mlkem768-encaps", test["ek"], test["m"]), answer(test["c"] + test["K"], test["result"] == "valid")
+    for _, test, name in vectors("mlkem_768"):
+        if len(test["seed"]) == 128:
+            yield name, ("mlkem768-decaps", test["seed"], test["c"]), answer(test["K"], test["result"] == "valid")
+
+
+def random_questions(count, seed):
+    """Questions that every program can answer; most of them have an answer other than `no`."""
+    r = random.Random(seed)
+    data = lambda size: bytes(r.getrandbits(8) for _ in range(size)).hex()
+    size = lambda: r.choice([0, 1, 15, 16, 17, 55, 56, 63, 64, 65, 111, 112, 127, 128, 129, r.randrange(2000)])
+    alg = lambda: r.choice(["sha256", "sha384", "sha512"])
+    aeads = {"aes128gcm": 16, "aes256gcm": 32, "chacha20poly1305": 32}
+    masks = {"aes128": 16, "aes256": 32, "chacha20": 32}
+    curves = {"p256": 32, "p384": 48}
+
+    def sealing():
+        name = r.choice(list(aeads))
+        return ("seal", name, data(aeads[name]), data(12), data(size() % 64), data(size()))
+
+    def mask():
+        name = r.choice(list(masks))
+        return ("mask", name, data(masks[name]), data(16))
+
+    def on_curve(kind, *more):
+        name = r.choice(list(curves))
+        return (kind, name, *(data(curves[name]) if part is None else part() for part in more))
+
+    kinds = [
+        (4, lambda: ("hash", alg(), data(size()))),
+        (4, lambda: ("hmac", alg(), data(size()), data(size()))),
+        (2, lambda: ("hkdf", alg(), data(size()), data(size()), data(size() % 200), r.randrange(1, 300))),
+        (8, sealing), (4, mask),
+        (1, lambda: ("x25519", data(32), data(32))), (1, lambda: ("x25519-public", data(32))),
+        (1, lambda: ("ed25519-sign", data(32), data(size()))),
+        (1, lambda: on_curve("ecdh-public", None)),
+        (1, lambda: on_curve("ecdsa-sign", alg, None, lambda: data(size()), None)),
+        (1, lambda: ("mlkem768-public", data(64))), (1, lambda: ("mlkem768-decaps", data(64), data(1088))),
+    ]
+    for number_ in range(count):
+        question = r.choices([make for _, make in kinds], [weight for weight, _ in kinds])[0]()
+        yield f"random {number_}", question, None
+
+
+class Rattle:
+    def build(self, folder):
+        exe = folder / "rattle.exe"
+        return self.run([RATTLE / "build.cmd", "rattle/answer.rt", exe, "-O3"], ROOT), exe
+
+    def run(self, command, folder, **env):
+        return subprocess.run([str(part) for part in command], cwd=folder, env=dict(os.environ, **env), capture_output=True,
+                              encoding="utf-8", errors="replace")
+
+
+class Blood(Rattle):
+    def build(self, folder):
+        exe = folder / "blood.exe"
+        # Optimized: the arithmetic of the --dev build is many times slower.
+        return self.run([TOOLS / "bin/blood.exe", "build", "quiqed.answer.main", "--release", "-o", exe], ROOT / "blood"), exe
+
+
+LANGUAGES = {"rattle": Rattle(), "blood": Blood()}
+
+
+def line(question):
+    return " ".join(str(word) or "-" for word in question)
+
+
+def ask(exe, questions):
+    """The answers, from a few processes at the same time."""
+    lines = [line(question) for _, question, _ in questions]
+    parts = 6
+
+    def part(number_):
+        done = subprocess.run([str(exe)], input="\n".join(lines[number_::parts]) + "\n", capture_output=True, encoding="utf-8")
+        answers = done.stdout.split("\n")[:-1]
+        if done.returncode or len(answers) != len(lines[number_::parts]):
+            stopped = lines[number_::parts][len(answers)] if len(answers) < len(lines[number_::parts]) else ""
+            sys.exit(f"{exe.name} stopped with {done.returncode} at: {stopped[:300]}\n{done.stderr[-2000:]}")
+        return answers
+
+    answers = [None] * len(lines)
+    with ThreadPoolExecutor(parts) as pool:
+        for number_, some in enumerate(pool.map(part, range(parts))):
+            answers[number_::parts] = some
+    return answers
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("languages", nargs="*", choices=[[], *LANGUAGES], default=[])
+    parser.add_argument("--only", default=",".join(GROUPS), help="groups: " + ", ".join(GROUPS))
+    parser.add_argument("--random", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=1)
+    options = parser.parse_args()
+    languages = options.languages or list(LANGUAGES)
+    if options.random and len(languages) < 2:
+        sys.exit("--random compares two languages")
+    questions = list(random_questions(options.random, options.seed)) if options.random else [
+        (f"{name}: {case}", question, expected) for name in options.only.split(",") for case, question, expected in GROUPS[name]()]
+    WORK.mkdir(exist_ok=True)
+    failed = False
+    with tempfile.TemporaryDirectory(dir=WORK) as folder, ThreadPoolExecutor(2) as pool:
+        built = list(pool.map(lambda language: LANGUAGES[language].build(Path(folder)), languages))
+        for language, (result, _) in zip(languages, built):
+            if result.returncode:
+                sys.exit(f"{language} does not build\n{result.stdout[-3000:]}{result.stderr[-3000:]}")
+        answers = {language: ask(exe, questions) for language, (_, exe) in zip(languages, built)}
+    for language in languages:
+        wrong = Counter()
+        for number_, (name, question, expected) in enumerate(questions):
+            expected = answers[languages[0]][number_] if options.random else expected
+            got = answers[language][number_]
+            if got != expected or got == "?":
+                wrong[question[0]] += 1
+                if wrong[question[0]] <= 3:
+                    print(f"{language}: {name}\n  {line(question)[:300]}\n  expected {expected[:200]}\n  got      {got[:200]}")
+        print(f"{language}: {len(questions) - sum(wrong.values())} of {len(questions)} right" + "".join(f", {kind} {count} wrong" for kind, count in wrong.items()))
+        failed |= bool(wrong)
+    sys.exit(failed)
+
+
+if __name__ == "__main__":
+    main()
