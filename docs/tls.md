@@ -53,7 +53,8 @@ pub fn verify_server(trust: &Trust, name: &Name, now: u64, chain: &[Vec<u8>]) ->
 
 // schedule
 pub enum Suite { Aes128GcmSha256, Aes256GcmSha384, ChaCha20Poly1305Sha256 }  // code()、from_code()、hash()、key_len()
-pub struct Secrets { pub client: Digest, pub server: Digest }
+pub struct Secret(Digest);                       // 捨てるときに上書きする。new()、as_slice()。BloodはDigestのまま
+pub struct Secrets { pub client: Secret, pub server: Secret }
 pub fn expand_label(alg: Alg, secret: &[u8], label: &[u8], context: &[u8], out: &mut [u8]) -> bool;
 pub fn initial(dcid: &[u8]) -> Secrets;
 impl Schedule {
@@ -61,8 +62,8 @@ impl Schedule {
     pub fn handshake(&mut self, shared: &[u8], transcript: &Digest) -> Secrets;
     pub fn application(&mut self, transcript: &Digest) -> Secrets;
 }
-pub fn finished(alg: Alg, secret: &Digest, transcript: &Digest) -> Digest;
-pub fn next(alg: Alg, secret: &Digest) -> Digest;               // "quic ku"
+pub fn finished(alg: Alg, secret: &Secret, transcript: &Digest) -> Digest;
+pub fn next(alg: Alg, secret: &Secret) -> Secret;               // "quic ku"
 
 // protection。levelごとに両方向の鍵を持つ
 impl Protection {
@@ -117,7 +118,10 @@ impl<R: Random> Tls<R> {                                        // Cryptoを実�
   - 断るときのアラートは、2つの版で違ってよい。
 - RSAの秘密鍵は、読み込むときに一度署名してみて、壊れていれば断る。壊れた鍵のサーバーが起動だけして、すべてのハンドシェイクに失敗するのを防ぐ。
 - `NewSessionTicket`は形だけ確かめて捨てる。ハンドシェイク中の`CertificateRequest`には空の証明書を返す。
-- 使い終わった秘密は、上書きしてから捨てる。Rattleの最適化で消えないことは確かめられないので、約束はしない。
+- 使い終わった秘密は、上書きしてから捨てる。書き込みが最適化で消えないことは確かめられないので、約束はしない。
+  - 上書きするもの: パケット保護の鍵、IV、ヘッダーの鍵、今と次の秘密、1つ前の世代を、鍵の更新、levelの破棄、接続をあきらめるときに（AESのラウンド鍵、GHASHの表か鍵、ChaCha20の鍵も含む）。ハンドシェイクが持つものは、終わり方（完了、失敗、途中でやめる）によらない。鍵スケジュールの秘密は段ごとに、HKDFとHMACは詰め物をした鍵とそこから作ったハッシュの状態も。鍵交換の秘密鍵、証明書の秘密鍵の写し、署名のnonce、ML-KEMの種、秘密の多項式、メッセージ。サーバーが接続ごとに持つ証明書の鍵は、署名したら上書きする。
+  - 上書きしないもの: X25519、Ed25519、NISTの曲線、RSAがスタックに置く途中の値（構造体とVecに残るものは上書きする）。値を移すたびにスタックに残る写し。暗号の関数がスタックに置く作業領域（ChaChaのブロックの状態、Poly1305の1回限りの鍵、SHAのメッセージの予定表など）。呼び出し側が持つもの（鍵を読み込む元のバイト列、乱数の状態）。
+  - Rattleでは、秘密を持つ型が`Drop`で自分を上書きする。Bloodは値を捨てるときに何も実行しないので、持ち主が呼ぶ。接続をあきらめるときは`Tls.wipe`、自分で持つ秘密鍵（`ServerConfig`の`key`など）は`SigningKey.wipe`。呼ばなければ残る。ハンドシェイクの完了と失敗、鍵の更新、levelの破棄では、呼ばれなくても、そこで使い終わるものを上書きする。
 - 鍵の更新では、1つ前の鍵を次の更新まで持つ（[設計](design.md)の「経路の数によらない規則」と同じ）。RFC 9001 6.5は、更新から3 PTOまでに捨てることを勧めている（SHOULD）。この層は時計を持たず、残る害は、遅れて届いた古いパケットを長く受け付けることだけなので、従わない。
 - 相手の最初の鍵の更新は、今の鍵のパケットを1つも受け取っていなくても受け付ける。2回目からは、今の鍵のパケットが1つ届くまで受け付けない（RFC 9001 6.1）。どの鍵でも開けてはならないパケットも、復号だけはしてから捨てる（9.5）。
 - 番号と鍵の世代が合わないパケットは捨てるだけで、`KEY_UPDATE_ERROR`では閉じない。RFC 9001 6.4は閉じることを求めているので、ここは規格と違う。直すには`Crypto::open`に3つ目の結果が要る。
