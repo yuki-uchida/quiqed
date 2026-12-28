@@ -4,6 +4,7 @@ RattleとBloodのどちらにも同じ問題を出し、仕様書にある答え
 
 ```powershell
 python spec/wycheproof.py            # 公開の試験データを.tools/wycheproofに置く
+python spec/limbo.py                 # 公開の証明書の列を.tools/x509-limboに置く
 python spec/check.py rattle blood    # 仕様の答えと比べる
 python spec/check.py rattle --only aead,hash
 python spec/check.py rattle blood --random 2000   # でたらめな入力で、2つの答えを互いに比べる
@@ -52,3 +53,4 @@ python spec/check.py rattle blood --random 2000   # でたらめな入力で、2
 | `quic-open` | 暗号の種類、ハッシュ、秘密、経路ID、受け取った最大の番号（なければ`-`）、番号の位置、保護したパケット | 保護を外したパケット（タグは除く）か`no` |
 | **x509** | | |
 | `x509` | 時刻（1970年からの秒数）、`dns`か`ip`、名前（DNS名の文字のバイト列か、4または16バイトのアドレス）、信頼する証明書、相手の証明書の列 | サーバーの証明書として信頼できれば`ok`、できなければ`no`。証明書はDERで、複数あるときは`,`で区切る。相手の列は本人のものが先頭 |
+| `x509-pinned` | 時刻、信頼する証明書のSHA-256（`,`で区切る）、相手の証明書の列 | `serverCertificateHashes`と同じ条件で信頼できれば`ok`、できなければ`no` |

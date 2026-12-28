@@ -21,6 +21,8 @@ Install-QuicTool $release 'antt-x86_64-windows.zip' '727eca0bc18db157b511e32ac11
 Install-QuicTool 'anomalyco/blood/releases/download/v0.0.25' 'blood-0.0.25-windows-x86_64.zip' '5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914'
 python spec/wycheproof.py
 if ($LASTEXITCODE) { throw 'Download failed for the Wycheproof vectors' }
+python spec/limbo.py
+if ($LASTEXITCODE) { throw 'Download failed for the certificates of x509-limbo' }
 Push-Location blood
 ..\.tools\bin\blood.exe pkg fetch
 $fetched = $LASTEXITCODE

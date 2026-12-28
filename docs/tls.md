@@ -32,11 +32,12 @@ QUICの上のTLS 1.3だけを扱う。レコード層、TLS 1.2、0-RTT、セッ
 Rattleの書き方で示す。Bloodでは、同じ名前と意味をBloodの普通の書き方（`fails`、`Option`、`u64`の長さ）に直す。
 
 ```rust
-// signature
+// signature。TLSの番号は定数として持つ
 pub trait Random { fn fill(&mut self, out: &mut [u8]); }        // 誰にも当てられないバイト列
 impl PublicKey {
     pub fn from_spki(der: &[u8]) -> Option<PublicKey>;          // SubjectPublicKeyInfo
-    pub fn verify(&self, scheme: u16, message: &[u8], signature: &[u8]) -> bool; // schemeはTLSの番号。鍵と合わなければfalse
+    pub fn verify(&self, scheme: u16, message: &[u8], signature: &[u8]) -> bool; // schemeはTLSの番号。鍵と合わなければfalse。rsa_pkcs1も通るので、CertificateVerifyでは呼ぶ前に断る
+    pub fn verify_ecdsa(&self, alg: Alg, message: &[u8], signature: &[u8]) -> bool; // 証明書の署名は曲線を名指ししないため
 }
 impl SigningKey {
     pub fn from_pkcs8(der: &[u8]) -> Option<SigningKey>;        // P-256、P-384、Ed25519、RSA（2048ビット以上）

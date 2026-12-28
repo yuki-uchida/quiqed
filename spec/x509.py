@@ -1,14 +1,17 @@
 """The questions of the group `x509`: whether to trust a certificate.
 
-They are the server cases of x509-limbo (spec/limbo.py).
+They are the server cases of x509-limbo (spec/limbo.py), and certificates that are trusted by their
+fingerprint under the conditions of https://www.w3.org/TR/webtransport/#custom-certificate-requirements.
 """
 import base64
 import calendar
+import hashlib
 import ipaddress
 import json
 import sys
 import time
 from collections import Counter
+from pathlib import Path
 
 from limbo import load
 
@@ -87,7 +90,34 @@ def question(case):
             certificates(case["trusted_certs"]), certificates([case["peer_certificate"], *case["untrusted_intermediates"]]))
 
 
+def pinned():
+    """spec/pinned/NAME.der were made by
+    openssl req -x509 -newkey KIND -nodes -subj /CN=pinned -addext subjectAltName=DNS:localhost -days DAYS -outform DER
+    with P-256 for 14 and 15 days, RSA for 10, P-384 and Ed25519 for 1."""
+    read = lambda name: (Path(__file__).parent / "pinned" / f"{name}.der").read_bytes()
+    hash_ = lambda data: hashlib.sha256(data).hexdigest()
+    made = 1798466212  # When the last of them became valid.
+    day = 86400
+    good = read("days14")
+    for name, time_, hashes, chain, answer in [
+        ("fourteen days", made, [hash_(good)], [good], "ok"),
+        ("another fingerprint first", made, ["00" * 32, hash_(good)], [good], "ok"),
+        ("the last second", made - 2 + 14 * day, [hash_(good)], [good], "ok"),
+        ("a second later", made - 1 + 14 * day, [hash_(good)], [good], "no"),
+        ("a second too early", made - 3, [hash_(good)], [good], "no"),
+        ("not this fingerprint", made, [hash_(good[:-1])], [good], "no"),
+        ("only the second certificate has it", made, [hash_(good)], [read("p384"), good], "no"),
+        ("something behind it", made, [hash_(good)], [good, read("p384")], "ok"),
+        ("fifteen days", made, [hash_(read("days15"))], [read("days15")], "no"),
+        ("RSA", made, [hash_(read("rsa"))], [read("rsa")], "no"),
+        ("P-384", made, [hash_(read("p384"))], [read("p384")], "ok"),
+        ("Ed25519", made, [hash_(read("ed"))], [read("ed")], "ok"),
+    ]:
+        yield f"pinned, {name}", ("x509-pinned", time_, ",".join(hashes), ",".join(der.hex() for der in chain)), answer
+
+
 def questions():
+    yield from pinned()
     cases = [case for case in json.loads(load())["testcases"] if case["validation_kind"] == "SERVER"]
     expected = {case["id"]: "ok" if case["expected_result"] == "SUCCESS" else "no" for case in cases}
     for table, ours in [(STRICTER, "no"), (LAXER, "ok")]:
