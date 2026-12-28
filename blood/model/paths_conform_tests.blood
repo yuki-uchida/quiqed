@@ -50,8 +50,10 @@ pub struct Quiet { pub m: quiqed.model.paths.Paths }
 
 fn quiet_model() -> Quiet {
     // With `good` naming both lines, the frame model marks every frame that moves the connection
-    // on.
-    Quiet { m: quiqed.model.paths.Paths { mistake: .Correct, good: 3, strict: false } }
+    // on. `any_line`, so that the engine is also asked for a second path on a line.
+    Quiet {
+        m: quiqed.model.paths.Paths { mistake: .Correct, good: 3, any_line: true, frames: 2, strict: false },
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -179,9 +181,11 @@ impl verify.Model<Seen, Step> for Quiet {
             if s.status(C, p) == quiqed.model.paths.UNUSED { ids_left = true }
         }
         for line: u8 in 0..2u8 {
-            if ids_left && !client_on(s, line) {
-                out.push(Step.Open { line })
-                if verify.Model.step(q, x, Step.DeadOpen { line }) is .Some(_) { out.push(Step.DeadOpen { line }) }
+            if !ids_left { break }
+            out.push(Step.Open { line })
+            // The line dies whole, so not under a path that is there.
+            if !client_on(s, line) && verify.Model.step(q, x, Step.DeadOpen { line }) is .Some(_) {
+                out.push(Step.DeadOpen { line })
             }
         }
         let draining = false
@@ -270,6 +274,7 @@ enum Cut {
     None
     From { side: u8 }
     Line { line: u8 }
+    All
 }
 
 @derive(Copy)
@@ -346,7 +351,7 @@ fn Pair.exchange(mut pair: Pair, cut: Cut) -> bool {
         out.clear()
         let .Some(route) = pair.client.transmit(pair.now, mut out) else { break }
         sent = true
-        let lost = match cut { .None => false, .From { side } => side == C, .Line { line } => route == line.to_u32() }
+        let lost = match cut { .None => false, .From { side } => side == C, .Line { line } => route == line.to_u32(), .All => true }
         if !lost { pair.server.receive(pair.now, route, mut out) }
         pair.note()
     }
@@ -354,7 +359,7 @@ fn Pair.exchange(mut pair: Pair, cut: Cut) -> bool {
         out.clear()
         let .Some(route) = pair.server.transmit(pair.now, mut out) else { break }
         sent = true
-        let lost = match cut { .None => false, .From { side } => side == S, .Line { line } => route == line.to_u32() }
+        let lost = match cut { .None => false, .From { side } => side == S, .Line { line } => route == line.to_u32(), .All => true }
         if !lost { pair.client.receive(pair.now, route, mut out) }
         pair.note()
     }
@@ -609,29 +614,100 @@ test "once the network is quiet, the engine is where the model is, after every s
     proof.assert_proved()
 }
 
-// The client opens on line 1, closes path 0, and line 1 dies `grace` microseconds later while
-// line 0 stays up. Whether the client gets a path on line 0 within a minute.
-fn reopens(grace: u64) -> bool needs { std.test.Asserts } {
-    let pair = new_pair(30_000)
-    assert(pair.open(1) is .Some(_))
-    pair.settle()
-    assert(pair.close(C, 0))
-    pair.run_for(.None, grace)
-    for _ in 0..60 {
-        pair.run_for(.Line { line: 1 }, 1_000_000)
-        if pair.open(0) is .Some(_) { return true }
+// ---------------------------------------------------------------------------
+// Ways to be left without a path
+// ---------------------------------------------------------------------------
+
+// Both ends have a validated path on the line that neither has closed.
+fn Pair.has_path(pair: Pair, line: u8) -> bool {
+    for p: u8 in 0..IDS {
+        if pair.client.path_index(p.to_u32()) is .Some(i) && pair.server.path_index(p.to_u32()) is .Some(j) {
+            let up = pair.client.paths[i].validated && pair.client.paths[i].abandon_code.is_none()
+                && pair.server.paths[j].validated && pair.server.paths[j].abandon_code.is_none()
+            if up && pair.client.paths[i].route == line.to_u32() { return true }
+        }
     }
     false
 }
 
-test "a path closed well before the other line dies is replaced on the line that is up" {
-    assert(reopens(1_000_000))
+// The other line is down and this one up: whether the client has a path on it within a minute,
+// asking for one again and again.
+fn Pair.regains(mut pair: Pair, line: u8) -> bool {
+    for _ in 0..60 {
+        pair.run_for(.Line { line: 1u8 - line }, 1_000_000)
+        if pair.has_path(line) { return true }
+        let _ = pair.open(line)
+    }
+    false
 }
 
-// The shortest way into the state that the frame model calls "cut off". design.md lets the
-// application close a path while another validated one exists, and MAX_PATH_ID rises only once
-// the closed path is dropped, which needs a frame to get through on that other path.
-@skip("found: stranded until the idle timeout; needs a spare path ID or a change to design.md")
-test "a path closed just before the other line dies is replaced on the line that is up" {
-    assert(reopens(0))
+fn two_paths() -> Pair needs { std.test.Asserts } {
+    let pair = new_pair(30_000)
+    assert(pair.open(1) is .Some(_))
+    pair.settle()
+    pair
+}
+
+test "a path closed just before the other line dies is replaced" {
+    let pair = two_paths()
+    assert(pair.close(C, 0))
+    assert(pair.regains(0))
+}
+
+test "a path that both sides close just before the other line dies is replaced" {
+    let pair = two_paths()
+    assert(pair.close(C, 0))
+    assert(pair.close(S, 0))
+    assert(pair.regains(0))
+}
+
+test "a close while the other path is silent leaves the client a way" {
+    let pair = new_pair(30_000)
+    // The second path sends PINGs, which is how it notices that its line is dead.
+    pair.client.config.keep_alive = .Some(200_000)
+    assert(pair.open(1) is .Some(_))
+    pair.settle()
+    pair.run_for(.Line { line: 1 }, 2_000_000)
+    let silent = match pair.client.path_index(1) { .Some(i) => pair.client.paths[i].suspect, .None => false }
+    assert(silent)
+    assert(pair.close(C, 0))
+    assert(pair.regains(0))
+}
+
+test "a line that dies during the validation of its path is used when the other line dies" {
+    let pair = new_pair(30_000)
+    assert(pair.open(1) is .Some(_))
+    // Gives up the new path, and line 0 dies before the server hears of that.
+    pair.run(.Line { line: 1 }, .Abandoned { p: 1 })
+    assert(pair.regains(1))
+}
+
+// What one spare path ID does not cover. A change that does fails these, and turns them around.
+
+test "left over: two closes in a row, then the other line dies" {
+    let pair = two_paths()
+    assert(pair.close(C, 0))
+    let .Some(spare) = pair.open(0) else {
+        assert(false)
+        return
+    }
+    assert(pair.close(C, spare.to_u8()))
+    assert(!pair.regains(0))
+}
+
+test "left over: two attempts on a dead line while the only path is down" {
+    let pair = new_pair(30_000)
+    for attempt: u8 in 1..3u8 {
+        assert(pair.open(1) is .Some(_))
+        pair.run(.All, .Abandoned { p: attempt })
+    }
+    assert(pair.open(1) is .None)
+    // Line 1 comes back, line 0 does not.
+    assert(!pair.regains(1))
+}
+
+test "left over: the server closes the path on the line that stays up" {
+    let pair = two_paths()
+    assert(pair.close(S, 0))
+    assert(!pair.regains(0))
 }
