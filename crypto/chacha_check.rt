@@ -1,0 +1,64 @@
+#![dialect(Rust)]
+mod chacha;
+mod constant_time;
+
+use crate::chacha::{block, ChaCha20Poly1305, Poly1305};
+
+/// With the factor 1, the tag is the sum of the blocks and 2^128 for each, modulo 2^130 - 5.
+fn sums() {
+    let sum = |blocks: &[u128]| {
+        let mut key = [0; 64];
+        key[0] = 1;
+        let mut poly = Poly1305::new(&key);
+        for block in blocks {
+            poly.update(&block.to_le_bytes());
+        }
+        u128::from_le_bytes(poly.finish())
+    };
+    // n (2^129 - 1). Every second 2^129 makes 2^130, which is 5.
+    for n in 1..12 {
+        assert_eq!(sum(&vec![u128::MAX; n]), (n as u128 / 2 * 5).wrapping_sub(n as u128));
+    }
+    // 2^130 - 2 - k, on both sides of 2^130 - 5.
+    for k in 0..8u128 {
+        let expected = if k <= 3 { 3 - k } else { u128::MAX - 1 - k };
+        assert_eq!(sum(&[u128::MAX, u128::MAX - k]), expected);
+    }
+}
+
+fn main() {
+    sums();
+    // RFC 8439, section 2.8.2. The tag depends on every byte before it.
+    let mut key = [0; 32];
+    for i in 0..32 {
+        key[i] = 0x80 + i as u8;
+    }
+    let nonce = [7, 0, 0, 0, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47];
+    let aad = [0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7];
+    let message = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    let expected = 0x1ae10b594f09e26a7e902ecbd0600691u128.to_be_bytes();
+    let aead = ChaCha20Poly1305::new(&key).unwrap();
+    let mut data = message.to_vec();
+    assert_eq!(aead.seal(&nonce, &aad, &mut data), expected);
+    assert_eq!(data[..4], [0xd3, 0x1a, 0x8d, 0x34]);
+    assert!(aead.open(&nonce, &aad, &mut data, &expected));
+    assert_eq!(data, message.to_vec());
+
+    // A wrong tag for every length around the blocks of both parts.
+    for len in 0..130 {
+        let mut data = vec![7; len];
+        let mut tag = aead.seal(&nonce, &data.clone(), &mut data);
+        let sealed = data.clone();
+        assert!(aead.open(&nonce, &vec![7; len], &mut data, &tag));
+        assert_eq!(data, vec![7; len]);
+        tag[len % 16] ^= 1 << (len % 8);
+        data = sealed;
+        assert!(!aead.open(&nonce, &vec![7; len], &mut data, &tag));
+        assert_eq!(data, vec![0; len]);
+    }
+
+    // The counter fills its 32 bits, as the samples for header protection do.
+    assert!(block(&key, u32::MAX, &nonce) != block(&key, 0, &nonce));
+    assert!(ChaCha20Poly1305::new(&key[..31]).is_none());
+    println!("chacha ok");
+}
