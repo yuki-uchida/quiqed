@@ -100,6 +100,8 @@ struct SendSide {
 struct RecvSide {
     buffer: RecvBuffer,
     limit: u64,
+    // The highest limit in a frame that left, which is what binds the peer.
+    told: u64,
     reset: Option<u64>,
     stopped: Option<u64>,
     final_size: Option<u64>,
@@ -133,6 +135,7 @@ impl RecvSide {
         Self {
             buffer: RecvBuffer::new(),
             limit,
+            told: limit,
             reset: None,
             stopped: None,
             final_size: None,
@@ -149,6 +152,7 @@ pub struct Streams {
     next_peer: [u64; 2],
     accept_next: [u64; 2],
     announced_streams: [u64; 2],
+    told_streams: [u64; 2],
     open_blocked: [bool; 2],
     streams_blocked_at: [Option<u64>; 2],
     local_bidi_local: u64,
@@ -162,6 +166,7 @@ pub struct Streams {
     conn_received: u64,
     conn_consumed: u64,
     announced_data: u64,
+    told_data: u64,
     conn_window: u64,
     data_blocked_at: Option<u64>,
     buffered: u64,
@@ -215,6 +220,7 @@ impl Streams {
             next_peer: [0; 2],
             accept_next: [0; 2],
             announced_streams: announced,
+            told_streams: announced,
             open_blocked: [false; 2],
             streams_blocked_at: [None; 2],
             local_bidi_local: local.initial_max_stream_data_bidi_local,
@@ -228,6 +234,7 @@ impl Streams {
             conn_received: 0,
             conn_consumed: 0,
             announced_data: local.initial_max_data,
+            told_data: local.initial_max_data,
             conn_window: local.initial_max_data,
             data_blocked_at: None,
             buffered: 0,
@@ -453,7 +460,8 @@ impl Streams {
                 Ok(self.streams.contains_key(&id))
             };
         }
-        if seq >= self.announced_streams[idx] {
+        // RFC 9000 section 4: only a limit that the peer was told can be broken or kept.
+        if seq >= self.told_streams[idx] {
             return Err(0x04);
         }
         if seq >= self.next_peer[idx] {
@@ -683,7 +691,7 @@ impl Streams {
             return Err(0x07);
         };
         let old_received = self.conn_received;
-        let max_data = self.announced_data;
+        let max_data = self.told_data;
         let growth: u64;
         let release: u64;
         let readable: bool;
@@ -700,7 +708,7 @@ impl Streams {
                 return Err(0x06);
             }
             let potential = end.saturating_sub(recv.buffer.highest());
-            if end > recv.limit || potential > max_data.saturating_sub(old_received) {
+            if end > recv.told || potential > max_data.saturating_sub(old_received) {
                 return Err(0x03);
             }
             let old_readable = recv.buffer.readable();
@@ -747,7 +755,7 @@ impl Streams {
             return Ok(());
         }
         let old_received = self.conn_received;
-        let max_data = self.announced_data;
+        let max_data = self.told_data;
         let growth: u64;
         let release: u64;
         let readable: bool;
@@ -763,7 +771,7 @@ impl Streams {
                 return Err(0x06);
             }
             let potential = final_size.saturating_sub(recv.buffer.highest());
-            if final_size > recv.limit || potential > max_data.saturating_sub(old_received) {
+            if final_size > recv.told || potential > max_data.saturating_sub(old_received) {
                 return Err(0x03);
             }
             let was_ended = recv.ended;
@@ -908,6 +916,7 @@ impl Streams {
                     if !encode::numbers(out, limit, &[0x10, self.announced_data]) {
                         return;
                     }
+                    self.told_data = self.announced_data;
                     self.control.remove(&next);
                     sent.push(StreamRecord::MaxData);
                 }
@@ -917,6 +926,7 @@ impl Streams {
                     if !encode::numbers(out, limit, &[kind, self.announced_streams[idx]]) {
                         return;
                     }
+                    self.told_streams[idx] = self.announced_streams[idx];
                     self.control.remove(&next);
                     sent.push(StreamRecord::MaxStreams(dir));
                 }
@@ -936,6 +946,9 @@ impl Streams {
                         Some(v) => {
                             if !encode::numbers(out, limit, &[0x11, id, v]) {
                                 return;
+                            }
+                            if let Some(recv) = self.recv_mut(id) {
+                                recv.told = v;
                             }
                             self.control.remove(&next);
                             sent.push(StreamRecord::MaxStreamData(id));

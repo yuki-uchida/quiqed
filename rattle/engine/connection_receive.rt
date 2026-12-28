@@ -7,7 +7,7 @@ use super::packet::{self, PacketType};
 use super::params::{self};
 use super::path_frames::{self, PathFrame};
 use super::ranges::RangeSet;
-use super::recovery::persistent_congestion;
+use super::recovery::{persistent_congestion, Rtt};
 
 // RFC 9000 section 10.3: no datagram shorter than this is a stateless reset.
 const MIN_RESET_LEN: usize = 21;
@@ -442,6 +442,10 @@ impl<C: Crypto> Connection<C> {
                     let ranges = ack_ranges(ack)?;
                     return self.on_ack(SpaceId::Path(*path), ack, &ranges, now);
                 }
+                // RFC 9000 section 13.1: nothing was ever sent on a path that has not been used.
+                if self.pending.contains_key(path) || *path > self.prepared {
+                    return Err(PROTOCOL_VIOLATION);
+                }
             }
             PathFrame::Abandon { path, code } => self.on_path_abandon(now, *path, *code),
             PathFrame::Backup { path, sequence } => self.on_path_status(*path, *sequence, true),
@@ -453,7 +457,7 @@ impl<C: Crypto> Connection<C> {
                 id,
                 token,
             } => {
-                let max_ack = self.peer_max_ack_delay();
+                let period = self.validation_period();
                 if let Some(p) = self.paths.get_mut(path) {
                     if p.abandon_code.is_some() {
                         return Ok(());
@@ -462,7 +466,7 @@ impl<C: Crypto> Connection<C> {
                     p.remote_ids.add(*sequence, *retire_prior_to, id, token)?;
                     if let (true, Some(token)) = (waited, p.challenge) {
                         // Only now can the challenge leave.
-                        p.challenge(now, token, max_ack);
+                        p.challenge(now, token, period);
                     }
                 } else if let Some(unused) = self.unused_path(*path) {
                     unused
@@ -678,30 +682,35 @@ impl<C: Crypto> Connection<C> {
                 retire_prior,
                 cid,
                 reset_token,
-            } => match self.paths.get_mut(&0) {
-                Some(p) if p.abandon_code.is_none() => {
-                    p.remote_ids.add(*sequence, *retire_prior, cid, reset_token)
+            } => {
+                // RFC 9000 section 19.15: we send this peer a zero-length connection ID.
+                if self.peer_scid.as_ref().map_or(false, |id| id.is_empty()) {
+                    return Err(PROTOCOL_VIOLATION);
                 }
-                _ => Ok(()),
-            },
+                match self.paths.get_mut(&0) {
+                    Some(p) if p.abandon_code.is_none() => {
+                        p.remote_ids.add(*sequence, *retire_prior, cid, reset_token)
+                    }
+                    _ => Ok(()),
+                }
+            }
             Frame::RetireConnectionId(sequence) => self.on_retire(0, *sequence, dcid),
             Frame::Datagram(data) => {
                 let bound = self.config.datagram_buffer;
+                let size = queued_size(data);
                 let was_empty = self.datagrams_in.is_empty();
-                if self.datagram_bytes_in.saturating_add(data.len()) > bound {
-                    // Full queue: make room by dropping the oldest datagram.
-                    while self.datagram_bytes_in.saturating_add(data.len()) > bound {
-                        match self.datagrams_in.pop_front() {
-                            Some(old) => {
-                                self.datagram_bytes_in =
-                                    self.datagram_bytes_in.saturating_sub(old.len())
-                            }
-                            None => break,
+                // Full queue: make room by dropping the oldest datagram.
+                while self.datagram_bytes_in.saturating_add(size) > bound {
+                    match self.datagrams_in.pop_front() {
+                        Some(old) => {
+                            self.datagram_bytes_in =
+                                self.datagram_bytes_in.saturating_sub(queued_size(&old))
                         }
+                        None => break,
                     }
                 }
-                if self.datagram_bytes_in.saturating_add(data.len()) <= bound {
-                    self.datagram_bytes_in = self.datagram_bytes_in.saturating_add(data.len());
+                if self.datagram_bytes_in.saturating_add(size) <= bound {
+                    self.datagram_bytes_in = self.datagram_bytes_in.saturating_add(size);
                     self.datagrams_in.push_back(data.to_vec());
                     if was_empty {
                         self.events.push_back(Event::DatagramReceived);
@@ -1110,6 +1119,12 @@ impl<C: Crypto> Connection<C> {
         self.state = State::Draining { until };
         self.events.push_back(Event::Closed(Reason::Peer(close)));
         self.close_paths.clear();
+    }
+
+    // RFC 9000 section 8.2.4: the larger of the current PTO and that of a new path.
+    pub fn validation_period(&self) -> u64 {
+        let new = Rtt::new(self.config.initial_rtt);
+        self.largest_pto().max(new.pto(self.peer_max_ack_delay()))
     }
 
     // Of the open paths; the last one may be closed when the connection ends with it.

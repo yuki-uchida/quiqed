@@ -43,7 +43,7 @@ CHECKS = {
     "nonces match Rattle": lambda: run(sys.executable, "proof/check_nonce.py"),
     "nonce check finds a reused number": lambda: run(sys.executable, "proof/check_nonce.py", "--mutate"),
     "Blood port matches Rattle": lambda: run(sys.executable, "interop/compare_engines.py"),
-    "Blood comparison finds a broken set": lambda: run(sys.executable, "interop/compare_engines.py", "--mutate"),
+    "Blood comparison finds planted mistakes": lambda: run(sys.executable, "interop/compare_engines.py", "--mutate"),
     "interoperability runner finds out programs that pretend": lambda: run(sys.executable, "interop/run.py", "--mutate"),
 }
 
