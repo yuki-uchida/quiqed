@@ -1,1 +1,429 @@
 //! Public and private keys of certificates, and the signatures of TLS.
+use super::der::{single, Reader, INTEGER, OCTET_STRING, OID, SEQUENCE};
+use crate::crypto::curve25519::{ed25519_public, ed25519_sign, ed25519_verify};
+use crate::crypto::hash::{digest, Alg};
+use crate::crypto::hmac::Hmac;
+use crate::crypto::montgomery::{from_bytes, minus, multiply_add, to_bytes};
+use crate::crypto::nist_curves::{ecdsa_sign, ecdsa_verify, public, Curve};
+use crate::crypto::rsa;
+
+/// The numbers TLS has for signatures (RFC 8446, 4.2.3).
+pub const ECDSA_SECP256R1_SHA256: u16 = 0x0403;
+pub const ECDSA_SECP384R1_SHA384: u16 = 0x0503;
+pub const ED25519: u16 = 0x0807;
+pub const RSA_PSS_RSAE_SHA256: u16 = 0x0804;
+pub const RSA_PSS_RSAE_SHA384: u16 = 0x0805;
+pub const RSA_PSS_RSAE_SHA512: u16 = 0x0806;
+pub const RSA_PKCS1_SHA256: u16 = 0x0401;
+pub const RSA_PKCS1_SHA384: u16 = 0x0501;
+pub const RSA_PKCS1_SHA512: u16 = 0x0601;
+
+/// The content of each `AlgorithmIdentifier` of a key: rsaEncryption, id-ecPublicKey with its curve,
+/// and id-Ed25519 (RFC 3279, 5480 and 8410).
+const RSA_KEY: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00];
+const P256_KEY: &[u8] = &[
+    0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+];
+const P384_KEY: &[u8] = &[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
+const ED25519_KEY: &[u8] = &[0x06, 0x03, 0x2b, 0x65, 0x70];
+
+/// Bytes nobody can guess.
+pub trait Random {
+    fn fill(&mut self, out: &mut [u8]);
+}
+
+/// The key of a certificate.
+#[derive(Clone)]
+pub struct PublicKey {
+    kind: Kind,
+}
+
+#[derive(Clone)]
+enum Kind {
+    Ecdsa(Curve, Vec<u8>),
+    Ed25519([u8; 32]),
+    /// The key, and n and e to compare it by.
+    Rsa(rsa::PublicKey, Vec<u8>, Vec<u8>),
+}
+
+impl PartialEq for PublicKey {
+    fn eq(&self, other: &PublicKey) -> bool {
+        match (&self.kind, &other.kind) {
+            (Kind::Ecdsa(curve, point), Kind::Ecdsa(other_curve, other_point)) => curve == other_curve && point == other_point,
+            (Kind::Ed25519(key), Kind::Ed25519(other_key)) => key == other_key,
+            (Kind::Rsa(_, n, e), Kind::Rsa(_, other_n, other_e)) => n == other_n && e == other_e,
+            _ => false,
+        }
+    }
+}
+
+fn rsa_key(n: &[u8], e: &[u8]) -> Option<PublicKey> {
+    Some(PublicKey { kind: Kind::Rsa(rsa::PublicKey::new(n, e)?, n.to_vec(), e.to_vec()) })
+}
+
+/// An uncompressed point. Whether it lies on the curve is checked when it is used.
+fn ec_key(curve: Curve, point: &[u8]) -> Option<PublicKey> {
+    if point.len() != 1 + 2 * curve.len() || point[0] != 4 {
+        return None;
+    }
+    Some(PublicKey { kind: Kind::Ecdsa(curve, point.to_vec()) })
+}
+
+fn ed25519_key(bytes: &[u8]) -> Option<PublicKey> {
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut key = [0; 32];
+    key.copy_from_slice(bytes);
+    Some(PublicKey { kind: Kind::Ed25519(key) })
+}
+
+/// r and s out of `SEQUENCE { INTEGER, INTEGER }`, each as long as a number of the curve, one after
+/// the other.
+fn raw_signature(curve: Curve, signature: &[u8]) -> Option<Vec<u8>> {
+    let mut numbers = Reader::new(single(signature, SEQUENCE)?);
+    let len = curve.len();
+    let mut out = vec![0; 2 * len];
+    for end in [len, 2 * len] {
+        let number = numbers.unsigned()?;
+        if number.len() > len {
+            return None;
+        }
+        out[end - number.len()..end].copy_from_slice(number);
+    }
+    numbers.end()?;
+    Some(out)
+}
+
+fn der_signature(raw: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for number in raw.chunks(raw.len() / 2) {
+        let mut start = 0;
+        while start + 1 < number.len() && number[start] == 0 {
+            start += 1;
+        }
+        let sign = (number[start] >= 0x80) as usize;
+        body.push(INTEGER);
+        body.push((sign + number.len() - start) as u8);
+        if sign == 1 {
+            body.push(0);
+        }
+        body.extend_from_slice(&number[start..]);
+    }
+    // P-384 is the longest curve used here, and its two numbers take less than 128 bytes.
+    let mut out = vec![SEQUENCE, body.len() as u8];
+    out.extend_from_slice(&body);
+    out
+}
+
+impl PublicKey {
+    /// From a `SubjectPublicKeyInfo`.
+    pub fn from_spki(der: &[u8]) -> Option<PublicKey> {
+        let mut info = Reader::new(single(der, SEQUENCE)?);
+        let algorithm = info.read(SEQUENCE)?;
+        let key = info.bytes()?;
+        info.end()?;
+        if algorithm == RSA_KEY {
+            let mut numbers = Reader::new(single(key, SEQUENCE)?);
+            let n = numbers.unsigned()?;
+            let e = numbers.unsigned()?;
+            numbers.end()?;
+            rsa_key(n, e)
+        } else if algorithm == P256_KEY {
+            ec_key(Curve::P256, key)
+        } else if algorithm == P384_KEY {
+            ec_key(Curve::P384, key)
+        } else if algorithm == ED25519_KEY {
+            ed25519_key(key)
+        } else {
+            None
+        }
+    }
+
+    pub fn is_rsa(&self) -> bool {
+        match &self.kind {
+            Kind::Rsa(..) => true,
+            _ => false,
+        }
+    }
+
+    /// ECDSA with any hash, as certificates have it: their algorithm names no curve.
+    pub fn verify_ecdsa(&self, alg: Alg, message: &[u8], signature: &[u8]) -> bool {
+        let Kind::Ecdsa(curve, point) = &self.kind else {
+            return false;
+        };
+        let Some(raw) = raw_signature(*curve, signature) else {
+            return false;
+        };
+        let (r, s) = raw.split_at(curve.len());
+        ecdsa_verify(*curve, point, digest(alg, message).as_slice(), r, s)
+    }
+
+    /// `scheme` is a number of TLS; false if it does not fit the key. The handshake of TLS 1.3 must
+    /// not offer the `RSA_PKCS1` numbers, which are only for certificates.
+    pub fn verify(&self, scheme: u16, message: &[u8], signature: &[u8]) -> bool {
+        match (&self.kind, scheme) {
+            (Kind::Ecdsa(Curve::P256, _), ECDSA_SECP256R1_SHA256) => self.verify_ecdsa(Alg::Sha256, message, signature),
+            (Kind::Ecdsa(Curve::P384, _), ECDSA_SECP384R1_SHA384) => self.verify_ecdsa(Alg::Sha384, message, signature),
+            (Kind::Ed25519(key), ED25519) => {
+                if signature.len() != 64 {
+                    return false;
+                }
+                let mut fixed = [0; 64];
+                fixed.copy_from_slice(signature);
+                ed25519_verify(key, message, &fixed)
+            }
+            (Kind::Rsa(key, _, _), _) => {
+                let (alg, pss) = match scheme {
+                    RSA_PSS_RSAE_SHA256 => (Alg::Sha256, true),
+                    RSA_PSS_RSAE_SHA384 => (Alg::Sha384, true),
+                    RSA_PSS_RSAE_SHA512 => (Alg::Sha512, true),
+                    RSA_PKCS1_SHA256 => (Alg::Sha256, false),
+                    RSA_PKCS1_SHA384 => (Alg::Sha384, false),
+                    RSA_PKCS1_SHA512 => (Alg::Sha512, false),
+                    _ => return false,
+                };
+                let hash = digest(alg, message);
+                if pss {
+                    key.verify_pss(alg, hash.as_slice(), signature)
+                } else {
+                    key.verify_pkcs1(alg, hash.as_slice(), signature)
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+enum Secret {
+    Ecdsa(Curve, Vec<u8>),
+    Ed25519([u8; 32]),
+    Rsa(rsa::PrivateKey),
+}
+
+/// A private key with its public key.
+pub struct SigningKey {
+    secret: Secret,
+    public: PublicKey,
+}
+
+fn wipe(secret: &mut [u8]) {
+    for byte in secret {
+        *byte = 0;
+    }
+}
+
+impl Drop for SigningKey {
+    fn drop(&mut self) {
+        match &mut self.secret {
+            Secret::Ecdsa(_, d) => wipe(d),
+            Secret::Ed25519(seed) => wipe(seed),
+            Secret::Rsa(key) => {
+                for number in [&mut key.p, &mut key.q, &mut key.dp, &mut key.dq, &mut key.coefficient] {
+                    wipe(number);
+                }
+            }
+        }
+    }
+}
+
+/// `ECPrivateKey` (RFC 5915).
+fn ec_secret(curve: Curve, algorithm: &[u8], key: &[u8]) -> Option<SigningKey> {
+    let mut fields = Reader::new(single(key, SEQUENCE)?);
+    if fields.integer()? != [1] {
+        return None;
+    }
+    let d = fields.read(OCTET_STRING)?;
+    // The curve, if it is named again, is the object identifier that ends the algorithm.
+    if let Some(named) = fields.optional(0xa0)? {
+        if single(named, OID)? != single(&algorithm[9..], OID)? {
+            return None;
+        }
+    }
+    let stated = fields.optional(0xa1)?;
+    fields.end()?;
+    if d.len() != curve.len() {
+        return None;
+    }
+    let point = public(curve, d)?;
+    if let Some(stated) = stated {
+        let mut bits = Reader::new(stated);
+        if bits.bytes()? != point.as_slice() {
+            return None;
+        }
+        bits.end()?;
+    }
+    Some(SigningKey { secret: Secret::Ecdsa(curve, d.to_vec()), public: ec_key(curve, &point)? })
+}
+
+/// `stated` is the public key that PKCS #8 may carry beside the private one (RFC 8410).
+fn ed25519_secret(key: &[u8], stated: Option<&[u8]>) -> Option<SigningKey> {
+    let bytes = single(key, OCTET_STRING)?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut seed = [0; 32];
+    seed.copy_from_slice(bytes);
+    let point = ed25519_public(&seed);
+    if let Some(stated) = stated {
+        // The content of a bit string: no unused bits, then the key.
+        if stated.len() != 33 || stated[0] != 0 || stated[1..] != point {
+            return None;
+        }
+    }
+    Some(SigningKey { secret: Secret::Ed25519(seed), public: ed25519_key(&point)? })
+}
+
+/// `RSAPrivateKey` (RFC 8017, A.1.2) with two primes.
+fn rsa_secret(key: &[u8]) -> Option<SigningKey> {
+    let mut fields = Reader::new(single(key, SEQUENCE)?);
+    if !fields.unsigned()?.is_empty() {
+        return None;
+    }
+    let n = fields.unsigned()?;
+    let e = fields.unsigned()?;
+    fields.unsigned()?; // d, which signing by the primes does not need
+    let p = fields.unsigned()?;
+    let q = fields.unsigned()?;
+    let dp = fields.unsigned()?;
+    let dq = fields.unsigned()?;
+    let coefficient = fields.unsigned()?;
+    fields.end()?;
+    // The other numbers are found out by the first signature, which is verified before it is given out.
+    let product = multiply_add(&from_bytes::<64>(p)?, &from_bytes::<64>(q)?, &[0; 64]);
+    if product != from_bytes::<128>(n)?.to_vec() {
+        return None;
+    }
+    let private = rsa::PrivateKey::new(n, e, p, q, dp, dq, coefficient)?;
+    Some(SigningKey { secret: Secret::Rsa(private), public: rsa_key(n, e)? })
+}
+
+/// The orders of the curves in limbs, the lowest first.
+const P256_ORDER: [u64; 6] = [0xf3b9cac2fc632551, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000, 0, 0];
+const P384_ORDER: [u64; 6] = [
+    0xecec196accc52973, 0x581a0db248b0a77a, 0xc7634d81f4372ddf, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff,
+];
+
+fn hmac(key: &[u8], alg: Alg, parts: &[&[u8]]) -> Vec<u8> {
+    let mut mac = Hmac::new(alg, key);
+    for part in parts {
+        mac.update(part);
+    }
+    mac.finish().as_slice().to_vec()
+}
+
+/// ECDSA with the nonce of RFC 6979 (3.2) and `extra` as the additional data of its section 3.6;
+/// gives r and s, one after the other. Key and message alone fix the nonce, so that a weak random
+/// source cannot repeat one for two messages, and the extra bytes make a fault or a side channel
+/// meet another nonce each time.
+pub fn sign_ecdsa(curve: Curve, alg: Alg, private: &[u8], message: &[u8], extra: &[u8]) -> Option<Vec<u8>> {
+    let order = match curve {
+        Curve::P256 => P256_ORDER,
+        Curve::P384 => P384_ORDER,
+        Curve::P521 => return None,
+    };
+    let len = curve.len();
+    let hash = digest(alg, message);
+    // bits2octets: the leftmost bits of the hash value, modulo the order.
+    let take = hash.as_slice().len().min(len);
+    let mut reduced = vec![0; len];
+    reduced[len - take..].copy_from_slice(&hash.as_slice()[..take]);
+    let (less, negative) = minus(&from_bytes::<6>(&reduced)?, &order);
+    if negative == 0 {
+        reduced = to_bytes(&less, len);
+    }
+
+    let mut v = vec![1; alg.len()];
+    let mut k = vec![0; alg.len()];
+    for separator in [0u8, 1] {
+        k = hmac(&k, alg, &[&v, &[separator], private, &reduced, extra]);
+        v = hmac(&k, alg, &[&v]);
+    }
+    let mut signature = None;
+    // A nonce is out of range once in 2^32 times or less.
+    for _ in 0..8 {
+        let mut nonce = Vec::new();
+        while nonce.len() < len {
+            v = hmac(&k, alg, &[&v]);
+            nonce.extend_from_slice(&v);
+        }
+        signature = ecdsa_sign(curve, private, hash.as_slice(), &nonce[..len]);
+        wipe(&mut nonce);
+        if signature.is_some() {
+            break;
+        }
+        k = hmac(&k, alg, &[&v, &[0]]);
+        v = hmac(&k, alg, &[&v]);
+    }
+    wipe(&mut k);
+    wipe(&mut v);
+    signature
+}
+
+impl SigningKey {
+    /// From PKCS #8 (RFC 5958): P-256, P-384, Ed25519, or RSA of 2048 bits or more. A key whose
+    /// public part does not fit its private part is refused.
+    pub fn from_pkcs8(der: &[u8]) -> Option<SigningKey> {
+        let mut info = Reader::new(single(der, SEQUENCE)?);
+        let version = info.integer()?;
+        if version != [0] && version != [1] {
+            return None;
+        }
+        let algorithm = info.read(SEQUENCE)?;
+        let key = info.read(OCTET_STRING)?;
+        info.optional(0xa0)?; // attributes
+        let stated = if version == [1] { info.optional(0x81)? } else { None };
+        info.end()?;
+        if algorithm == RSA_KEY {
+            rsa_secret(key)
+        } else if algorithm == P256_KEY {
+            ec_secret(Curve::P256, algorithm, key)
+        } else if algorithm == P384_KEY {
+            ec_secret(Curve::P384, algorithm, key)
+        } else if algorithm == ED25519_KEY {
+            ed25519_secret(key, stated)
+        } else {
+            None
+        }
+    }
+
+    /// The signatures this key can make, the preferred one first.
+    pub fn schemes(&self) -> &'static [u16] {
+        match &self.secret {
+            Secret::Ecdsa(Curve::P256, _) => &[ECDSA_SECP256R1_SHA256],
+            Secret::Ecdsa(..) => &[ECDSA_SECP384R1_SHA384],
+            Secret::Ed25519(_) => &[ED25519],
+            Secret::Rsa(_) => &[RSA_PSS_RSAE_SHA256, RSA_PSS_RSAE_SHA384, RSA_PSS_RSAE_SHA512],
+        }
+    }
+
+    pub fn sign<R: Random>(&self, scheme: u16, message: &[u8], random: &mut R) -> Option<Vec<u8>> {
+        if !self.schemes().contains(&scheme) {
+            return None;
+        }
+        let alg = match scheme {
+            ECDSA_SECP384R1_SHA384 | RSA_PSS_RSAE_SHA384 => Alg::Sha384,
+            RSA_PSS_RSAE_SHA512 => Alg::Sha512,
+            _ => Alg::Sha256,
+        };
+        match &self.secret {
+            Secret::Ecdsa(curve, d) => {
+                let mut extra = [0; 32];
+                random.fill(&mut extra);
+                Some(der_signature(&sign_ecdsa(*curve, alg, d, message, &extra)?))
+            }
+            // The nonce of Ed25519 comes from key and message by itself.
+            Secret::Ed25519(seed) => Some(ed25519_sign(seed, message).to_vec()),
+            Secret::Rsa(key) => {
+                let mut salt = vec![0; alg.len()];
+                random.fill(&mut salt);
+                key.sign_pss(alg, digest(alg, message).as_slice(), &salt)
+            }
+        }
+    }
+
+    /// To see whether a certificate belongs to this key.
+    pub fn public_key(&self) -> PublicKey {
+        self.public.clone()
+    }
+}
