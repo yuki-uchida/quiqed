@@ -234,6 +234,26 @@ priv fn World.line_up(w: World, line: u64) -> bool {
     w.net.up(line, 0, w.now) && w.net.up(line, 1, w.now)
 }
 
+priv fn World.long_silent(w: World, id: u32) -> bool {
+    let idle = w.s.idle_ms * 1000
+    if idle == 0 {
+        return false
+    }
+    // The next probe and its answer.
+    let wait = std.num.max(w.pto(), SECOND) + 2 * w.r()
+    for p in w.client.conn.paths {
+        if p.id == id && w.now + wait >= p.last_received + idle {
+            return true
+        }
+    }
+    for p in w.server.conn.paths {
+        if p.id == id && w.now + wait >= p.last_received + idle {
+            return true
+        }
+    }
+    false
+}
+
 // Ends loss, duplication, jitter and cuts, except for the lines that the scenario leaves cut.
 // One line with a path of both sides is always restored.
 priv fn World.heal(mut w: World) {
@@ -256,6 +276,19 @@ priv fn World.heal(mut w: World) {
         // Path 0 is all there is before the handshake ends.
         let line = if common.len() > 0 && w.client.conn.handshake_confirmed { common[0].1 } else { 0 }
         w.net.restore(line)
+    }
+    // A path that has been silent for the idle timeout is rightly given up, whether or not its
+    // line is back, so it must not be the only one left.
+    let fresh = false
+    for c in common {
+        if w.line_up(c.1) && !w.long_silent(c.0) {
+            fresh = true
+        }
+    }
+    if !fresh {
+        for c in common {
+            w.net.restore(c.1)
+        }
     }
     w.client.pause_until = 0
     w.server.pause_until = 0
@@ -629,6 +662,26 @@ priv fn World.leaving(w: World, id: u32) -> bool {
     false
 }
 
+// The path's own timer may run far longer than the network's, after one late sample.
+priv fn due_to_go(p: quiqed.engine.connection.Path, now: u64) -> bool {
+    match p.abandon_deadline {
+        .Some(d) => d > now && d <= now + 3 * p.rtt.pto(A),
+        .None => false,
+    }
+}
+
+// After a rebinding the server knows the new address only once the client sends from it.
+priv fn World.address_unknown(w: World) -> bool {
+    for p in w.server.conn.paths {
+        let route = p.route.to_u64()
+        let line = route % quiqed.simulation.scenario.LINES
+        if route / quiqed.simulation.scenario.LINES != w.net.lines[line].generation.to_u64() {
+            return true
+        }
+    }
+    false
+}
+
 // What has to hold once nothing is under way any more.
 priv fn World.check_settled(mut w: World) {
     let client = open_ids(w.client)
@@ -644,12 +697,12 @@ priv fn World.check_settled(mut w: World) {
         }
     }
     for p in w.client.conn.paths {
-        if p.abandon_code.is_some() && !w.leaving(p.id) {
+        if p.abandon_code.is_some() && !w.leaving(p.id) && !due_to_go(p, w.now) {
             w.fail("paths left", "the client never dropped the closed path ${p.id}")
         }
     }
     for p in w.server.conn.paths {
-        if p.abandon_code.is_some() && !w.leaving(p.id) {
+        if p.abandon_code.is_some() && !w.leaving(p.id) && !due_to_go(p, w.now) {
             w.fail("paths left", "the server never dropped the closed path ${p.id}")
         }
     }
@@ -687,8 +740,9 @@ priv fn quiet_problem(
     if streams.conn_consumed != streams.conn_received {
         return .Some(("flow control", "${who} consumed ${streams.conn_consumed} of ${streams.conn_received} bytes of closed streams"))
     }
-    // A path on a line that stays cut keeps probing, and the others answer for it.
-    if w.s.keep_alive.is_none() && w.s.stay_cut == 0 {
+    // A path whose line stays cut, or whose peer moved unseen, keeps probing, and the others
+    // answer for it.
+    if w.s.keep_alive.is_none() && w.s.stay_cut == 0 && !w.address_unknown() {
         for p in h.conn.paths {
             if w.line_up(p.route.to_u64() % quiqed.simulation.scenario.LINES) && p.congestion.in_flight != 0 {
                 return .Some(("leak", "${who} has ${p.congestion.in_flight} bytes in flight on path ${p.id} with nothing under way"))
@@ -834,7 +888,7 @@ priv fn World.advance_phase(mut w: World) {
                 }
                 .Some(q) => {
                     let all_up = w.s.stay_cut == 0
-                    if w.s.keep_alive.is_none() && all_up {
+                    if w.s.keep_alive.is_none() && all_up && !w.address_unknown() {
                         w.seen.settled_quiet = true
                         if w.net.sent != q.1 {
                             w.fail("not quiet", "${w.net.sent - q.1} datagrams in a second with nothing to do")
