@@ -18,7 +18,8 @@ def run(*command, cwd=ROOT, **env):
 CHECKS = {
     "Rattle modules": lambda: run(sys.executable, "rattle/check.py"),
     "Rattle answers of the specifications": lambda: run(sys.executable, "spec/check.py", "rattle", "--only", "hash,aead,curve,rsa,mlkem,tls,x509"),
-    "Blood answers of the specifications": lambda: run(sys.executable, "spec/check.py", "blood", "--only", "mlkem"),
+    "Blood answers of the specifications": lambda: run(sys.executable, "spec/check.py", "blood", "--only", "hash,aead,curve,rsa,mlkem"),
+    "Rattle and Blood give the same answers": lambda: run(sys.executable, "spec/check.py", "rattle", "blood", "--random", "4000"),
     "Blood tests": lambda: run(TOOLS / "bin/blood.exe", "test", cwd=ROOT / "blood"),
     "AnTT proofs": lambda: run(TOOLS / "antt-x86_64-windows/antt.exe", "check", "proof", "--no-cache"),
     "receive model matches Rattle": lambda: run(sys.executable, "proof/check_receive.py"),
