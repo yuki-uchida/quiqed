@@ -1,0 +1,400 @@
+namespace quiqed.model.keys_conform
+
+// The real packet protection on both sides, and the engine's own decision of when an update may
+// start (`KeyPhase`), next to the model of keys_tests.blood. After every step the model's state is
+// read back from the real ones: the generation from the send secret, the numbers from what the
+// protection and `KeyPhase` remember. Two walks: every order up to a depth, and every state and
+// step of smaller bounds, however long the way there.
+//
+// Not compared: the connection around them (which number a packet gets, which ACKs it carries,
+// when the engine asks: `key_update_after`), and packets the model has no word for.
+
+const A: u8 = 0
+// A short header: the first byte, a connection ID of 4 bytes, a packet number of 1.
+const PN_AT: u64 = 5
+const GENERATIONS: u64 = 4
+
+@derive(Copy)
+priv struct Held {
+    code: u16
+}
+
+pub struct Real {
+    m: quiqed.model.keys.Keys
+    // Side A is the client.
+    keys: Vec<quiqed.tls.protection.Protection>
+    phase: Vec<quiqed.engine.connection.KeyPhase>
+    confirmed: [bool; 2]
+    big: [u8; 4]
+    closed: u8
+    held: Vec<Held>
+    // The bytes of each packet in flight, in the order of `held`.
+    bytes: Vec<Vec<u8>>
+    // Something the model has no word for.
+    odd: bool
+    // Whether the packet of the last delivery opened.
+    opened: bool
+}
+
+// What no step changes.
+pub struct Fixed {
+    // The send secrets of each side, one per generation.
+    chain: Vec<quiqed.crypto.hash.Digest>
+    // Packets sealed by a stranger in the place of each side's peer, by side, phase bit, path and
+    // number.
+    forged: Vec<Vec<u8>>
+}
+
+const NUMBERS: u64 = 8
+
+fn secrets(dcid: str) -> quiqed.tls.schedule.Secrets { quiqed.tls.schedule.initial(std.bytes.of_str(dcid)) }
+
+fn protection(side: quiqed.engine.crypto.Side, secret: quiqed.tls.schedule.Secrets) -> quiqed.tls.protection.Protection {
+    let p = quiqed.tls.protection.Protection.new(side, std.bytes.of_str("original"))
+    p.install(.OneRtt, .Aes128GcmSha256, secret)
+    p
+}
+
+fn new_phase() -> quiqed.engine.connection.KeyPhase {
+    quiqed.engine.connection.KeyPhase { current: false, packets: 0, acked: false, start: Vec.new() }
+}
+
+fn Fixed.new() -> Fixed {
+    let honest = secrets("honest")
+    let chain: Vec<quiqed.crypto.hash.Digest> = Vec.new()
+    for side: u8 in 0..2u8 {
+        let s = if side == A { honest.client } else { honest.server }
+        for _ in 0..GENERATIONS {
+            chain.push(s)
+            s = quiqed.tls.schedule.next(.Sha256, s)
+        }
+    }
+    let forged: Vec<Vec<u8>> = Vec.new()
+    for side: u8 in 0..2u8 {
+        let peer: quiqed.engine.crypto.Side = if side == A { .Server } else { .Client }
+        for phase: u8 in 0..2u8 {
+            let stranger = protection(peer, secrets("stranger"))
+            if phase == 1u8 { stranger.update_keys() }
+            for path: u32 in 0..2u32 {
+                for pn: u64 in 0..NUMBERS {
+                    let packet = plain(phase == 1u8, pn.to_u8(), [0u8; 2])
+                    if pn > 0 {
+                        let sealed = stranger.seal(.OneRtt, .Some(path), pn, PN_AT, mut packet)
+                        assert sealed
+                    }
+                    forged.push(packet)
+                }
+            }
+        }
+    }
+    Fixed { chain, forged }
+}
+
+fn Real.new(m: quiqed.model.keys.Keys) -> Real {
+    let honest = secrets("honest")
+    let keys: Vec<quiqed.tls.protection.Protection> = Vec.new()
+    keys.push(protection(.Client, honest))
+    keys.push(protection(.Server, honest))
+    let phase: Vec<quiqed.engine.connection.KeyPhase> = Vec.new()
+    phase.push(new_phase())
+    phase.push(new_phase())
+    Real { m, keys, phase, confirmed: [true, false], big: [0u8; 4], closed: 0, held: Vec.new(), bytes: Vec.new(), odd: false, opened: false }
+}
+
+fn same(a: quiqed.crypto.hash.Digest, b: quiqed.crypto.hash.Digest) -> bool {
+    std.slice.eq(a.as_slice(), b.as_slice())
+}
+
+// The generation of a side's send keys.
+fn Real.gen(r: Real, f: Fixed, side: u64) -> u8 {
+    if r.keys[side].one_rtt is .Some(o) {
+        for g: u64 in 0..GENERATIONS {
+            if same(o.send_secret, f.chain[side * GENERATIONS + g]) { return g.to_u8() }
+        }
+    }
+    255
+}
+
+// What the real side remembers, as the model says it. The other fields have to agree with these.
+fn Real.side(mut r: Real, f: Fixed, side: u64) -> quiqed.model.keys.Side {
+    let gen = r.gen(f, side)
+    let phase = r.keys[side].key_phase()
+    if r.keys[side].one_rtt is .Some(o) {
+        let next = gen.to_u64() + 1
+        let peer_next = next < GENERATIONS && same(o.next_secret, f.chain[(1 - side) * GENERATIONS + next])
+        if !peer_next || o.previous.is_some() != (gen > 0u8) || phase != (gen & 1u8 == 1u8) { r.odd = true }
+    } else {
+        r.odd = true
+    }
+    // Until its next packet the engine still counts for the keys before the peer's update.
+    let current = r.phase[side].current == phase
+    let out = quiqed.model.keys.Side {
+        gen,
+        confirmed: r.confirmed[side],
+        acked: current && r.phase[side].acked,
+        sent: [0u8; 2],
+        start: [0u8; 2],
+        low: [0u8; 2],
+        big: [r.big[side * 2], r.big[side * 2 + 1]],
+    }
+    for e in r.keys[side].one_rtt_sent { out.sent[e.path.to_u64()] = (e.next_pn - 1).to_u8() }
+    for e in r.keys[side].seen { out.low[e.path.to_u64()] = e.low.to_u8() }
+    if current {
+        for q: u32 in 0..2u32 {
+            if r.phase[side].start_of(q) is .Some(pn) { out.start[q.to_u64()] = pn.to_u8() }
+        }
+    }
+    out
+}
+
+fn Real.observe(mut r: Real, f: Fixed) -> quiqed.model.keys.State {
+    let a = r.side(f, 0)
+    let b = r.side(f, 1)
+    let s = quiqed.model.keys.State { side: [a, b], net: [0u16; 3], closed: r.closed, bad: 0 }
+    for held in r.held {
+        for i: u64 in 0..quiqed.model.keys.SLOTS {
+            // Sorted downwards, as the model keeps them.
+            if held.code > s.net[i] {
+                let j = quiqed.model.keys.SLOTS - 1
+                while j > i {
+                    s.net[j] = s.net[j - 1]
+                    j -= 1
+                }
+                s.net[i] = held.code
+                break
+            }
+        }
+    }
+    if r.odd { s.bad = 255 }
+    s
+}
+
+fn plain(phase: bool, pn: u8, ack: [u8; 2]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push(if phase { 0x44u8 } else { 0x40u8 })
+    out.push_bytes(b"cid!")
+    out.push(pn)
+    out.push(ack[0])
+    out.push(ack[1])
+    for _ in 0..18 { out.push(pn) }
+    out
+}
+
+fn largest(pn: u8) -> Option<u64> { if pn == 0u8 { .None } else { .Some(pn.to_u64()) } }
+
+// Whether side `side` opens a copy of these bytes.
+fn Real.opens(mut r: Real, side: u64, path: u8, bytes: Vec<u8>) -> bool {
+    let copy = bytes.clone()
+    let big = largest(r.big[side * 2 + path.to_u64()])
+    r.keys[side].open(.OneRtt, .Some(path.to_u32()), big, PN_AT, mut copy) is .Some(_)
+}
+
+fn Real.send(mut r: Real, f: Fixed, side: u8, path: u8, update: bool) -> bool {
+    let i = side.to_u64()
+    let x = r.side(f, i)
+    let most = if side == A { r.m.send_a } else { r.m.send_b }
+    if x.sent[0] + x.sent[1] >= most || r.closed == path + 1u8 || r.held.len() >= r.m.flight.to_u64() {
+        return false
+    }
+    if update {
+        // The engine's decision. A peer of another kind may make its first update without an ACK.
+        let engine = r.phase[i].may_update(r.keys[i].key_phase(), r.confirmed[i])
+        let eager = r.m.eager && x.gen == 0u8 && r.confirmed[i]
+        if x.gen >= r.m.updates || !(engine || eager) { return false }
+        r.keys[i].update_keys()
+    }
+    let phase = r.keys[i].key_phase()
+    let _ = r.phase[i].follow(phase)
+    let pn = x.sent[path.to_u64()] + 1u8
+    let packet = plain(phase, pn, x.big)
+    if !r.keys[i].seal(.OneRtt, .Some(path.to_u32()), pn.to_u64(), PN_AT, mut packet) { r.odd = true }
+    r.phase[i].note_start(path.to_u32(), pn.to_u64())
+    let code = quiqed.model.keys.Packet { from: side, path, pn, gen: r.gen(f, i), ack: x.big }.code()
+    r.held.push(Held { code })
+    r.bytes.push(packet)
+    true
+}
+
+fn Real.find(r: Real, code: u16) -> Option<u64> {
+    for i: u64 in 0..r.held.len() {
+        if r.held[i].code == code { return .Some(i) }
+    }
+    .None
+}
+
+fn Real.remove(mut r: Real, at: u64) {
+    let _ = r.held.try_remove(at)
+    let _ = r.bytes.try_remove(at)
+}
+
+fn Real.deliver(mut r: Real, code: u16) -> bool {
+    let .Some(at) = r.find(code) else { return false }
+    let p = quiqed.model.keys.packet_of(code)
+    let side = (1u8 - p.from).to_u64()
+    let copy = r.bytes[at].clone()
+    r.remove(at)
+    let slot = side * 2 + p.path.to_u64()
+    let big = largest(r.big[slot])
+    r.opened = false
+    let .Some(opened) = r.keys[side].open(.OneRtt, .Some(p.path.to_u32()), big, PN_AT, mut copy) else { return true }
+    r.opened = true
+    if opened.pn != p.pn.to_u64() || copy[opened.start] != p.ack[0] || copy[opened.start + 1] != p.ack[1] { r.odd = true }
+    if p.pn > r.big[slot] { r.big[slot] = p.pn }
+    for q: u8 in 0..2u8 {
+        // The engine has no path left to take an ACK for.
+        if r.closed != q + 1u8 && p.ack[q.to_u64()] != 0u8 {
+            r.phase[side].note_ack(q.to_u32(), p.ack[q.to_u64()].to_u64())
+        }
+    }
+    true
+}
+
+// Neither a packet of a stranger nor one in flight with the phase bit turned opens.
+fn Real.forge(mut r: Real, f: Fixed, to: u8, path: u8, old: bool) -> bool {
+    if r.closed == path + 1u8 { return false }
+    let side = to.to_u64()
+    let pn = if old { 1u8 } else { r.big[side * 2 + path.to_u64()] + 1u8 }
+    let other: u64 = if r.keys[side].key_phase() { 0 } else { 1 }
+    let at = ((side * 2 + other) * 2 + path.to_u64()) * NUMBERS + pn.to_u64()
+    if r.opens(side, path, f.forged[at]) { r.odd = true }
+    for i: u64 in 0..r.held.len() {
+        let p = quiqed.model.keys.packet_of(r.held[i].code)
+        if p.from == to || p.path != path { continue }
+        let turned = r.bytes[i].clone()
+        // Header protection is a mask, so this turns the bit under it.
+        turned[0] ^= 0x04
+        if r.opens(side, path, turned) { r.odd = true }
+    }
+    true
+}
+
+fn Real.apply(mut r: Real, f: Fixed, a: quiqed.model.keys.Act) -> bool {
+    match a {
+        .Confirm { side } => {
+            if r.confirmed[side.to_u64()] { return false }
+            r.confirmed[side.to_u64()] = true
+            true
+        }
+        .Send { side, path, update } => r.send(f, side, path, update),
+        .Deliver { code } => r.deliver(code),
+        .Lose { code } => {
+            let .Some(at) = r.find(code) else { return false }
+            r.remove(at)
+            true
+        }
+        .Forge { to, path, old } => r.forge(f, to, path, old),
+        .Close { path } => {
+            if !r.m.closes || r.closed != 0u8 { return false }
+            r.closed = path + 1u8
+            for side: u64 in 0..2 { r.phase[side].remove_start(path.to_u32()) }
+            let i: u64 = 0
+            while i < r.held.len() {
+                if quiqed.model.keys.packet_of(r.held[i].code).path == path { r.remove(i) } else { i += 1 }
+            }
+            true
+        }
+    }
+}
+
+// Whether the model lets this delivery open. A packet that opens may leave no other trace.
+fn arrives(m: quiqed.model.keys.Keys, s: quiqed.model.keys.State, code: u16) -> bool {
+    let p = quiqed.model.keys.packet_of(code)
+    let x = s.side[(1u8 - p.from).to_u64()]
+    m.opens_with(x, p.path, p.pn, p.gen & 1u8, p.gen) != quiqed.model.keys.FORGED
+}
+
+// Takes every action from `s` on a copy of the real pair. The first disagreement leaves its
+// steps in `trail` and ends the walk. With `memo` each state is left only once.
+fn walk(
+    m: quiqed.model.keys.Keys,
+    f: Fixed,
+    s: quiqed.model.keys.State,
+    real: Real,
+    depth: u64,
+    memo: bool,
+    mut seen: Map<quiqed.model.keys.State, bool>,
+    mut trail: Vec<quiqed.model.keys.Act>,
+    mut steps: u64,
+) -> bool {
+    if depth == 0 { return true }
+    let actions: Vec<quiqed.model.keys.Act> = Vec.new()
+    verify.Model.actions(m, s, mut actions)
+    for a in actions {
+        let r = real.clone()
+        let taken = r.apply(f, a)
+        let next = verify.Model.step(m, s, a)
+        let want = next ?? s
+        let got = r.observe(f)
+        let opens = if a is .Deliver { code } { arrives(m, s, code) } else { r.opened }
+        if taken != next.is_some() || got != want || r.opened != opens {
+            trail.push(a)
+            let _ = dbg("model takes it: ${next.is_some()}, the real code: ${taken}; opens: ${opens}, ${r.opened}")
+            let _ = dbg(describe(want))
+            let _ = dbg(describe(got))
+            return false
+        }
+        if next is .None { continue }
+        steps += 1
+        // A step that changes nothing leads nowhere new.
+        if want == s { continue }
+        if memo {
+            if seen.contains(want) { continue }
+            seen.insert(want, true)
+        }
+        trail.push(a)
+        if !walk(m, f, want, r, depth - 1, memo, mut seen, mut trail, mut steps) { return false }
+        trail.truncate(trail.len() - 1)
+    }
+    true
+}
+
+fn describe(s: quiqed.model.keys.State) -> str {
+    let text = "closed ${s.closed} bad ${s.bad}"
+    for i: u64 in 0..2 {
+        let x = s.side[i]
+        text = "${text}; ${quiqed.model.keys.who(i.to_u8())}: keys ${x.gen} confirmed ${x.confirmed} acked ${x.acked} sent ${x.sent[0]}/${x.sent[1]} start ${x.start[0]}/${x.start[1]} low ${x.low[0]}/${x.low[1]} big ${x.big[0]}/${x.big[1]}"
+    }
+    for code in s.net {
+        if code != 0u16 { text = "${text}; in flight ${quiqed.model.keys.packet_name(quiqed.model.keys.packet_of(code))}" }
+    }
+    text
+}
+
+fn conforms(m: quiqed.model.keys.Keys, depth: u64, memo: bool) needs { std.test.Asserts } {
+    let f = Fixed.new()
+    let real = Real.new(m)
+    let first = quiqed.model.keys.start()
+    assert(real.observe(f) == first)
+    let seen: Map<quiqed.model.keys.State, bool> = Map.new()
+    let trail: Vec<quiqed.model.keys.Act> = Vec.new()
+    let steps: u64 = 0
+    let agree = walk(m, f, first, real, depth, memo, mut seen, mut trail, mut steps)
+    if !agree {
+        for a in trail { let _ = dbg(verify.Named.action_name(m, a)) }
+    }
+    let _ = dbg("keys ${m.send_a}+${m.send_b}, eager ${m.eager}, depth ${depth}, states once ${memo}: ${steps} steps agree, ${seen.len()} states")
+    assert(agree)
+}
+
+fn bounds(eager: bool, send_a: u8, send_b: u8) -> quiqed.model.keys.Keys {
+    quiqed.model.keys.Keys {
+        mistake: .Correct, eager, send_a, send_b, flight: 2, updates: 2, closes: true, forge: true, converge: false,
+    }
+}
+
+@timeout(ms: 300_000)
+test "every order of six steps gives the same on the real keys" {
+    conforms(bounds(true, 3, 3), 6, false)
+}
+
+// Our engine against itself: two updates, with packets of both left behind.
+@timeout(ms: 300_000)
+test "every state of the engine's rules gives the same on the real keys" {
+    conforms(bounds(false, 3, 2), 100, true)
+}
+
+// Against a peer that makes its first update without an ACK.
+@timeout(ms: 300_000)
+test "every state gives the same on the real keys against a peer that updates at once" {
+    conforms(bounds(true, 2, 2), 100, true)
+}
