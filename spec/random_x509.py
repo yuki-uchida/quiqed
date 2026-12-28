@@ -1534,6 +1534,8 @@ def pinned_only(w):
         return None
     how = r.choice(["span", "span", "span", "hash", "order", "kind"])
     if how == "span":
+        if isinstance(w.leaf.not_before, bytes):
+            return None
         total = r.choice([14 * 86400, 14 * 86400 + 1, 14 * 86400 - 1, 15 * 86400, 0, 1, -1])
         w.leaf.not_after = w.leaf.not_before + total
         if not w.leaf.not_before <= w.now <= w.leaf.not_after:
@@ -1558,7 +1560,7 @@ def chain(seed, number):
     """Chain `number` of a seed: what was done to it, its question, and whether nothing was done."""
     r = random.Random(f"{seed} {number}")
     world = World(r, pinned=r.random() < 0.08)
-    wanted_changes = r.choices([0, 1, 2, 3], [10, 60, 20, 10])[0]
+    wanted_changes = r.choices([0, 1, 2, 3], [13, 57, 20, 10])[0]
     done = ["more intermediates than a path may have"] if len(world.cas) > 9 else []
     wanted_changes += len(done)
     weights = [weight for weight, _ in CHANGES]
