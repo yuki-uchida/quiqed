@@ -328,6 +328,8 @@ priv fn Server.client_hello<R: quiqed.tls.signature.Random>(
     }
     let exchanged = quiqed.tls.messages.respond(group, share, mut random)
     let .Some((own, shared)) = exchanged else { fail quiqed.tls.messages.alert(quiqed.tls.messages.ILLEGAL_PARAMETER) }
+    // The secrets of this flight go however it ends.
+    defer std.mem.volatile_zero(mut shared)
     s.transcript.add(message)
     let bytes = [0u8; 32]
     random.fill(mut bytes)
@@ -335,8 +337,9 @@ priv fn Server.client_hello<R: quiqed.tls.signature.Random>(
     let hello = hello_of(bytes, offer.suite, quiqed.tls.messages.encode_server_share(answer))
     s.transcript.add(hello)
     let schedule = quiqed.tls.schedule.Schedule.new(alg)
+    defer schedule.wipe()
     let secrets = schedule.handshake(shared, s.transcript.hash(alg))
-    std.mem.volatile_zero(mut shared)
+    defer secrets.wipe()
 
     let extensions: Vec<quiqed.tls.messages.Extension> = []
     let one: [Vec<u8>; 1] = [offer.protocol.clone()]
@@ -362,6 +365,7 @@ priv fn Server.client_hello<R: quiqed.tls.signature.Random>(
     let mac = quiqed.tls.schedule.finished(alg, secrets.server, s.transcript.hash(alg))
     s.put(mut flight, quiqed.tls.messages.FINISHED, mac.as_slice())
     let application = schedule.application(s.transcript.hash(alg))
+    defer application.wipe()
     s.expected = quiqed.tls.schedule.finished(alg, secrets.client, s.transcript.hash(alg))
 
     s.server_name = offer.server_name.clone()
@@ -370,12 +374,9 @@ priv fn Server.client_hello<R: quiqed.tls.signature.Random>(
     s.first = .None
     s.state = .Finished
     out.push(.Send(.Initial, hello))
-    out.push(.Install(.Handshake, offer.suite, secrets))
+    out.push(.Install(.Handshake, offer.suite, Box.new(secrets.clone())))
     out.push(.Send(.Handshake, flight))
-    out.push(.Install(.OneRtt, offer.suite, application))
-    quiqed.tls.messages.wipe_secrets(mut secrets)
-    quiqed.tls.messages.wipe_secrets(mut application)
-    std.mem.volatile_zero(mut schedule.secret.bytes)
+    out.push(.Install(.OneRtt, offer.suite, Box.new(application.clone())))
 }
 
 // A ServerHello or HelloRetryRequest; `share` is the data of its key_share.
