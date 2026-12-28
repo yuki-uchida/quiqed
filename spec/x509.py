@@ -177,6 +177,12 @@ def named(name, wanted=None):
     return change
 
 
+def fingerprinted(question):
+    """The same server, trusted by its fingerprint alone."""
+    server = bytes.fromhex(question[5].split(",")[0])
+    return "x509-pinned", question[1], hashlib.sha256(server).hexdigest(), server.hex()
+
+
 def decided():
     """Cases that random_x509.py found the languages to differ on, or that they both had wrong, with the answer of the
     RFC or of docs/tls.md."""
@@ -213,6 +219,12 @@ def decided():
     ]
     for name, answer, change in cases:
         yield f"decided, {name}", small(change), answer
+    pins = [
+        # RFC 5280, 4.1: Extensions is a SEQUENCE SIZE (1..MAX).
+        ("an empty list of extensions", "no", lambda root, ca, server: server.fields.update(extensions=made.tlv(0xA3, made.seq()))),
+    ]
+    for name, answer, change in pins:
+        yield f"decided, pinned, {name}", fingerprinted(small(change)), answer
 
 
 def questions():
