@@ -124,6 +124,8 @@ priv struct Draft {
     twice: bool
     /// What stands between the key and the extensions.
     ids: Vec<u8>
+    /// The serial number, with its tag.
+    serial: Vec<u8>
 }
 
 priv fn draft(move key: quiqed.tls.signature.SigningKey, subject: str, issuer: str) -> Draft {
@@ -144,6 +146,7 @@ priv fn draft(move key: quiqed.tls.signature.SigningKey, subject: str, issuer: s
         unknown_critical: false,
         twice: false,
         ids: [],
+        serial: [0x02, 0x01, 0x01],
     }
 }
 
@@ -263,12 +266,11 @@ priv fn write(d: Draft, signer: quiqed.tls.signature.SigningKey) -> Vec<u8> {
     let list = extensions_of(d)
     let extensions: Vec<u8> = if list.len() == 0 { [] } else { element(0xa3, [sequence([list.view_of()]).view_of()]) }
     let version = element(0xa0, [integer(d.version).view_of()])
-    let serial = integer(1)
     let issuer = distinguished_name(d.issuer)
     let validity = sequence([moment(d.not_before).view_of(), moment(d.not_after).view_of()])
     let subject = distinguished_name(d.subject)
     let tbs = sequence([
-        version.view_of(), serial.view_of(), algorithm.view_of(), issuer.view_of(), validity.view_of(),
+        version.view_of(), d.serial.view_of(), algorithm.view_of(), issuer.view_of(), validity.view_of(),
         subject.view_of(), public.spki(), d.ids.view_of(), extensions.view_of(),
     ])
     let signature = signer.sign(scheme, tbs, mut Fixed { byte: 7 }) ?? []
@@ -780,6 +782,19 @@ priv fn judged(w: World) -> Option<u8> {
 test "a path of eight intermediates is found, and no longer one" {
     assert judged(plain(8)).is_none()
     assert judged(plain(9)) == .Some(UNKNOWN_CA)
+}
+
+test "a serial number may be negative or zero, but has its shortest form" {
+    for good in [b"\x02\x01\xff"[..], b"\x02\x01\x00"[..], b"\x02\x02\xff\x7f"[..]] {
+        let w = plain(0)
+        w.drafts[0].serial = good.to_vec()
+        assert judged(w).is_none()
+    }
+    for bad in [b"\x02\x00"[..], b"\x02\x02\x00\x01"[..], b"\x02\x02\xff\x80"[..]] {
+        let w = plain(0)
+        w.drafts[0].serial = bad.to_vec()
+        assert judged(w) == .Some(BAD_CERTIFICATE)
+    }
 }
 
 test "a certificate with a unique identifier is refused" {

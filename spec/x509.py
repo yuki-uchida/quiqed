@@ -222,6 +222,8 @@ def decided():
         # RFC 5280, 4.2.1.6 and 4.2.1.10: a GeneralName is one of nine choices, and a directoryName a Name.
         ("a GeneralName of no choice", "no", lambda root, ca, server: server.alternatives.append(made.tlv(0x89, b"x"))),
         ("a subtree that is no Name", "no", constrained_to([], excluded=[made.directory(made.NULL)])),
+        # RFC 5280, 4.1.2.2: users should handle serial numbers that are negative or zero.
+        ("a negative serial number", "ok", lambda root, ca, server: setattr(server, "serial", -1)),
     ]
     for name, answer, change in cases:
         yield f"decided, {name}", small(change), answer
