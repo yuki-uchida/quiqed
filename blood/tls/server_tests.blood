@@ -425,6 +425,13 @@ test "the signature is one the client takes, or the handshake fails" {
     assert r.hello() == alert(40)
 }
 
+// An identity of one byte with its age, and a binder of 32 bytes (RFC 8446, 4.2.11).
+priv fn psk(identity: u8) -> Vec<u8> {
+    let out: Vec<u8> = [0, 7, 0, 1, identity, 0, 0, 0, 0, 0, 33, 32]
+    out.push_bytes(Vec.filled(32, 0u8))
+    out
+}
+
 // The answer of a fresh server to the ClientHello after `change`.
 priv fn changed(change: (mut Caller) -> ()) -> u64 {
     let r = Call.plain()
@@ -546,7 +553,7 @@ priv fn second(change: (mut Caller) -> ()) -> u64 {
     let r = Call.plain()
     r.caller.set(21, .Some([0, 0]))
     r.caller.set(45, .Some([1, 1]))
-    r.caller.set(41, .Some([9]))
+    r.caller.set(41, .Some(psk(9)))
     r.caller.offer([0x001d])
     assert r.asked(0x11ec)
     r.caller.offer([0x11ec])
@@ -559,7 +566,7 @@ test "the second ClientHello differs only where it may" {
     assert second({ c => c.set(21, .None) }) == 0
     assert second({ c => c.set(21, .Some([0, 0, 0, 0])) }) == 0
     assert second({ c => c.set(41, .None) }) == 0
-    assert second({ c => c.set(41, .Some([8, 8])) }) == 0
+    assert second({ c => c.set(41, .Some(psk(8))) }) == 0
 
     assert second({ c => c.hello.random[0] ^= 1 }) == alert(47)
     assert second({ c => c.hello.suites = [0x1301] }) == alert(47)
@@ -635,8 +642,40 @@ test "a message the state has no place for ends the handshake" {
 test "a pre-shared key with its modes is passed over, and the whole handshake is done" {
     let r = Call.plain()
     r.caller.set(45, .Some([1, 1]))
-    r.caller.set(41, .Some([9]))
+    r.caller.set(41, .Some(psk(9)))
     assert r.finishes() is .Some(_)
+}
+
+// Sends a ClientHello with these two, the offer of a key last as it has to be.
+priv fn with_psk(move modes: Vec<u8>, move offer: Vec<u8>) -> u64 {
+    let r = Call.plain()
+    r.caller.set(45, .Some(modes))
+    r.caller.set(41, .Some(offer))
+    r.hello()
+}
+
+test "a pre-shared key and its modes are of their form, though neither is taken up" {
+    assert with_psk([1, 1], psk(1)) == 0
+    assert with_psk([2, 1, 0x7f], psk(1)) == 0
+    for modes in [b"\x00"[..], b"\x02\x01"[..], b"\x01\x01\x01"[..]] {
+        assert with_psk(modes.to_vec(), psk(1)) == alert(50)
+    }
+    assert with_psk([], psk(1)) == alert(50)
+    assert with_psk([1, 1], []) == alert(50)
+    // No identity, an empty one, one without its age, a binder of 31 bytes, and one byte too many.
+    let none: Vec<u8> = [0, 0, 0, 33, 32]
+    none.push_bytes(Vec.filled(32, 0u8))
+    let unnamed: Vec<u8> = [0, 6, 0, 0, 0, 0, 0, 0, 0, 33, 32]
+    unnamed.push_bytes(Vec.filled(32, 0u8))
+    let ageless: Vec<u8> = [0, 7, 0, 4, 1, 2, 3, 4, 5, 0, 33, 32]
+    ageless.push_bytes(Vec.filled(32, 0u8))
+    let short: Vec<u8> = [0, 7, 0, 1, 1, 0, 0, 0, 0, 0, 33, 31]
+    short.push_bytes(Vec.filled(32, 0u8))
+    let longer = psk(1)
+    longer.push(0)
+    for offer in [none, unnamed, ageless, short, longer] {
+        assert with_psk([1, 1], offer.clone()) == alert(50)
+    }
 }
 
 test "early data is gone from the second ClientHello" {
