@@ -1,0 +1,68 @@
+#![dialect(Rust)]
+mod constant_time;
+mod keccak;
+mod mlkem;
+
+use crate::keccak::sha3_256;
+use crate::mlkem::{compress, decompress, divide, encaps, DecapsKey, Size};
+
+/// Compares hashes with those of the version that passed `tests/mlkem.rs`.
+fn vector(size: Size, expected_key: &str, expected_answer: &str) {
+    let mut d = [0; 32];
+    let mut z = [0; 32];
+    for i in 0..32 {
+        d[i] = i as u8;
+        z[i] = 32 + i as u8;
+    }
+    let key = DecapsKey::from_seed(size, &d, &z);
+    assert_eq!(hex(&sha3_256(&[key.encaps_key()])), expected_key);
+    let (mut ciphertext, secret) = encaps(size, key.encaps_key(), &[7; 32]).unwrap();
+    assert_eq!(key.decaps(&ciphertext), Some(secret));
+    ciphertext[5] ^= 1;
+    let forged = key.decaps(&ciphertext).unwrap();
+    assert_eq!(hex(&sha3_256(&[&ciphertext, &secret, &forged])), expected_answer);
+
+    ciphertext[5] ^= 1;
+    // Too small a change to alter the message, so only the comparison notices it.
+    ciphertext[size.ciphertext_len() - 1] ^= 1;
+    assert_ne!(key.decaps(&ciphertext), Some(secret));
+    assert_eq!(key.decaps(&ciphertext[1..]), None);
+    let mut public = key.encaps_key().to_vec();
+    assert_eq!(encaps(size, &public[1..], &[7; 32]), None);
+    public[0] = 0x01;
+    public[1] |= 0x0d;
+    assert_eq!(encaps(size, &public, &[7; 32]), None);
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn main() {
+    for x in 0..3329 {
+        for bits in [1, 4, 5, 10, 11] {
+            let nearest = ((x << (bits + 1)) + 3329) / (2 * 3329);
+            assert_eq!(compress(x, bits) as u32, nearest % (1 << bits));
+        }
+    }
+    for bits in [1, 4, 5, 10, 11] {
+        for y in 0..1u32 << bits {
+            let nearest = (2 * 3329 * y + (1 << bits)) >> (bits + 1);
+            assert_eq!(decompress(y as u16, bits) as u32, nearest);
+        }
+    }
+    let mut x = 0u32;
+    while x < 4_000_000_000 {
+        for near in [x, x / 3329 * 3329, x / 3329 * 3329 + 3328] {
+            assert_eq!(divide(near), (near / 3329, near % 3329));
+        }
+        x += 99_991;
+    }
+    vector(Size::K768, "a24e16d8f8f9383a95b77050f4d9fd2f5733eec1d63ef3c23ebf9918173669a7", "18e2e0b0fb239d3a15122735665403995b82dd96b0db6c75fd3c99d688e0e6a8");
+    vector(Size::K1024, "61349e5c131a7e116a0463861d7d18663c5627c38c7147ddaadfd48acd7a4535", "c8e8c9d20ed98fb2fd69cd1433bf7c7570b6a2a712eb89a420be90298d339015");
+    println!("mlkem ok");
+}
