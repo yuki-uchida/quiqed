@@ -1,0 +1,649 @@
+namespace quiqed.tls.server
+
+// The server against a puppet client, which builds each message by hand from the words of the
+// RFCs and checks the server's flight with its own transcript, key exchange and proofs. The model
+// checks use it, too.
+
+priv const SEED: u64 = 70
+
+/// The puppet's side of one handshake.
+pub struct Caller {
+    /// The messages so far, as the puppet counts them.
+    transcript: Vec<u8>
+    /// The next ClientHello, which a test may change before it is sent.
+    pub hello: quiqed.tls.messages.ClientHello
+    /// The private key of X25519, which is also the scalar on the NIST curves.
+    scalar: Vec<u8>
+    mlkem: quiqed.crypto.mlkem.DecapsKey
+    suite: quiqed.tls.schedule.Suite
+    schedule: quiqed.tls.schedule.Schedule
+    secrets: quiqed.tls.schedule.Secrets
+    application: quiqed.tls.schedule.Secrets
+    /// The key type of the server (quiqed.tls.session.KEYS), by which its proof is checked.
+    key: u64
+}
+
+pub fn ext(kind: u16, move data: Vec<u8>) -> quiqed.tls.messages.Extension {
+    quiqed.tls.messages.Extension { kind, data }
+}
+
+/// A list of 16-bit numbers behind its length in two octets.
+pub fn numbers(values: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = [0, (values.len() * 2).to_u8()]
+    for v in values {
+        out.push((v >> 8).to_u8())
+        out.push(v.to_u8())
+    }
+    out
+}
+
+pub fn names(list: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0, list.len().to_u8()]
+    out.push_bytes(list)
+    out
+}
+
+pub fn Caller.new(key: u64) -> Caller {
+    let source = quiqed.tls.session.Dice.new(SEED)
+    let random = [0u8; 32]
+    let d = [0u8; 32]
+    let z = [0u8; 32]
+    quiqed.tls.signature.Random.fill(mut source, mut random)
+    quiqed.tls.signature.Random.fill(mut source, mut d)
+    quiqed.tls.signature.Random.fill(mut source, mut z)
+    let empty = quiqed.tls.schedule.digest_of(b"")
+    let hello = quiqed.tls.messages.ClientHello {
+        version: 0x0303,
+        random,
+        session_id: [],
+        suites: [0x1301, 0x1302, 0x1303],
+        compression: [0],
+        extensions: [
+            ext(0, [0, 14, 0, 0, 11, 's', 'e', 'r', 'v', 'e', 'r', '.', 't', 'e', 's', 't']),
+            ext(10, numbers([0x11ec, 0x001d, 0x0017, 0x0018])),
+            ext(13, numbers([0x0804, 0x0805, 0x0806, 0x0403, 0x0503, 0x0807])),
+            ext(16, names(b"\x04echo\x06chat-1")),
+            ext(43, [2, 3, 4]),
+            ext(51, []),
+            ext(0x39, std.bytes.of_str("caller params")),
+        ],
+    }
+    let caller = Caller {
+        transcript: [],
+        hello,
+        scalar: Vec.filled(32, 7u8),
+        mlkem: quiqed.crypto.mlkem.DecapsKey.from_seed(d, z),
+        suite: .Aes128GcmSha256,
+        schedule: quiqed.tls.schedule.Schedule.new(.Sha256),
+        secrets: quiqed.tls.schedule.Secrets { client: empty, server: empty },
+        application: quiqed.tls.schedule.Secrets { client: empty, server: empty },
+        key,
+    }
+    caller.offer([0x11ec, 0x001d])
+    caller
+}
+
+/// Changes the data of an extension of the next ClientHello, adds it, or with `.None` leaves it out.
+pub fn Caller.set(mut c: Caller, kind: u16, move data: Option<Vec<u8>>) {
+    let list: Vec<quiqed.tls.messages.Extension> = []
+    let found = false
+    for e in c.hello.extensions {
+        if e.kind != kind {
+            list.push(ext(e.kind, e.data.clone()))
+        } else {
+            found = true
+            if data is .Some(new) {
+                list.push(ext(kind, new.clone()))
+            }
+        }
+    }
+    if !found {
+        if data is .Some(new) {
+            list.push(ext(kind, new.clone()))
+        }
+    }
+    c.hello.extensions = move list
+}
+
+priv fn Caller.share(c: Caller, group: u16) -> Vec<u8> {
+    if group == 0x11ec {
+        // draft-ietf-tls-ecdhe-mlkem, section 4: the ML-KEM key, then the X25519 one.
+        let key = c.mlkem.encaps_key()
+        let .Some(public) = quiqed.crypto.curve25519.x25519_public(c.scalar) else { assert false }
+        key.push_bytes(public)
+        key
+    } else if group == 0x001d {
+        let .Some(public) = quiqed.crypto.curve25519.x25519_public(c.scalar) else { assert false }
+        public
+    } else {
+        let curve: quiqed.crypto.nist_curves.Curve = if group == 0x0017 { .P256 } else { .P384 }
+        let .Some(public) = quiqed.crypto.nist_curves.public(curve, c.private(curve)) else { assert false }
+        public
+    }
+}
+
+priv fn Caller.private(c: Caller, curve: quiqed.crypto.nist_curves.Curve) -> Vec<u8> {
+    Vec.filled(curve.len(), c.scalar[0])
+}
+
+/// The key_share data with a share for each group, in this order.
+pub fn Caller.shares(c: Caller, groups: [u16]) -> Vec<u8> {
+    let list: Vec<u8> = []
+    for group in groups {
+        let share = c.share(group)
+        list.push_bytes([(group >> 8).to_u8(), group.to_u8(), (share.len() >> 8).to_u8(), share.len().to_u8()])
+        list.push_bytes(share)
+    }
+    let out: Vec<u8> = [(list.len() >> 8).to_u8(), list.len().to_u8()]
+    out.push_bytes(list)
+    out
+}
+
+pub fn Caller.offer(mut c: Caller, groups: [u16]) {
+    c.set(51, .Some(c.shares(groups)))
+}
+
+/// The ClientHello as it is now, which counts from here on.
+pub fn Caller.send(mut c: Caller) -> Vec<u8> {
+    let copy: Vec<quiqed.tls.messages.Extension> = []
+    for e in c.hello.extensions {
+        copy.push(ext(e.kind, e.data.clone()))
+    }
+    let body = quiqed.tls.messages.encode_client_hello(quiqed.tls.messages.ClientHello {
+        version: c.hello.version,
+        random: c.hello.random,
+        session_id: c.hello.session_id.clone(),
+        suites: c.hello.suites.clone(),
+        compression: c.hello.compression.clone(),
+        extensions: copy,
+    })
+    let message = framed(1, body)
+    c.transcript.push_bytes(message)
+    message
+}
+
+pub fn framed(kind: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [kind, (body.len() >> 16).to_u8(), (body.len() >> 8).to_u8(), body.len().to_u8()]
+    out.push_bytes(body)
+    out
+}
+
+priv fn Caller.hash(c: Caller) -> quiqed.crypto.hash.Digest {
+    quiqed.crypto.hash.digest(c.suite.hash(), c.transcript)
+}
+
+/// Takes a HelloRetryRequest that asks for `group`, byte for byte.
+pub fn Caller.retried(mut c: Caller, message: [u8], suite: quiqed.tls.schedule.Suite, group: u16) -> bool {
+    let body: Vec<u8> = [3, 3]
+    let random = quiqed.crypto.hash.digest(.Sha256, b"HelloRetryRequest")
+    body.push_bytes(random.as_slice())
+    body.push_bytes([0, (suite.code() >> 8).to_u8(), suite.code().to_u8(), 0])
+    body.push_bytes([0, 12, 0, 51, 0, 2, (group >> 8).to_u8(), group.to_u8(), 0, 43, 0, 2, 3, 4])
+    // RFC 8446, 4.4.1: the first ClientHello is replaced by its hash.
+    let first = quiqed.crypto.hash.digest(suite.hash(), c.transcript)
+    c.transcript = framed(254, first.as_slice())
+    c.transcript.push_bytes(message)
+    message == framed(2, body)[..]
+}
+
+// The shared secret of the share the server answered with.
+priv fn Caller.agree(c: Caller, group: u16, theirs: [u8]) -> Option<Vec<u8>> {
+    if group == 0x11ec {
+        if theirs.len() != 1088 + 32 {
+            return .None
+        }
+        let shared = c.mlkem.decaps(theirs[..1088])?[..].to_vec()
+        shared.push_bytes(quiqed.crypto.curve25519.x25519(c.scalar, theirs[1088..])?)
+        .Some(shared)
+    } else if group == 0x001d {
+        quiqed.crypto.curve25519.x25519(c.scalar, theirs)
+    } else {
+        let curve: quiqed.crypto.nist_curves.Curve = if group == 0x0017 { .P256 } else { .P384 }
+        quiqed.crypto.nist_curves.ecdh(curve, c.private(curve), theirs)
+    }
+}
+
+/// What the server's flight says, once the puppet has found it right.
+pub struct Flight {
+    pub group: u16
+    pub suite: quiqed.tls.schedule.Suite
+    pub scheme: u16
+    pub protocol: Vec<u8>
+    pub params: Vec<u8>
+}
+
+priv fn split(bytes: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        assert bytes.len() - at >= 4
+        let len = (bytes[at + 1].to_u64() << 16) | (bytes[at + 2].to_u64() << 8) | bytes[at + 3].to_u64()
+        out.push(bytes[at..at + 4 + len].to_vec())
+        at += 4 + len
+    }
+    out
+}
+
+/// Checks all that the server sends and installs in answer to a ClientHello that it accepts,
+/// and counts it. `.None` if anything of it is not as the puppet computes it.
+pub fn Caller.hears(mut c: Caller, out: [quiqed.tls.messages.Output]) -> Option<Flight> {
+    if out.len() != 4 {
+        return .None
+    }
+    let initial: Vec<u8> = []
+    let handshake: Vec<u8> = []
+    if out[0] is .Send(level, bytes) && level == .Initial {
+        initial = bytes.clone()
+    }
+    if out[2] is .Send(level, bytes) && level == .Handshake {
+        handshake = bytes.clone()
+    }
+    if initial.len() < 4 || initial[0] != 2 {
+        return .None
+    }
+    let decoded = try { Option.Some(quiqed.tls.messages.decode_server_hello(initial[4..])?) } catch { _ => .None }
+    let hello = decoded?
+    if hello.version != 0x0303 || hello.is_retry() || !hello.session_id.is_empty() || hello.compression != 0
+        || hello.extensions.len() != 2 || quiqed.tls.messages.find(hello.extensions, 43) != .Some([3u8, 4]) {
+        return .None
+    }
+    c.suite = quiqed.tls.schedule.Suite.from_code(hello.suite)?
+    let share = quiqed.tls.messages.decode_server_share(quiqed.tls.messages.find(hello.extensions, 51)?)?
+    let shared = c.agree(share.group, share.key)?
+    c.transcript.push_bytes(initial)
+    c.schedule = quiqed.tls.schedule.Schedule.new(c.suite.hash())
+    c.secrets = c.schedule.handshake(shared, c.hash())
+    if !(out[1] is .Install(level, suite, secrets) && level == .Handshake && suite == c.suite && same(secrets, c.secrets)) {
+        return .None
+    }
+
+    let messages = split(handshake)
+    if messages.len() != 4 || messages[0][0] != 8 || messages[1][0] != 11 || messages[2][0] != 15 || messages[3][0] != 20 {
+        return .None
+    }
+    let encrypted = try { Option.Some(quiqed.tls.messages.decode_encrypted_extensions(messages[0][4..])?) } catch { _ => .None }
+    let extensions = encrypted?
+    if extensions.len() != 2 {
+        return .None
+    }
+    let protocols = quiqed.tls.messages.decode_protocols(quiqed.tls.messages.find(extensions, 16)?)?
+    if protocols.len() != 1 {
+        return .None
+    }
+    let params = quiqed.tls.messages.find(extensions, 0x39)?
+    c.transcript.push_bytes(messages[0])
+
+    // An empty context and the one certificate, without extensions (RFC 8446, 4.4.2).
+    let der = quiqed.tls.session.certificate_of(c.key)
+    let n = der.len()
+    let certificate: Vec<u8> = [0, ((n + 5) >> 16).to_u8(), ((n + 5) >> 8).to_u8(), (n + 5).to_u8(), (n >> 16).to_u8(), (n >> 8).to_u8(), n.to_u8()]
+    certificate.push_bytes(der)
+    certificate.push_bytes([0, 0])
+    if messages[1] != framed(11, certificate) {
+        return .None
+    }
+    c.transcript.push_bytes(messages[1])
+
+    let proof = messages[2][4..]
+    if proof.len() < 4 {
+        return .None
+    }
+    let scheme = (proof[0].to_u16() << 8) | proof[1].to_u16()
+    let content: Vec<u8> = Vec.filled(64, 0x20u8)
+    content.push_bytes(b"TLS 1.3, server CertificateVerify")
+    content.push(0)
+    let hash = c.hash()
+    content.push_bytes(hash.as_slice())
+    let public = quiqed.tls.session.key_of(c.key).public_key()
+    if !public.verify(scheme, content, proof[4..]) {
+        return .None
+    }
+    c.transcript.push_bytes(messages[2])
+
+    let mac = quiqed.tls.schedule.finished(c.suite.hash(), c.secrets.server, c.hash())
+    if messages[3] != framed(20, mac.as_slice()) {
+        return .None
+    }
+    c.transcript.push_bytes(messages[3])
+    c.application = c.schedule.application(c.hash())
+    if !(out[3] is .Install(level, suite, secrets) && level == .OneRtt && suite == c.suite && same(secrets, c.application)) {
+        return .None
+    }
+    .Some(Flight { group: share.group, suite: c.suite, scheme, protocol: protocols[0].clone(), params })
+}
+
+priv fn same(a: quiqed.tls.schedule.Secrets, b: quiqed.tls.schedule.Secrets) -> bool {
+    a.client.as_slice() == b.client.as_slice() && a.server.as_slice() == b.server.as_slice()
+}
+
+pub fn Caller.finished(c: Caller) -> Vec<u8> {
+    let mac = quiqed.tls.schedule.finished(c.suite.hash(), c.secrets.client, c.hash())
+    framed(20, mac.as_slice())
+}
+
+// ---------------------------------------------------------------------------
+// The server under test
+// ---------------------------------------------------------------------------
+
+pub struct Call {
+    pub server: Server
+    source: quiqed.tls.session.Dice
+    pub caller: Caller
+    pub out: Vec<quiqed.tls.messages.Output>
+}
+
+pub fn Call.start(choices: quiqed.tls.messages.Choices, key: u64) -> Call {
+    let server = Server.new(quiqed.tls.session.server_config(key), choices, std.bytes.of_str("server params"))
+    Call { server, source: quiqed.tls.session.Dice.new(1), caller: Caller.new(key), out: [] }
+}
+
+pub fn Call.plain() -> Call {
+    Call.start(quiqed.tls.messages.Choices.all(), 0)
+}
+
+/// Gives the server a message and returns the error it ends with, 0 when it takes it.
+pub fn Call.give(mut r: Call, message: [u8]) -> u64 {
+    r.out = []
+    try {
+        r.server.receive(message, mut r.source, mut r.out)?
+        0
+    } catch {
+        e => e.code
+    }
+}
+
+/// Sends the ClientHello as it stands.
+pub fn Call.hello(mut r: Call) -> u64 {
+    let message = r.caller.send()
+    r.give(message)
+}
+
+priv fn alert(description: u64) -> u64 {
+    0x100 + description
+}
+
+// Sends the ClientHello, checks the flight and ends the handshake.
+priv fn Call.finishes(mut r: Call) -> Option<Flight> {
+    if r.hello() != 0 || r.server.state != .Finished {
+        return .None
+    }
+    let flight = r.caller.hears(r.out)?
+    let finished = r.caller.finished()
+    if r.give(finished) != 0 || r.server.state != .Connected || !r.out.is_empty() {
+        return .None
+    }
+    .Some(flight)
+}
+
+test "the flight and the secrets are those of the puppet, for every suite, group and key" {
+    let suites: [quiqed.tls.schedule.Suite; 3] = [.Aes128GcmSha256, .Aes256GcmSha384, .ChaCha20Poly1305Sha256]
+    for suite in suites {
+        for group in [0x11ecu16, 0x001d, 0x0017, 0x0018] {
+            let r = Call.plain()
+            r.caller.hello.suites = [suite.code()]
+            r.caller.set(10, .Some(numbers([group])))
+            r.caller.offer([group])
+            let flight = r.finishes()
+            assert flight is .Some(f) && f.suite == suite && f.group == group
+        }
+    }
+    for key in 0..quiqed.tls.session.KEYS {
+        let r = Call.start(quiqed.tls.messages.Choices.all(), key)
+        let flight = r.finishes()
+        assert flight is .Some(f) && f.group == 0x11ec && f.protocol == std.bytes.of_str("chat-1")
+        assert flight is .Some(g) && g.params == std.bytes.of_str("server params")
+        assert r.server.peer_params == .Some(std.bytes.of_str("caller params"))
+        assert r.server.server_name == .Some(std.bytes.of_str("server.test"))
+        assert r.server.selected == .Some(std.bytes.of_str("chat-1"))
+    }
+}
+
+test "the server's own order of suites and protocols counts" {
+    let choices = quiqed.tls.messages.Choices.all()
+    choices.suites = [.ChaCha20Poly1305Sha256, .Aes128GcmSha256]
+    let r = Call.start(choices, 0)
+    let flight = r.finishes()
+    assert flight is .Some(f) && f.suite == .ChaCha20Poly1305Sha256
+}
+
+test "the signature is one the client takes, or the handshake fails" {
+    for scheme in [0x0804u16, 0x0805, 0x0806] {
+        let r = Call.start(quiqed.tls.messages.Choices.all(), 3)
+        r.caller.set(13, .Some(numbers([0x0403, scheme])))
+        let flight = r.finishes()
+        assert flight is .Some(f) && f.scheme == scheme
+    }
+    // PKCS #1 is for certificates only.
+    let r = Call.start(quiqed.tls.messages.Choices.all(), 3)
+    r.caller.set(13, .Some(numbers([0x0401, 0x0501])))
+    assert r.hello() == alert(40)
+    let r = Call.plain()
+    r.caller.set(13, .Some(numbers([0x0503])))
+    assert r.hello() == alert(40)
+}
+
+// The answer of a fresh server to the ClientHello after `change`.
+priv fn changed(change: (mut Caller) -> ()) -> u64 {
+    let r = Call.plain()
+    change(mut r.caller)
+    r.hello()
+}
+
+test "a ClientHello that asks for no TLS 1.3, or in no TLS 1.3 way" {
+    assert changed({ _c => }) == 0
+    assert changed({ c => c.set(43, .None) }) == alert(70)
+    assert changed({ c => c.set(43, .Some([2, 3, 3])) }) == alert(70)
+    assert changed({ c => c.set(43, .Some([4, 0x7f, 0x17, 3, 4])) }) == 0
+    assert changed({ c => c.hello.version = 0x0300 }) == alert(70)
+    assert changed({ c => c.hello.version = 0x0301 }) == 0
+    assert changed({ c => c.set(43, .Some([3, 3, 4, 0])) }) == alert(50)
+    assert changed({ c => c.hello.session_id = [1] }) == 0x0a
+    assert changed({ c => c.hello.compression = [1, 0] }) == alert(47)
+    assert changed({ c => c.hello.compression = [1] }) == alert(47)
+}
+
+test "a ClientHello without what the server needs" {
+    assert changed({ c => c.hello.suites = [0x1304, 0x00ff] }) == alert(40)
+    assert changed({ c => c.set(10, .None) }) == alert(109)
+    assert changed({ c => c.set(13, .None) }) == alert(109)
+    assert changed({ c => c.set(51, .None) }) == alert(109)
+    assert changed({ c => c.set(0x39, .None) }) == alert(109)
+    assert changed({ c => c.set(16, .None) }) == alert(120)
+    assert changed({ c => c.set(16, .Some(names(b"\x02h3\x04echo"))) }) == alert(120)
+    assert changed({ c => c.set(41, .Some([0])) }) == alert(109)
+    assert changed({ c =>
+        c.set(10, .Some(numbers([0x0019])))
+        c.set(51, .Some([0, 0]))
+    }) == alert(40)
+}
+
+test "what the server does not know it passes over" {
+    assert changed({ c =>
+        c.hello.suites = [0x0a0a, 0x1302]
+        c.set(10, .Some(numbers([0x0a0a, 0x11ec])))
+        c.set(13, .Some(numbers([0x0a0a, 0x0403])))
+        c.set(0x0a0a, .Some([1, 2, 3]))
+        c.offer([0x11ec])
+    }) == 0
+    // No server name is no error either.
+    assert changed({ c => c.set(0, .None) }) == 0
+}
+
+test "key shares are of the offered groups, in their order, one each" {
+    assert changed({ c => c.offer([0x001d, 0x11ec]) }) == alert(47)
+    assert changed({ c => c.offer([0x11ec, 0x11ec]) }) == alert(47)
+    assert changed({ c => c.set(10, .Some(numbers([0x001d]))) }) == alert(47)
+    // Of a group that is not used, a share may be anything.
+    assert changed({ c => c.set(10, .Some(numbers([0x0a0a, 0x11ec, 0x001d])))
+        let shares = c.shares([0x11ec, 0x001d])
+        let list: Vec<u8> = [0, 0, 0x0a, 0x0a, 0, 1, 9]
+        list.push_bytes(shares[2..])
+        list[0] = ((list.len() - 2) >> 8).to_u8()
+        list[1] = (list.len() - 2).to_u8()
+        c.set(51, .Some(list))
+    }) == 0
+    // A share of the right group that is no key: too short, and a point of small order.
+    assert changed({ c => c.set(10, .Some(numbers([0x001d])))
+        c.set(51, .Some([0, 5, 0, 29, 0, 1, 9]))
+    }) == alert(47)
+    assert changed({ c => c.set(10, .Some(numbers([0x001d])))
+        let share: Vec<u8> = [0, 36, 0, 29, 0, 32]
+        share.push_bytes(Vec.filled(32, 0u8))
+        c.set(51, .Some(share))
+    }) == alert(47)
+    assert changed({ c => c.set(51, .Some([0, 1, 0])) }) == alert(50)
+}
+
+priv fn Call.asked(mut r: Call, group: u16) -> bool {
+    r.hello() == 0 && r.server.state == .SecondClientHello && r.out.len() == 1
+        && r.out[0] is .Send(level, message) && level == .Initial && r.caller.retried(message, .Aes128GcmSha256, group)
+}
+
+test "the hybrid is asked for whenever both can use it" {
+    let r = Call.plain()
+    r.caller.offer([0x001d])
+    assert r.asked(0x11ec)
+    r.caller.offer([0x11ec])
+    let flight = r.finishes()
+    assert flight is .Some(f) && f.group == 0x11ec
+}
+
+test "another group is taken by the share that is there, else the first both have is asked for" {
+    let r = Call.plain()
+    r.caller.set(10, .Some(numbers([0x001d, 0x0017, 0x0018])))
+    r.caller.offer([0x0017])
+    let flight = r.finishes()
+    assert flight is .Some(f) && f.group == 0x0017
+
+    for group in [0x001du16, 0x0017, 0x0018] {
+        let r = Call.plain()
+        r.caller.set(10, .Some(numbers([group])))
+        r.caller.offer([])
+        assert r.asked(group)
+        r.caller.offer([group])
+        let flight = r.finishes()
+        assert flight is .Some(f) && f.group == group
+    }
+}
+
+// The answer to the second ClientHello, which is the right one and then `change`.
+priv fn second(change: (mut Caller) -> ()) -> u64 {
+    let r = Call.plain()
+    r.caller.set(21, .Some([0, 0]))
+    r.caller.set(45, .Some([1, 1]))
+    r.caller.set(41, .Some([9]))
+    r.caller.offer([0x001d])
+    assert r.asked(0x11ec)
+    r.caller.offer([0x11ec])
+    change(mut r.caller)
+    r.hello()
+}
+
+test "the second ClientHello differs only where it may" {
+    assert second({ _c => }) == 0
+    assert second({ c => c.set(21, .None) }) == 0
+    assert second({ c => c.set(21, .Some([0, 0, 0, 0])) }) == 0
+    assert second({ c => c.set(41, .None) }) == 0
+    assert second({ c => c.set(41, .Some([8, 8])) }) == 0
+
+    assert second({ c => c.hello.random[0] ^= 1 }) == alert(47)
+    assert second({ c => c.hello.suites = [0x1301] }) == alert(47)
+    assert second({ c => c.hello.version = 0x0302 }) == alert(47)
+    assert second({ c => c.set(16, .Some(names(b"\x06chat-1"))) }) == alert(47)
+    assert second({ c => c.set(0x39, .Some([1])) }) == alert(47)
+    assert second({ c => c.set(0, .None) }) == alert(47)
+    assert second({ c => c.set(44, .Some([0, 1, 1])) }) == alert(47)
+    assert second({ c => c.set(42, .Some([])) }) == alert(47)
+    assert second({ c => c.offer([0x11ec, 0x001d]) }) == alert(47)
+    assert second({ c => c.offer([0x001d]) }) == alert(47)
+    assert second({ c => c.offer([]) }) == alert(47)
+}
+
+test "a HelloRetryRequest is sent once" {
+    let r = Call.plain()
+    r.caller.offer([0x001d])
+    assert r.asked(0x11ec)
+    assert r.hello() == alert(47)
+}
+
+priv fn Call.answered(mut r: Call) {
+    assert r.hello() == 0
+    assert r.caller.hears(r.out) is .Some(_)
+}
+
+test "a Finished that does not fit is refused" {
+    let r = Call.plain()
+    r.answered()
+    let good = r.caller.finished()
+    let bad = good.clone()
+    bad[35] ^= 1
+    assert r.give(bad) == alert(51)
+
+    let r = Call.plain()
+    r.answered()
+    let good = r.caller.finished()
+    assert r.give(framed(20, good[4..good.len() - 1])) == alert(50)
+
+    // The server's own verify_data is not the client's.
+    let r = Call.plain()
+    r.answered()
+    let mac = quiqed.tls.schedule.finished(r.caller.suite.hash(), r.caller.secrets.server, r.caller.hash())
+    assert r.give(framed(20, mac.as_slice())) == alert(51)
+}
+
+test "a message the state has no place for ends the handshake" {
+    for kind in [2u8, 4, 8, 11, 13, 15, 20, 24, 254] {
+        let r = Call.plain()
+        assert r.give(framed(kind, b"\x00")) == alert(10)
+
+        let r = Call.plain()
+        r.caller.offer([0x001d])
+        assert r.asked(0x11ec)
+        assert r.give(framed(kind, b"\x00")) == alert(10)
+
+        let r = Call.plain()
+        r.answered()
+        if kind != 20 {
+            assert r.give(framed(kind, b"\x00")) == alert(10)
+        }
+
+        let r = Call.plain()
+        assert r.finishes() is .Some(_)
+        assert r.give(framed(kind, b"\x00")) == alert(10)
+    }
+    // Nor a second ClientHello after the first was answered.
+    let r = Call.plain()
+    r.answered()
+    assert r.hello() == alert(10)
+}
+
+test "a pre-shared key with its modes is passed over, and the whole handshake is done" {
+    let r = Call.plain()
+    r.caller.set(45, .Some([1, 1]))
+    r.caller.set(41, .Some([9]))
+    assert r.finishes() is .Some(_)
+}
+
+test "early data is gone from the second ClientHello" {
+    for keeps in [false, true] {
+        let r = Call.plain()
+        r.caller.set(42, .Some([]))
+        r.caller.offer([0x001d])
+        assert r.asked(0x11ec)
+        r.caller.offer([0x11ec])
+        if !keeps {
+            r.caller.set(42, .None)
+        }
+        assert r.hello() == if keeps { alert(47) } else { 0 }
+    }
+}
+
+test "an X25519 half of all zeros spoils the hybrid share" {
+    let r = Call.plain()
+    let shares = r.caller.shares([0x11ec])
+    for i in shares.len() - 32..shares.len() {
+        shares[i] = 0
+    }
+    r.caller.set(51, .Some(shares))
+    assert r.hello() == alert(47)
+}

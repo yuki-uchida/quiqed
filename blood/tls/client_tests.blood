@@ -1,0 +1,701 @@
+namespace quiqed.tls.client
+
+// The client against a puppet server, which builds each message by hand from the words of the
+// RFCs: it computes its own transcript, key exchange and proofs, so that a mistake the client
+// and our server share does not go unnoticed. The model checks use it, too.
+
+priv const SEED: u64 = 40
+
+/// The puppet's side of one handshake.
+pub struct Puppet {
+    /// The messages so far, as the puppet counts them.
+    transcript: Vec<u8>
+    /// The last ClientHello of the client.
+    pub hello: quiqed.tls.messages.ClientHello
+    suite: quiqed.tls.schedule.Suite
+    /// The group of the ServerHello.
+    pub group: u16
+    schedule: quiqed.tls.schedule.Schedule
+    secrets: quiqed.tls.schedule.Secrets
+    application: quiqed.tls.schedule.Secrets
+    /// The key type the puppet proves itself with (quiqed.tls.session.KEYS).
+    pub key: u64
+    source: quiqed.tls.session.Dice
+}
+
+pub fn Puppet.new(suite: quiqed.tls.schedule.Suite, group: u16, key: u64) -> Puppet {
+    let empty = quiqed.tls.schedule.digest_of(b"")
+    Puppet {
+        transcript: [],
+        hello: quiqed.tls.messages.ClientHello { version: 0, random: [0; 32], session_id: [], suites: [], compression: [], extensions: [] },
+        suite,
+        group,
+        schedule: quiqed.tls.schedule.Schedule.new(suite.hash()),
+        secrets: quiqed.tls.schedule.Secrets { client: empty, server: empty },
+        application: quiqed.tls.schedule.Secrets { client: empty, server: empty },
+        key,
+        source: quiqed.tls.session.Dice.new(SEED),
+    }
+}
+
+pub fn Puppet.hash(p: Puppet) -> quiqed.crypto.hash.Digest {
+    quiqed.crypto.hash.digest(p.suite.hash(), p.transcript)
+}
+
+/// Counts a message that both sides have.
+pub fn Puppet.saw(mut p: Puppet, message: [u8]) {
+    p.transcript.push_bytes(message)
+}
+
+/// Takes a ClientHello of the client.
+pub fn Puppet.hears(mut p: Puppet, message: [u8]) {
+    let hello = try { Option.Some(quiqed.tls.messages.decode_client_hello(message[4..])?) } catch { _ => .None }
+    let .Some(hello) = hello else { assert false }
+    p.hello = move hello
+    p.saw(message)
+}
+
+priv fn frame(kind: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [kind, 0, (body.len() >> 8).to_u8(), body.len().to_u8()]
+    out.push_bytes(body)
+    out
+}
+
+pub fn ext(kind: u16, move data: Vec<u8>) -> quiqed.tls.messages.Extension {
+    quiqed.tls.messages.Extension { kind, data }
+}
+
+/// A ServerHello, or with the random of RFC 8446, 4.1.3 a HelloRetryRequest.
+pub fn server_hello(random: [u8; 32], suite: u16, move extensions: Vec<quiqed.tls.messages.Extension>) -> Vec<u8> {
+    let body = quiqed.tls.messages.encode_server_hello(quiqed.tls.messages.ServerHello {
+        version: 0x0303,
+        random,
+        session_id: [],
+        suite,
+        compression: 0,
+        extensions,
+    })
+    frame(2, body)
+}
+
+pub fn versions() -> quiqed.tls.messages.Extension {
+    ext(43, [3, 4])
+}
+
+pub fn retry_random() -> [u8; 32] {
+    let digest = quiqed.crypto.hash.digest(.Sha256, b"HelloRetryRequest")
+    let out = [0u8; 32]
+    for i in 0..32 {
+        out[i] = digest.bytes[i]
+    }
+    out
+}
+
+priv fn Puppet.fresh(mut p: Puppet) -> [u8; 32] {
+    let out = [0u8; 32]
+    quiqed.tls.signature.Random.fill(mut p.source, mut out)
+    out
+}
+
+/// A HelloRetryRequest for a group, with a cookie if it is not empty. The puppet's transcript
+/// starts over with the hash of what was there.
+pub fn Puppet.retry(mut p: Puppet, group: u16, cookie: [u8]) -> Vec<u8> {
+    let extensions: Vec<quiqed.tls.messages.Extension> = [versions()]
+    if group != 0 {
+        extensions.push(ext(51, [(group >> 8).to_u8(), group.to_u8()]))
+    }
+    if !cookie.is_empty() {
+        let data: Vec<u8> = [0, cookie.len().to_u8()]
+        data.push_bytes(cookie)
+        extensions.push(ext(44, data))
+    }
+    let message = server_hello(retry_random(), p.suite.code(), extensions)
+    let first = p.hash()
+    p.transcript = frame(254, first.as_slice())
+    p.saw(message)
+    message
+}
+
+// The share to answer with and the shared secret, for the client's share of `group`.
+priv fn Puppet.exchange(mut p: Puppet) -> (Vec<u8>, Vec<u8>) {
+    let .Some(data) = quiqed.tls.messages.find(p.hello.extensions, 51) else { assert false }
+    let .Some(shares) = quiqed.tls.messages.decode_client_shares(data) else { assert false }
+    let theirs: Vec<u8> = []
+    for share in shares {
+        if share.group == p.group {
+            theirs = share.key.clone()
+        }
+    }
+    assert !theirs.is_empty()
+    if p.group == 0x11ec {
+        // draft-ietf-tls-ecdhe-mlkem, section 4: ML-KEM first in both shares and in the secret.
+        assert theirs.len() == 1184 + 32
+        let message = p.fresh()
+        let scalar = p.fresh()
+        let .Some((ciphertext, first)) = quiqed.crypto.mlkem.encaps(theirs[..1184], message) else { assert false }
+        let .Some(second) = quiqed.crypto.curve25519.x25519(scalar, theirs[1184..]) else { assert false }
+        let .Some(public) = quiqed.crypto.curve25519.x25519_public(scalar) else { assert false }
+        ciphertext.push_bytes(public)
+        let shared = first[..].to_vec()
+        shared.push_bytes(second)
+        (ciphertext, shared)
+    } else if p.group == 0x001d {
+        let scalar = p.fresh()
+        let .Some(shared) = quiqed.crypto.curve25519.x25519(scalar, theirs) else { assert false }
+        let .Some(public) = quiqed.crypto.curve25519.x25519_public(scalar) else { assert false }
+        (public, shared)
+    } else {
+        let curve: quiqed.crypto.nist_curves.Curve = if p.group == 0x0017 { .P256 } else { .P384 }
+        let scalar: Vec<u8> = Vec.filled(curve.len(), 7u8)
+        let .Some(shared) = quiqed.crypto.nist_curves.ecdh(curve, scalar, theirs) else { assert false }
+        let .Some(public) = quiqed.crypto.nist_curves.public(curve, scalar) else { assert false }
+        (public, shared)
+    }
+}
+
+/// The data of the key_share of a ServerHello.
+pub fn share_of(group: u16, key: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [(group >> 8).to_u8(), group.to_u8(), (key.len() >> 8).to_u8(), key.len().to_u8()]
+    out.push_bytes(key)
+    out
+}
+
+/// The ServerHello that answers the ClientHello, and the handshake secrets that follow from it.
+pub fn Puppet.hello_back(mut p: Puppet) -> Vec<u8> {
+    let (own, shared) = p.exchange()
+    let message = server_hello(p.fresh(), p.suite.code(), [versions(), ext(51, share_of(p.group, own))])
+    p.saw(message)
+    p.schedule = quiqed.tls.schedule.Schedule.new(p.suite.hash())
+    p.secrets = p.schedule.handshake(shared, p.hash())
+    message
+}
+
+pub fn encrypted(move extensions: Vec<quiqed.tls.messages.Extension>) -> Vec<u8> {
+    frame(8, quiqed.tls.messages.encode_encrypted_extensions(extensions))
+}
+
+/// EncryptedExtensions as our client wants them.
+pub fn Puppet.agreement() -> Vec<u8> {
+    let protocol: Vec<u8> = [0, 7, 6]
+    protocol.push_bytes(b"chat-1")
+    encrypted([ext(16, protocol), ext(0x39, std.bytes.of_str("server params"))])
+}
+
+pub fn certificate_request() -> Vec<u8> {
+    frame(13, quiqed.tls.messages.encode_certificate_request(quiqed.tls.messages.CertificateRequest {
+        context: [],
+        extensions: [ext(13, [0, 2, 4, 3])],
+    }))
+}
+
+pub fn certificate(context: [u8], certificates: [Vec<u8>], move extensions: Vec<quiqed.tls.messages.Extension>) -> Vec<u8> {
+    let message = quiqed.tls.messages.Certificate { context: context.to_vec(), entries: [] }
+    for der in certificates {
+        let entry: Vec<quiqed.tls.messages.Extension> = []
+        for e in extensions {
+            entry.push(ext(e.kind, e.data.clone()))
+        }
+        message.entries.push(quiqed.tls.messages.CertificateEntry { certificate: der.clone(), extensions: entry })
+    }
+    frame(11, quiqed.tls.messages.encode_certificate(message))
+}
+
+pub fn Puppet.certificate(p: Puppet) -> Vec<u8> {
+    certificate(b"", [quiqed.tls.session.certificate_of(p.key)], [])
+}
+
+/// A CertificateVerify over `content`, which RFC 8446, 4.4.3 defines.
+pub fn Puppet.signed(mut p: Puppet, scheme: u16, content: [u8]) -> Vec<u8> {
+    let key = quiqed.tls.session.key_of(p.key)
+    let usable = if key.schemes().contains(scheme) { scheme } else { key.schemes()[0] }
+    let .Some(signature) = key.sign(usable, content, mut p.source) else { assert false }
+    let body: Vec<u8> = [(scheme >> 8).to_u8(), scheme.to_u8(), (signature.len() >> 8).to_u8(), signature.len().to_u8()]
+    body.push_bytes(signature)
+    frame(15, body)
+}
+
+pub fn content(context: str, hash: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(64, 0x20u8)
+    out.push_bytes(context)
+    out.push(0)
+    out.push_bytes(hash)
+    out
+}
+
+pub fn Puppet.proof(mut p: Puppet) -> Vec<u8> {
+    let key = quiqed.tls.session.key_of(p.key)
+    let hash = p.hash()
+    p.signed(key.schemes()[0], content("TLS 1.3, server CertificateVerify", hash.as_slice()))
+}
+
+pub fn Puppet.finished(p: Puppet) -> Vec<u8> {
+    let mac = quiqed.tls.schedule.finished(p.suite.hash(), p.secrets.server, p.hash())
+    frame(20, mac.as_slice())
+}
+
+/// The next honest message of a flight by its type.
+pub fn Puppet.build(mut p: Puppet, kind: u8) -> Vec<u8> {
+    if kind == 8 {
+        Puppet.agreement()
+    } else if kind == 13 {
+        certificate_request()
+    } else if kind == 11 {
+        p.certificate()
+    } else if kind == 15 {
+        p.proof()
+    } else if kind == 20 {
+        p.finished()
+    } else if kind == 4 {
+        ticket([])
+    } else {
+        frame(kind, b"\x00")
+    }
+}
+
+pub fn ticket(move extensions: Vec<quiqed.tls.messages.Extension>) -> Vec<u8> {
+    frame(4, quiqed.tls.messages.encode_new_session_ticket(quiqed.tls.messages.NewSessionTicket {
+        lifetime: 7200,
+        age_add: 1,
+        nonce: [0],
+        ticket: [1, 2, 3],
+        extensions,
+    }))
+}
+
+/// Counts the server's Finished and checks the client's answer to it.
+pub fn Puppet.answered(mut p: Puppet, finished: [u8], flight: [u8], asked: bool) -> bool {
+    p.saw(finished)
+    p.application = p.schedule.application(p.hash())
+    let at: u64 = 0
+    if asked {
+        // An empty certificate with the empty context of the request.
+        let empty: Vec<u8> = [11, 0, 0, 4, 0, 0, 0, 0]
+        if flight.len() < 8 || flight[..8] != empty[..] {
+            return false
+        }
+        p.saw(empty)
+        at = 8
+    }
+    let mac = quiqed.tls.schedule.finished(p.suite.hash(), p.secrets.client, p.hash())
+    flight[at..] == frame(20, mac.as_slice())[..]
+}
+
+/// Whether the client installed these secrets.
+pub fn Puppet.has(p: Puppet, level: quiqed.engine.crypto.Level, secrets: quiqed.tls.schedule.Secrets) -> bool {
+    let mine = if level == .Handshake { p.secrets } else { p.application }
+    secrets.client.as_slice() == mine.client.as_slice() && secrets.server.as_slice() == mine.server.as_slice()
+}
+
+// ---------------------------------------------------------------------------
+// The client under test
+// ---------------------------------------------------------------------------
+
+pub struct Run {
+    pub client: Client
+    source: quiqed.tls.session.Dice
+    pub puppet: Puppet
+    pub out: Vec<quiqed.tls.messages.Output>
+}
+
+/// A client that has sent its ClientHello, which the puppet has heard.
+pub fn Run.start(choices: quiqed.tls.messages.Choices, move puppet: Puppet) -> Run {
+    let client = Client.new(quiqed.tls.session.client_config(), choices, std.bytes.of_str("client params"))
+    let run = Run { client, source: quiqed.tls.session.Dice.new(1), puppet: move puppet, out: [] }
+    let ok = try { run.client.start(mut run.source, mut run.out)?; true } catch { _ => false }
+    assert ok
+    for i in 0..run.out.len() {
+        if run.out[i] is .Send(_, message) {
+            run.puppet.hears(message)
+        }
+    }
+    run
+}
+
+pub fn Run.plain() -> Run {
+    Run.start(quiqed.tls.messages.Choices.all(), Puppet.new(.Aes128GcmSha256, 0x11ec, 0))
+}
+
+/// Gives the client a message and returns the error it ends with, 0 when it takes it.
+pub fn Run.give(mut r: Run, message: [u8]) -> u64 {
+    r.out = []
+    try {
+        r.client.receive(message, mut r.source, mut r.out)?
+        0
+    } catch {
+        e => e.code
+    }
+}
+
+// Gives an honest message of the flight, which then counts.
+priv fn Run.step(mut r: Run, kind: u8) -> u64 {
+    let message = r.puppet.build(kind)
+    let code = r.give(message)
+    if code == 0 && kind != 20 && kind != 4 {
+        r.puppet.saw(message)
+    }
+    code
+}
+
+// Up to the state that waits for the message of `kind`.
+priv fn Run.until(kind: u8) -> Run {
+    let r = Run.plain()
+    assert r.give(r.puppet.hello_back()) == 0
+    for step in [8u8, 11, 15, 20] {
+        if step == kind {
+            return r
+        }
+        assert r.step(step) == 0
+    }
+    r
+}
+
+priv fn alert(description: u64) -> u64 {
+    0x100 + description
+}
+
+// Runs the honest flight to the end and checks what the client sends and installs.
+priv fn Run.finishes(mut r: Run, asked: bool) -> bool {
+    if r.step(8) != 0 || (asked && r.step(13) != 0) || r.step(11) != 0 || r.step(15) != 0 {
+        return false
+    }
+    let finished = r.puppet.finished()
+    if r.give(finished) != 0 || r.client.state != .Connected || r.out.len() != 2 {
+        return false
+    }
+    let answered = r.out[0] is .Send(level, flight) && level == .Handshake && r.puppet.answered(finished, flight, asked)
+    answered && r.out[1] is .Install(level, _, secrets) && level == .OneRtt && r.puppet.has(level, secrets)
+}
+
+priv fn Run.installed(r: Run) -> bool {
+    r.out.len() == 1 && r.out[0] is .Install(level, _, secrets) && level == .Handshake && r.puppet.has(level, secrets)
+}
+
+test "the secrets and proofs are those of the puppet, for every suite, group and key" {
+    let suites: [quiqed.tls.schedule.Suite; 3] = [.Aes128GcmSha256, .Aes256GcmSha384, .ChaCha20Poly1305Sha256]
+    for suite in suites {
+        for group in [0x11ecu16, 0x001d, 0x0017, 0x0018] {
+            let choices = quiqed.tls.messages.Choices.all()
+            if group == 0x0017 || group == 0x0018 {
+                choices.groups = [group]
+            }
+            let r = Run.start(choices, Puppet.new(suite, group, 0))
+            assert r.give(r.puppet.hello_back()) == 0
+            assert r.installed()
+            assert r.finishes(false)
+        }
+    }
+    for key in 0..quiqed.tls.session.KEYS {
+        let r = Run.start(quiqed.tls.messages.Choices.all(), Puppet.new(.Aes128GcmSha256, 0x001d, key))
+        assert r.give(r.puppet.hello_back()) == 0
+        assert r.finishes(false)
+    }
+}
+
+test "every scheme the client offers proves a server, and no other" {
+    for scheme in [0x0804u16, 0x0805, 0x0806] {
+        let r = Run.start(quiqed.tls.messages.Choices.all(), Puppet.new(.Aes128GcmSha256, 0x11ec, 3))
+        assert r.give(r.puppet.hello_back()) == 0
+        assert r.step(8) == 0 && r.step(11) == 0
+        let hash = r.puppet.hash()
+        assert r.give(r.puppet.signed(scheme, content("TLS 1.3, server CertificateVerify", hash.as_slice()))) == 0
+    }
+    // PKCS #1 is for certificates only, though the extension for certificates names it.
+    let r = Run.until(15)
+    let hash = r.puppet.hash()
+    assert r.give(r.puppet.signed(0x0401, content("TLS 1.3, server CertificateVerify", hash.as_slice()))) == alert(47)
+}
+
+test "a certificate is asked for and an empty one is given" {
+    let r = Run.plain()
+    assert r.give(r.puppet.hello_back()) == 0
+    assert r.finishes(true)
+}
+
+test "the ClientHello is what RFC 8446 and RFC 9001 ask for" {
+    let r = Run.plain()
+    let hello = r.puppet.hello.extensions
+    assert r.puppet.hello.version == 0x0303 && r.puppet.hello.session_id.is_empty()
+    assert r.puppet.hello.compression == [0u8]
+    assert r.puppet.hello.suites == [0x1301u16, 0x1302, 0x1303]
+    // No PKCS #1 v1.5 for a CertificateVerify, but for the signatures within certificates.
+    let proofs: Vec<u8> = [0, 12, 4, 3, 5, 3, 8, 7, 8, 4, 8, 5, 8, 6]
+    let chains: Vec<u8> = [0, 18, 4, 3, 5, 3, 8, 7, 8, 4, 8, 5, 8, 6, 4, 1, 5, 1, 6, 1]
+    assert quiqed.tls.messages.find(hello, 13) == .Some(proofs)
+    assert quiqed.tls.messages.find(hello, 50) == .Some(chains)
+    let kinds: Vec<u16> = []
+    for e in hello {
+        kinds.push(e.kind)
+    }
+    assert kinds == [0u16, 10, 13, 50, 16, 43, 51, 0x39]
+    let .Some(data) = quiqed.tls.messages.find(hello, 51) else { assert false }
+    let .Some(shares) = quiqed.tls.messages.decode_client_shares(data) else { assert false }
+    assert shares.len() == 2 && shares[0].group == 0x11ec && shares[0].key.len() == 1216
+    assert shares[1].group == 0x001d && shares[1].key.len() == 32
+    // The two keys of X25519 are not the same one.
+    assert shares[0].key[1184..] != shares[1].key[..]
+    assert quiqed.tls.messages.find(hello, 0x39) == .Some(std.bytes.of_str("client params"))
+}
+
+priv fn hello_of(r: Run, move extensions: Vec<quiqed.tls.messages.Extension>) -> Vec<u8> {
+    server_hello([9; 32], 0x1301, extensions)
+}
+
+// The ServerHello of a fresh client after `change`, and what the client says to it.
+priv fn altered(change: (mut quiqed.tls.messages.ServerHello) -> ()) -> u64 {
+    let r = Run.plain()
+    let message = r.puppet.hello_back()
+    let decoded = try { Option.Some(quiqed.tls.messages.decode_server_hello(message[4..])?) } catch { _ => .None }
+    let .Some(hello) = decoded else { assert false }
+    change(mut hello)
+    r.give(frame(2, quiqed.tls.messages.encode_server_hello(hello)))
+}
+
+test "every field and echo of the ServerHello is checked" {
+    assert altered({ _h => }) == 0
+    assert altered({ h => h.version = 0x0301 }) == 0
+    assert altered({ h => h.session_id = [1] }) == alert(47)
+    assert altered({ h => h.suite = 0x1304 }) == alert(47)
+    assert altered({ h => h.compression = 1 }) == alert(47)
+    // RFC 8446, D.5 refuses SSL 3.0 and older; 4.2.1 passes over any other value.
+    assert altered({ h => h.version = 0x0300 }) == alert(70)
+    assert altered({ h => h.version = 0x0200 }) == alert(70)
+    assert altered({ h => h.extensions.push(ext(0x1234, [])) }) == alert(110)
+    assert altered({ h => h.extensions.push(ext(41, [0, 0])) }) == alert(110)
+    assert altered({ h => h.extensions.push(ext(44, [0, 1, 1])) }) == alert(47)
+    assert altered({ h => h.extensions.push(ext(16, [])) }) == alert(47)
+    // Both extensions are there: versions first.
+    assert altered({ h => h.extensions[0].data = [3, 3] }) == alert(47)
+    assert altered({ h => h.extensions.truncate(1) }) == alert(109)
+    // A share of a group that the client sent none for, or of a wrong length or point.
+    assert altered({ h => h.extensions[1].data = share_of(0x0017, Vec.filled(65, 4u8)) }) == alert(47)
+    assert altered({ h => h.extensions[1].data = share_of(0x11ec, Vec.filled(1119, 1u8)) }) == alert(47)
+    assert altered({ h => h.extensions[1].data = share_of(0x001d, Vec.filled(32, 0u8)) }) == alert(47)
+    assert altered({ h => h.extensions[1].data = [0, 29] }) == alert(50)
+}
+
+test "a suite that was not offered is refused though it is one of TLS" {
+    let choices = quiqed.tls.messages.Choices.all()
+    choices.suites = [.Aes256GcmSha384]
+    let r = Run.start(choices, Puppet.new(.Aes128GcmSha256, 0x11ec, 0))
+    assert r.give(r.puppet.hello_back()) == alert(47)
+}
+
+test "a server of an older TLS, with and without the mark of a downgrade" {
+    assert altered({ h => h.extensions = [] }) == alert(70)
+    for last in [0u8, 1] {
+        let r = Run.plain()
+        let random = [9u8; 32]
+        let mark = b"DOWNGRD"
+        for i in 0..7 {
+            random[24 + i] = mark[i]
+        }
+        random[31] = last
+        assert r.give(server_hello(random, 0x1301, [])) == alert(47)
+    }
+}
+
+test "a HelloRetryRequest is followed once, and the second ClientHello differs as it may" {
+    for group in [0x0017u16, 0x0018] {
+        let r = Run.start(quiqed.tls.messages.Choices.all(), Puppet.new(.Aes256GcmSha384, group, 0))
+        let first = r.puppet.hello.extensions
+        let before: Vec<Vec<u8>> = []
+        for e in first {
+            before.push(e.data.clone())
+        }
+        let random = r.puppet.hello.random
+        let retry = r.puppet.retry(group, b"keep me")
+        assert r.give(retry) == 0
+        assert r.out.len() == 1 && r.out[0] is .Send(level, _) && level == .Initial
+        if r.out[0] is .Send(_, second) {
+            r.puppet.hears(second)
+        }
+        let after = r.puppet.hello.extensions
+        assert r.puppet.hello.random == random && after.len() == before.len() + 1
+        for i in 0..before.len() {
+            assert (after[i].kind == 51) == (after[i].data != before[i])
+        }
+        assert after[after.len() - 1].kind == 44
+        assert after[after.len() - 1].data == [0u8, 7, 'k', 'e', 'e', 'p', ' ', 'm', 'e']
+        // Once only.
+        assert r.give(retry) == alert(10)
+
+        let r = Run.start(quiqed.tls.messages.Choices.all(), Puppet.new(.Aes256GcmSha384, group, 0))
+        assert r.give(r.puppet.retry(group, b"")) == 0
+        if r.out[0] is .Send(_, second) {
+            r.puppet.hears(second)
+        }
+        assert r.give(r.puppet.hello_back()) == 0
+        assert r.installed()
+        assert r.finishes(false)
+    }
+}
+
+test "a HelloRetryRequest with a cookie alone keeps the shares" {
+    let r = Run.plain()
+    assert r.give(r.puppet.retry(0, b"c")) == 0
+    if r.out[0] is .Send(_, second) {
+        r.puppet.hears(second)
+    }
+    assert r.give(r.puppet.hello_back()) == 0
+    assert r.finishes(false)
+}
+
+priv fn retried(change: (mut Puppet) -> Vec<u8>) -> u64 {
+    let r = Run.plain()
+    r.give(change(mut r.puppet))
+}
+
+test "a HelloRetryRequest that asks for what was not offered, or for nothing new" {
+    // Shares of both were sent already.
+    assert retried({ p => p.retry(0x11ec, b"") }) == alert(47)
+    assert retried({ p => p.retry(0x001d, b"") }) == alert(47)
+    // Not among the groups of the client.
+    assert retried({ p => p.retry(0x0019, b"") }) == alert(47)
+    assert retried({ p => p.retry(0, b"") }) == alert(47)
+    // What may not be in a retry, and a suite that the client has not.
+    assert retried({ _p => server_hello(retry_random(), 0x1301, [versions(), ext(41, [0, 0])]) }) == alert(47)
+    assert retried({ _p => server_hello(retry_random(), 0x1301, [versions(), ext(0x1234, [])]) }) == alert(110)
+    assert retried({ _p => server_hello(retry_random(), 0x1309, [versions(), ext(51, [0, 23])]) }) == alert(47)
+    assert retried({ _p => server_hello(retry_random(), 0x1301, [ext(51, [0, 23])]) }) == alert(70)
+}
+
+test "the ServerHello keeps the suite and group of the HelloRetryRequest" {
+    let r = Run.start(quiqed.tls.messages.Choices.all(), Puppet.new(.Aes128GcmSha256, 0x0017, 0))
+    assert r.give(r.puppet.retry(0x0017, b"")) == 0
+    let other = server_hello([9; 32], 0x1302, [versions(), ext(51, share_of(0x0017, Vec.filled(65, 4u8)))])
+    assert r.give(other) == alert(47)
+    let r = Run.start(quiqed.tls.messages.Choices.all(), Puppet.new(.Aes128GcmSha256, 0x0017, 0))
+    assert r.give(r.puppet.retry(0x0017, b"")) == 0
+    let other = server_hello([9; 32], 0x1301, [versions(), ext(51, share_of(0x001d, Vec.filled(32, 9u8)))])
+    assert r.give(other) == alert(47)
+}
+
+priv fn to_extensions(move extensions: Vec<quiqed.tls.messages.Extension>) -> u64 {
+    let r = Run.until(8)
+    r.give(encrypted(extensions))
+}
+
+priv fn protocols(names: [u8]) -> quiqed.tls.messages.Extension {
+    let data: Vec<u8> = [0, names.len().to_u8()]
+    data.push_bytes(names)
+    ext(16, data)
+}
+
+priv fn params() -> quiqed.tls.messages.Extension {
+    ext(0x39, [1])
+}
+
+test "EncryptedExtensions: a protocol that was offered and the parameters, and nothing unasked" {
+    assert to_extensions([protocols(b"\x04echo"), params()]) == 0
+    assert to_extensions([protocols(b"\x04echo"), params(), ext(10, [0, 2, 0, 29]), ext(0, [])]) == 0
+    assert to_extensions([params()]) == alert(120)
+    assert to_extensions([protocols(b"\x02h3"), params()]) == alert(120)
+    assert to_extensions([protocols(b"\x04echo\x06chat-1"), params()]) == alert(47)
+    assert to_extensions([protocols(b"\x04echo")]) == alert(109)
+    assert to_extensions([protocols(b"\x04echo"), params(), ext(0x1234, [])]) == alert(110)
+    assert to_extensions([protocols(b"\x04echo"), params(), ext(42, [])]) == alert(110)
+    assert to_extensions([protocols(b"\x04echo"), params(), ext(51, [])]) == alert(47)
+    assert to_extensions([protocols(b"\x04echo"), params(), ext(0, [1])]) == alert(50)
+    assert to_extensions([protocols(b"\x04echo"), params(), ext(10, [0])]) == alert(50)
+}
+
+priv fn after(kind: u8, message: [u8]) -> u64 {
+    let r = Run.until(kind)
+    r.give(message)
+}
+
+priv fn request(context: [u8], move extensions: Vec<quiqed.tls.messages.Extension>) -> Vec<u8> {
+    frame(13, quiqed.tls.messages.encode_certificate_request(quiqed.tls.messages.CertificateRequest { context: context.to_vec(), extensions }))
+}
+
+test "CertificateRequest and Certificate by their rules" {
+    assert after(11, request(b"", [ext(13, [0, 2, 4, 3]), ext(0x1234, [])])) == 0
+    assert after(11, request(b"\x01", [ext(13, [0, 2, 4, 3])])) == alert(47)
+    assert after(11, request(b"", [ext(50, [0, 2, 4, 3])])) == alert(109)
+
+    let chain: [Vec<u8>; 1] = [quiqed.tls.session.certificate_of(0)]
+    assert after(11, certificate(b"", chain, [])) == 0
+    assert after(11, certificate(b"\x01", chain, [])) == alert(47)
+    let none: Vec<Vec<u8>> = []
+    assert after(11, certificate(b"", none, [])) == alert(50)
+    assert after(11, certificate(b"", chain, [ext(5, [])])) == alert(110)
+    let junk: [Vec<u8>; 1] = [[1, 2, 3]]
+    assert after(11, certificate(b"", junk, [])) == alert(42)
+}
+
+test "a proof over the wrong content is refused" {
+    // The context of the other side, and the transcript without the Certificate.
+    let r = Run.until(15)
+    let hash = r.puppet.hash()
+    assert r.give(r.puppet.signed(0x0403, content("TLS 1.3, client CertificateVerify", hash.as_slice()))) == alert(51)
+    let r = Run.until(11)
+    let early = r.puppet.proof()
+    assert r.step(11) == 0
+    assert r.give(early) == alert(51)
+    let r = Run.until(15)
+    let good = r.puppet.proof()
+    good[good.len() - 1] ^= 1
+    assert r.give(good) == alert(51)
+}
+
+test "a Finished that does not fit is refused" {
+    let r = Run.until(20)
+    let good = r.puppet.finished()
+    let bad = good.clone()
+    bad[4] ^= 1
+    assert r.give(bad) == alert(51)
+    assert after(20, frame(20, good[4..good.len() - 1])) == alert(50)
+    // The client's own verify_data is not the server's.
+    let r = Run.until(20)
+    let mac = quiqed.tls.schedule.finished(r.puppet.suite.hash(), r.puppet.secrets.client, r.puppet.hash())
+    assert r.give(frame(20, mac.as_slice())) == alert(51)
+}
+
+test "after the handshake only tickets" {
+    let r = Run.plain()
+    assert r.give(r.puppet.hello_back()) == 0 && r.finishes(false)
+    assert r.give(ticket([])) == 0 && r.out.is_empty()
+    assert r.give(ticket([ext(42, [0xff, 0xff, 0xff, 0xff]), ext(0x1234, [1])])) == 0
+    assert r.give(ticket([ext(42, [0, 0, 16, 0])])) == 0x0a
+    assert r.give(ticket([ext(42, [])])) == alert(50)
+    assert r.give(ticket([ext(51, [])])) == alert(47)
+    assert r.give(certificate_request()) == 0x0a
+    // KeyUpdate (RFC 9001, section 6) and all else.
+    for kind in [24u8, 2, 8, 11, 15, 20, 1, 5, 254] {
+        assert r.give(frame(kind, b"\x00")) == alert(10)
+    }
+}
+
+// The ClientHello of a client with this name for the server, as the puppet reads it.
+priv fn asks_for(name: str) -> Option<Vec<u8>> {
+    let config = quiqed.tls.session.client_config()
+    config.name = .Dns(std.bytes.of_str(name))
+    let client = Client.new(config, quiqed.tls.messages.Choices.all(), [])
+    let source = quiqed.tls.session.Dice.new(1)
+    let out: Vec<quiqed.tls.messages.Output> = []
+    let ok = try { client.start(mut source, mut out)?; true } catch { _ => false }
+    assert ok
+    let puppet = Puppet.new(.Aes128GcmSha256, 0x11ec, 0)
+    if out[0] is .Send(_, message) {
+        puppet.hears(message)
+    }
+    quiqed.tls.messages.find(puppet.hello.extensions, 0)
+}
+
+test "one final dot of the name is not sent" {
+    let plain: Vec<u8> = [0, 14, 0, 0, 11, 's', 'e', 'r', 'v', 'e', 'r', '.', 't', 'e', 's', 't']
+    assert asks_for("server.test") == .Some(plain.clone())
+    assert asks_for("server.test.") == .Some(plain)
+    let dotted: Vec<u8> = [0, 15, 0, 0, 12, 's', 'e', 'r', 'v', 'e', 'r', '.', 't', 'e', 's', 't', '.']
+    assert asks_for("server.test..") == .Some(dotted)
+}
+
+test "an X25519 half of all zeros spoils the hybrid share" {
+    assert altered({ h =>
+        let data = h.extensions[1].data.clone()
+        for i in data.len() - 32..data.len() {
+            data[i] = 0
+        }
+        h.extensions[1].data = data
+    }) == alert(47)
+}

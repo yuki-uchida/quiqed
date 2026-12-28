@@ -680,3 +680,65 @@ test "a connection with real TLS goes on over the second path when the first is 
         }
     }
 }
+
+// The random numbers and the shares of a hello, ClientHello or ServerHello.
+priv fn chosen(message: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let body = message[4..]
+    let found = try {
+        if message[0] == 1 {
+            let h = quiqed.tls.messages.decode_client_hello(body)?
+            Option.Some((h.random[..].to_vec(), quiqed.tls.messages.find(h.extensions, 51)))
+        } else {
+            let h = quiqed.tls.messages.decode_server_hello(body)?
+            Option.Some((h.random[..].to_vec(), quiqed.tls.messages.find(h.extensions, 51)))
+        }
+    } catch {
+        _ => .None
+    }
+    let .Some((random, .Some(shares))) = found else { assert false }
+    (random, shares)
+}
+
+test "two handshakes have random numbers and shares of their own" {
+    let all = quiqed.tls.messages.Choices.all()
+    let seen: Vec<(Vec<u8>, Vec<u8>)> = []
+    for seed in [1u64, 2] {
+        let (c, s) = pair(client_config(), server_config(0), all, all, seed)
+        let .Some((_, hello)) = c.write() else { assert false }
+        assert deliver(mut s, .Initial, hello, whole) == 0
+        let .Some((_, answer)) = s.write() else { assert false }
+        let length = (answer[1].to_u64() << 16) | (answer[2].to_u64() << 8) | answer[3].to_u64()
+        seen.push(chosen(hello))
+        seen.push(chosen(answer[..4 + length]))
+    }
+    for i in 0..2 {
+        assert seen[i].0 != seen[i + 2].0 && seen[i].1 != seen[i + 2].1
+    }
+}
+
+// Nothing is claimed of a peer that failed, and only the keys stay.
+priv fn forgotten(mut side: Tls<Dice>) -> bool {
+    side.handshaking() && side.alpn().is_none() && side.server_name().is_none() && side.peer_params().is_none()
+        && side.write().is_none()
+}
+
+test "after a failure nothing holds but the packet keys" {
+    let all = quiqed.tls.messages.Choices.all()
+    // The answer to a good ClientHello is dropped when bytes behind it in the same read fail.
+    let (c, s) = pair(client_config(), server_config(0), all, all, 7)
+    let .Some((_, hello)) = c.write() else { assert false }
+    hello.push_bytes([1, 0, 0, 0])
+    assert deliver(mut s, .Initial, hello, whole) == 0x0a
+    assert forgotten(mut s)
+    assert s.ready(.Initial) && s.ready(.Handshake)
+
+    // A KeyUpdate after the handshake was done.
+    let (c, s) = pair(client_config(), server_config(0), all, all, 8)
+    assert pump(mut c, mut s, whole).error == 0 && agreed(mut c, mut s)
+    assert deliver(mut c, .OneRtt, [24, 0, 0, 1, 0], whole) == 0x10a
+    assert forgotten(mut c)
+    assert c.ready(.OneRtt) && numbered(mut c, mut s, .OneRtt, 11)
+    assert numbered(mut s, mut c, .OneRtt, 12)
+    assert deliver(mut s, .OneRtt, [24, 0, 0, 1, 0], whole) == 0x10a
+    assert forgotten(mut s)
+}
