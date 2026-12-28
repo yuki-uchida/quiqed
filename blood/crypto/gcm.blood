@@ -7,9 +7,10 @@ namespace quiqed.crypto.gcm
 ///
 /// `std.u64.clmul` is `pclmulqdq` where the processor has it and otherwise a loop of 64 masked
 /// XORs: both take the same time for every input.
+@derive(Copy)
 pub struct Ghash {
-    h_high: u64
-    h_low: u64
+    /// H, H^2, H^3 and H^4, each as two words with the high one first.
+    powers: [u64; 8]
     high: u64
     low: u64
 }
@@ -28,37 +29,70 @@ priv fn multiply(a: u64, b: u64) -> (u64, u64) {
     (high ^ (middle >> 32), low ^ (middle << 32))
 }
 
-pub fn Ghash.new(h: [u8; 16]) -> Ghash {
-    Ghash { h_high: std.bytes.load_u64_be(h, 0), h_low: std.bytes.load_u64_be(h, 8), high: 0, low: 0 }
+/// The product of two polynomials of 128 bits, not yet reduced, lowest word of the number first.
+@inline(always)
+priv fn product(x1: u64, x0: u64, y1: u64, y0: u64) -> [u64; 4] {
+    let (a1, a0) = multiply(x0, y0)
+    let (b1, b0) = multiply(x1, y1)
+    let (c1, c0) = multiply(x0 ^ x1, y0 ^ y1)
+    [a0, a1 ^ c0 ^ a0 ^ b0, b0 ^ c1 ^ a1 ^ b1, b1]
 }
 
-/// Adds one block and multiplies by H.
-@inline
-@overflow(wrap)
-priv fn Ghash.add(mut g: Ghash, high: u64, low: u64) {
-    let x1 = g.high ^ high
-    let x0 = g.low ^ low
-    let (a1, a0) = multiply(x0, g.h_low)
-    let (b1, b0) = multiply(x1, g.h_high)
-    let (c1, c0) = multiply(x0 ^ x1, g.h_low ^ g.h_high)
-    let w0 = a0
-    let w1 = a1 ^ c0 ^ a0 ^ b0
-    let w2 = b0 ^ c1 ^ a1 ^ b1
-    let w3 = b1
+/// Sets the sum to a product, or a sum of products, modulo x^128 + x^7 + x^2 + x + 1.
+@inline(always)
+priv fn Ghash.reduce(mut g: Ghash, w: [u64; 4]) {
     // Mirrored operands give the mirrored product one place too low.
-    let w3 = (w3 << 1) | (w2 >> 63)
-    let w2 = (w2 << 1) | (w1 >> 63)
-    let w1 = (w1 << 1) | (w0 >> 63)
-    let w0 = w0 << 1
-    // Modulo x^128 + x^7 + x^2 + x + 1: w1:w0 holds the powers from x^128 on.
+    let w3 = (w[3] << 1) | (w[2] >> 63)
+    let w2 = (w[2] << 1) | (w[1] >> 63)
+    let w1 = (w[1] << 1) | (w[0] >> 63)
+    let w0 = w[0] << 1
+    // w1:w0 holds the powers from x^128 on.
     let w1 = w1 ^ (w0 << 63) ^ (w0 << 62) ^ (w0 << 57)
     g.high = w3 ^ w1 ^ (w1 >> 1) ^ (w1 >> 2) ^ (w1 >> 7)
     g.low = w2 ^ w0 ^ ((w0 >> 1) | (w1 << 63)) ^ ((w0 >> 2) | (w1 << 62)) ^ ((w0 >> 7) | (w1 << 57))
 }
 
+pub fn Ghash.new(h: [u8; 16]) -> Ghash {
+    let high = std.bytes.load_u64_be(h, 0)
+    let low = std.bytes.load_u64_be(h, 8)
+    let g = Ghash { powers: [0; 8], high, low }
+    for i in 0..4 {
+        g.powers[2 * i] = g.high
+        g.powers[2 * i + 1] = g.low
+        g.reduce(product(g.high, g.low, high, low))
+    }
+    g.high = 0
+    g.low = 0
+    g
+}
+
+/// Adds one block and multiplies by H.
+@inline
+priv fn Ghash.add(mut g: Ghash, high: u64, low: u64) {
+    g.reduce(product(g.high ^ high, g.low ^ low, g.powers[0], g.powers[1]))
+}
+
 /// Adds the data, with zeros until the last block is full.
 pub fn Ghash.update(mut g: Ghash, data: [u8]) {
     let at: u64 = 0
+    // Four blocks at once, by H^4 down to H, so that one reduction does for all of them.
+    while at + 64 <= data.len() {
+        let sum = [0u64; 4]
+        for i in 0..4 {
+            let high = std.bytes.load_u64_be(data, at + 16 * i)
+            let low = std.bytes.load_u64_be(data, at + 16 * i + 8)
+            if i == 0 {
+                high ^= g.high
+                low ^= g.low
+            }
+            let w = product(high, low, g.powers[6 - 2 * i], g.powers[7 - 2 * i])
+            for k in 0..4 {
+                sum[k] ^= w[k]
+            }
+        }
+        g.reduce(sum)
+        at += 64
+    }
     while at + 16 <= data.len() {
         g.add(std.bytes.load_u64_be(data, at), std.bytes.load_u64_be(data, at + 8))
         at += 16
@@ -85,14 +119,14 @@ pub fn Ghash.finish(mut g: Ghash, aad_len: u64, data_len: u64) -> [u8; 16] {
 @derive(Copy)
 pub struct AesGcm {
     aes: quiqed.crypto.aes.Aes
-    /// The encryption of the zero block, the key of GHASH.
-    h: [u8; 16]
+    /// GHASH under its key, the encryption of the zero block, before any data.
+    hash: Ghash
 }
 
 /// Nothing when the key has neither 16 nor 32 bytes.
 pub fn AesGcm.new(key: [u8]) -> Option<AesGcm> {
     let .Some(aes) = quiqed.crypto.aes.Aes.new(key) else { return .None }
-    .Some(AesGcm { aes, h: aes.encrypt([0; 16]) })
+    .Some(AesGcm { aes, hash: Ghash.new(aes.encrypt([0; 16])) })
 }
 
 /// XORs the key stream into the data. `first` holds the blocks of the counters 1 to 16, of which
@@ -129,7 +163,7 @@ priv fn AesGcm.crypt(g: AesGcm, nonce: [u8; 12], first: [u32; 64], mut data: [u8
 }
 
 priv fn AesGcm.tag(g: AesGcm, first: [u32; 64], aad: [u8], data: [u8]) -> [u8; 16] {
-    let hash = Ghash.new(g.h)
+    let hash = g.hash
     hash.update(aad)
     hash.update(data)
     let tag = hash.finish(aad.len(), data.len())
