@@ -3,6 +3,9 @@ namespace quiqed.engine.connection
 // Receiving side of the connection engine: open packets, handle frames, feed
 // loss recovery and the handshake. Port of rattle/connection_receive.rt.
 
+// RFC 9000 section 10.3: no datagram shorter than this is a stateless reset.
+const MIN_RESET_LEN: u64 = 21
+
 priv fn parse_packet(datagram: [u8], offset: u64, cid_len: u64) -> Option<quiqed.engine.packet.Header> {
     try {
         .Some(quiqed.engine.packet.parse(datagram, offset, cid_len)?)
@@ -30,6 +33,9 @@ pub fn Connection.receive<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, 
     match c.state {
         .Closed | .Draining { .. } => return,
         .Closing { .. } => {
+            if c.receive_reset(now, datagram) {
+                return
+            }
             c.on_receive_closing(route)
             return
         }
@@ -69,6 +75,16 @@ pub fn Connection.receive<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, 
             }
         }
     }
+    // Copied now, as opening a packet overwrites the datagram.
+    let tail = [0u8; 16]
+    if n >= MIN_RESET_LEN {
+        let t: u64 = 0
+        while t < 16 {
+            tail[t] = datagram[n - 16 + t]
+            t += 1
+        }
+    }
+    let processed = false
     let start = 0
     while start < datagram.len() {
         // A close or a reset ends the connection in the middle of a datagram.
@@ -87,6 +103,15 @@ pub fn Connection.receive<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, 
             .Initial => .Initial,
             .Handshake => .Handshake,
             .Short => .OneRtt,
+            .VersionNegotiation => {
+                if pstart == 0 {
+                    let versions = 7 + header.dcid.len() + header.scid.len()
+                    let dcid = std.slice.to_vec(header.dcid)
+                    let scid = std.slice.to_vec(header.scid)
+                    c.on_version_negotiation(dcid.view_of(), scid.view_of(), datagram[versions..n])
+                }
+                break
+            }
             _ => {
                 if end_abs <= pstart || end_abs > datagram.len() {
                     break
@@ -141,6 +166,7 @@ pub fn Connection.receive<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, 
             }
         }
         if result is .Some(info) {
+            processed = processed || pstart == 0
             if info.space is .Path(path) {
                 let moves = c.side == .Server && info.highest && info.non_probing
                 if moves {
@@ -156,6 +182,70 @@ pub fn Connection.receive<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, 
             c.pump_stream_events()
         }
     }
+    // RFC 9000 section 10.3.1: a first packet that is not ours to read may be a reset,
+    // whatever its header looks like.
+    if !processed && n >= MIN_RESET_LEN {
+        let _ = c.on_reset_token(now, tail[..])
+    }
+}
+
+// A datagram that may be a stateless reset, such as one with an unknown connection ID.
+// True if it is one; if not, nothing changes.
+pub fn Connection.receive_reset<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, now: u64, datagram: [u8]) -> bool {
+    let n = datagram.len()
+    n >= MIN_RESET_LEN && c.on_reset_token(now, datagram[n - 16..n])
+}
+
+// RFC 9000 section 10.3.1: only the tokens of IDs in use. An abandoned path holds none.
+priv fn Connection.on_reset_token<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, now: u64, token: [u8]) -> bool {
+    let matched = false
+    let i: u64 = 0
+    while i < c.paths.len() {
+        if c.paths[i].remote_ids.is_reset(token) {
+            matched = true
+            break
+        }
+        i += 1
+    }
+    if !matched {
+        return false
+    }
+    match c.state {
+        .Closed | .Draining { .. } => {}
+        .Closing { until, .. } => {
+            c.state = .Draining { until }
+            c.close_paths.clear()
+        }
+        _ => {
+            let until = now.saturating_add(c.close_duration())
+            c.state = .Draining { until }
+            c.events.push_back(Event.Closed(Reason.Reset))
+            c.close_paths.clear()
+        }
+    }
+    true
+}
+
+// RFC 9000 sections 6.2 and 17.2.1. Whoever saw our first Initial can forge this, which
+// the RFC accepts.
+priv fn Connection.on_version_negotiation<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, dcid: [u8], scid: [u8], versions: [u8]) {
+    if c.side != .Client
+        || c.stats.received_packets > 0
+        || !std.slice.eq(dcid, c.ids.local.view_of())
+        || !std.slice.eq(scid, c.ids.original.view_of())
+        || versions.len() == 0 {
+        return
+    }
+    let i: u64 = 0
+    while i + 4 <= versions.len() {
+        if std.slice.eq(versions[i..i + 4], [0u8, 0, 0, 1]) {
+            return
+        }
+        i += 4
+    }
+    c.state = .Closed
+    c.events.push_back(Event.Closed(Reason.VersionMismatch))
+    c.events.push_back(Event.Drained)
 }
 
 // Checks that a header belongs to this connection without changing any
@@ -202,23 +292,9 @@ priv fn Connection.receive_packet<C: quiqed.engine.crypto.Crypto>(
     scid: [u8],
 ) -> Option<PacketInfo> fails { TransportError } {
     let size = packet.len()
-    // The stateless reset token sits in the last 16 bytes, which open() overwrites or reads as tag.
-    let reset_tail = [0u8; 16]
-    let has_tail = packet.len() >= 16
-    if has_tail {
-        let base = packet.len() - 16
-        let t: u64 = 0
-        while t < 16 {
-            reset_tail[t] = packet[base + t]
-            t += 1
-        }
-    }
     let path_id = match c.header_path(level, dcid, scid) {
         .Some(p) => p,
-        .None => {
-            c.check_stateless_reset(now, level, reset_tail, has_tail)
-            return .None
-        }
+        .None => return .None,
     }
     // The first packet of a path that the client opens. It leaves no trace unless it is genuine.
     let first = c.side == .Server && c.pending_position(path_id).is_some()
@@ -236,7 +312,6 @@ priv fn Connection.receive_packet<C: quiqed.engine.crypto.Crypto>(
     }
     // RFC 9001 section 5.7: a server does not process 1-RTT packets before its handshake completes.
     if level == .OneRtt && c.side == .Server && !c.handshake_complete {
-        c.check_stateless_reset(now, level, reset_tail, has_tail)
         return .None
     }
     let space_id: SpaceId = match level {
@@ -252,9 +327,6 @@ priv fn Connection.receive_packet<C: quiqed.engine.crypto.Crypto>(
         return .None
     }
     if !c.tls.ready(level) {
-        if level == .OneRtt {
-            c.check_stateless_reset(now, level, reset_tail, has_tail)
-        }
         return .None
     }
     let crypto_path: Option<u32> = if level == .OneRtt && c.multipath {
@@ -265,7 +337,6 @@ priv fn Connection.receive_packet<C: quiqed.engine.crypto.Crypto>(
     let opened = match c.tls.open(level, crypto_path, largest, pn_offset, mut packet) {
         .Some(o) => o,
         .None => {
-            c.check_stateless_reset(now, level, reset_tail, has_tail)
             c.forged = c.forged.saturating_add(1)
             if c.forged > MAX_FORGED {
                 fail TransportError { code: AEAD_LIMIT_REACHED }
@@ -1261,40 +1332,6 @@ priv fn Connection.receive_close<C: quiqed.engine.crypto.Crypto>(mut c: Connecti
     c.state = .Draining { until }
     c.events.push_back(Event.Closed(Reason.Peer(close)))
     c.close_paths.clear()
-}
-
-priv fn Connection.check_stateless_reset<C: quiqed.engine.crypto.Crypto>(
-    mut c: Connection<C>,
-    now: u64,
-    level: quiqed.engine.crypto.Level,
-    tail: [u8; 16],
-    has_tail: bool,
-) -> bool {
-    if level != .OneRtt || !has_tail {
-        return false
-    }
-    let matched = false
-    let i: u64 = 0
-    while i < c.paths.len() {
-        if c.paths[i].remote_ids.is_reset(tail[..]) {
-            matched = true
-            break
-        }
-        i += 1
-    }
-    if !matched {
-        return false
-    }
-    match c.state {
-        .Closed | .Closing { .. } | .Draining { .. } => {}
-        _ => {
-            let until = now.saturating_add(c.close_duration())
-            c.state = .Draining { until }
-            c.events.push_back(Event.Closed(Reason.Reset))
-            c.close_paths.clear()
-        }
-    }
-    true
 }
 
 pub fn Connection.largest_pto<C: quiqed.engine.crypto.Crypto>(c: Connection<C>) -> u64 {

@@ -496,12 +496,15 @@ priv fn empty(e: Endpoint<quiqed.engine.fake_crypto.FakeCrypto>) -> bool {
         && e.ready.len() == 0
         && e.waiting.len() == 0
         && e.replies.len() == 0
+        && e.addresses.len() == 0
 }
 
 // Every ID in the table is one that its connection accepts, or the first one of the client.
 priv fn consistent(e: Endpoint<quiqed.engine.fake_crypto.FakeCrypto>) -> bool {
     let ids: u64 = 0
+    let routes: u64 = 0
     for i in 0..e.slots.len() {
+        routes += e.slots[i].routes.len()
         ids += e.slots[i].ids.len()
         if e.index.lookup(e.slots[i].handle) != .Some(i) {
             return false
@@ -514,7 +517,7 @@ priv fn consistent(e: Endpoint<quiqed.engine.fake_crypto.FakeCrypto>) -> bool {
             }
         }
     }
-    ids == e.cids.len()
+    ids == e.cids.len() && routes == e.addresses.len()
 }
 
 // Runs until every client has its end and every table is empty; false when that takes too long.
@@ -725,11 +728,17 @@ test "attempts beyond the limits are dropped and forgotten in time" {
     }
     assert w.ends[0].waiting.len() == MAX_ATTEMPTS
     assert w.ends[0].len() == 0
-    assert w.ends[0].timeout() == .Some(5 + ATTEMPT_LIFETIME)
-    w.ends[0].on_timeout(4 + ATTEMPT_LIFETIME)
+    let lifetime = 3000 * MS
+    assert w.ends[0].timeout() == .Some(5 + lifetime)
+    w.ends[0].on_timeout(4 + lifetime)
     assert w.ends[0].waiting.len() == MAX_ATTEMPTS
-    w.ends[0].on_timeout(5 + ATTEMPT_LIFETIME)
+    w.ends[0].on_timeout(5 + lifetime)
     assert empty(w.ends[0])
+    let unbounded = config(false)
+    unbounded.params.max_idle_timeout = 0
+    w.ends[0] = Endpoint.new(.Some(unbounded))
+    feed(mut w.ends[0], 5, first.view_of())
+    assert w.ends[0].timeout() == .Some(5 + 30_000 * MS)
 }
 
 test "one attempt keeps only so much" {
@@ -853,44 +862,57 @@ test "an unknown version is answered, a negotiation never" {
     assert w.ends[0].replies.len() == MAX_REPLIES
 }
 
+// A Version Negotiation packet (RFC 9000 section 17.2.1).
+priv fn offer(dcid: [u8], scid: [u8], versions: [u8]) -> Vec<u8> {
+    let out = long_header(0, dcid, scid, 7 + dcid.len() + scid.len())
+    out.push_bytes(versions)
+    out
+}
+
 test "a client gives up on a negotiation that offers no version 1" {
     let w = World.new(false)
     let first = first_datagram(mut w)
     let original = std.slice.to_vec(first.view_of()[6..14])
     let local = std.slice.to_vec(first.view_of()[15..23])
-    let offer = long_header(0, local.view_of(), original.view_of(), 23)
-    // With version 1 among them, or for another connection ID, it changes nothing.
-    let with_one = offer.clone()
-    with_one.push_bytes([0u8, 0, 0, 2, 0, 0, 0, 1])
-    feed(mut w.ends[1], 0, with_one.view_of())
-    let other = long_header(0, local.view_of(), local.view_of(), 23)
-    other.push_bytes([0u8, 0, 0, 2])
-    feed(mut w.ends[1], 0, other.view_of())
+    let other = [0x6bu8, 0x33, 0x43, 0xcf]
+    let ignored: Vec<Vec<u8>> = Vec.new()
+    ignored.push(offer(local.view_of(), original.view_of(), [0u8, 0, 0, 2, 0, 0, 0, 1]))
+    ignored.push(offer(local.view_of(), local.view_of(), other))
+    ignored.push(offer(original.view_of(), original.view_of(), other))
+    ignored.push(offer(local.view_of(), original.view_of(), other[..0]))
+    ignored.push(offer(local.view_of(), original.view_of(), other[..3]))
+    for datagram in ignored {
+        let copy = datagram.clone()
+        w.ends[1].receive(0, 0, address(0, 0), mut copy.slice_mut(0, copy.len()))
+    }
+    let good = offer(local.view_of(), original.view_of(), other)
+    // From an address that the client does not send to.
+    let copy = good.clone()
+    w.ends[1].receive(0, 0, address(99, 0), mut copy.slice_mut(0, copy.len()))
     assert w.ends[1].len() == 1 && w.ends[1].event().is_none()
-    offer.push_bytes([0x6bu8, 0x33, 0x43, 0xcf])
-    feed(mut w.ends[1], 0, offer.view_of())
-    let .Some((_, .Closed(.Local(close)))) = w.ends[1].event() else { assert false; return }
-    assert close.code == VERSION_NEGOTIATION_ERROR
+    w.ends[1].receive(0, 0, address(0, 0), mut good.slice_mut(0, good.len()))
+    let .Some((_, .Closed(.VersionMismatch))) = w.ends[1].event() else { assert false; return }
     let .Some((_, .Drained)) = w.ends[1].event() else { assert false; return }
     let out: Vec<u8> = Vec.new()
     assert w.ends[1].transmit(0, mut out).is_none()
     assert empty(w.ends[1])
 }
 
-test "after another packet a negotiation changes nothing" {
+test "once the server is heard, and at a server, a negotiation changes nothing" {
     verify.property(.{ seed: 15, trials: 1 }) { mut t =>
         let w = World.new(false)
         w.client(.Accept, false)
-        while w.now < LIMIT && !w.clients[0].peer.connected {
+        while w.now < LIMIT && w.ends[1].slots[0].conn.stats().received_packets == 0 {
             w.turn(mut t)
         }
-        let offer = long_header(0, [1u8], [2u8], 15)
         let local = w.ends[1].slots[0].conn.ids.local.clone()
         let original = w.ends[1].slots[0].conn.ids.original.clone()
-        offer = long_header(0, local.view_of(), original.view_of(), 23)
-        offer.push_bytes([0u8, 0, 0, 2])
-        feed(mut w.ends[1], w.now, offer.view_of())
-        w.ends[1].len() == 1 && w.run(mut t) && w.all_done()
+        let other = offer(local.view_of(), original.view_of(), [0u8, 0, 0, 2])
+        w.ends[1].receive(w.now, 0, address(0, 0), mut other.slice_mut(0, other.len()))
+        let server = w.ends[0].slots[0].conn.ids.local.clone()
+        let at_server = offer(server.view_of(), original.view_of(), [0u8, 0, 0, 2])
+        w.ends[0].receive(w.now, 0, address(1, 0), mut at_server.slice_mut(0, at_server.len()))
+        w.run(mut t) && w.all_done()
     }
 }
 
@@ -953,4 +975,247 @@ test "the number of an address that was left is used again" {
         let kept = w.ends[0].slots[0].routes[0].peer == address(1, 0)
         numbers == 2 && kept && w.run(mut t) && w.all_done()
     }
+}
+
+test "an attempt whose datagrams cannot be read ends without a word" {
+    let w = World.new(false)
+    let first = first_datagram(mut w)
+    let forged = first.clone()
+    forged[600] ^= 1
+    feed(mut w.ends[0], 0, forged.view_of())
+    let .Some(attempt) = w.ends[0].incoming(fresh_id(mut w.seed)) else { assert false; return }
+    let crypto = quiqed.engine.fake_crypto.FakeCrypto.new(.Server, attempt.params.clone(), attempt.original.view_of(), 9)
+    let handle = w.ends[0].accept(move attempt, move crypto, 2)
+    let .Some((closed, .Closed(.Local(close)))) = w.ends[0].event() else { assert false; return }
+    assert closed == handle && close.code == 0
+    let .Some((_, .Drained)) = w.ends[0].event() else { assert false; return }
+    let out: Vec<u8> = Vec.new()
+    assert w.ends[0].transmit(0, mut out).is_none() && empty(w.ends[0])
+    // Refusing it says nothing either, as the address may be anybody's.
+    feed(mut w.ends[0], 0, forged.view_of())
+    let .Some(again) = w.ends[0].incoming(fresh_id(mut w.seed)) else { assert false; return }
+    let crypto = quiqed.engine.fake_crypto.FakeCrypto.new(.Server, again.params.clone(), again.original.view_of(), 10)
+    w.ends[0].refuse(move again, move crypto, 3)
+    assert w.ends[0].transmit(3, mut out).is_none() && empty(w.ends[0])
+}
+
+test "the endpoint asks to be called while something may wait to be sent" {
+    let w = World.new(false)
+    w.client(.Accept, false)
+    assert w.ends[1].timeout() == .Some(0)
+    let out: Vec<u8> = Vec.new()
+    while w.ends[1].transmit(0, mut out) is .Some(_) {}
+    assert w.ends[1].timeout() != .Some(0)
+}
+
+// Everything that one end sends reaches the other at once. 0 is the server.
+priv fn exchange(mut w: World, mut now: u64) {
+    for _ in 0..40 {
+        for node in 0..2 {
+            let out: Vec<u8> = Vec.new()
+            while w.ends[node].transmit(now, mut out) is .Some((socket, to)) {
+                let data = out.clone()
+                w.ends[to.ip[14].to_u64()].receive(now, to.ip[15].to_u32() - 1, address(node, socket), mut data.slice_mut(0, data.len()))
+            }
+            if w.ends[node].timeout() is .Some(at) {
+                if at <= now {
+                    w.ends[node].on_timeout(now)
+                }
+            }
+        }
+        while w.ends[0].incoming(fresh_id(mut w.seed)) is .Some(attempt) {
+            w.seed += 1
+            let crypto = quiqed.engine.fake_crypto.FakeCrypto.new(.Server, attempt.params.clone(), attempt.original.view_of(), w.seed)
+            let _ = w.ends[0].accept(move attempt, move crypto, now)
+        }
+        now += 10 * MS
+    }
+}
+
+// The token of every ID that was issued, read back from the frame that gives it to the peer.
+priv fn tokens(mut ids: quiqed.engine.cids.LocalIds, path: u32) -> Vec<[u8; 16]> {
+    for sequence in 0..ids.next_sequence() {
+        ids.lost(sequence)
+    }
+    let out: Vec<u8> = Vec.new()
+    let found: Vec<[u8; 16]> = Vec.new()
+    while ids.write(mut out, 4096, .Some(path)) is .Some(_) {
+        let token = [0u8; 16]
+        for i in 0..16 {
+            token[i] = out[out.len() - 16 + i]
+        }
+        found.push(token)
+    }
+    found
+}
+
+// What a server that knows nothing sends: a random connection ID, and the token at the end.
+priv fn reset_datagram(first: u8, token: [u8; 16], length: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(length, 0xa7u8)
+    out[0] = first
+    // For a long header: version 1 and two connection IDs of 8 bytes.
+    out[1] = 0
+    out[2] = 0
+    out[3] = 0
+    out[4] = 1
+    out[5] = 8
+    out[14] = 8
+    for i in 0..16 {
+        out[length - 16 + i] = token[i]
+    }
+    out
+}
+
+priv fn hit(mut e: Endpoint<quiqed.engine.fake_crypto.FakeCrypto>, now: u64, socket: u32, from: Address, move data: Vec<u8>) {
+    e.receive(now, socket, from, mut data.slice_mut(0, data.len()))
+}
+
+// What a datagram that is no reset must leave as it was.
+priv fn state(mut e: Endpoint<quiqed.engine.fake_crypto.FakeCrypto>, handle: Handle) -> (u64, Option<u64>) {
+    e.connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> (u64, Option<u64>) =>
+        (c.stats().received_bytes, c.timeout())
+    } ?? (0, .None)
+}
+
+// Two connections of one client, both with two paths, and a server that loses its state.
+// The reset reaches the client's `socket`; `first` is its first byte.
+priv fn reset_trial(socket: u32, first: u8) -> bool {
+    let token = [0x5au8; 16]
+    let w = World.new(true)
+    let settings = config(true)
+    settings.params.stateless_reset_token = .Some(token)
+    // A third path ID that stays unused.
+    settings.max_paths = 3
+    w.ends[0] = Endpoint.new(.Some(settings))
+    w.client(.Accept, false)
+    let client = config(true)
+    client.max_paths = 3
+    let start = Endpoint.prepare(client, fresh_id(mut w.seed), fresh_id(mut w.seed))
+    w.seed += 1
+    let crypto = quiqed.engine.fake_crypto.FakeCrypto.new(.Client, start.params.clone(), start.original.view_of(), w.seed)
+    let second = w.ends[1].connect(move client, move start, move crypto, 0, address(0, 0), 0)
+    let one = w.clients[0].peer.handle
+    let now: u64 = 0
+    exchange(mut w, mut now)
+    for handle in [one, second] {
+        try {
+            let _ = w.ends[1].open_path(now, handle, 1, address(0, 0))?
+        } catch {
+            _ => return false
+        }
+    }
+    exchange(mut w, mut now)
+    // The server's second connection is the one that the client opened second.
+    let at = w.ends[0].index.lookup(1) ?? 0
+    let spare = tokens(mut w.ends[0].slots[at].conn.paths[0].local_ids, 0)[1]
+    let later = tokens(mut w.ends[0].slots[at].conn.paths[1].local_ids, 1)
+    let unused = tokens(mut w.ends[0].slots[at].conn.pending[0].unused.local_ids, 2)[0]
+    let good = if socket == 0 { token } else { later[0] }
+    w.ends[0] = Endpoint.new(.Some(config(true)))
+    exchange(mut w, mut now)
+    while w.ends[1].event() is .Some(_) {}
+    let out: Vec<u8> = Vec.new()
+    while w.ends[1].transmit(now, mut out) is .Some(_) {}
+
+    let server = address(0, 0)
+    let flipped = good
+    flipped[15] ^= 1
+    let before = (state(mut w.ends[1], one), state(mut w.ends[1], second))
+    while w.ends[1].transmit(now, mut out) is .Some(_) {}
+    hit(mut w.ends[1], now, socket, server, reset_datagram(first, flipped, 40))
+    hit(mut w.ends[1], now, socket, server, reset_datagram(first, spare, 40))
+    hit(mut w.ends[1], now, socket, server, reset_datagram(first, unused, 40))
+    hit(mut w.ends[1], now, socket, server, reset_datagram(first, later[1], 40))
+    hit(mut w.ends[1], now, socket, address(99, 0), reset_datagram(first, good, 40))
+    hit(mut w.ends[1], now, 2, server, reset_datagram(first, good, 40))
+    let short: Vec<u8> = Vec.filled(4, first)
+    short.push_bytes(good[..])
+    hit(mut w.ends[1], now, socket, server, move short)
+    if !w.ends[1].ready.is_empty() || w.ends[1].event().is_some() {
+        return false
+    }
+    if before != (state(mut w.ends[1], one), state(mut w.ends[1], second)) {
+        return false
+    }
+    while w.ends[1].transmit(now, mut out) is .Some(_) {}
+    hit(mut w.ends[1], now, socket, server, reset_datagram(first, good, 21))
+    let .Some((handle, .Closed(.Reset))) = w.ends[1].event() else { return false }
+    // The token of the handshake ID is the same for both connections, so one of them ends.
+    w.ends[1].event().is_none() && (socket == 0 || handle == second)
+}
+
+test "a reset from a server that lost its state ends the connection" {
+    assert reset_trial(0, 0x41)
+    assert reset_trial(1, 0x41)
+    assert reset_trial(0, 0xc3)
+}
+
+test "a path that is closed takes its tokens with it" {
+    let w = World.new(true)
+    w.client(.Accept, false)
+    let handle = w.clients[0].peer.handle
+    let now: u64 = 0
+    exchange(mut w, mut now)
+    try {
+        let _ = w.ends[1].open_path(now, handle, 1, address(0, 0))?
+    } catch {
+        _ => assert false
+    }
+    exchange(mut w, mut now)
+    let token = tokens(mut w.ends[0].slots[0].conn.paths[1].local_ids, 1)[0]
+    let abandoned = w.ends[1].connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> bool =>
+        try {
+            c.abandon_path(now, 1, 0)?
+            true
+        } catch {
+            _ => false
+        }
+    }
+    assert abandoned == .Some(true)
+    while w.ends[1].event() is .Some(_) {}
+    hit(mut w.ends[1], now, 1, address(0, 0), reset_datagram(0x41, token, 40))
+    hit(mut w.ends[1], now, 0, address(0, 0), reset_datagram(0x41, token, 40))
+    assert w.ends[1].event().is_none()
+}
+
+// RFC 9000 section 10.3: under our own connection ID, a long header of version 1 or of an
+// unknown one. After a close it stops the answers without a second Closed.
+priv fn own_id_trial(version: u8, closed_first: bool) -> bool {
+    let token = [0x5au8; 16]
+    let w = World.new(false)
+    let settings = config(false)
+    settings.params.stateless_reset_token = .Some(token)
+    w.ends[0] = Endpoint.new(.Some(settings))
+    w.client(.Accept, false)
+    let handle = w.clients[0].peer.handle
+    let now: u64 = 0
+    exchange(mut w, mut now)
+    while w.ends[1].event() is .Some(_) {}
+    if closed_first {
+        let _ = w.ends[1].connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> bool =>
+            c.close(now, 7, b"")
+            true
+        }
+    }
+    let local = w.ends[1].slots[0].conn.ids.local.clone()
+    let data = reset_datagram(0xe0, token, 48)
+    data[4] = version
+    for i in 0..local.len() {
+        data[6 + i] = local[i]
+    }
+    hit(mut w.ends[1], now, 0, address(0, 0), move data)
+    let closed = w.ends[1].event()
+    let good = if closed_first {
+        closed is .Some((_, .Closed(.Local(_))))
+    } else {
+        closed is .Some((_, .Closed(.Reset)))
+    }
+    let out: Vec<u8> = Vec.new()
+    good && w.ends[1].event().is_none() && w.ends[1].transmit(now, mut out).is_none()
+}
+
+test "a packet that cannot be read may be a reset, whatever its header" {
+    assert own_id_trial(1, false)
+    assert own_id_trial(9, false)
+    assert own_id_trial(1, true)
 }

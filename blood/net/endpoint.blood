@@ -6,14 +6,9 @@ namespace quiqed.net.endpoint
 pub const MAX_ATTEMPTS: u64 = 1024
 pub const MAX_ATTEMPT_DATAGRAMS: u64 = 64
 pub const MAX_ATTEMPT_BYTES: u64 = 65536
-// An attempt that is neither accepted nor refused is forgotten after this, as the endpoint
-// cannot tell that the application dropped it.
-pub const ATTEMPT_LIFETIME: u64 = 10_000_000
 // Answers that belong to no connection and wait to be sent.
 pub const MAX_REPLIES: u64 = 64
-pub const NO_ERROR: u64 = 0x0
 pub const CONNECTION_REFUSED: u64 = 0x2
-pub const VERSION_NEGOTIATION_ERROR: u64 = 0x11
 // RFC 9000 section 14.1: smaller datagrams cannot open a connection.
 const MIN_OPENING: u64 = 1200
 // RFC 9000 section 7.2: the first destination connection ID of a client.
@@ -61,6 +56,15 @@ priv struct Route {
     peer: Address
 }
 
+@derive(Copy, Eq, Ord)
+priv struct AddressKey {
+    socket: u32
+    hi: u64
+    lo: u64
+    port: u16
+    handle: u64
+}
+
 priv struct Slot<C> {
     handle: u64
     conn: quiqed.engine.connection.Connection<C>
@@ -99,6 +103,8 @@ pub struct Endpoint<C> {
     cids: std.BTreeMap<Cid, u64>
     // How many keys of `cids` have each length, as a short header does not say it.
     lengths: [u64; 21]
+    // The routes of all connections by address, for stateless resets.
+    addresses: std.BTreeSet<AddressKey>
     timers: std.BTreeSet<(u64, u64)>
     // Connections that may have something to send, served in turn.
     ready: std.VecDeque<u64>
@@ -116,6 +122,7 @@ pub fn Endpoint.new<C: quiqed.engine.crypto.Crypto>(move server: Option<quiqed.e
         index: Map.new(),
         cids: std.BTreeMap.new(),
         lengths: [0u64; 21],
+        addresses: std.BTreeSet.new(),
         timers: std.BTreeSet.new(),
         ready: std.VecDeque.new(),
         waiting: Vec.new(),
@@ -199,8 +206,8 @@ pub fn Endpoint.accept<C: quiqed.engine.crypto.Crypto>(
     }
     // A damaged or forged copy may have come first and named the wrong peer. Without one
     // authentic packet there is no connection, and the client's next datagram starts anew.
-    if e.slots[at].conn.stats().received_packets == 0 {
-        e.abandon(at, NO_ERROR)
+    if e.slots[at].conn.stats().received_packets == 0 && e.slots[at].conn.state is .Handshaking {
+        e.abandon(at)
     } else {
         e.mark(at)
         e.settle(at)
@@ -240,6 +247,16 @@ pub fn Endpoint.refuse<C: quiqed.engine.crypto.Crypto>(
     }
 }
 
+// How long an attempt is kept that is neither accepted nor refused.
+priv fn Endpoint.attempt_lifetime<C: quiqed.engine.crypto.Crypto>(e: Endpoint<C>) -> u64 {
+    let idle = match e.server {
+        .Some(c) => c.params.max_idle_timeout,
+        .None => 0,
+    }
+    let ms = if idle == 0 { 30_000 } else { idle }
+    ms.saturating_mul(1000)
+}
+
 priv fn Endpoint.server_connection<C: quiqed.engine.crypto.Crypto>(
     e: Endpoint<C>,
     attempt: Attempt,
@@ -272,7 +289,16 @@ pub fn Endpoint.receive<C: quiqed.engine.crypto.Crypto>(
     if datagram[0] & 0x80 == 0 {
         if e.short_owner(datagram) is .Some(at) {
             e.deliver(at, now, socket, peer, mut datagram)
+        } else {
+            let _ = e.receive_reset(now, socket, peer, datagram)
         }
+        return
+    }
+    if e.long_owner(datagram) is .Some(at) {
+        e.deliver(at, now, socket, peer, mut datagram)
+        return
+    }
+    if e.receive_reset(now, socket, peer, datagram) {
         return
     }
     // The invariant long header (RFC 8999): connection IDs of any version, up to 255 bytes.
@@ -290,14 +316,6 @@ pub fn Endpoint.receive<C: quiqed.engine.crypto.Crypto>(
     let dcid = datagram[6..dcid_end]
     let scid = datagram[dcid_end + 1..scid_end]
     let version = be32(datagram[1..5])
-    if dcid.len() <= MAX_CID && e.owner(dcid) is .Some(at) {
-        if version == 0 {
-            e.version_negotiation(at, scid, datagram[scid_end..])
-        } else {
-            e.deliver(at, now, socket, peer, mut datagram)
-        }
-        return
-    }
     if e.server.is_none() || version == 0 {
         return
     }
@@ -332,7 +350,7 @@ pub fn Endpoint.receive<C: quiqed.engine.crypto.Crypto>(
         scid: std.slice.to_vec(scid),
         datagrams,
         bytes: n,
-        deadline: now.saturating_add(ATTEMPT_LIFETIME),
+        deadline: now.saturating_add(e.attempt_lifetime()),
         taken: false,
     })
 }
@@ -364,7 +382,11 @@ pub fn Endpoint.transmit<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, now
     .None
 }
 
+// Some(0) while something may wait for `transmit`.
 pub fn Endpoint.timeout<C: quiqed.engine.crypto.Crypto>(e: Endpoint<C>) -> Option<u64> {
+    if !e.replies.is_empty() || !e.ready.is_empty() {
+        return .Some(0)
+    }
     let timer: Option<u64> = match e.timers.first_cloned() {
         .Some(first) => .Some(first.0),
         .None => .None,
@@ -447,6 +469,7 @@ priv fn Endpoint.add<C: quiqed.engine.crypto.Crypto>(
     let handle = e.next
     e.next += 1
     let routes: Vec<Route> = Vec.new()
+    e.addresses.insert(address_key(first.socket, first.peer, handle))
     routes.push(Route { socket: first.socket, peer: first.peer })
     let at = e.slots.len()
     e.slots.push(Slot { handle, conn, routes, ids: Vec.new(), timer: .None, queued: false })
@@ -498,6 +521,43 @@ priv fn Endpoint.short_owner<C: quiqed.engine.crypto.Crypto>(e: Endpoint<C>, dat
     .None
 }
 
+// The connection of a long header, by the invariant fields (RFC 8999).
+priv fn Endpoint.long_owner<C: quiqed.engine.crypto.Crypto>(e: Endpoint<C>, datagram: [u8]) -> Option<u64> {
+    if datagram.len() < 6 {
+        return .None
+    }
+    let len = datagram[5].to_u64()
+    if len > MAX_CID || 6 + len > datagram.len() {
+        return .None
+    }
+    e.owner(datagram[6..6 + len])
+}
+
+// RFC 9000 section 10.3.1: a reset carries a random connection ID, so only its address names
+// the connections whose tokens it may hold.
+priv fn Endpoint.receive_reset<C: quiqed.engine.crypto.Crypto>(
+    mut e: Endpoint<C>,
+    now: u64,
+    socket: u32,
+    peer: Address,
+    datagram: [u8],
+) -> bool {
+    let keys = e.addresses.range_cloned(
+        .Included(address_key(socket, peer, 0)),
+        .Included(address_key(socket, peer, std.u64.MAX)),
+    )
+    for key in keys {
+        if e.index.lookup(key.handle) is .Some(at) {
+            if e.slots[at].conn.receive_reset(now, datagram) {
+                e.mark(at)
+                e.settle(at)
+                return true
+            }
+        }
+    }
+    false
+}
+
 // The route number of an address, taking over the number of one that the connection has left.
 priv fn Endpoint.route<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, at: u64, socket: u32, peer: Address) -> u32 {
     let n = e.slots[at].routes.len()
@@ -511,11 +571,17 @@ priv fn Endpoint.route<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, at: u
     i = 0
     while i < n {
         if !e.slots[at].conn.uses_route(i.to_u32()) {
+            let left = e.slots[at].routes[i]
+            let handle = e.slots[at].handle
+            e.addresses.remove(address_key(left.socket, left.peer, handle))
+            e.addresses.insert(address_key(socket, peer, handle))
             e.slots[at].routes[i] = Route { socket, peer }
             return i.to_u32()
         }
         i += 1
     }
+    let handle = e.slots[at].handle
+    e.addresses.insert(address_key(socket, peer, handle))
     e.slots[at].routes.push(Route { socket, peer })
     n.to_u32()
 }
@@ -592,6 +658,12 @@ priv fn Endpoint.remove<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, at: 
     if e.slots[at].timer is .Some(t) {
         e.timers.remove((t, handle))
     }
+    let i: u64 = 0
+    while i < e.slots[at].routes.len() {
+        let route = e.slots[at].routes[i]
+        e.addresses.remove(address_key(route.socket, route.peer, handle))
+        i += 1
+    }
     let _ = e.index.remove(handle)
     let _ = e.slots.swap_remove(at) catch { _ => return }
     if at < e.slots.len() {
@@ -619,38 +691,26 @@ priv fn Endpoint.reply<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, move 
     }
 }
 
-// RFC 9000 section 6.2: a client gives up when a server that it has not heard otherwise
-// offers only other versions. `versions` follows the connection IDs of the packet.
-priv fn Endpoint.version_negotiation<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, at: u64, scid: [u8], versions: [u8]) {
-    if e.slots[at].conn.side != quiqed.engine.crypto.Side.Client
-        || e.slots[at].conn.stats().received_packets > 0
-        || !std.slice.eq(e.slots[at].conn.ids.original.view_of(), scid)
-        || versions.len() == 0
-        || versions.len() % 4 != 0 {
-        return
-    }
-    let i: u64 = 0
-    while i < versions.len() {
-        if be32(versions[i..i + 4]) == quiqed.engine.packet.VERSION_1 {
-            return
-        }
-        i += 4
-    }
-    e.abandon(at, VERSION_NEGOTIATION_ERROR)
-}
-
 // Ends a connection at once, without a word to the peer.
-priv fn Endpoint.abandon<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, at: u64, code: u64) {
+priv fn Endpoint.abandon<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, at: u64) {
     let handle = Handle { id: e.slots[at].handle }
     let close = quiqed.engine.connection.Close {
         application: false,
-        code,
+        code: 0,
         frame_type: .None,
         reason: Vec.new(),
     }
     e.events.push_back((handle, quiqed.engine.connection.Event.Closed(quiqed.engine.connection.Reason.Local(close))))
     e.events.push_back((handle, quiqed.engine.connection.Event.Drained))
     e.remove(at)
+}
+
+priv fn address_key(socket: u32, peer: Address, handle: u64) -> AddressKey {
+    AddressKey { socket, hi: be64(peer.ip[0..8]), lo: be64(peer.ip[8..16]), port: peer.port, handle }
+}
+
+priv fn be64(b: [u8]) -> u64 {
+    (be32(b[0..4]).to_u64() << 32) | be32(b[4..8]).to_u64()
 }
 
 priv fn cid(id: [u8]) -> Cid {
