@@ -479,6 +479,16 @@ pub fn encode_client_hello(h: ClientHello) -> Vec<u8> {
     out
 }
 
+/// The length of what `encode_client_hello` writes for a hello with extensions, also for one that
+/// is too long to be written.
+pub fn client_hello_len(h: ClientHello) -> u64 {
+    let len = 2 + 32 + 1 + h.session_id.len() + 2 + 2 * h.suites.len() + 1 + h.compression.len() + 2
+    for e in h.extensions {
+        len += 4 + e.data.len()
+    }
+    len
+}
+
 pub fn encode_server_hello(h: ServerHello) -> Vec<u8> {
     let out: Vec<u8> = []
     push_u16(mut out, h.version)
@@ -632,6 +642,12 @@ pub fn decode_server_name(data: [u8]) -> Option<Vec<u8>> fails { quiqed.engine.c
             if name.is_empty() {
                 fail alert(DECODE_ERROR)
             }
+            // Only visible ASCII: who reads the name may take a NUL for its end.
+            for byte in name {
+                if byte < 0x21 || byte > 0x7e {
+                    fail alert(ILLEGAL_PARAMETER)
+                }
+            }
             host = .Some(name.clone())
         }
     }
@@ -697,6 +713,47 @@ pub fn encode_server_share(share: KeyShare) -> Vec<u8> {
     push_u16(mut out, share.group)
     push_vector16(mut out, share.key)
     out
+}
+
+/// The ways a client would use a pre-shared key (RFC 8446, 4.2.9).
+pub fn decode_psk_modes(data: [u8]) -> Option<Vec<u8>> {
+    let r = std.bytes.Reader.new(data)
+    let modes = vector8(mut r)?
+    if modes.is_empty() || !r.is_empty() {
+        return .None
+    }
+    .Some(modes)
+}
+
+// Identities with their ages, then a binder of 32 bytes or more for them (RFC 8446, 4.2.11).
+priv fn psk_fields(mut r: std.bytes.Reader) -> Option<u64> {
+    let identities = vector16(mut r)?
+    let each = std.bytes.Reader.new(identities.view_of())
+    let count: u64 = 0
+    while !each.is_empty() {
+        if vector16(mut each)?.is_empty() {
+            return .None
+        }
+        let _ = each.u32_be()?
+        count += 1
+    }
+    let binders = vector16(mut r)?
+    let each = std.bytes.Reader.new(binders.view_of())
+    while !each.is_empty() {
+        if vector8(mut each)?.len() < 32 {
+            return .None
+        }
+    }
+    if count == 0 || binders.is_empty() {
+        return .None
+    }
+    .Some(count)
+}
+
+/// Whether the offer of a pre-shared key has its form. None is ever taken up.
+pub fn is_psk_offer(data: [u8]) -> bool {
+    let r = std.bytes.Reader.new(data)
+    psk_fields(mut r).is_some() && r.is_empty()
 }
 
 pub fn decode_cookie(data: [u8]) -> Option<Vec<u8>> {
@@ -801,18 +858,22 @@ priv fn random32<R: quiqed.tls.signature.Random>(mut random: R) -> [u8; 32] {
 /// the random bytes never make a key.
 pub fn key_pair<R: quiqed.tls.signature.Random>(group: u16, mut random: R) -> Option<(Private, Vec<u8>)> {
     if group == X25519 || group == X25519MLKEM768 {
+        // The ML-KEM key comes first, though the name of the group says otherwise, and is drawn
+        // first as well (spec/README.md).
+        let mlkem: Option<quiqed.crypto.mlkem.DecapsKey> = if group == X25519MLKEM768 {
+            let d = random32(mut random)
+            let z = random32(mut random)
+            let key = quiqed.crypto.mlkem.DecapsKey.from_seed(d, z)
+            std.mem.volatile_zero(mut d)
+            std.mem.volatile_zero(mut z)
+            .Some(move key)
+        } else {
+            .None
+        }
         let scalar: Vec<u8> = Vec.filled(32, 0u8)
         random.fill(mut scalar)
         let public = quiqed.crypto.curve25519.x25519_public(scalar)?
-        if group == X25519 {
-            return .Some((Private.X25519(scalar), public))
-        }
-        let d = random32(mut random)
-        let z = random32(mut random)
-        let key = quiqed.crypto.mlkem.DecapsKey.from_seed(d, z)
-        std.mem.volatile_zero(mut d)
-        std.mem.volatile_zero(mut z)
-        // The ML-KEM key comes first, though the name of the group says otherwise.
+        let .Some(key) = move mlkem else { return .Some((Private.X25519(scalar), public)) }
         let share = key.encaps_key()
         share.push_bytes(public)
         return .Some((Private.Hybrid(move key, scalar), share))

@@ -494,6 +494,15 @@ test "a server of an older TLS, with and without the mark of a downgrade" {
     }
 }
 
+test "shares are sent for the first two groups of the choices" {
+    let choices = quiqed.tls.messages.Choices.all()
+    choices.groups = [0x0017, 0x001d, 0x11ec]
+    let r = Run.start(choices, Puppet.new(.Aes128GcmSha256, 0x0017, 0))
+    let .Some(data) = quiqed.tls.messages.find(r.puppet.hello.extensions, 51) else { assert false }
+    let .Some(shares) = quiqed.tls.messages.decode_client_shares(data) else { assert false }
+    assert shares.len() == 2 && shares[0].group == 0x0017 && shares[1].group == 0x001d
+}
+
 test "a HelloRetryRequest is followed once, and the second ClientHello differs as it may" {
     for group in [0x0017u16, 0x0018] {
         let r = Run.start(quiqed.tls.messages.Choices.all(), Puppet.new(.Aes256GcmSha384, group, 0))
@@ -568,6 +577,14 @@ test "the ServerHello keeps the suite and group of the HelloRetryRequest" {
     assert r.give(r.puppet.retry(0x0017, b"")) == 0
     let other = server_hello([9; 32], 0x1301, [versions(), ext(51, share_of(0x001d, Vec.filled(32, 9u8)))])
     assert r.give(other) == alert(47)
+    // A suite of the same hash and a share that is good: only the suite shows the change.
+    let r = Run.start(quiqed.tls.messages.Choices.all(), Puppet.new(.Aes128GcmSha256, 0x0017, 0))
+    assert r.give(r.puppet.retry(0x0017, b"")) == 0
+    if r.out[0] is .Send(_, second) {
+        r.puppet.hears(second)
+    }
+    r.puppet.suite = .ChaCha20Poly1305Sha256
+    assert r.give(r.puppet.hello_back()) == alert(47)
 }
 
 priv fn to_extensions(move extensions: Vec<quiqed.tls.messages.Extension>) -> u64 {
@@ -688,6 +705,7 @@ test "one final dot of the name is not sent" {
     assert asks_for("server.test.") == .Some(plain)
     let dotted: Vec<u8> = [0, 15, 0, 0, 12, 's', 'e', 'r', 'v', 'e', 'r', '.', 't', 'e', 's', 't', '.']
     assert asks_for("server.test..") == .Some(dotted)
+    assert asks_for("server test") == .None
 }
 
 test "an X25519 half of all zeros spoils the hybrid share" {
@@ -700,27 +718,49 @@ test "an X25519 half of all zeros spoils the hybrid share" {
     }) == alert(47)
 }
 
-test "the largest configuration and the largest cookie still fit a second ClientHello" {
+// A HelloRetryRequest with a cookie of `n` bytes to a client with a small or the largest
+// configuration: its error, and the length of the second ClientHello that it sends.
+priv fn cookie_returned(large: bool, n: u64) -> (u64, u64) {
     let config = quiqed.tls.session.client_config()
-    config.alpn = []
-    for i in 0..64u8 {
-        let name: Vec<u8> = Vec.filled(255, i)
-        config.alpn.push(name)
+    let params = std.bytes.of_str("client params")
+    if large {
+        config.alpn = []
+        for i in 0..64u8 {
+            let name: Vec<u8> = Vec.filled(255, i)
+            config.alpn.push(name)
+        }
+        params = Vec.filled(0x4000, 1u8)
     }
-    let client = Client.new(config, quiqed.tls.messages.Choices.all(), Vec.filled(0x4000, 1u8))
+    let client = Client.new(config, quiqed.tls.messages.Choices.all(), params)
     let source = quiqed.tls.session.Dice.new(1)
     let out: Vec<quiqed.tls.messages.Output> = []
     let ok = try { client.start(mut source, mut out)?; true } catch { _ => false }
     assert ok
-    let cookie: Vec<u8> = [0x3f, 0xfe]
-    cookie.push_bytes(Vec.filled(0x3ffe, 7u8))
+    let cookie: Vec<u8> = [(n >> 8).to_u8(), n.to_u8()]
+    cookie.push_bytes(Vec.filled(n, 7u8))
     let retry = server_hello(retry_random(), 0x1301, [versions(), ext(51, [0, 23]), ext(44, cookie)])
     out = []
-    let ok = try { client.receive(retry, mut source, mut out)?; true } catch { _ => false }
-    assert ok && out.len() == 1
-    let read = false
-    if out[0] is .Send(_, message) {
-        read = try { quiqed.tls.messages.decode_client_hello(message[4..])?; true } catch { _ => false }
+    let code = try { client.receive(retry, mut source, mut out)?; 0u64 } catch { e => e.code }
+    let size: u64 = 0
+    if code == 0 && out.len() == 1 {
+        if out[0] is .Send(_, message) {
+            let read = try { quiqed.tls.messages.decode_client_hello(message[4..])?; true } catch { _ => false }
+            assert read
+            size = message.len() - 4
+        }
     }
-    assert read
+    (code, size)
+}
+
+test "every cookie with which the second ClientHello still fits is returned, and no longer one" {
+    for large in [false, true] {
+        let (code, size) = cookie_returned(large, 1)
+        assert code == 0
+        let most = 1 + 65536 - size
+        let (code, size) = cookie_returned(large, most)
+        assert code == 0 && size == 65536
+        assert cookie_returned(large, most + 1).0 == alert(47)
+    }
+    // One whose list of extensions would not even have a length.
+    assert cookie_returned(false, 65400).0 == alert(47)
 }

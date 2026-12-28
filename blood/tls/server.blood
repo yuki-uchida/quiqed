@@ -78,6 +78,20 @@ priv fn refuse(alert: u8) -> () fails { quiqed.engine.crypto.CryptoError } {
     fail quiqed.tls.messages.alert(alert)
 }
 
+/// Whether a message of this kind may come now. The header says it, so that nothing that will be
+/// refused is collected.
+pub fn Server.expects(s: Server, kind: u8) -> () fails { quiqed.engine.crypto.CryptoError } {
+    let expected = match s.state {
+        .ClientHello | .SecondClientHello => kind == quiqed.tls.messages.CLIENT_HELLO,
+        .Finished => kind == quiqed.tls.messages.FINISHED,
+        // A client has nothing to say after the handshake: QUIC updates keys its own way.
+        .Connected => false,
+    }
+    if !expected {
+        refuse(quiqed.tls.messages.UNEXPECTED_MESSAGE)?
+    }
+}
+
 /// Takes one whole message, with its header.
 pub fn Server.receive<R: quiqed.tls.signature.Random>(
     mut s: Server,
@@ -85,12 +99,10 @@ pub fn Server.receive<R: quiqed.tls.signature.Random>(
     mut random: R,
     mut out: Vec<quiqed.tls.messages.Output>,
 ) -> () fails { quiqed.engine.crypto.CryptoError } {
-    let kind = message[0]
+    s.expects(message[0])?
     match s.state {
-        .ClientHello | .SecondClientHello if kind == quiqed.tls.messages.CLIENT_HELLO => {
-            s.client_hello(message, mut random, mut out)?
-        }
-        .Finished if kind == quiqed.tls.messages.FINISHED => {
+        .ClientHello | .SecondClientHello => s.client_hello(message, mut random, mut out)?,
+        .Finished => {
             let data = message[4..]
             if data.len() != s.expected.len {
                 refuse(quiqed.tls.messages.DECODE_ERROR)?
@@ -101,7 +113,7 @@ pub fn Server.receive<R: quiqed.tls.signature.Random>(
             s.wipe()
             s.state = .Connected
         }
-        _ => refuse(quiqed.tls.messages.UNEXPECTED_MESSAGE)?,
+        .Connected => {}
     }
 }
 
@@ -161,6 +173,16 @@ priv fn Server.read_hello(s: Server, h: quiqed.tls.messages.ClientHello) -> Offe
         && quiqed.tls.messages.find(h.extensions, quiqed.tls.messages.PSK_KEY_EXCHANGE_MODES).is_none() {
         refuse(quiqed.tls.messages.MISSING_EXTENSION)?
     }
+    if quiqed.tls.messages.find(h.extensions, quiqed.tls.messages.PRE_SHARED_KEY) is .Some(data) {
+        if !quiqed.tls.messages.is_psk_offer(data) {
+            refuse(quiqed.tls.messages.DECODE_ERROR)?
+        }
+    }
+    if quiqed.tls.messages.find(h.extensions, quiqed.tls.messages.PSK_KEY_EXCHANGE_MODES) is .Some(data) {
+        if quiqed.tls.messages.decode_psk_modes(data) is .None {
+            refuse(quiqed.tls.messages.DECODE_ERROR)?
+        }
+    }
     // Without resumption all three have to be there (RFC 8446, 9.2).
     let groups = list_of(h.extensions, quiqed.tls.messages.SUPPORTED_GROUPS)?
     let schemes = list_of(h.extensions, quiqed.tls.messages.SIGNATURE_ALGORITHMS)?
@@ -173,6 +195,17 @@ priv fn Server.read_hello(s: Server, h: quiqed.tls.messages.ClientHello) -> Offe
     // Read for its form only: with one chain to show there is nothing to choose by it.
     if quiqed.tls.messages.find(h.extensions, quiqed.tls.messages.SIGNATURE_ALGORITHMS_CERT) is .Some(data) {
         if quiqed.tls.messages.decode_u16_list(data) is .None {
+            refuse(quiqed.tls.messages.DECODE_ERROR)?
+        }
+    }
+    // Nothing is taken from these either, but their form counts (RFC 8446, 6.2).
+    if quiqed.tls.messages.find(h.extensions, quiqed.tls.messages.EARLY_DATA) is .Some(data) {
+        if !data.is_empty() {
+            refuse(quiqed.tls.messages.DECODE_ERROR)?
+        }
+    }
+    if quiqed.tls.messages.find(h.extensions, quiqed.tls.messages.COOKIE) is .Some(data) {
+        if quiqed.tls.messages.decode_cookie(data) is .None {
             refuse(quiqed.tls.messages.DECODE_ERROR)?
         }
     }

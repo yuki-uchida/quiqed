@@ -112,6 +112,12 @@ priv fn host_of(name: quiqed.tls.x509.Name) -> Option<Vec<u8>> {
     if len == 0 || len > 255 {
         return .None
     }
+    // What no server takes as a host name is not sent.
+    for byte in host {
+        if byte < 0x21 || byte > 0x7e {
+            return .None
+        }
+    }
     .Some(host[..len].to_vec())
 }
 
@@ -168,23 +174,19 @@ pub fn Client.start<R: quiqed.tls.signature.Random>(
     if !c.fits() {
         refuse(quiqed.tls.messages.INTERNAL_ERROR)?
     }
-    let bytes = [0u8; 32]
-    random.fill(mut bytes)
-    c.hello.random = bytes
     for suite in c.choices.suites {
         c.hello.suites.push(suite.code())
     }
-    // The shares that are worth sending before anyone asks: the two preferred kinds.
+    // Shares for the first two groups; the others wait for a HelloRetryRequest.
     let first: Vec<u16> = []
-    for group in c.choices.groups {
-        if group == quiqed.tls.messages.X25519MLKEM768 || group == quiqed.tls.messages.X25519 {
-            first.push(group)
-        }
+    for i in 0..std.num.min(c.choices.groups.len(), 2) {
+        first.push(c.choices.groups[i])
     }
-    if first.is_empty() {
-        first.push(c.choices.groups[0])
-    }
+    // The shares are drawn before the random of the hello (spec/README.md).
     let shares = c.share(first, mut random)?
+    let bytes = [0u8; 32]
+    random.fill(mut bytes)
+    c.hello.random = bytes
     let extensions: Vec<quiqed.tls.messages.Extension> = []
     if host_of(c.name) is .Some(host) {
         extensions.push(extension(quiqed.tls.messages.SERVER_NAME, quiqed.tls.messages.encode_server_name(host)))
@@ -204,6 +206,27 @@ pub fn Client.start<R: quiqed.tls.signature.Random>(
     c.send_hello(mut out)
 }
 
+/// Whether a message of this kind may come now. The header says it, so that nothing that will be
+/// refused is collected.
+pub fn Client.expects(c: Client, kind: u8) -> () fails { quiqed.engine.crypto.CryptoError } {
+    // RFC 9001, 4.4: nothing may ask the client for a certificate after the handshake.
+    if c.state == .Connected && kind == quiqed.tls.messages.CERTIFICATE_REQUEST {
+        fail quiqed.engine.crypto.CryptoError { code: quiqed.tls.messages.PROTOCOL_VIOLATION }
+    }
+    let expected = match c.state {
+        .ServerHello => kind == quiqed.tls.messages.SERVER_HELLO,
+        .EncryptedExtensions => kind == quiqed.tls.messages.ENCRYPTED_EXTENSIONS,
+        .CertificateRequest => kind == quiqed.tls.messages.CERTIFICATE_REQUEST || kind == quiqed.tls.messages.CERTIFICATE,
+        .Certificate => kind == quiqed.tls.messages.CERTIFICATE,
+        .CertificateVerify => kind == quiqed.tls.messages.CERTIFICATE_VERIFY,
+        .Finished => kind == quiqed.tls.messages.FINISHED,
+        .Connected => kind == quiqed.tls.messages.NEW_SESSION_TICKET,
+    }
+    if !expected {
+        refuse(quiqed.tls.messages.UNEXPECTED_MESSAGE)?
+    }
+}
+
 /// Takes one whole message, with its header.
 pub fn Client.receive<R: quiqed.tls.signature.Random>(
     mut c: Client,
@@ -212,10 +235,11 @@ pub fn Client.receive<R: quiqed.tls.signature.Random>(
     mut out: Vec<quiqed.tls.messages.Output>,
 ) -> () fails { quiqed.engine.crypto.CryptoError } {
     let kind = message[0]
+    c.expects(kind)?
     let body = message[4..]
     match c.state {
-        .ServerHello if kind == quiqed.tls.messages.SERVER_HELLO => c.server_hello(message, mut random, mut out)?,
-        .EncryptedExtensions if kind == quiqed.tls.messages.ENCRYPTED_EXTENSIONS => {
+        .ServerHello => c.server_hello(message, mut random, mut out)?,
+        .EncryptedExtensions => {
             c.encrypted_extensions(body)?
             c.transcript.add(message)
             c.state = .CertificateRequest
@@ -225,23 +249,18 @@ pub fn Client.receive<R: quiqed.tls.signature.Random>(
             c.transcript.add(message)
             c.state = .Certificate
         }
-        .CertificateRequest | .Certificate if kind == quiqed.tls.messages.CERTIFICATE => {
+        .CertificateRequest | .Certificate => {
             c.certificate(body)?
             c.transcript.add(message)
             c.state = .CertificateVerify
         }
-        .CertificateVerify if kind == quiqed.tls.messages.CERTIFICATE_VERIFY => {
+        .CertificateVerify => {
             c.certificate_verify(body)?
             c.transcript.add(message)
             c.state = .Finished
         }
-        .Finished if kind == quiqed.tls.messages.FINISHED => c.finished(message, mut out)?,
-        .Connected if kind == quiqed.tls.messages.NEW_SESSION_TICKET => check_ticket(body)?,
-        // RFC 9001, 4.4: nothing may ask the client for a certificate after the handshake.
-        .Connected if kind == quiqed.tls.messages.CERTIFICATE_REQUEST => {
-            fail quiqed.engine.crypto.CryptoError { code: quiqed.tls.messages.PROTOCOL_VIOLATION }
-        }
-        _ => refuse(quiqed.tls.messages.UNEXPECTED_MESSAGE)?,
+        .Finished => c.finished(message, mut out)?,
+        .Connected => check_ticket(body)?,
     }
 }
 
@@ -347,10 +366,6 @@ priv fn Client.hello_retry<R: quiqed.tls.signature.Random>(
         if quiqed.tls.messages.decode_cookie(data) is .None {
             refuse(quiqed.tls.messages.DECODE_ERROR)?
         }
-        // What the second ClientHello must still hold.
-        if data.len() > 0x4000 {
-            refuse(quiqed.tls.messages.ILLEGAL_PARAMETER)?
-        }
         echo = .Some(data.clone())
     }
     c.retried = .Some(suite)
@@ -367,6 +382,10 @@ priv fn Client.hello_retry<R: quiqed.tls.signature.Random>(
     }
     if echo is .Some(data) {
         c.hello.extensions.push(extension(quiqed.tls.messages.COOKIE, data.clone()))
+    }
+    // A cookie that leaves no room for the rest cannot be returned (docs/tls.md).
+    if quiqed.tls.messages.client_hello_len(c.hello) > quiqed.tls.messages.MAX_MESSAGE {
+        refuse(quiqed.tls.messages.ILLEGAL_PARAMETER)?
     }
     c.send_hello(mut out)
 }

@@ -802,9 +802,31 @@ fn refusals() {
     // The key does not belong to the certificate.
     assert!(refusal(Kind::P384, |_, s| s.key = key_of(Kind::P256)) == (client, DECRYPT_ERROR));
     assert!(refusal(Kind::P256, |c, _| c.alpn = vec![b"smtp".to_vec()]) == (server, NO_APPLICATION_PROTOCOL));
-    assert!(refusal(Kind::P256, |c, _| c.alpn = Vec::new()) == (server, NO_APPLICATION_PROTOCOL));
     assert!(refusal(Kind::P256, |_, s| s.alpn = Vec::new()) == (server, NO_APPLICATION_PROTOCOL));
     assert!(refusal(Kind::P256, |_, s| s.chain = Vec::new()) == (server, INTERNAL_ERROR));
+}
+
+/// A configuration that no ClientHello can hold stops the client before it sends.
+fn unsendable() {
+    let full = vec![vec![7; 255]; 64];
+    let mut over = full.clone();
+    over.push(vec![7]);
+    for (alpn, params, sendable) in [
+        (full, vec![1; 0x4000], true),
+        (over, Vec::new(), false),
+        (Vec::new(), Vec::new(), false),
+        (vec![b"h3".to_vec(), Vec::new()], Vec::new(), false),
+        (vec![b"h3".to_vec(), vec![7; 256]], Vec::new(), false),
+        (vec![b"h3".to_vec()], vec![1; 0x4001], false),
+    ] {
+        let mut config = client_config(Kind::P256);
+        config.alpn = alpn;
+        let mut client = Tls::client(&config, params, &DCID, Rng::new(1));
+        assert!(client.write().is_some() == sendable);
+        if !sendable {
+            assert!(client.handshaking() && client.read(Level::Initial, &[2, 0, 0, 0]) == Err(INTERNAL_ERROR));
+        }
+    }
 }
 
 // -- a server made of parts
@@ -980,6 +1002,8 @@ fn client_rules_of_the_flight() {
     assert!(extensions(&|list| list[0] = Extension::Alpn(vec![b"h2".to_vec()])) == Err(NO_APPLICATION_PROTOCOL));
     assert!(extensions(&|list| list[0] = Extension::Alpn(vec![b"h3".to_vec(), b"hq".to_vec()])) == Err(ILLEGAL_PARAMETER));
     assert!(extensions(&|list| list.push(Extension::Other(EARLY_DATA, Vec::new()))) == Err(UNSUPPORTED_EXTENSION));
+    // Not asked for, whatever it holds (RFC 8446, 4.2).
+    assert!(extensions(&|list| list.push(Extension::Other(EARLY_DATA, vec![0; 4]))) == Err(UNSUPPORTED_EXTENSION));
     assert!(extensions(&|list| list.push(Extension::Other(0xfafa, Vec::new()))) == Err(UNSUPPORTED_EXTENSION));
     assert!(extensions(&|list| list.push(Extension::ServerNameAck)) == Ok(()));
     assert!(extensions(&|list| list.push(Extension::SupportedGroups(vec![X25519]))) == Ok(()));
@@ -1115,9 +1139,12 @@ fn client_rules_of_retry() {
     let both = hello_of(&retry_answer(|h| h.extensions.push(cookie.clone())).expect("a second hello"));
     assert!(both.extensions.contains(&cookie) && shares_of(&both)[0].group == SECP256R1);
     // One that the second hello has no room for.
-    let large = |len: usize| retry_answer(|h| h.extensions[0] = Extension::Cookie(vec![7; len])).map(|_| ());
-    assert!(large(60000) == Ok(()));
-    assert!(large(65000) == Err(ILLEGAL_PARAMETER));
+    // The message is the second hello without its header of 4 bytes, and it may be 64 KiB.
+    let large = |len: usize| retry_answer(|h| h.extensions[0] = Extension::Cookie(vec![7; len])).map(|hello| hello.len() - 4);
+    let most = 1 + MAX_MESSAGE - large(1).expect("a second hello");
+    assert!(large(most) == Ok(MAX_MESSAGE));
+    assert!(large(most + 1) == Err(ILLEGAL_PARAMETER));
+    assert!(large(65400) == Err(ILLEGAL_PARAMETER));
 
     for group in [X25519, X25519MLKEM768, 0x0019] {
         assert!(retry_answer(|h| h.extensions[0] = Extension::RetryGroup(group)) == Err(ILLEGAL_PARAMETER));
@@ -1179,6 +1206,28 @@ fn server_rules() {
     assert!(serve(|h| h.extensions.push(modes.clone())) == Ok(()));
     assert!(serve(|h| h.extensions.push(psk.clone())) == Err(MISSING_EXTENSION));
     assert!(serve(|h| h.extensions.extend([modes.clone(), psk.clone()])) == Ok(()));
+    let shaped = |modes: &[u8], offer: &[u8]| {
+        serve(|h| {
+            h.extensions.push(Extension::Other(PSK_KEY_EXCHANGE_MODES, modes.to_vec()));
+            h.extensions.push(Extension::Other(PRE_SHARED_KEY, offer.to_vec()));
+        })
+    };
+    assert!(shaped(&[2, 1, 0x7f], &PSK_OFFER) == Ok(()));
+    for modes in [&[][..], &[0], &[2, 1], &[1, 1, 1]] {
+        assert!(shaped(modes, &PSK_OFFER) == Err(DECODE_ERROR));
+    }
+    // Empty, no identity, an empty one, a binder of 31 bytes and one byte too many.
+    let mut unnamed = PSK_OFFER;
+    unnamed[3] = 0;
+    let mut short = PSK_OFFER;
+    short[11] = 31;
+    let mut none = vec![0, 0, 0, 33, 32];
+    none.extend_from_slice(&[0; 32]);
+    let mut longer = PSK_OFFER.to_vec();
+    longer.push(0);
+    for offer in [&[][..], &none, &unnamed, &short, &longer] {
+        assert!(shaped(&[1, 1], offer) == Err(DECODE_ERROR));
+    }
     assert!(serve(|h| h.session_id = vec![0; 32]) == Err(PROTOCOL_VIOLATION));
     assert!(serve(|h| h.compression = vec![1, 0]) == Err(ILLEGAL_PARAMETER));
     assert!(serve(|h| h.compression = vec![1]) == Err(ILLEGAL_PARAMETER));
@@ -1211,6 +1260,10 @@ fn server_rules() {
     assert!(offer(&[SECP256R1], &[x.clone()]) == Err(ILLEGAL_PARAMETER));
     assert!(offer(&[X25519, SECP256R1], &[p256.clone(), x.clone()]) == Err(ILLEGAL_PARAMETER));
     assert!(offer(&[X25519, SECP256R1], &[x.clone(), x.clone()]) == Err(ILLEGAL_PARAMETER));
+    // A group listed twice still has one share only.
+    assert!(offer(&[X25519, X25519], &[x.clone(), x.clone()]) == Err(ILLEGAL_PARAMETER));
+    assert!(offer(&[X25519, SECP256R1, X25519], &[x.clone(), p256.clone(), x.clone()]) == Err(ILLEGAL_PARAMETER));
+    assert!(offer(&[X25519, X25519], &[x.clone()]) == Ok(()));
     for (share, len) in [(&x, 31), (&x, 33), (&hybrid, 1215), (&hybrid, 1217), (&p256, 64)] {
         let mut wrong = share.clone();
         wrong.key.resize(len, 0);
@@ -1264,7 +1317,14 @@ fn server_rules_of_the_second_hello() {
     let unknown = Extension::Other(0xfafa, Vec::new());
     assert!(second_after(unknown.clone(), |_| {}) == Ok(()));
     assert!(second_after(unknown, |h| remove(h, 0xfafa)) == Err(ILLEGAL_PARAMETER));
-    let changes: [fn(&mut Hello, &Hello); 11] = [
+    let modes = Extension::Other(PSK_KEY_EXCHANGE_MODES, vec![1, 1]);
+    assert!(second_after(modes.clone(), |_| {}) == Ok(()));
+    assert!(second_after(modes, |h| set(h, Extension::Other(PSK_KEY_EXCHANGE_MODES, vec![1, 0]))) == Err(ILLEGAL_PARAMETER));
+    let changes: [fn(&mut Hello, &Hello); 14] = [
+        // Each of these would do in a first hello.
+        |h, _| set(h, Extension::SupportedGroups(vec![SECP256R1])),
+        |h, _| set(h, Extension::SignatureAlgorithms(vec![0x0403])),
+        |h, _| set(h, Extension::SupportedVersions(vec![0x0304, 0x0303])),
         |h, _| h.version = 0x0302,
         // The share that was asked for, and one more that would be in order.
         |h, _| {
@@ -1635,6 +1695,7 @@ fn main() {
     headers();
     after_the_handshake();
     refusals();
+    unsendable();
     client_rules_of_server_hello();
     client_rules_of_the_flight();
     client_rules_of_the_proof();

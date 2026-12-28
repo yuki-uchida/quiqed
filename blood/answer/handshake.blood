@@ -1,0 +1,183 @@
+namespace quiqed.answer.handshake
+
+// The group `handshake` of spec/README.md.
+
+/// The random bytes of a question, as spec/README.md says how they come from its seed.
+priv struct Seeded {
+    seed: u64
+    counter: u64
+}
+
+priv fn push_u64(mut out: Vec<u8>, value: u64) {
+    for i in 0u32..8 {
+        out.push((value >> (56 - 8 * i) & 255).to_u8())
+    }
+}
+
+impl quiqed.tls.signature.Random for Seeded {
+    fn fill(mut s: Seeded, mut out: [u8]) {
+        let at: u64 = 0
+        while at < out.len() {
+            let input: Vec<u8> = []
+            push_u64(mut input, s.seed)
+            push_u64(mut input, s.counter)
+            let block = quiqed.crypto.hash.digest(.Sha256, input)
+            let n = std.num.min(out.len() - at, 32)
+            for i in 0..n {
+                out[at + i] = block.bytes[i]
+            }
+            at += n
+            s.counter += 1
+        }
+    }
+}
+
+priv fn list(text: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if text != "-" {
+        for part in text.split(",") {
+            out.push(quiqed.answer.hex(part.clone()))
+        }
+    }
+    out
+}
+
+priv fn code(text: str) -> u16 {
+    let bytes = quiqed.answer.hex(text)
+    if bytes.len() == 2 { (bytes[0].to_u16() << 8) | bytes[1].to_u16() } else { 0 }
+}
+
+priv fn choices(suites: str, groups: str) -> Option<quiqed.tls.messages.Choices> {
+    let out = quiqed.tls.messages.Choices { suites: [], groups: [] }
+    for text in suites.split(",") {
+        out.suites.push(quiqed.tls.schedule.Suite.from_code(code(text.clone()))?)
+    }
+    for text in groups.split(",") {
+        out.groups.push(code(text.clone()))
+    }
+    .Some(out)
+}
+
+priv fn level(c: u8) -> Option<quiqed.engine.crypto.Level> {
+    if c == '0' {
+        .Some(.Initial)
+    } else if c == '1' {
+        .Some(.Handshake)
+    } else if c == '2' {
+        .Some(.OneRtt)
+    } else {
+        .None
+    }
+}
+
+const DIGITS: [u8; 16] = b"0123456789abcdef"
+
+priv fn push(mut line: Vec<u8>, bytes: [u8]) {
+    if bytes.len() == 0 {
+        line.push('-')
+    }
+    for byte in bytes {
+        line.push(DIGITS[(byte >> 4).to_u64()])
+        line.push(DIGITS[(byte & 15).to_u64()])
+    }
+}
+
+priv fn text(mut line: Vec<u8>, words: str) {
+    line.push_bytes(std.bytes.of_str(words))
+}
+
+priv fn written(mut tls: quiqed.tls.session.Tls<Seeded>, mut line: Vec<u8>) {
+    while tls.write() is .Some((at, bytes)) {
+        match at {
+            .Initial => line.push('0'),
+            .Handshake => line.push('1'),
+            .OneRtt => line.push('2'),
+        }
+        line.push(':')
+        push(mut line, bytes)
+        line.push(' ')
+    }
+}
+
+// The code of a refusal in hex, without zeros in front.
+priv fn refusal(mut line: Vec<u8>, value: u64) {
+    let started = false
+    for i in 0u32..16 {
+        let digit = value >> (60 - 4 * i) & 15
+        if digit != 0 || started || i == 15 {
+            line.push(DIGITS[digit])
+            started = true
+        }
+    }
+}
+
+priv fn learned(mut line: Vec<u8>, value: Option<Vec<u8>>) {
+    line.push(' ')
+    match value {
+        .Some(bytes) => push(mut line, bytes),
+        .None => text(mut line, "no"),
+    }
+}
+
+priv fn run(mut tls: quiqed.tls.session.Tls<Seeded>, words: Vec<str>, first: u64) -> quiqed.answer.Answer {
+    let line: Vec<u8> = []
+    written(mut tls, mut line)
+    let refused: u64 = 0
+    for i in first..words.len() {
+        let word = words[i]
+        if word.len() < 2 || word.byte(1) != ':' {
+            return .Unknown
+        }
+        let .Some(at) = level(word.byte(0)) else { return .Unknown }
+        refused = try {
+            tls.read(at, quiqed.answer.hex(word[2..].clone()))?
+            0
+        } catch {
+            e => e.code
+        }
+        text(mut line, "/ ")
+        written(mut tls, mut line)
+        if refused != 0 {
+            break
+        }
+    }
+    text(mut line, "/ ")
+    if refused != 0 {
+        refusal(mut line, refused)
+    } else {
+        text(mut line, if tls.handshaking() { "waiting" } else { "done" })
+    }
+    learned(mut line, tls.alpn())
+    learned(mut line, tls.peer_params())
+    learned(mut line, tls.server_name())
+    .Text(line)
+}
+
+pub fn answer(words: Vec<str>) -> quiqed.answer.Answer {
+    let client = words[0] == "handshake-client"
+    let first: u64 = if client { 9 } else { 8 }
+    if words.len() < first || !client && words[0] != "handshake-server" {
+        return .Unknown
+    }
+    let seed = std.num.parse_u64(words[1]) catch { _ => return .Unknown }
+    let random = Seeded { seed, counter: 0 }
+    let dcid = std.bytes.of_str("original")
+    let .Some(choices) = choices(words[first - 2], words[first - 1]) else { return .Unknown }
+    if client {
+        let config = quiqed.tls.session.ClientConfig {
+            trust: .Roots(list(words[2])),
+            name: .Dns(quiqed.answer.hex(words[3])),
+            now: std.num.parse_u64(words[4]) catch { _ => return .Unknown },
+            alpn: list(words[5]),
+        }
+        let params = quiqed.answer.hex(words[6])
+        let tls = quiqed.tls.session.Tls.client_with(config, choices, params, dcid, random)
+        run(mut tls, words, first)
+    } else {
+        let .Some(key) = quiqed.tls.signature.SigningKey.from_pkcs8(quiqed.answer.hex(words[3])) else { return .Unknown }
+        let config = quiqed.tls.session.ServerConfig { chain: list(words[2]), key, alpn: list(words[4]) }
+        let params = quiqed.answer.hex(words[5])
+        let tls = quiqed.tls.session.Tls.server_with(config, choices, params, dcid, random)
+        run(mut tls, words, first)
+    }
+}
