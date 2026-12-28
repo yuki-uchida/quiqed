@@ -1,0 +1,462 @@
+// Public and private keys and their signatures, as TLS 1.3 and certificates use them: ECDSA on
+// P-256 and P-384, Ed25519 and RSA.
+namespace quiqed.tls.signature
+
+/// Bytes nobody can guess.
+pub trait Random {
+    fn fill(mut s: Self, mut out: [u8])
+}
+
+// The numbers of TLS (RFC 8446, 4.2.3).
+pub const RSA_PKCS1_SHA256: u16 = 0x0401
+pub const RSA_PKCS1_SHA384: u16 = 0x0501
+pub const RSA_PKCS1_SHA512: u16 = 0x0601
+pub const ECDSA_SECP256R1_SHA256: u16 = 0x0403
+pub const ECDSA_SECP384R1_SHA384: u16 = 0x0503
+pub const RSA_PSS_RSAE_SHA256: u16 = 0x0804
+pub const RSA_PSS_RSAE_SHA384: u16 = 0x0805
+pub const RSA_PSS_RSAE_SHA512: u16 = 0x0806
+pub const ED25519: u16 = 0x0807
+
+// The contents of object identifiers.
+priv const RSA_ENCRYPTION: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]
+priv const EC_PUBLIC_KEY: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
+priv const SECP256R1: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+priv const SECP384R1: [u8; 5] = [0x2b, 0x81, 0x04, 0x00, 0x22]
+priv const ID_ED25519: [u8; 3] = [0x2b, 0x65, 0x70]
+
+// The orders of the curves (RFC 6979, A.2.5 and A.2.6).
+priv const P256_ORDER: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+]
+priv const P384_ORDER: [u8; 48] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xc7, 0x63, 0x4d, 0x81, 0xf4, 0x37, 0x2d, 0xdf,
+    0x58, 0x1a, 0x0d, 0xb2, 0x48, 0xb0, 0xa7, 0x7a, 0xec, 0xec, 0x19, 0x6a, 0xcc, 0xc5, 0x29, 0x73,
+]
+
+priv enum Key {
+    Rsa(quiqed.crypto.rsa.PublicKey)
+    Ec(quiqed.crypto.nist_curves.Curve, Vec<u8>)
+    Edwards(Vec<u8>)
+}
+
+pub struct PublicKey {
+    priv spki: Vec<u8>
+    priv key: Key
+}
+
+impl std.Eq for PublicKey {
+    fn eq(a: PublicKey, b: PublicKey) -> bool {
+        a.spki == b.spki
+    }
+}
+
+priv enum Secret {
+    Rsa(quiqed.crypto.rsa.PrivateKey)
+    Ec(quiqed.crypto.nist_curves.Curve, Vec<u8>)
+    Edwards(Vec<u8>)
+}
+
+pub struct SigningKey {
+    priv secret: Secret
+    priv public: PublicKey
+}
+
+/// The curve that these parameters of a key name.
+priv fn curve(parameters: [u8]) -> Option<quiqed.crypto.nist_curves.Curve> {
+    let oid = quiqed.tls.der.only(parameters, quiqed.tls.der.OID)?
+    if oid == SECP256R1[..] {
+        .Some(.P256)
+    } else if oid == SECP384R1[..] {
+        .Some(.P384)
+    } else {
+        .None
+    }
+}
+
+/// Whether the algorithm is this one, with a NULL or with nothing behind it.
+priv fn is(oid: [u8], parameters: [u8], wanted: [u8], null: bool) -> bool {
+    let behind: [u8; 2] = [quiqed.tls.der.NULL, 0]
+    oid == wanted && (if null { parameters == behind[..] } else { parameters.len() == 0 })
+}
+
+/// The SubjectPublicKeyInfo of a key with this AlgorithmIdentifier.
+priv fn info(oid: [u8], parameters: [u8], key: [u8]) -> Vec<u8> {
+    let algorithm = quiqed.tls.der.element(quiqed.tls.der.OID, oid)
+    for byte in parameters {
+        algorithm.push(byte)
+    }
+    let bits: Vec<u8> = [0]
+    for byte in key {
+        bits.push(byte)
+    }
+    let out = quiqed.tls.der.element(quiqed.tls.der.SEQUENCE, algorithm)
+    for byte in quiqed.tls.der.element(quiqed.tls.der.BIT_STRING, bits) {
+        out.push(byte)
+    }
+    quiqed.tls.der.element(quiqed.tls.der.SEQUENCE, out)
+}
+
+priv fn rsa_key(key: [u8]) -> Option<quiqed.crypto.rsa.PublicKey> {
+    let numbers = quiqed.tls.der.only(key, quiqed.tls.der.SEQUENCE)?
+    let n = quiqed.tls.der.take(numbers, quiqed.tls.der.INTEGER)?
+    let e = quiqed.tls.der.only(n.rest, quiqed.tls.der.INTEGER)?
+    quiqed.crypto.rsa.PublicKey.new(quiqed.tls.der.unsigned(n.body)?, quiqed.tls.der.unsigned(e)?)
+}
+
+/// Whether this is an uncompressed point of the curve.
+priv fn on_curve(curve: quiqed.crypto.nist_curves.Curve, point: [u8]) -> bool {
+    // The crypto package checks a point where it multiplies it; 1 is the cheapest factor.
+    let one: Vec<u8> = Vec.filled(curve.len(), 0u8)
+    one[curve.len() - 1] = 1
+    quiqed.crypto.nist_curves.ecdh(curve, one, point).is_some()
+}
+
+/// A SubjectPublicKeyInfo (RFC 5480, RFC 8410).
+pub fn PublicKey.from_spki(der: [u8]) -> Option<PublicKey> {
+    let outer = quiqed.tls.der.only(der, quiqed.tls.der.SEQUENCE)?
+    let algorithm = quiqed.tls.der.take(outer, quiqed.tls.der.SEQUENCE)?
+    let bits = quiqed.tls.der.only(algorithm.rest, quiqed.tls.der.BIT_STRING)?
+    let key = quiqed.tls.der.octets(bits)?
+    let oid = quiqed.tls.der.take(algorithm.body, quiqed.tls.der.OID)?
+    let parameters = oid.rest
+    let parsed: Key = if is(oid.body, parameters, RSA_ENCRYPTION[..], true) {
+        .Rsa(rsa_key(key)?)
+    } else if oid.body == EC_PUBLIC_KEY[..] {
+        let curve = curve(parameters)?
+        if !on_curve(curve, key) {
+            return .None
+        }
+        .Ec(curve, key.to_vec())
+    } else if is(oid.body, parameters, ID_ED25519[..], false) && key.len() == 32 {
+        .Edwards(key.to_vec())
+    } else {
+        return .None
+    }
+    .Some(PublicKey { spki: der.to_vec(), key: parsed })
+}
+
+/// The SubjectPublicKeyInfo.
+pub fn PublicKey.spki(k: PublicKey) -> [u8] {
+    k.spki.view_of()
+}
+
+pub fn PublicKey.is_rsa(k: PublicKey) -> bool {
+    match k.key {
+        .Rsa(_) => true,
+        .Ec(_, _) | .Edwards(_) => false,
+    }
+}
+
+priv fn hash_of(curve: quiqed.crypto.nist_curves.Curve) -> (u16, quiqed.crypto.hash.Alg) {
+    match curve {
+        .P256 => (ECDSA_SECP256R1_SHA256, .Sha256),
+        .P384 => (ECDSA_SECP384R1_SHA384, .Sha384),
+    }
+}
+
+/// A signature of TLS. `false` when the scheme is not one of the key's. PKCS #1 passes too, so a
+/// CertificateVerify has to refuse it before.
+pub fn PublicKey.verify(k: PublicKey, scheme: u16, message: [u8], signature: [u8]) -> bool {
+    match k.key {
+        .Rsa(key) => {
+            let (alg, pss): (quiqed.crypto.hash.Alg, bool) = if scheme == RSA_PKCS1_SHA256 {
+                (.Sha256, false)
+            } else if scheme == RSA_PKCS1_SHA384 {
+                (.Sha384, false)
+            } else if scheme == RSA_PKCS1_SHA512 {
+                (.Sha512, false)
+            } else if scheme == RSA_PSS_RSAE_SHA256 {
+                (.Sha256, true)
+            } else if scheme == RSA_PSS_RSAE_SHA384 {
+                (.Sha384, true)
+            } else if scheme == RSA_PSS_RSAE_SHA512 {
+                (.Sha512, true)
+            } else {
+                return false
+            }
+            let digest = quiqed.crypto.hash.digest(alg, message)
+            if pss {
+                key.verify_pss(alg, digest.as_slice(), signature)
+            } else {
+                key.verify_pkcs1(alg, digest.as_slice(), signature)
+            }
+        }
+        .Ec(curve, _) => {
+            let (own, alg) = hash_of(curve)
+            scheme == own && k.verify_ecdsa(alg, message, signature)
+        }
+        .Edwards(key) => scheme == ED25519 && quiqed.crypto.curve25519.ed25519_verify(key, message, signature),
+    }
+}
+
+/// One of the numbers of an ECDSA signature, as long as the order of the curve.
+priv fn coordinate(body: [u8], len: u64) -> Option<Vec<u8>> {
+    let digits = quiqed.tls.der.unsigned(body)?
+    if digits.len() > len {
+        return .None
+    }
+    let out: Vec<u8> = Vec.filled(len - digits.len(), 0u8)
+    for byte in digits {
+        out.push(byte)
+    }
+    .Some(out)
+}
+
+priv fn pair(signature: [u8], len: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+    let numbers = quiqed.tls.der.only(signature, quiqed.tls.der.SEQUENCE)?
+    let r = quiqed.tls.der.take(numbers, quiqed.tls.der.INTEGER)?
+    let s = quiqed.tls.der.only(r.rest, quiqed.tls.der.INTEGER)?
+    .Some((coordinate(r.body, len)?, coordinate(s, len)?))
+}
+
+/// An ECDSA signature with any hash, as certificates have them. `false` for other keys.
+pub fn PublicKey.verify_ecdsa(k: PublicKey, alg: quiqed.crypto.hash.Alg, message: [u8], signature: [u8]) -> bool {
+    match k.key {
+        .Ec(curve, point) => {
+            let .Some(numbers) = pair(signature, curve.len()) else { return false }
+            let digest = quiqed.crypto.hash.digest(alg, message)
+            quiqed.crypto.nist_curves.ecdsa_verify(curve, point, digest.as_slice(), numbers.0, numbers.1)
+        }
+        .Rsa(_) | .Edwards(_) => false,
+    }
+}
+
+/// An EC private key (RFC 5915) for the curve that the PKCS #8 around it names.
+priv fn ec_key(curve: quiqed.crypto.nist_curves.Curve, parameters: [u8], der: [u8]) -> Option<SigningKey> {
+    let fields = quiqed.tls.der.only(der, quiqed.tls.der.SEQUENCE)?
+    let version = quiqed.tls.der.take(fields, quiqed.tls.der.INTEGER)?
+    let one: [u8; 1] = [1]
+    let secret = quiqed.tls.der.take(version.rest, quiqed.tls.der.OCTET_STRING)?
+    if version.body != one[..] || secret.body.len() != curve.len() {
+        return .None
+    }
+    let point = quiqed.crypto.nist_curves.public(curve, secret.body)?
+    let rest = secret.rest
+    if quiqed.tls.der.take(rest, 0xa0) is .Some(named) {
+        if named.body != parameters {
+            return .None
+        }
+        rest = named.rest
+    }
+    if rest.len() != 0 {
+        let wrapped = quiqed.tls.der.only(rest, 0xa1)?
+        if quiqed.tls.der.octets(quiqed.tls.der.only(wrapped, quiqed.tls.der.BIT_STRING)?)? != point.view_of() {
+            return .None
+        }
+    }
+    let spki = info(EC_PUBLIC_KEY[..], parameters, point)
+    let public = PublicKey { spki, key: .Ec(curve, point) }
+    .Some(SigningKey { secret: .Ec(curve, secret.body.to_vec()), public })
+}
+
+priv fn edwards_key(der: [u8]) -> Option<SigningKey> {
+    let seed = quiqed.tls.der.only(der, quiqed.tls.der.OCTET_STRING)?
+    let point = quiqed.crypto.curve25519.ed25519_public(seed)?
+    let none: [u8; 0] = []
+    let spki = info(ID_ED25519[..], none[..], point)
+    let public = PublicKey { spki, key: .Edwards(point) }
+    .Some(SigningKey { secret: .Edwards(seed.to_vec()), public })
+}
+
+/// An RSAPrivateKey with two primes (RFC 8017, A.1.2).
+priv fn rsa_private_key(der: [u8]) -> Option<SigningKey> {
+    let rest = quiqed.tls.der.only(der, quiqed.tls.der.SEQUENCE)?
+    let numbers: Vec<[u8]> = []
+    for _ in 0..9 {
+        let number = quiqed.tls.der.take(rest, quiqed.tls.der.INTEGER)?
+        numbers.push(quiqed.tls.der.unsigned(number.body)?)
+        rest = number.rest
+    }
+    // The version 0 says that no more primes follow. The exponent d is not used.
+    let zero: [u8; 1] = [0]
+    if rest.len() != 0 || numbers[0] != zero[..] {
+        return .None
+    }
+    let n = numbers[1]
+    let e = numbers[2]
+    let secret = quiqed.crypto.rsa.PrivateKey.new(n, e, numbers[4], numbers[5], numbers[6], numbers[7], numbers[8])?
+    // Signing checks its result, so this finds numbers that do not belong to the public ones.
+    let probe: [u8; 32] = [0; 32]
+    let _ = secret.sign_pss(.Sha256, probe[..], probe[..])?
+    let public = quiqed.crypto.rsa.PublicKey.new(n, e)?
+    let modulus = quiqed.tls.der.element(quiqed.tls.der.INTEGER, positive(n))
+    for byte in quiqed.tls.der.element(quiqed.tls.der.INTEGER, positive(e)) {
+        modulus.push(byte)
+    }
+    let null: [u8; 2] = [quiqed.tls.der.NULL, 0]
+    let spki = info(RSA_ENCRYPTION[..], null[..], quiqed.tls.der.element(quiqed.tls.der.SEQUENCE, modulus))
+    .Some(SigningKey { secret: .Rsa(secret), public: PublicKey { spki, key: .Rsa(public) } })
+}
+
+/// The contents of an INTEGER for a number that is not negative.
+priv fn positive(number: [u8]) -> Vec<u8> {
+    let at: u64 = 0
+    while at + 1 < number.len() && number[at] == 0 {
+        at += 1
+    }
+    let out: Vec<u8> = []
+    if number[at] >= 0x80 {
+        out.push(0)
+    }
+    for byte in number[at..] {
+        out.push(byte)
+    }
+    out
+}
+
+/// A private key in PKCS #8 (RFC 5208, RFC 5958): P-256, P-384, Ed25519, or RSA of 2048 to 4096
+/// bits. `.None` when a public key that comes with it is not its own.
+pub fn SigningKey.from_pkcs8(der: [u8]) -> Option<SigningKey> {
+    let fields = quiqed.tls.der.only(der, quiqed.tls.der.SEQUENCE)?
+    let version = quiqed.tls.der.take(fields, quiqed.tls.der.INTEGER)?
+    let algorithm = quiqed.tls.der.take(version.rest, quiqed.tls.der.SEQUENCE)?
+    let secret = quiqed.tls.der.take(algorithm.rest, quiqed.tls.der.OCTET_STRING)?
+    let oid = quiqed.tls.der.take(algorithm.body, quiqed.tls.der.OID)?
+    let number = quiqed.tls.der.small(version.body)?
+    if number > 1 {
+        return .None
+    }
+    let key = if is(oid.body, oid.rest, RSA_ENCRYPTION[..], true) {
+        rsa_private_key(secret.body)?
+    } else if oid.body == EC_PUBLIC_KEY[..] {
+        ec_key(curve(oid.rest)?, oid.rest, secret.body)?
+    } else if is(oid.body, oid.rest, ID_ED25519[..], false) {
+        edwards_key(secret.body)?
+    } else {
+        return .None
+    }
+    let rest = secret.rest
+    // Attributes say nothing about the key.
+    if quiqed.tls.der.take(rest, 0xa0) is .Some(attributes) {
+        rest = attributes.rest
+    }
+    if rest.len() != 0 {
+        // Version 1 may repeat the public key.
+        let public = quiqed.tls.der.octets(quiqed.tls.der.only(rest, 0x81)?)?
+        let spki = key.public.spki()
+        if number != 1 || public.len() > spki.len() || public != spki[spki.len() - public.len()..] {
+            return .None
+        }
+    }
+    .Some(key)
+}
+
+/// The schemes the key can sign with, the preferred first.
+pub fn SigningKey.schemes(k: SigningKey) -> Vec<u16> {
+    match k.secret {
+        .Rsa(_) => [RSA_PSS_RSAE_SHA256, RSA_PSS_RSAE_SHA384, RSA_PSS_RSAE_SHA512],
+        .Ec(curve, _) => [hash_of(curve).0],
+        .Edwards(_) => [ED25519],
+    }
+}
+
+pub fn SigningKey.public_key(k: SigningKey) -> PublicKey {
+    k.public.clone()
+}
+
+/// `a - b` for numbers of the same length, the highest byte first, when `a >= b`.
+priv fn reduce(mut a: Vec<u8>, b: [u8]) {
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            if a[i] < b[i] {
+                return
+            }
+            break
+        }
+    }
+    let borrow: u64 = 0
+    for k in 0..a.len() {
+        let i = a.len() - 1 - k
+        let difference = 256 + a[i].to_u64() - b[i].to_u64() - borrow
+        a[i] = difference.to_u8()
+        borrow = 1 - difference / 256
+    }
+}
+
+priv fn mac(alg: quiqed.crypto.hash.Alg, key: [u8], value: [u8], tail: [u8]) -> Vec<u8> {
+    let m = quiqed.crypto.hmac.Hmac.new(alg, key)
+    m.update(value)
+    m.update(tail)
+    m.finish().as_slice().to_vec()
+}
+
+/// r || s of an ECDSA signature with the nonce of RFC 6979. `extra` bytes are mixed in as in its
+/// 3.6, so the nonce is safe without them and cannot be foreseen with them.
+priv fn ecdsa(curve: quiqed.crypto.nist_curves.Curve, secret: [u8], alg: quiqed.crypto.hash.Alg, message: [u8], extra: [u8]) -> Option<Vec<u8>> {
+    let len = curve.len()
+    let digest = quiqed.crypto.hash.digest(alg, message)
+    let hashed = digest.as_slice()
+    let number: Vec<u8> = Vec.filled(if hashed.len() < len { len - hashed.len() } else { 0 }, 0u8)
+    for i in 0..std.num.min(hashed.len(), len) {
+        number.push(hashed[i])
+    }
+    match curve {
+        .P256 => reduce(mut number, P256_ORDER[..]),
+        .P384 => reduce(mut number, P384_ORDER[..]),
+    }
+    let v: Vec<u8> = Vec.filled(alg.len(), 1u8)
+    let k: Vec<u8> = Vec.filled(alg.len(), 0u8)
+    for round in 0..2u8 {
+        let seed: Vec<u8> = [round]
+        for part in [secret, number.view_of(), extra] {
+            for byte in part {
+                seed.push(byte)
+            }
+        }
+        k = mac(alg, k, v, seed)
+        v = mac(alg, k, v, b"")
+    }
+    // A candidate is out of range with a probability below 2^-31.
+    for _ in 0..8 {
+        let candidate: Vec<u8> = []
+        while candidate.len() < len {
+            v = mac(alg, k, v, b"")
+            for byte in v {
+                candidate.push(byte)
+            }
+        }
+        if quiqed.crypto.nist_curves.ecdsa_sign(curve, secret, hashed, candidate.view_of()[..len]) is .Some(signature) {
+            return .Some(signature)
+        }
+        k = mac(alg, k, v, b"\x00")
+        v = mac(alg, k, v, b"")
+    }
+    .None
+}
+
+/// Signs as TLS does: the signature of an ECDSA key is in DER, the salt of RSA-PSS as long as the
+/// hash. `.None` for a scheme that is not one of `schemes`.
+pub fn SigningKey.sign<R: Random>(k: SigningKey, scheme: u16, message: [u8], mut random: R) -> Option<Vec<u8>> {
+    if !k.schemes().contains(scheme) {
+        return .None
+    }
+    match k.secret {
+        .Rsa(key) => {
+            let alg: quiqed.crypto.hash.Alg = if scheme == RSA_PSS_RSAE_SHA256 {
+                .Sha256
+            } else if scheme == RSA_PSS_RSAE_SHA384 {
+                .Sha384
+            } else {
+                .Sha512
+            }
+            let salt: Vec<u8> = Vec.filled(alg.len(), 0u8)
+            random.fill(mut salt)
+            key.sign_pss(alg, quiqed.crypto.hash.digest(alg, message).as_slice(), salt)
+        }
+        .Ec(curve, secret) => {
+            let extra: Vec<u8> = Vec.filled(32, 0u8)
+            random.fill(mut extra)
+            let signature = ecdsa(curve, secret, hash_of(curve).1, message, extra)?
+            let len = curve.len()
+            let numbers = quiqed.tls.der.element(quiqed.tls.der.INTEGER, positive(signature[..len]))
+            for byte in quiqed.tls.der.element(quiqed.tls.der.INTEGER, positive(signature[len..])) {
+                numbers.push(byte)
+            }
+            .Some(quiqed.tls.der.element(quiqed.tls.der.SEQUENCE, numbers))
+        }
+        .Edwards(seed) => quiqed.crypto.curve25519.ed25519_sign(seed, message),
+    }
+}
