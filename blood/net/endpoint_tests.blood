@@ -512,7 +512,7 @@ pub fn consistent<C: quiqed.engine.crypto.Crypto>(e: Endpoint<C>) -> bool {
         for key in e.slots[i].ids {
             let id = key.bytes[..key.len.to_u64()]
             let original = std.slice.eq(e.slots[i].conn.ids.original.view_of(), id)
-            if e.cids.get_cloned(key) != .Some(e.slots[i].handle) || !(original || e.slots[i].conn.cid_owner(id).is_some()) {
+            if e.cids.get_cloned(key) != .Some((e.slots[i].handle, !original)) || !(original || e.slots[i].conn.cid_owner(id).is_some()) {
                 return false
             }
         }
@@ -796,6 +796,34 @@ priv fn accept_first(mut w: World, move local: Vec<u8>) -> Option<Handle> {
     w.seed += 1
     let crypto = quiqed.engine.fake_crypto.FakeCrypto.new(.Server, attempt.params.clone(), attempt.original.view_of(), w.seed)
     .Some(w.ends[0].accept(move attempt, move crypto, 1))
+}
+
+// Whoever watches a connection reads its ID and can open others whose original ID begins with it.
+test "an original ID that begins with another connection's ID takes none of its packets" {
+    let w = World.new(false)
+    let local: Vec<u8> = Vec.filled(8, 5u8)
+    let .Some(victim) = accept_first(mut w, local.clone()) else { assert false; return }
+    let original = local.clone()
+    original.push(7)
+    let start = Endpoint.prepare(config(false), fresh_id(mut w.seed), move original)
+    let crypto = quiqed.engine.fake_crypto.FakeCrypto.new(.Client, start.params.clone(), start.original.view_of(), w.seed)
+    let other: Endpoint<quiqed.engine.fake_crypto.FakeCrypto> = Endpoint.new(.None)
+    let _ = other.connect(config(false), move start, move crypto, 0, address(0, 0), 0)
+    let first: Vec<u8> = Vec.new()
+    let .Some(_) = other.transmit(0, mut first) else { assert false; return }
+    feed(mut w.ends[0], 1, first.view_of())
+    let .Some(attempt) = w.ends[0].incoming(fresh_id(mut w.seed)) else { assert false; return }
+    let server = quiqed.engine.fake_crypto.FakeCrypto.new(.Server, attempt.params.clone(), attempt.original.view_of(), w.seed + 1)
+    let _ = w.ends[0].accept(move attempt, move server, 1)
+    assert w.ends[0].len() == 2
+    let short: Vec<u8> = Vec.filled(50, 7u8)
+    short[0] = 0x40
+    for i in 0..local.len() {
+        short[1 + i] = local[i]
+    }
+    let before = received(mut w.ends[0], victim)
+    feed(mut w.ends[0], 2, short.view_of())
+    assert received(mut w.ends[0], victim) == before + 50
 }
 
 test "an ID that leads to a connection is not taken over" {
