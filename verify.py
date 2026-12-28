@@ -10,7 +10,7 @@ from toolchain import ROOT, WORK, TOOLS
 
 def run(*command, cwd=ROOT, **env):
     done = subprocess.run([str(c) for c in command], cwd=cwd, env=dict(os.environ, **env),
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=1800)
     if done.returncode:
         raise RuntimeError(done.stdout.decode("utf-8", "replace")[-2000:])
 
@@ -36,6 +36,7 @@ CHECKS = {
     "nonce check finds a reused number": lambda: run(sys.executable, "proof/check_nonce.py", "--mutate"),
     "Blood port matches Rattle": lambda: run(sys.executable, "interop/compare_engines.py"),
     "Blood comparison finds a broken set": lambda: run(sys.executable, "interop/compare_engines.py", "--mutate"),
+    "interoperability runner finds out programs that pretend": lambda: run(sys.executable, "interop/run.py", "--mutate"),
 }
 
 

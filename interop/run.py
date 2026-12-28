@@ -1,9 +1,10 @@
 """Lets the programs `peer` of docs/endpoint.md talk to each other: every client with every server.
 
 python interop/run.py [--servers rattle,blood,quinn] [--clients rattle,blood,quinn] [--only CASE,...]
+python interop/run.py --mutate    succeeds when programs that only pretend (interop/pretender.py) are found out
 
-Prints a table of the cases and ends with 1 if one failed. Between the two programs stands a relay in
-the cases that lose, delay or reorder datagrams or cut a line.
+Prints a table of the cases and ends with 1 if one failed. Between the two programs stands a relay. It counts
+what the server sends, and in some cases it loses, delays and reorders datagrams or cuts a line.
 """
 import argparse
 import heapq
@@ -24,12 +25,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from toolchain import RATTLE, ROOT, TOOLS, WORK
 
 TIMEOUT = 60
+START = 10
 PURE = ["rattle", "blood"]
 SUITES = ["AES_128_GCM", "AES_256_GCM", "CHACHA20"]
 GROUPS = ["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"]
 
 
 def build(name, folder):
+    """The command that starts the program."""
     exe = folder / f"{name}.exe"
     if name == "rattle":
         command, cwd = [RATTLE / "build.cmd", ROOT / "rattle/peer.rt", exe, "-O3"], ROOT
@@ -42,7 +45,7 @@ def build(name, folder):
         sys.exit(f"{name} does not build\n{done.stdout[-3000:]}{done.stderr[-3000:]}")
     if name == "quinn":
         shutil.copy(ROOT / "interop/quinn/target/debug/quiqed-peer-quinn.exe", exe)
-    return exe
+    return [str(exe)]
 
 
 def certificates(folder):
@@ -157,10 +160,13 @@ class Relay:
 
 
 class Server:
-    def __init__(self, exe, *args):
-        self.process = subprocess.Popen([str(exe), "server", "127.0.0.1:0", *map(str, args)], stdin=subprocess.PIPE,
+    def __init__(self, program, *args):
+        self.process = subprocess.Popen([*program, "server", "127.0.0.1:0", *map(str, args)], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        limit = threading.Timer(START, self.process.kill)
+        limit.start()
         first = self.process.stdout.readline().split()
+        limit.cancel()
         if len(first) != 2 or first[0] != "listening":
             self.process.kill()
             raise RuntimeError("the server does not start: " + self.process.communicate()[1][-500:])
@@ -177,11 +183,15 @@ class Server:
             raise RuntimeError(f"the server ended with {self.process.returncode}: {errors[-500:]}")
 
 
-def client(exe, address, *args, streams=1, size=100_000, name="localhost", root="root.der", folder):
-    done = subprocess.run([str(exe), "client", address, name, folder / root, str(streams), str(size), *args],
+def client(program, line, *args, streams=1, size=100_000, name="localhost", root="root.der", folder):
+    before = sum(line.bytes.values())
+    done = subprocess.run([*program, "client", line.address, name, folder / root, str(streams), str(size), *args],
                           capture_output=True, text=True, timeout=TIMEOUT)
     if done.returncode == 0 and done.stdout.split()[:2] != ["ok", str(streams * size)]:
         raise RuntimeError(f"the client printed {done.stdout!r}")
+    carried = sum(line.bytes.values()) - before
+    if done.returncode == 0 and carried <= streams * size:
+        raise RuntimeError(f"the client reports {streams * size} bytes, but the server sent {carried}")
     return done
 
 
@@ -202,41 +212,38 @@ def refuses(done):
 # raises. `plain` makes one from a function that needs no more than a running server.
 
 def plain(function, certificate="p256", relay=None, server_args=()):
-    def case(server_exe, client_exe, folder):
+    def case(server_program, client_program, folder):
         chain = folder / "chained.der", folder / "intermediate.der"
         files = ",".join(map(str, chain)) if certificate == "chained" else folder / f"{certificate}.der"
-        server = Server(server_exe, files, folder / f"{certificate}.key.der", *server_args)
+        server = Server(server_program, files, folder / f"{certificate}.key.der", *server_args)
         line = None
         try:
-            if relay:
-                host, port = server.address.rsplit(":", 1)
-                line = Relay((host, int(port)), **relay)
-            remark = function(client_exe, line.address if line else server.address, folder, line)
+            host, port = server.address.rsplit(":", 1)
+            line = Relay((host, int(port)), **relay or {})
+            return function(client_program, line, folder)
         finally:
             if line:
                 line.close()
             server.close()
-        return remark
     return case
 
 
 def transfer(streams, size, *args):
-    return lambda exe, address, folder, line: works(client(exe, address, *args, streams=streams, size=size, folder=folder))
+    return lambda program, line, folder: works(client(program, line, *args, streams=streams, size=size, folder=folder))
 
 
 def refusal(**wrong):
-    def run(exe, address, folder, line):
-        refuses(client(exe, address, folder=folder, **wrong))
+    def run(program, line, folder):
+        refuses(client(program, line, folder=folder, **wrong))
         # The server goes on for others.
-        return works(client(exe, address, folder=folder))
+        return works(client(program, line, folder=folder))
     return run
 
 
-def two_lines(exe, address, folder, line):
-    size = 6_000_000
-    remark = works(client(exe, address, "--local", "127.0.0.2:0", "--local", "127.0.0.3:0", size=size, folder=folder))
-    if len(line.lines) < 2 or min(line.bytes.values()) < 50_000:
-        raise RuntimeError(f"not both lines were used: {dict(line.bytes)}")
+def three_lines(program, line, folder):
+    remark = works(client(program, line, "--local", "127.0.0.2:0", "--local", "127.0.0.3:0", size=6_000_000, folder=folder))
+    if len(line.bytes) < 3 or min(line.bytes.values()) < 50_000:
+        raise RuntimeError(f"not all lines were used: {dict(line.bytes)}")
     if line.cut_after and line.cut is None:
         raise RuntimeError("the line was never cut")
     return remark
@@ -255,8 +262,8 @@ CASES = {
     "wrong root": plain(refusal(root="stranger.der")),
 }
 MULTIPATH = {
-    "two paths": plain(two_lines, relay=dict(delay=0.002), server_args=["--paths", 4]),
-    "a path cut": plain(two_lines, relay=dict(delay=0.002, cut_after=2_000_000), server_args=["--paths", 4]),
+    "three paths": plain(three_lines, relay=dict(delay=0.002), server_args=["--paths", 4]),
+    "a path cut": plain(three_lines, relay=dict(delay=0.002, cut_after=2_000_000), server_args=["--paths", 4]),
 }
 
 
@@ -278,6 +285,24 @@ def cases(server, client_):
             yield value, forced(server, "--group", value)
 
 
+def pretend(folder):
+    """What the runner believes of programs that only pretend."""
+    global START
+    START = 3
+    certificates(folder)
+    believed = False
+    for lie, table in [("nothing", {**CASES, **MULTIPATH}), ("one-line", MULTIPATH), ("silent", {"empty": CASES["empty"]})]:
+        program = [sys.executable, str(ROOT / "interop/pretender.py"), lie]
+        for name, case in table.items():
+            try:
+                case(program, program, folder)
+                believed = True
+                print(f"NOT NOTICED  {lie}: {name}")
+            except RuntimeError as error:
+                print(f"noticed  {lie}: {name:12} {error}")
+    return believed
+
+
 def main():
     present = [name for name, path in {"rattle": "rattle/peer.rt", "blood": "blood/peer/main.blood", "quinn": "interop/quinn"}.items()
                if (ROOT / path).exists()]
@@ -285,17 +310,21 @@ def main():
     parser.add_argument("--servers", default=",".join(present))
     parser.add_argument("--clients", default=",".join(present))
     parser.add_argument("--only", help="names of cases")
+    parser.add_argument("--mutate", action="store_true")
     options = parser.parse_args()
     servers, clients = options.servers.split(","), options.clients.split(",")
     WORK.mkdir(exist_ok=True)
+    if options.mutate:
+        with tempfile.TemporaryDirectory(dir=WORK) as folder:
+            sys.exit(pretend(Path(folder)))
     failed = False
     with tempfile.TemporaryDirectory(dir=WORK) as folder, ThreadPoolExecutor(4) as pool:
         folder = Path(folder)
         names = sorted({*servers, *clients})
         made = pool.submit(certificates, folder)
-        exes = dict(zip(names, pool.map(lambda name: build(name, folder), names)))
+        programs = dict(zip(names, pool.map(lambda name: build(name, folder), names)))
         made.result()
-        jobs = [(server, client_, name, pool.submit(case, exes[server], exes[client_], folder))
+        jobs = [(server, client_, name, pool.submit(case, programs[server], programs[client_], folder))
                 for server in servers for client_ in clients for name, case in cases(server, client_)
                 if options.only is None or name in options.only.split(",")]
         for server, client_, name, job in jobs:
