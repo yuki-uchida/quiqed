@@ -126,10 +126,10 @@ def prove(mutation=None):
                    's=$?; cd /; rm -rf "$d"; exit $s', archive.getvalue())
     except (OSError, subprocess.TimeoutExpired) as error:
         raise NotRun(str(error))
-    # wsl.exe writes its own errors in UTF-16.
     out = done.stdout.replace(b"\0", b"").decode("utf-8", "replace")
     if "Proving proved" not in out:
-        raise NotRun(out.strip())
+        # wsl.exe writes its own errors in UTF-16.
+        raise NotRun(done.stdout.decode("utf-16-le" if b"\0" in done.stdout else "utf-8", "replace").strip())
     return done.returncode == 0 and "Proved `proved`" in out, out
 
 
