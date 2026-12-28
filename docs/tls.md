@@ -40,7 +40,7 @@ impl PublicKey {
     pub fn verify_ecdsa(&self, alg: Alg, message: &[u8], signature: &[u8]) -> bool; // 証明書の署名は曲線を名指ししないため
 }
 impl SigningKey {
-    pub fn from_pkcs8(der: &[u8]) -> Option<SigningKey>;        // P-256、P-384、Ed25519、RSA（2048ビット以上）
+    pub fn from_pkcs8(der: &[u8]) -> Option<SigningKey>;        // P-256、P-384、Ed25519、RSA（2048〜4096ビット）
     pub fn schemes(&self) -> &'static [u16];                    // 使える署名。好ましい順
     pub fn sign<R: Random>(&self, scheme: u16, message: &[u8], random: &mut R) -> Option<Vec<u8>>;
     pub fn public_key(&self) -> PublicKey;                      // 証明書と対になっているか確かめるため
@@ -105,6 +105,7 @@ impl<R: Random> Tls<R> {                                        // Cryptoを実�
   - 重要（critical）とされた拡張のうち、読むのは`basicConstraints`、`keyUsage`、`extendedKeyUsage`、`subjectAltName`、`nameConstraints`だけ。`certificatePolicies`も、重要なら断る（RFC 5280 4.2.1.4）。
   - `extendedKeyUsage`があれば、信頼するルートも含めたどの証明書でも、`serverAuth`が要る。
   - `issuerUniqueID`と`subjectUniqueID`のある証明書は断る。
+  - RSAの鍵は、証明書の中のものも2048〜4096ビット。それより大きい鍵は、見知らぬ相手が求められる計算を増やすだけで、公開のCAは使わない。
   - 署名は、TLSのクライアントが求めるもの（ECDSAとSHA-256かSHA-384、Ed25519、RSA）だけ。RSAのパラメーターとハッシュのパラメーターは、NULLでも、なくてもよい（RFC 4055）。
   - `subjectAltName`の中の読めない名前（下線のある名前など）は、どの名前とも合わない。ほかの名前は使える。CAの制約がその種類の名前にあれば、証明書ごと断る。
   - 探す名前の最後の点は、1つだけなら無視する。`server_name`でも送らない（RFC 6066 3）。

@@ -188,6 +188,11 @@ def off_the_curve(root, ca, server):
     server.fields["spki"] = spki[:-1] + bytes([spki[-1] ^ 1])
 
 
+def rsa_of(bits):
+    """A server with an RSA key of this size, which nothing signs with."""
+    return lambda root, ca, server: server.fields.update(spki=made.rsa_spki((1 << bits - 1) + 1, 65537))
+
+
 def decided():
     """Cases that random_x509.py found the languages to differ on, or that they both had wrong, with the answer of the
     RFC or of docs/tls.md."""
@@ -234,6 +239,9 @@ def decided():
          lambda root, ca, server: setattr(server, "not_before", made.tlv(0x18, b"19491231235959Z"))),
         # RFC 8446, 4.2.8.2 and RFC 5480, 2.2: a key is a point of its curve.
         ("a key that is no point of its curve", "no", off_the_curve),
+        # docs/tls.md: RSA keys of 2048 to 4096 bits.
+        ("an RSA key of 4096 bits", "ok", rsa_of(4096)),
+        ("an RSA key of 4097 bits", "no", rsa_of(4097)),
     ]
     for name, answer, change in cases:
         yield f"decided, {name}", small(change), answer
