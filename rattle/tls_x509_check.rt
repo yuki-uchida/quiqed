@@ -262,12 +262,17 @@ fn joined(parts: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-/// A name of common names with a slash between them, or the empty one. "?" is one that is no `Name`.
+/// A name of common names with a slash between them, or the empty one. A part with "@" in front is an
+/// e-mail address, and "?" is a name that is no `Name`.
 fn name_of(commons: &str) -> Vec<u8> {
     if commons == "?" {
         return seq(&[&[5, 0]]);
     }
-    let part = |common: &str| tlv(0x31, &[&seq(&[&[6, 3, 0x55, 4, 3], &tlv(0x0c, &[common.as_bytes()])])]);
+    let part = |common: &str| {
+        let email: &[u8] = &[6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 9, 1];
+        let kind = if common.starts_with('@') { email } else { &[6, 3, 0x55, 4, 3] };
+        tlv(0x31, &[&seq(&[kind, &tlv(0x0c, &[common.as_bytes()])])])
+    };
     let parts: Vec<Vec<u8>> = commons.split('/').filter(|common| !common.is_empty()).map(part).collect();
     seq(&[&joined(&parts)])
 }
@@ -730,7 +735,15 @@ fn name_rules(keys: &Keys) {
     let mail = tlv(0x81, &[b"example.com"]);
     assert!(good(keys, &with(root(), constraints(&[mail.clone()], &[])), &middle(), &leaf()));
     let with_mail = named(&[dns_name("a.example.com"), tlv(0x81, &[b"a@example.com"])]);
-    assert!(!good(keys, &with(root(), constraints(&[mail], &[])), &middle(), &with_mail));
+    assert!(!good(keys, &with(root(), constraints(&[mail.clone()], &[])), &middle(), &with_mail));
+    // Without subjectAltName the address may be in the subject (RFC 5280, 4.2.1.10).
+    let addressed = Make { subject: "middle/@a@example.com", ..middle() };
+    let of_addressed = Make { issuer: "middle/@a@example.com", ..leaf() };
+    assert!(good(keys, &root(), &addressed, &of_addressed));
+    assert!(!good(keys, &with(root(), constraints(&[mail.clone()], &[])), &addressed, &of_addressed));
+    assert!(!good(keys, &with(root(), constraints(&[], &[mail.clone()])), &addressed, &of_addressed));
+    let named_beside = with(addressed, names(&[dns_name("middle.example.com")]));
+    assert!(good(keys, &with(root(), constraints(&[mail], &[])), &named_beside, &of_addressed));
 }
 
 /// Finds a path whatever the order, and gives up in bounded time.

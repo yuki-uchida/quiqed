@@ -197,6 +197,13 @@ def like_its_issuer(root, ca, server):
     server.key, server.subject = ca.key, ca.subject
 
 
+def addressed(root, ca, server):
+    """A CA without subjectAltName and with an e-mail address in its subject, under a root that constrains addresses."""
+    ca.subject = server.issuer = made.name_of(made.attribute(made.EMAIL, "a@example.com", 0x16))
+    root.permitted = [made.tlv(0x81, b"example.com")]
+    root.put(made.CONSTRAINTS, None, True)
+
+
 def decided():
     """Cases that random_x509.py found the languages to differ on, or that they both had wrong, with the answer of the
     RFC or of docs/tls.md."""
@@ -252,6 +259,8 @@ def decided():
         ("a subject that is no Name", "no", lambda root, ca, server: server.fields.update(subject=made.seq(made.NULL))),
         ("a subject with an empty relative name", "no",
          lambda root, ca, server: server.fields.update(subject=made.seq(made.tlv(0x31)))),
+        # RFC 5280, 4.2.1.10: without subjectAltName, constraints on addresses apply to emailAddress in the subject.
+        ("an e-mail address in a subject under a constraint", "no", addressed),
     ]
     for name, answer, change in cases:
         yield f"decided, {name}", small(change), answer

@@ -34,6 +34,7 @@ priv const PINNED_SECONDS: u64 = 1209600
 
 // GeneralName (RFC 5280, 4.2.1.6).
 priv const OTHER_NAME: u8 = 0xa0
+priv const RFC822_NAME: u8 = 0x81
 priv const DNS_NAME: u8 = 0x82
 priv const DIRECTORY_NAME: u8 = 0xa4
 priv const IP_ADDRESS: u8 = 0x87
@@ -44,6 +45,8 @@ priv const EXTENDED_KEY_USAGE: [u8; 3] = [0x55, 0x1d, 0x25]
 priv const SUBJECT_ALT_NAME: [u8; 3] = [0x55, 0x1d, 0x11]
 priv const NAME_CONSTRAINTS: [u8; 3] = [0x55, 0x1d, 0x1e]
 priv const SERVER_AUTH: [u8; 8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
+/// The attribute of a subject that holds an e-mail address.
+priv const EMAIL_ADDRESS: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x01]
 
 // Named bits of keyUsage.
 priv const DIGITAL_SIGNATURE: u64 = 1
@@ -78,6 +81,8 @@ priv struct Certificate {
     signature: Vec<u8>
     issuer: Vec<u8>
     subject: Vec<u8>
+    /// Whether the subject holds an e-mail address.
+    email: bool
     /// Both in seconds since the year 0, and both inside the validity.
     not_before: u64
     not_after: u64
@@ -234,7 +239,7 @@ priv fn is_readable(name: GeneralName) -> bool {
     } else if name.tag == IP_ADDRESS {
         name.value.len() == 4 || name.value.len() == 16
     } else {
-        name.tag == DIRECTORY_NAME && is_name(name.value)
+        name.tag == DIRECTORY_NAME && read_name(name.value).is_some()
     }
 }
 
@@ -287,6 +292,14 @@ priv fn allows(constraints: Constraints, certificate: Certificate, mut left: u64
             return false
         }
     }
+    // Without subjectAltName an e-mail address in the subject is held to the constraints on
+    // addresses (RFC 5280, 4.2.1.10), as one that cannot be compared here.
+    if certificate.email && certificate.names.is_empty() {
+        let mail = GeneralName { tag: RFC822_NAME, value: [] }
+        if !allows_name(constraints, mail, mut left) {
+            return false
+        }
+    }
     true
 }
 
@@ -331,27 +344,30 @@ priv fn is_mask(mask: [u8]) -> bool {
     true
 }
 
-/// A Name (RFC 5280, 4.1.2.4): sets of one or more attributes, each a type and a value.
-priv fn is_name(der: [u8]) -> bool {
-    let .Some(rest) = quiqed.tls.der.only(der, quiqed.tls.der.SEQUENCE) else { return false }
+/// A Name (RFC 5280, 4.1.2.4): sets of one or more attributes, each a type and a value. Says
+/// whether one of them is an e-mail address.
+priv fn read_name(der: [u8]) -> Option<bool> {
+    let rest = quiqed.tls.der.only(der, quiqed.tls.der.SEQUENCE)?
+    let email = false
     while rest.len() != 0 {
-        let .Some(part) = quiqed.tls.der.take(rest, quiqed.tls.der.SET) else { return false }
+        let part = quiqed.tls.der.take(rest, quiqed.tls.der.SET)?
         let attributes = part.body
         if attributes.len() == 0 {
-            return false
+            return .None
         }
         while attributes.len() != 0 {
-            let .Some(attribute) = quiqed.tls.der.take(attributes, quiqed.tls.der.SEQUENCE) else { return false }
-            let .Some(kind) = quiqed.tls.der.take(attribute.body, quiqed.tls.der.OID) else { return false }
-            let .Some(value) = quiqed.tls.der.split(kind.rest) else { return false }
+            let attribute = quiqed.tls.der.take(attributes, quiqed.tls.der.SEQUENCE)?
+            let kind = quiqed.tls.der.take(attribute.body, quiqed.tls.der.OID)?
+            let value = quiqed.tls.der.split(kind.rest)?
             if !quiqed.tls.der.is_oid(kind.body) || value.rest.len() != 0 {
-                return false
+                return .None
             }
+            email = email || kind.body == EMAIL_ADDRESS[..]
             attributes = attribute.rest
         }
         rest = part.rest
     }
-    true
+    .Some(email)
 }
 
 priv fn subtrees(list: [u8]) -> Option<Vec<GeneralName>> {
@@ -367,7 +383,7 @@ priv fn subtrees(list: [u8]) -> Option<Vec<GeneralName>> {
         if base.tag == DNS_NAME && base.body.len() != 0 && !is_host(base.body) {
             return .None
         }
-        if base.tag == DIRECTORY_NAME && !is_name(base.body) {
+        if base.tag == DIRECTORY_NAME && read_name(base.body).is_none() {
             return .None
         }
         if base.tag == IP_ADDRESS && !(base.body.len() == 8 && is_mask(base.body[4..]))
@@ -525,9 +541,10 @@ priv fn parse(der: [u8]) -> Option<Certificate> {
     let not_after = quiqed.tls.der.split(not_before.rest)?
     let subject = quiqed.tls.der.take(validity.rest, quiqed.tls.der.SEQUENCE)?
     let spki = quiqed.tls.der.take(subject.rest, quiqed.tls.der.SEQUENCE)?
-    if issuer.body.len() == 0 || not_after.rest.len() != 0 || !is_name(issuer.raw) || !is_name(subject.raw) {
+    if issuer.body.len() == 0 || not_after.rest.len() != 0 || read_name(issuer.raw).is_none() {
         return .None
     }
+    let email = read_name(subject.raw)?
 
     let c = Certificate {
         tbs: tbs.raw.to_vec(),
@@ -535,6 +552,7 @@ priv fn parse(der: [u8]) -> Option<Certificate> {
         signature: signature.to_vec(),
         issuer: issuer.raw.to_vec(),
         subject: subject.raw.to_vec(),
+        email,
         not_before: quiqed.tls.der.time(not_before)?,
         not_after: quiqed.tls.der.time(not_after)?,
         spki: spki.raw.to_vec(),
