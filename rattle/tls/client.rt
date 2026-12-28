@@ -1,0 +1,659 @@
+//! The handshake of a client (RFC 8446, sections 2 and 4), and what both sides share of one: the
+//! key exchange, what a side offers and what a step gives out.
+use super::messages::*;
+use super::schedule::{self, Schedule, Secrets, Suite};
+use super::session::ClientConfig;
+use super::signature::{self, PublicKey, Random};
+use super::x509::{self, Name, Trust};
+use crate::crypto::constant_time::equal;
+use crate::crypto::curve25519::{x25519, x25519_public};
+use crate::crypto::hash::{digest, Alg, Digest, Hasher};
+use crate::crypto::mlkem::{encaps, DecapsKey, Size};
+use crate::crypto::nist_curves::{ecdh, public, Curve};
+use crate::engine::crypto::Level;
+use core::hint::black_box;
+
+pub const X25519MLKEM768: u16 = 0x11ec;
+pub const X25519: u16 = 0x001d;
+pub const SECP256R1: u16 = 0x0017;
+pub const SECP384R1: u16 = 0x0018;
+
+/// What CertificateVerify may be signed with, the preferred first.
+const SCHEMES: [u16; 6] = [
+    signature::ECDSA_SECP256R1_SHA256,
+    signature::ECDSA_SECP384R1_SHA384,
+    signature::ED25519,
+    signature::RSA_PSS_RSAE_SHA256,
+    signature::RSA_PSS_RSAE_SHA384,
+    signature::RSA_PSS_RSAE_SHA512,
+];
+/// What certificates may be signed with besides (RFC 8446, 4.2.3).
+const CERTIFICATE_SCHEMES: [u16; 3] =
+    [signature::RSA_PKCS1_SHA256, signature::RSA_PKCS1_SHA384, signature::RSA_PKCS1_SHA512];
+
+/// Encapsulation key and ciphertext of ML-KEM-768 (draft-ietf-tls-ecdhe-mlkem, section 4).
+const MLKEM_KEY: usize = 1184;
+const MLKEM_CIPHERTEXT: usize = 1088;
+
+/// Overwrites a secret; `black_box` asks the compiler to keep the writes.
+pub fn wipe(secret: &mut [u8]) {
+    for byte in secret.iter_mut() {
+        *byte = 0;
+    }
+    black_box(secret);
+}
+
+pub fn wipe_digest(secret: &mut Digest) {
+    *secret = digest(Alg::Sha256, &[]);
+    black_box(secret);
+}
+
+pub fn wipe_secrets(secrets: &mut Secrets) {
+    wipe_digest(&mut secrets.client);
+    wipe_digest(&mut secrets.server);
+}
+
+/// What a side offers or accepts, the preferred first.
+#[derive(Clone)]
+pub struct Choices {
+    pub suites: Vec<Suite>,
+    pub groups: Vec<u16>,
+}
+
+impl Choices {
+    pub fn all() -> Choices {
+        Choices {
+            suites: vec![Suite::Aes128GcmSha256, Suite::Aes256GcmSha384, Suite::ChaCha20Poly1305Sha256],
+            groups: vec![X25519MLKEM768, X25519, SECP256R1, SECP384R1],
+        }
+    }
+}
+
+/// What a step of a handshake asks for, in order.
+pub enum Output {
+    Send(Level, Vec<u8>),
+    Keys(Level, Suite, Secrets),
+}
+
+enum Private {
+    X25519([u8; 32]),
+    Nist(Curve, Vec<u8>),
+    /// ML-KEM-768 beside X25519.
+    Hybrid(DecapsKey, [u8; 32]),
+}
+
+/// One side's share of a key exchange.
+pub struct KeyShare {
+    pub group: u16,
+    pub public: Vec<u8>,
+    private: Private,
+}
+
+impl Drop for KeyShare {
+    fn drop(&mut self) {
+        match &mut self.private {
+            Private::X25519(key) => wipe(key),
+            Private::Nist(_, key) => wipe(key),
+            Private::Hybrid(key, classic) => {
+                wipe(classic);
+                wipe(&mut key.z);
+                for poly in key.secret.iter_mut() {
+                    for coefficient in poly.iter_mut() {
+                        *coefficient = 0;
+                    }
+                }
+                black_box(&key.secret);
+            }
+        }
+    }
+}
+
+fn random_32<R: Random>(random: &mut R) -> [u8; 32] {
+    let mut out = [0; 32];
+    random.fill(&mut out);
+    out
+}
+
+fn array_32(bytes: &[u8]) -> [u8; 32] {
+    let mut out = [0; 32];
+    out.copy_from_slice(bytes);
+    out
+}
+
+impl KeyShare {
+    /// None for a group that is not one of the four.
+    pub fn generate<R: Random>(group: u16, random: &mut R) -> Option<KeyShare> {
+        match group {
+            X25519 => {
+                let key = random_32(random);
+                Some(KeyShare { group, public: x25519_public(&key).to_vec(), private: Private::X25519(key) })
+            }
+            X25519MLKEM768 => {
+                let mut d = random_32(random);
+                let mut z = random_32(random);
+                let key = DecapsKey::from_seed(Size::K768, &d, &z);
+                wipe(&mut d);
+                wipe(&mut z);
+                let classic = random_32(random);
+                let mut both = key.encaps_key().to_vec();
+                both.extend_from_slice(&x25519_public(&classic));
+                Some(KeyShare { group, public: both, private: Private::Hybrid(key, classic) })
+            }
+            SECP256R1 | SECP384R1 => {
+                let curve = if group == SECP256R1 { Curve::P256 } else { Curve::P384 };
+                // A draw is out of the range of private keys once in 2^32 times or less.
+                for _ in 0..8 {
+                    let mut key = vec![0; curve.len()];
+                    random.fill(&mut key);
+                    if let Some(point) = public(curve, &key) {
+                        return Some(KeyShare { group, public: point, private: Private::Nist(curve, key) });
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// The secret shared with the peer's share. An ML-KEM peer is a server, with its ciphertext.
+    pub fn shared(&self, peer: &[u8]) -> Result<Vec<u8>, u64> {
+        match &self.private {
+            Private::X25519(key) => {
+                if peer.len() != 32 {
+                    return Err(ILLEGAL_PARAMETER);
+                }
+                Ok(x25519(key, &array_32(peer)).ok_or(ILLEGAL_PARAMETER)?.to_vec())
+            }
+            Private::Nist(curve, key) => ecdh(*curve, key, peer).ok_or(ILLEGAL_PARAMETER),
+            Private::Hybrid(key, classic) => {
+                if peer.len() != MLKEM_CIPHERTEXT + 32 {
+                    return Err(ILLEGAL_PARAMETER);
+                }
+                let mut first = key.decaps(&peer[..MLKEM_CIPHERTEXT]).ok_or(INTERNAL_ERROR)?;
+                let mut second = x25519(classic, &array_32(&peer[MLKEM_CIPHERTEXT..])).ok_or(ILLEGAL_PARAMETER)?;
+                let mut out = first.to_vec();
+                out.extend_from_slice(&second);
+                wipe(&mut first);
+                wipe(&mut second);
+                Ok(out)
+            }
+        }
+    }
+}
+
+/// A server's share for a client's, and the shared secret.
+pub fn respond<R: Random>(group: u16, peer: &[u8], random: &mut R) -> Result<(Vec<u8>, Vec<u8>), u64> {
+    if group != X25519MLKEM768 {
+        let own = KeyShare::generate(group, random).ok_or(INTERNAL_ERROR)?;
+        let shared = own.shared(peer)?;
+        return Ok((own.public.clone(), shared));
+    }
+    if peer.len() != MLKEM_KEY + 32 {
+        return Err(ILLEGAL_PARAMETER);
+    }
+    let mut message = random_32(random);
+    // None is the encapsulation key check of FIPS 203, section 7.2.
+    let (mut ciphertext, mut first) = encaps(Size::K768, &peer[..MLKEM_KEY], &message).ok_or(ILLEGAL_PARAMETER)?;
+    wipe(&mut message);
+    let own = KeyShare::generate(X25519, random).ok_or(INTERNAL_ERROR)?;
+    let mut second = own.shared(&peer[MLKEM_KEY..])?;
+    let mut shared = first.to_vec();
+    shared.extend_from_slice(&second);
+    wipe(&mut first);
+    wipe(&mut second);
+    ciphertext.extend_from_slice(&own.public);
+    Ok((ciphertext, shared))
+}
+
+/// What the client waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    ServerHello,
+    Encrypted,
+    Request,
+    Certificate,
+    Verify,
+    Finished,
+    Connected,
+}
+
+pub struct Client {
+    state: State,
+    trust: Trust,
+    name: Name,
+    now: u64,
+    /// The last ClientHello, which the server's answers are held against.
+    hello: Hello,
+    hello_bytes: Vec<u8>,
+    shares: Vec<KeyShare>,
+    /// The suite of the HelloRetryRequest, if there was one.
+    retried: Option<Suite>,
+    alg: Alg,
+    suite: Suite,
+    /// Starts when a suite says with which hash.
+    transcript: Hasher,
+    schedule: Option<Schedule>,
+    /// The handshake traffic secrets.
+    secrets: Option<Secrets>,
+    server_key: Option<PublicKey>,
+    /// Whether the server asked for a certificate.
+    requested: bool,
+    pub alpn: Option<Vec<u8>>,
+    pub peer_params: Option<Vec<u8>>,
+}
+
+fn client_hello<R: Random>(
+    config: &ClientConfig,
+    choices: &Choices,
+    params: Vec<u8>,
+    shares: &[KeyShare],
+    random: &mut R,
+) -> Hello {
+    let mut extensions = Vec::new();
+    if let Name::Dns(name) = &config.name {
+        // Without the dot that may end a full name (RFC 6066, section 3).
+        let length = if name.ends_with(b".") { name.len() - 1 } else { name.len() };
+        if length > 0 && length <= 255 && name.iter().all(|byte| byte.is_ascii_graphic()) {
+            extensions.push(Extension::ServerName(name[..length].to_vec()));
+        }
+    }
+    extensions.push(Extension::SupportedGroups(choices.groups.clone()));
+    extensions.push(Extension::SignatureAlgorithms(SCHEMES.to_vec()));
+    let mut certificate_schemes = SCHEMES.to_vec();
+    certificate_schemes.extend_from_slice(&CERTIFICATE_SCHEMES);
+    extensions.push(Extension::SignatureAlgorithmsCert(certificate_schemes));
+    // A name that does not fit its field cannot be offered.
+    let mut protocols = Vec::new();
+    for protocol in &config.alpn {
+        if !protocol.is_empty() && protocol.len() <= 255 {
+            protocols.push(protocol.clone());
+        }
+    }
+    if !protocols.is_empty() {
+        extensions.push(Extension::Alpn(protocols));
+    }
+    extensions.push(Extension::SupportedVersions(vec![0x0304]));
+    let mut entries = Vec::new();
+    for share in shares {
+        entries.push(Share { group: share.group, key: share.public.clone() });
+    }
+    extensions.push(Extension::KeyShares(entries));
+    extensions.push(Extension::TransportParameters(params));
+    let mut suites = Vec::new();
+    for suite in &choices.suites {
+        suites.push(suite.code());
+    }
+    // No session ID: QUIC has no use for the compatibility mode (RFC 9001, 8.4).
+    Hello { version: 0x0303, random: random_32(random), session_id: Vec::new(), suites, compression: vec![0], extensions }
+}
+
+impl Client {
+    pub fn new<R: Random>(
+        config: &ClientConfig,
+        choices: &Choices,
+        params: Vec<u8>,
+        random: &mut R,
+        out: &mut Vec<Output>,
+    ) -> Client {
+        // Shares for the first two groups; the others wait for a HelloRetryRequest.
+        let mut shares = Vec::new();
+        for group in choices.groups.iter().take(2) {
+            if let Some(share) = KeyShare::generate(*group, random) {
+                shares.push(share);
+            }
+        }
+        let hello = client_hello(config, choices, params, &shares, random);
+        let bytes = encode(&Message::ClientHello(hello.clone()));
+        Client::start(config, hello, bytes, shares, out)
+    }
+
+    /// With a ClientHello that was made elsewhere, as those of the traces of RFC 8448.
+    pub fn with_hello(config: &ClientConfig, bytes: Vec<u8>, shares: Vec<KeyShare>, out: &mut Vec<Output>) -> Option<Client> {
+        match decode(&bytes) {
+            Ok(Message::ClientHello(hello)) => Some(Client::start(config, hello, bytes, shares, out)),
+            _ => None,
+        }
+    }
+
+    fn start(config: &ClientConfig, hello: Hello, bytes: Vec<u8>, shares: Vec<KeyShare>, out: &mut Vec<Output>) -> Client {
+        out.push(Output::Send(Level::Initial, bytes.clone()));
+        let trust = match &config.trust {
+            Trust::Roots(roots) => Trust::Roots(roots.clone()),
+            Trust::Fingerprints(fingerprints) => Trust::Fingerprints(fingerprints.clone()),
+        };
+        let name = match &config.name {
+            Name::Dns(name) => Name::Dns(name.clone()),
+            Name::Ip(address) => Name::Ip(address.clone()),
+        };
+        Client {
+            state: State::ServerHello,
+            trust,
+            name,
+            now: config.now,
+            hello,
+            hello_bytes: bytes,
+            shares,
+            retried: None,
+            alg: Alg::Sha256,
+            suite: Suite::Aes128GcmSha256,
+            transcript: Hasher::new(Alg::Sha256),
+            schedule: None,
+            secrets: None,
+            server_key: None,
+            requested: false,
+            alpn: None,
+            peer_params: None,
+        }
+    }
+
+    pub fn connected(&self) -> bool {
+        self.state == State::Connected
+    }
+
+    /// The level that the next message comes at.
+    pub fn level(&self) -> Level {
+        match self.state {
+            State::ServerHello => Level::Initial,
+            State::Connected => Level::OneRtt,
+            _ => Level::Handshake,
+        }
+    }
+
+    /// Whether a message of this kind may come now.
+    pub fn expects(&self, kind: u8) -> Result<(), u64> {
+        let expected = match self.state {
+            State::ServerHello => kind == SERVER_HELLO,
+            State::Encrypted => kind == ENCRYPTED_EXTENSIONS,
+            State::Request => kind == CERTIFICATE_REQUEST || kind == CERTIFICATE,
+            State::Certificate => kind == CERTIFICATE,
+            State::Verify => kind == CERTIFICATE_VERIFY,
+            State::Finished => kind == FINISHED,
+            State::Connected => kind == NEW_SESSION_TICKET,
+        };
+        if expected {
+            Ok(())
+        } else if self.state == State::Connected && kind == CERTIFICATE_REQUEST {
+            // We never offer to authenticate later (RFC 9001, 4.4).
+            Err(PROTOCOL_VIOLATION)
+        } else {
+            Err(UNEXPECTED_MESSAGE)
+        }
+    }
+
+    /// Takes one message with its header.
+    pub fn handle<R: Random>(&mut self, bytes: &[u8], random: &mut R, out: &mut Vec<Output>) -> Result<(), u64> {
+        self.expects(bytes.first().copied().unwrap_or(0))?;
+        match decode(bytes)? {
+            Message::ServerHello(hello) => self.server_hello(&hello, bytes, random, out),
+            Message::EncryptedExtensions(list) => self.encrypted(list, bytes),
+            Message::CertificateRequest(context, list) => self.request(&context, &list, bytes),
+            Message::Certificate(context, entries) => self.certificate(&context, entries, bytes),
+            Message::CertificateVerify(scheme, signature) => self.verify(scheme, &signature, bytes),
+            Message::Finished(data) => self.finished(&data, bytes, out),
+            Message::NewSessionTicket(ticket) => {
+                for extension in &ticket.extensions {
+                    if let Extension::Other(EARLY_DATA, size) = extension {
+                        // RFC 9001, 4.6.1.
+                        if size.iter().any(|byte| *byte != 0xff) {
+                            return Err(PROTOCOL_VIOLATION);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(UNEXPECTED_MESSAGE),
+        }
+    }
+
+    fn offered(&self, kind: u16) -> bool {
+        self.hello.extensions.iter().any(|extension| extension.kind() == kind)
+    }
+
+    fn server_hello<R: Random>(
+        &mut self,
+        hello: &Hello,
+        bytes: &[u8],
+        random: &mut R,
+        out: &mut Vec<Output>,
+    ) -> Result<(), u64> {
+        let retry = hello.random == RETRY_RANDOM;
+        if retry && self.retried.is_some() {
+            return Err(UNEXPECTED_MESSAGE);
+        }
+        let mut version = None;
+        for extension in &hello.extensions {
+            if let Extension::SelectedVersion(selected) = extension {
+                version = Some(*selected);
+            }
+        }
+        match version {
+            None => {
+                // A server that could have spoken 1.3 marks its random (RFC 8446, 4.1.3).
+                let marked = hello.random[24..].starts_with(b"DOWNGRD") && hello.random[31] <= 1;
+                return Err(if marked { ILLEGAL_PARAMETER } else { PROTOCOL_VERSION });
+            }
+            Some(0x0304) => {}
+            Some(_) => return Err(ILLEGAL_PARAMETER),
+        }
+        if hello.session_id != self.hello.session_id || hello.compression != [0] {
+            return Err(ILLEGAL_PARAMETER);
+        }
+        let code = hello.suites.first().copied().unwrap_or(0);
+        let suite = Suite::from_code(code).filter(|_| self.hello.suites.contains(&code)).ok_or(ILLEGAL_PARAMETER)?;
+        for extension in &hello.extensions {
+            let answered = match extension {
+                Extension::Cookie(_) => retry,
+                Extension::Other(..) => false,
+                _ => self.offered(extension.kind()),
+            };
+            if !answered {
+                return Err(UNSUPPORTED_EXTENSION);
+            }
+        }
+        if retry {
+            return self.retry(hello, suite, bytes, random, out);
+        }
+
+        if self.retried.map_or(false, |first| first != suite) {
+            return Err(ILLEGAL_PARAMETER);
+        }
+        let mut entry = None;
+        for extension in &hello.extensions {
+            if let Extension::KeyShare(share) = extension {
+                entry = Some(share);
+            }
+        }
+        let entry = entry.ok_or(MISSING_EXTENSION)?;
+        // After a HelloRetryRequest the only share is the one it asked for.
+        let share = self.shares.iter().find(|share| share.group == entry.group).ok_or(ILLEGAL_PARAMETER)?;
+        let mut shared = share.shared(&entry.key)?;
+        self.suite = suite;
+        self.alg = suite.hash();
+        if self.retried.is_none() {
+            self.transcript = Hasher::new(self.alg);
+            self.transcript.update(&self.hello_bytes);
+        }
+        self.transcript.update(bytes);
+        let mut schedule = Schedule::new(self.alg);
+        let secrets = schedule.handshake(&shared, &self.transcript.clone().finish());
+        wipe(&mut shared);
+        out.push(Output::Keys(Level::Handshake, suite, secrets));
+        self.schedule = Some(schedule);
+        self.secrets = Some(secrets);
+        self.shares = Vec::new();
+        self.state = State::Encrypted;
+        Ok(())
+    }
+
+    /// Answers a HelloRetryRequest with the ClientHello changed as it asks (RFC 8446, 4.1.2).
+    fn retry<R: Random>(
+        &mut self,
+        request: &Hello,
+        suite: Suite,
+        bytes: &[u8],
+        random: &mut R,
+        out: &mut Vec<Output>,
+    ) -> Result<(), u64> {
+        let mut group = None;
+        let mut cookie = None;
+        for extension in &request.extensions {
+            match extension {
+                Extension::RetryGroup(asked) => group = Some(*asked),
+                Extension::Cookie(given) => cookie = Some(given.clone()),
+                _ => {}
+            }
+        }
+        // Something has to change (4.1.4).
+        if group.is_none() && cookie.is_none() {
+            return Err(ILLEGAL_PARAMETER);
+        }
+        let mut next = self.hello.clone();
+        if let Some(group) = group {
+            // Only a group that was offered and has no share yet (4.2.8).
+            let offered = next.extensions.iter().any(|extension| match extension {
+                Extension::SupportedGroups(groups) => groups.contains(&group),
+                _ => false,
+            });
+            if !offered || self.shares.iter().any(|share| share.group == group) {
+                return Err(ILLEGAL_PARAMETER);
+            }
+            let share = KeyShare::generate(group, random).ok_or(ILLEGAL_PARAMETER)?;
+            for extension in next.extensions.iter_mut() {
+                if let Extension::KeyShares(entries) = extension {
+                    *entries = vec![Share { group, key: share.public.clone() }];
+                }
+            }
+            self.shares = vec![share];
+        }
+        if let Some(cookie) = cookie {
+            next.extensions.push(Extension::Cookie(cookie));
+        }
+        self.transcript = Hasher::new(suite.hash());
+        self.transcript.update(&message_hash(suite.hash(), &self.hello_bytes));
+        self.transcript.update(bytes);
+        self.hello = next;
+        self.hello_bytes = encode(&Message::ClientHello(self.hello.clone()));
+        // A cookie that leaves no room for the rest cannot be returned.
+        if self.hello_bytes.len() > MAX_MESSAGE {
+            return Err(ILLEGAL_PARAMETER);
+        }
+        self.transcript.update(&self.hello_bytes);
+        out.push(Output::Send(Level::Initial, self.hello_bytes.clone()));
+        self.retried = Some(suite);
+        Ok(())
+    }
+
+    fn encrypted(&mut self, list: Vec<Extension>, bytes: &[u8]) -> Result<(), u64> {
+        if list.iter().any(|extension| !self.offered(extension.kind())) {
+            return Err(UNSUPPORTED_EXTENSION);
+        }
+        for extension in list {
+            match extension {
+                Extension::Alpn(mut names) => {
+                    if names.len() != 1 {
+                        return Err(ILLEGAL_PARAMETER);
+                    }
+                    let name = names.pop().ok_or(ILLEGAL_PARAMETER)?;
+                    let offered = self.hello.extensions.iter().any(|extension| match extension {
+                        Extension::Alpn(offers) => offers.contains(&name),
+                        _ => false,
+                    });
+                    if !offered {
+                        return Err(NO_APPLICATION_PROTOCOL);
+                    }
+                    self.alpn = Some(name);
+                }
+                Extension::TransportParameters(params) => self.peer_params = Some(params),
+                _ => {}
+            }
+        }
+        // RFC 9001, 8.1 and 8.2.
+        if self.alpn.is_none() {
+            return Err(NO_APPLICATION_PROTOCOL);
+        }
+        if self.peer_params.is_none() {
+            return Err(MISSING_EXTENSION);
+        }
+        self.transcript.update(bytes);
+        self.state = State::Request;
+        Ok(())
+    }
+
+    fn request(&mut self, context: &[u8], list: &[Extension], bytes: &[u8]) -> Result<(), u64> {
+        // The context is for requests after the handshake (RFC 8446, 4.3.2).
+        if !context.is_empty() {
+            return Err(ILLEGAL_PARAMETER);
+        }
+        if !list.iter().any(|extension| extension.kind() == SIGNATURE_ALGORITHMS) {
+            return Err(MISSING_EXTENSION);
+        }
+        self.transcript.update(bytes);
+        self.requested = true;
+        self.state = State::Certificate;
+        Ok(())
+    }
+
+    fn certificate(&mut self, context: &[u8], entries: Vec<CertificateEntry>, bytes: &[u8]) -> Result<(), u64> {
+        if !context.is_empty() {
+            return Err(ILLEGAL_PARAMETER);
+        }
+        // RFC 8446, 4.4.2.4.
+        if entries.is_empty() {
+            return Err(DECODE_ERROR);
+        }
+        let mut chain = Vec::new();
+        for entry in entries {
+            if entry.extensions.iter().any(|extension| !self.offered(extension.kind())) {
+                return Err(UNSUPPORTED_EXTENSION);
+            }
+            chain.push(entry.data);
+        }
+        let key = x509::verify_server(&self.trust, &self.name, self.now, &chain).map_err(|alert| 0x100 + alert as u64)?;
+        self.server_key = Some(key);
+        self.transcript.update(bytes);
+        self.state = State::Verify;
+        Ok(())
+    }
+
+    fn verify(&mut self, scheme: u16, signature: &[u8], bytes: &[u8]) -> Result<(), u64> {
+        // `PublicKey::verify` takes the RSA PKCS #1 numbers too, which are for certificates only.
+        if !SCHEMES.contains(&scheme) {
+            return Err(ILLEGAL_PARAMETER);
+        }
+        let key = self.server_key.take().ok_or(INTERNAL_ERROR)?;
+        let content = signed_content(true, self.transcript.clone().finish().as_slice());
+        if !key.verify(scheme, &content, signature) {
+            return Err(DECRYPT_ERROR);
+        }
+        self.transcript.update(bytes);
+        self.state = State::Finished;
+        Ok(())
+    }
+
+    fn finished(&mut self, data: &[u8], bytes: &[u8], out: &mut Vec<Output>) -> Result<(), u64> {
+        let mut secrets = self.secrets.take().ok_or(INTERNAL_ERROR)?;
+        let mut schedule = self.schedule.take().ok_or(INTERNAL_ERROR)?;
+        if data.len() != self.alg.len() {
+            return Err(DECODE_ERROR);
+        }
+        let expected = schedule::finished(self.alg, &secrets.server, &self.transcript.clone().finish());
+        if !equal(data, expected.as_slice()) {
+            wipe_secrets(&mut secrets);
+            return Err(DECRYPT_ERROR);
+        }
+        self.transcript.update(bytes);
+        let application = schedule.application(&self.transcript.clone().finish());
+        out.push(Output::Keys(Level::OneRtt, self.suite, application));
+        if self.requested {
+            // We have no certificate to give (4.4.2).
+            let empty = encode(&Message::Certificate(Vec::new(), Vec::new()));
+            self.transcript.update(&empty);
+            out.push(Output::Send(Level::Handshake, empty));
+        }
+        let verify = schedule::finished(self.alg, &secrets.client, &self.transcript.clone().finish());
+        out.push(Output::Send(Level::Handshake, encode(&Message::Finished(verify.as_slice().to_vec()))));
+        wipe_secrets(&mut secrets);
+        self.state = State::Connected;
+        Ok(())
+    }
+}

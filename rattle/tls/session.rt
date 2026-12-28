@@ -1,0 +1,230 @@
+//! One end of a connection: the handshake, its bytes by level, and the keys of the packets.
+use super::client::{wipe_secrets, Choices, Client, Output};
+use super::messages::*;
+use super::protection::Protection;
+use super::server::Server;
+use super::signature::{Random, SigningKey};
+use super::x509::{Name, Trust};
+use crate::engine::crypto::{Crypto, Level, Opened, Side};
+use std::collections::VecDeque;
+
+pub struct ClientConfig {
+    pub trust: Trust,
+    pub name: Name,
+    /// The protocols to offer, the preferred first.
+    pub alpn: Vec<Vec<u8>>,
+    /// Seconds since 1970.
+    pub now: u64,
+}
+
+pub struct ServerConfig {
+    /// The server's certificate first.
+    pub chain: Vec<Vec<u8>>,
+    pub key: SigningKey,
+    /// The protocols to take, the preferred first.
+    pub alpn: Vec<Vec<u8>>,
+}
+
+enum Handshake {
+    Client(Client),
+    Server(Server),
+}
+
+pub struct Tls<R: Random> {
+    handshake: Handshake,
+    protection: Protection,
+    random: R,
+    /// The start of a message, of the level that the handshake reads at.
+    received: Vec<u8>,
+    out: VecDeque<(Level, Vec<u8>)>,
+    failed: Option<u64>,
+}
+
+fn order(level: Level) -> u8 {
+    match level {
+        Level::Initial => 0,
+        Level::Handshake => 1,
+        Level::OneRtt => 2,
+    }
+}
+
+impl<R: Random> Tls<R> {
+    pub fn client(config: &ClientConfig, params: Vec<u8>, dcid: &[u8], random: R) -> Tls<R> {
+        Tls::client_with(config, &Choices::all(), params, dcid, random)
+    }
+
+    pub fn server(config: &ServerConfig, params: Vec<u8>, dcid: &[u8], random: R) -> Tls<R> {
+        Tls::server_with(config, &Choices::all(), params, dcid, random)
+    }
+
+    /// A client that offers only some suites and groups.
+    pub fn client_with(config: &ClientConfig, choices: &Choices, params: Vec<u8>, dcid: &[u8], mut random: R) -> Tls<R> {
+        let mut steps = Vec::new();
+        let client = Client::new(config, choices, params, &mut random, &mut steps);
+        let mut tls = Tls::new(Handshake::Client(client), Side::Client, dcid, random);
+        tls.apply(steps);
+        tls
+    }
+
+    /// A server that takes only some suites and groups.
+    pub fn server_with(config: &ServerConfig, choices: &Choices, params: Vec<u8>, dcid: &[u8], random: R) -> Tls<R> {
+        let server = Server::new(config, choices, params);
+        Tls::new(Handshake::Server(server), Side::Server, dcid, random)
+    }
+
+    fn new(handshake: Handshake, side: Side, dcid: &[u8], random: R) -> Tls<R> {
+        Tls {
+            handshake,
+            protection: Protection::new(side, dcid),
+            random,
+            received: Vec::new(),
+            out: VecDeque::new(),
+            failed: None,
+        }
+    }
+
+    /// The protocol both sides have settled on.
+    pub fn alpn(&self) -> Option<&[u8]> {
+        if self.failed.is_some() {
+            return None;
+        }
+        match &self.handshake {
+            Handshake::Client(client) => client.alpn.as_deref(),
+            Handshake::Server(server) => server.alpn.as_deref(),
+        }
+    }
+
+    /// On a server, the name the client asked for.
+    pub fn server_name(&self) -> Option<&[u8]> {
+        match &self.handshake {
+            Handshake::Server(server) if self.failed.is_none() => server.server_name.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn level(&self) -> Level {
+        match &self.handshake {
+            Handshake::Client(client) => client.level(),
+            Handshake::Server(server) => server.level(),
+        }
+    }
+
+    fn apply(&mut self, steps: Vec<Output>) {
+        for step in steps {
+            match step {
+                Output::Send(level, bytes) => self.out.push_back((level, bytes)),
+                Output::Keys(level, suite, mut secrets) => {
+                    self.protection.install(level, suite, &secrets);
+                    wipe_secrets(&mut secrets);
+                }
+            }
+        }
+    }
+
+    fn take(&mut self, level: Level, data: &[u8]) -> Result<(), u64> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let expected = self.level();
+        if level != expected {
+            // New bytes of a level that was left are an error of QUIC's own (RFC 9001, 4.1.3).
+            return Err(if order(level) < order(expected) { PROTOCOL_VIOLATION } else { UNEXPECTED_MESSAGE });
+        }
+        self.received.extend_from_slice(data);
+        let mut at = 0;
+        while self.received.len() - at >= 4 {
+            let header = &self.received[at..at + 4];
+            // Judged by the header, so that nothing that will be refused is collected.
+            match &self.handshake {
+                Handshake::Client(client) => client.expects(header[0])?,
+                Handshake::Server(server) => server.expects(header[0])?,
+            }
+            let len = (header[1] as usize) << 16 | (header[2] as usize) << 8 | header[3] as usize;
+            if len > MAX_MESSAGE {
+                return Err(DECODE_ERROR);
+            }
+            if self.received.len() - at - 4 < len {
+                break;
+            }
+            let message = &self.received[at..at + 4 + len];
+            let mut steps = Vec::new();
+            match &mut self.handshake {
+                Handshake::Client(client) => client.handle(message, &mut self.random, &mut steps)?,
+                Handshake::Server(server) => server.handle(message, &mut self.random, &mut steps)?,
+            }
+            at += 4 + len;
+            self.apply(steps);
+            // No message may follow another across a change of keys (RFC 9001, 4.1.3).
+            if self.level() != expected && at < self.received.len() {
+                return Err(PROTOCOL_VIOLATION);
+            }
+        }
+        self.received.drain(..at);
+        Ok(())
+    }
+}
+
+impl<R: Random> Crypto for Tls<R> {
+    fn read(&mut self, level: Level, data: &[u8]) -> Result<(), u64> {
+        if let Some(error) = self.failed {
+            return Err(error);
+        }
+        let result = self.take(level, data);
+        if let Err(error) = result {
+            self.failed = Some(error);
+            self.received = Vec::new();
+            self.out.clear();
+        }
+        result
+    }
+
+    fn write(&mut self) -> Option<(Level, Vec<u8>)> {
+        self.out.pop_front()
+    }
+
+    fn handshaking(&self) -> bool {
+        match &self.handshake {
+            Handshake::Client(client) => !client.connected(),
+            Handshake::Server(server) => !server.connected(),
+        }
+    }
+
+    fn peer_params(&self) -> Option<Vec<u8>> {
+        if self.failed.is_some() {
+            return None;
+        }
+        match &self.handshake {
+            Handshake::Client(client) => client.peer_params.clone(),
+            Handshake::Server(server) => server.peer_params.clone(),
+        }
+    }
+
+    fn ready(&self, level: Level) -> bool {
+        self.protection.ready(level)
+    }
+
+    fn discard(&mut self, level: Level) {
+        self.protection.discard(level);
+    }
+
+    fn key_phase(&self) -> bool {
+        self.protection.key_phase()
+    }
+
+    fn update_keys(&mut self) {
+        self.protection.update_keys();
+    }
+
+    // The keys outlive a failed handshake: CONNECTION_CLOSE has to be protected with them.
+    fn seal(&mut self, level: Level, path: Option<u32>, pn: u64, pn_offset: usize, packet: &mut Vec<u8>) -> bool {
+        self.protection.seal(level, path, pn, pn_offset, packet)
+    }
+
+    fn open(&mut self, level: Level, path: Option<u32>, largest: Option<u64>, pn_offset: usize, packet: &mut [u8]) -> Option<Opened> {
+        self.protection.open(level, path, largest, pn_offset, packet)
+    }
+
+    fn random(&mut self, out: &mut [u8]) {
+        self.random.fill(out);
+    }
+}

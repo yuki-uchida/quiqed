@@ -1,0 +1,1531 @@
+#![dialect(Rust)]
+// The handshake: the client against the traces of RFC 8448, both sides with each other, each rule
+// against a side that breaks it, an adversary in between, and whole connections over a lossy link.
+mod crypto;
+mod engine;
+mod tls;
+
+use crate::crypto::curve25519::{x25519, x25519_public};
+use crate::crypto::hash::{digest, Alg, Hasher};
+use crate::crypto::mlkem::{DecapsKey, Size};
+use crate::crypto::nist_curves::{ecdh, Curve};
+use crate::crypto::rsa;
+use crate::engine::connection::{Config, Connection, Event, Ids};
+use crate::engine::crypto::{Crypto, Level, Side};
+use crate::engine::params;
+use crate::engine::streams::{Dir, Read};
+use crate::tls::client::*;
+use crate::tls::der::{single, Reader, OCTET_STRING, SEQUENCE};
+use crate::tls::messages::*;
+use crate::tls::schedule::{self, Schedule, Secrets, Suite};
+use crate::tls::server::Server;
+use crate::tls::session::{ClientConfig, ServerConfig, Tls};
+use crate::tls::signature::{self, Random, SigningKey};
+use crate::tls::x509::{Name, Trust};
+use std::collections::VecDeque;
+
+// -- certificates
+// Made with the openssl of Git for Windows: an ECDSA P-256 authority, one leaf of each kind of key
+// for example.com and 127.0.0.1, and a self-signed one of ten days for the fingerprint.
+//   openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out ca.pem   (p256, p384 alike)
+//   openssl genpkey -algorithm ED25519 -out ed25519.pem
+//   openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa.pem
+//   openssl req -x509 -new -key ca.pem -subj "/CN=quiqed test CA" -days 36500 -sha256
+//     -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign -outform DER
+//   openssl req -new -key KEY.pem -subj /CN=KEY | openssl x509 -req -CA ca.crt -CAkey ca.pem
+//     -set_serial 2 -days 36500 -sha256 -extfile leaf.ext -outform DER
+//     leaf.ext: basicConstraints=critical,CA:FALSE  keyUsage=critical,digitalSignature
+//               extendedKeyUsage=serverAuth  subjectAltName=DNS:example.com,IP:127.0.0.1
+//   openssl pkcs8 -topk8 -nocrypt -in KEY.pem -outform DER
+//   openssl req -x509 -new -key p256.pem -subj /CN=pinned -days 10 -sha256
+//     -addext subjectAltName=DNS:example.com -outform DER
+const CA: &str = "308201993082013fa00302010202140154f319b5c6e8b3331e4715445f59764cdf3f2d300a06082a8648ce3d040302301931173015060355\
+    04030c0e71756971656420746573742043413020170d3236313232383138353131305a180f32313236313230343138353131305a30193117\
+    301506035504030c0e71756971656420746573742043413059301306072a8648ce3d020106082a8648ce3d030107034200048246ccf68c80\
+    a6a9dc6d5eca3b77362bac8e5f0e442757747d852e9fe7e80adab2fefb833796b93bfd6c918bcfe8ab7e2821b0ccbbf05fe567da86525cc2\
+    8ce4a3633061301d0603551d0e04160414cfe0deda8e83f58e86240a51d4d5acb8ff04d16b301f0603551d23041830168014cfe0deda8e83\
+    f58e86240a51d4d5acb8ff04d16b300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020204300a06082a8648ce3d\
+    04030203480030450220065fa6ed309e9e03b9556dd1080087762a776de72c9af5256f710919da5efd9f022100a32b86cc949ffd3bde8ca2\
+    f8d7f9ef37ca132754c060515ec67d6d9d0967aab5";
+const P256_CERTIFICATE: &str = "308201ae30820154a003020102020102300a06082a8648ce3d04030230193117301506035504030c0e717569716564207465737420434130\
+    20170d3236313232383138353131325a180f32313236313230343138353131325a300f310d300b06035504030c0470323536305930130607\
+    2a8648ce3d020106082a8648ce3d03010703420004e177220822d8337dcffcfe1513963296ffe23619d9060c25f92ee4f05ab34e0e6618e4\
+    4b9e59844de44a6ec86f3f9a5fe2661a7e36f4132b1b73eb138b7313aba38194308191300c0603551d130101ff04023000300e0603551d0f\
+    0101ff04040302078030130603551d25040c300a06082b06010505070301301c0603551d1104153013820b6578616d706c652e636f6d8704\
+    7f000001301d0603551d0e04160414ecb717a5acbaa4c47c9bc598435d694ef74009f5301f0603551d23041830168014cfe0deda8e83f58e\
+    86240a51d4d5acb8ff04d16b300a06082a8648ce3d0403020348003045022027d682c3347f1b73ce94c062686cfadf167e36a4583a22ca3d\
+    5b03629f2d2384022100ee0b15911131c32510238a894ada7400f442545e6e8e4ff089cc1fb62018a5c5";
+const P384_CERTIFICATE: &str = "308201cb30820171a003020102020102300a06082a8648ce3d04030230193117301506035504030c0e717569716564207465737420434130\
+    20170d3236313232383138353131325a180f32313236313230343138353131325a300f310d300b06035504030c0470333834307630100607\
+    2a8648ce3d020106052b810400220362000417db5a4a9a471ac54cfc9d287529df398faaa7dc8ec5269a5c9ca4a02dfedcfa761bf0ec2573\
+    9e45ffa3e2f2268e0857d712cf7370dff85e9bea9d12faea57233fa48f1306ca5dff39b3aa2617ff6641e1c7255e59d4824207a84518bc70\
+    5d36a38194308191300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505\
+    070301301c0603551d1104153013820b6578616d706c652e636f6d87047f000001301d0603551d0e04160414d87de4a966b850221fcb1581\
+    1a1d5230c260ab72301f0603551d23041830168014cfe0deda8e83f58e86240a51d4d5acb8ff04d16b300a06082a8648ce3d040302034800\
+    3045022014d889875d83f55cfd01c8cfd061be9bbb3d2fd3e80374d2ff70a082c52f005d022100bde369e73621b80a3de07363734f82f18f\
+    9d3ea4221d2f2fc82c9891564d4196";
+const ED25519_CERTIFICATE: &str = "3082018230820128a003020102020102300a06082a8648ce3d04030230193117301506035504030c0e717569716564207465737420434130\
+    20170d3236313232383138353131325a180f32313236313230343138353131325a30123110300e06035504030c0765643235353139302a30\
+    0506032b65700321006b3d162a6d652a1e9fecf16639d3ddcaa483391dbc02f9c71a9a7a1852925007a38194308191300c0603551d130101\
+    ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301301c0603551d1104153013820b65\
+    78616d706c652e636f6d87047f000001301d0603551d0e04160414f26966f9fb317a9f812fbe946f825a9fd4c72118301f0603551d230418\
+    30168014cfe0deda8e83f58e86240a51d4d5acb8ff04d16b300a06082a8648ce3d0403020348003045022100d822a06a6d21f281490322cc\
+    8296f14529e363926a4b8a6267ac2d7b65ccd3b60220321cb749031173ab31b324e88a2d5dbd816d936ae60672e86d4a4384c4b2f609";
+const RSA_CERTIFICATE: &str = "308202783082021ea003020102020102300a06082a8648ce3d04030230193117301506035504030c0e717569716564207465737420434130\
+    20170d3236313232383138353131335a180f32313236313230343138353131335a300e310c300a06035504030c0372736130820122300d06\
+    092a864886f70d01010105000382010f003082010a0282010100af5ad128bad3b438fa8fc166bf46a9701097e76a2aa97513d58d6da0daaa\
+    e563d654bd7665984403da7c438abb66e4f5abf74570bca682a6b75b2c36d15e4d49976fab791c2af411c928bbfdff56838687a4487c0084\
+    c70b7ee8aa16b94e2f27a1d69b44abab0ef60c73fa573a3576da4037ae6088336c399793574258fc999277e7f9af310355c949d897ebe73a\
+    e8450462146cb1f8c7d92da8d896c4d51edfc6e9bf39909f65a82d5e8fe63d3f3e9cda250db3dd0e091e35eb3f52e233369c11cf8bacebc3\
+    0d9310d45162ef6e6ffade51f0f5ee51018caafd09708a074dc01b69916602354e1e824db8ade87ad820f2e4de07ee482f18453d0766cff9\
+    5adb0203010001a38194308191300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a0608\
+    2b06010505070301301c0603551d1104153013820b6578616d706c652e636f6d87047f000001301d0603551d0e041604149b3cdca865f484\
+    954041b64e2569b357c4db4079301f0603551d23041830168014cfe0deda8e83f58e86240a51d4d5acb8ff04d16b300a06082a8648ce3d04\
+    03020348003045022100dd89bbf1099f3a2ec33ea811e6da0bcea78d6499ce092bec1e2842b032856d0702203b9d22a451857f342b6f73a2\
+    7ab81a2ac3d19a30a16cf2804bafd4cdf49db0c8";
+const PINNED_CERTIFICATE: &str = "3082018f30820135a003020102021430eae55c88082a1b1414cbee9a2a356b7f96fe22300a06082a8648ce3d0403023011310f300d060355\
+    04030c0670696e6e6564301e170d3236313232383138353131335a170d3237303130373138353131335a3011310f300d06035504030c0670\
+    696e6e65643059301306072a8648ce3d020106082a8648ce3d03010703420004e177220822d8337dcffcfe1513963296ffe23619d9060c25\
+    f92ee4f05ab34e0e6618e44b9e59844de44a6ec86f3f9a5fe2661a7e36f4132b1b73eb138b7313aba36b3069301d0603551d0e04160414ec\
+    b717a5acbaa4c47c9bc598435d694ef74009f5301f0603551d23041830168014ecb717a5acbaa4c47c9bc598435d694ef74009f5300f0603\
+    551d130101ff040530030101ff30160603551d11040f300d820b6578616d706c652e636f6d300a06082a8648ce3d04030203480030450221\
+    00e59ce190064935767df5a1fd27532bed19e66248ae960441dcdc3e628d3fa1cf02202e3ce69bfc3d22b38ddaa1c2dcfde4ac8cabe352b5\
+    c5c621d38fef70f057d0ac";
+const P256_KEY: &str = "308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b02010104204fcb610d4059bab9bff2b9b4abb7acdaddef5662\
+    9a8049029e4839bd34d71501a14403420004e177220822d8337dcffcfe1513963296ffe23619d9060c25f92ee4f05ab34e0e6618e44b9e59\
+    844de44a6ec86f3f9a5fe2661a7e36f4132b1b73eb138b7313ab";
+const P384_KEY: &str = "3081b6020100301006072a8648ce3d020106052b8104002204819e30819b02010104301c50cb43e4d68b94c6512a736084257359d2e4efd3\
+    97273334c0466ed5c478180efaa931c7c8b7b915d0df52fe6e61dba1640362000417db5a4a9a471ac54cfc9d287529df398faaa7dc8ec526\
+    9a5c9ca4a02dfedcfa761bf0ec25739e45ffa3e2f2268e0857d712cf7370dff85e9bea9d12faea57233fa48f1306ca5dff39b3aa2617ff66\
+    41e1c7255e59d4824207a84518bc705d36";
+const ED25519_KEY: &str = "302e020100300506032b657004220420b0eaa3af56321cfc88aa1a6f2e508c401924d78471553f750367d82d8c4b0525";
+const RSA_KEY: &str = "308204bf020100300d06092a864886f70d0101010500048204a9308204a50201000282010100af5ad128bad3b438fa8fc166bf46a9701097\
+    e76a2aa97513d58d6da0daaae563d654bd7665984403da7c438abb66e4f5abf74570bca682a6b75b2c36d15e4d49976fab791c2af411c928\
+    bbfdff56838687a4487c0084c70b7ee8aa16b94e2f27a1d69b44abab0ef60c73fa573a3576da4037ae6088336c399793574258fc999277e7\
+    f9af310355c949d897ebe73ae8450462146cb1f8c7d92da8d896c4d51edfc6e9bf39909f65a82d5e8fe63d3f3e9cda250db3dd0e091e35eb\
+    3f52e233369c11cf8bacebc30d9310d45162ef6e6ffade51f0f5ee51018caafd09708a074dc01b69916602354e1e824db8ade87ad820f2e4\
+    de07ee482f18453d0766cff95adb0203010001028201000b0b8d6123637256a471a99cef2f643ccacec6a4c94b2334bc9ecbe8f5dd0dd5dc\
+    0a3a64dac15c87619bb2256ae8704389316a0e4fd3ad2713258b0368eca7b19af84db4b331816e1d5d9379cc3b86cd527de692e8f5741425\
+    4a426c6bffa0b8be58e62ecd21592fe658e7cbd6bec75db7edc9ee0aa6328aee2139bdd41d150f29e7a8e55f7dbca5a6dd030047d7550c44\
+    4c8e69a5eb18d1e94d478af40a612606509a80977d10f48485c225821e48d55c44e0598264c4f615a4083a58656c10bb0e0c948bfe47d956\
+    099b3e2db73f755bbaf20762b4fa93869b69f0fc1c232c491fd617534bc120a3936e66a0a672e588d550e6e724b122f380f36a97c5370102\
+    818100eb55831c69fae7c766687aa11c2f8760063c6e6a4b38115778071ebaf689e154001ddfa7e648da00ab112079147d2b4b17e383923b\
+    d55cebdeb0d2374c7e4d129a07823e22cea4468e6851ad2cf409a2aa6c29c904d9b26c3674fb92573897b91bb13a136d5cc0023876a7e5c0\
+    7cf71350c6f1e272582444ba6f4e259cb2752502818100bec0ecd5baeedee9db55b44822e1e5a1eeb7573cace87b28468cd61f8d7791dcad\
+    9441ba395df5ba05a25ae1fae125f22fc2bdd41075bc6449b39cd616b69ebc9f8c07498a448b8e20ffc3b13c30280b1b1291731161a5eacc\
+    e844aa39ee81e87805c8fcaa7c007154809e0cae2063496ed6de7d4b9737fee9d143741a7b8fff02818100aeaa9f4f7d918e6a3f2618ae6f\
+    7f0f594407a2641e44150af8b94023c04c820398ba937fc8ba15a41d53eee82f3edfdd3273d8f9b6931c0ead104c5662ddf35275245194d0\
+    bcd2ccd371b5fd74ba0454c96cd26eb2bce962cbe073c020208eec0313bd6921e88f529699eaefe9b856a1ed785b9b9906b69494537c8b0a\
+    0ca249028181008ceafb4b7d987fe72558b021665b9987c2518149dab6b85ced999789a1b9c670cf6eaa0bc7db88ef8ebffd01da93bfb3a5\
+    e2e8d7a3fd465a9433f356195b79f300aeb2a77a54defff592dcdfaf06285ee3f618ab7818ba38b67d9454690db0bcab06230fbd6673f145\
+    2aeb1794ff6a39d27f3bc83632957465096a1a7881f5c302818100ca18f1250d696ffd94f68175e8aee3cfc0432750b1d5fd69c98d5c93a0\
+    75d4ce51009a09e3848e264c5729be67a31cae4fc52d640ce7abb309f2551e152aafb4aa99bce65db9fda07d0db0d4ba67bcc8485c5febb1\
+    684f2dd8211ca8c7f6ab4b30a9372736aeb86cef24ff1de27813dffc39a08f03efbca717429bacb2195754";
+const NOW: u64 = 1_900_000_000;
+/// A day after the pinned certificate was made.
+const PINNED_NOW: u64 = 1_798_570_000;
+
+// -- RFC 8448, section 3
+const SIMPLE_PRIVATE: &str = "49af42ba7f7994852d713ef2784bcbcaa7911de26adc5642cb634540e7ea5005";
+const SIMPLE_CLIENT_HELLO: &str = "010000c00303cb34ecb1e78163ba1c38c6dacb196a6dffa21a8d9912ec18a2ef6283024dece7000006130113031302010000910000000b00\
+    09000006736572766572ff01000100000a00140012001d0017001800190100010101020103010400230000003300260024001d002099381d\
+    e560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c002b0003020304000d0020001e0403050306030203080408050806\
+    04010501060102010402050206020202002d00020101001c00024001";
+const SIMPLE_SERVER_HELLO: &str = "020000560303a6af06a4121860dc5e6e60249cd34c95930c8ac5cb1434dac155772ed3e2692800130100002e00330024001d0020c9828876\
+    112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f002b00020304";
+const SIMPLE_ENCRYPTED: &str = "080000240022000a00140012001d00170018001901000101010201030104001c0002400100000000";
+const SIMPLE_CLIENT_SECRET: &str = "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21";
+const SIMPLE_SERVER_SECRET: &str = "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38";
+// -- section 5
+const RETRY_PRIVATE: &str = "0ed02f8e8117efc75ca7ac32aa7e34eda64cdc0ddad154a5e85289f959f63204";
+const RETRY_P256_PRIVATE: &str = "ab5473467e19346ceb0a0414e41da21d4d2445bc3025afe97c4e8dc8d513da39";
+const RETRY_FIRST_HELLO: &str = "010000b00303b0b1c5a5aa37c5919f2ed1d5c6fff7fcb7849716945a2b8cee9258a346677b6f000006130113031302010000810000000b00\
+    09000006736572766572ff01000100000a00080006001d00170018003300260024001d0020e8e8e3f3b93a25ed97a14a7dcacb8a272c6288\
+    e585c6484d05262fcad062ad1f002b0003020304000d0020001e040305030603020308040805080604010501060102010402050206020202\
+    002d00020101001c00024001";
+const RETRY_REQUEST: &str = "020000ac0303cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c001301000084003300020017002c00740072\
+    71dcd04bb88bc3189119398a00000000eefafc76c146b823b096f8aacad365dd0030953f4edf625636e5f21bb2e23fcc654b1b5b40318d10\
+    d137abcbb87574e36e8a1f025f7dfa5d6e50781b5eda4aa15b0c8be778257d16aa3030e9e7841dd9e4c0342267e8ca0caf571fb2b7cff0f9\
+    34b0002b00020304";
+const RETRY_SECOND_HELLO: &str = "010001fc0303b0b1c5a5aa37c5919f2ed1d5c6fff7fcb7849716945a2b8cee9258a346677b6f000006130113031302010001cd0000000b00\
+    09000006736572766572ff01000100000a00080006001d001700180033004700450017004104a6da7392ec591e17abfd535964b99894d13b\
+    efb221b3def2ebe3830eac8f0151812677c4d6d2237e85cf01d6910cfb83954e76ba7352830534159897e8065780002b0003020304000d00\
+    20001e040305030603020308040805080604010501060102010402050206020202002c0074007271dcd04bb88bc3189119398a00000000ee\
+    fafc76c146b823b096f8aacad365dd0030953f4edf625636e5f21bb2e23fcc654b1b5b40318d10d137abcbb87574e36e8a1f025f7dfa5d6e\
+    50781b5eda4aa15b0c8be778257d16aa3030e9e7841dd9e4c0342267e8ca0caf571fb2b7cff0f934b0002d00020101001c00024001001500\
+    af00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
+    0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
+    0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
+    0000000000000000";
+const RETRY_SERVER_HELLO: &str = "020000770303bb341d847fd789c47c387172dc0c9bf147fccacb5043d86ca4c598d3ff571b9800130100004f003300450017004104583e05\
+    4b7a66672ae020ad9d2686fcc85b5ad41a134a0f03ee72b893052bd85b4c8de6776f5b04ac07d83540eab3e3d9c547bc6528c4317d294686\
+    093a6cad7d002b00020304";
+const RETRY_CLIENT_SECRET: &str = "158aa7ab8855073582b41d674b4055cabcc534728f659314861b4e08e2011566";
+const RETRY_SERVER_SECRET: &str = "3403e781e2af7b6508da28574f6e95a1abf162de83a97927c37672a4a0cef8a1";
+
+const CLIENT_PARAMS: &[u8] = b"the transport parameters of the client";
+const SERVER_PARAMS: &[u8] = b"and those of the server";
+const DCID: [u8; 8] = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+
+fn hex(text: &str) -> Vec<u8> {
+    let digit = |c: u8| if c <= b'9' { c - b'0' } else { c - b'a' + 10 };
+    text.as_bytes().chunks(2).map(|pair| digit(pair[0]) << 4 | digit(pair[1])).collect()
+}
+
+/// Bytes that follow from a seed, so that a run can be made again.
+struct Rng {
+    seed: u64,
+    counter: u64,
+}
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        Rng { seed, counter: 0 }
+    }
+}
+
+impl Random for Rng {
+    fn fill(&mut self, out: &mut [u8]) {
+        for part in out.chunks_mut(32) {
+            let mut input = self.seed.to_be_bytes().to_vec();
+            input.extend_from_slice(&self.counter.to_be_bytes());
+            let block = digest(Alg::Sha256, &input);
+            part.copy_from_slice(&block.as_slice()[..part.len()]);
+            self.counter += 1;
+        }
+    }
+}
+
+/// The bytes a trace says were drawn.
+struct Script(Vec<u8>);
+
+impl Random for Script {
+    fn fill(&mut self, out: &mut [u8]) {
+        out.copy_from_slice(&self.0[..out.len()]);
+        self.0.drain(..out.len());
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    P256,
+    P384,
+    Ed25519,
+    Rsa,
+    Pinned,
+}
+
+fn certificate_of(kind: Kind) -> Vec<u8> {
+    hex(match kind {
+        Kind::P256 => P256_CERTIFICATE,
+        Kind::P384 => P384_CERTIFICATE,
+        Kind::Ed25519 => ED25519_CERTIFICATE,
+        Kind::Rsa => RSA_CERTIFICATE,
+        Kind::Pinned => PINNED_CERTIFICATE,
+    })
+}
+
+fn key_of(kind: Kind) -> SigningKey {
+    let text = match kind {
+        Kind::P256 | Kind::Pinned => P256_KEY,
+        Kind::P384 => P384_KEY,
+        Kind::Ed25519 => ED25519_KEY,
+        Kind::Rsa => RSA_KEY,
+    };
+    SigningKey::from_pkcs8(&hex(text)).expect("a key of openssl")
+}
+
+fn server_config(kind: Kind) -> ServerConfig {
+    ServerConfig { chain: vec![certificate_of(kind)], key: key_of(kind), alpn: vec![b"h3".to_vec(), b"hq".to_vec()] }
+}
+
+fn client_config(kind: Kind) -> ClientConfig {
+    let (trust, now) = if kind == Kind::Pinned {
+        let hash = digest(Alg::Sha256, &certificate_of(kind));
+        let mut fingerprint = [0; 32];
+        fingerprint.copy_from_slice(hash.as_slice());
+        (Trust::Fingerprints(vec![fingerprint]), PINNED_NOW)
+    } else {
+        (Trust::Roots(vec![hex(CA)]), NOW)
+    };
+    ClientConfig { trust, name: Name::Dns(b"example.com".to_vec()), alpn: vec![b"hq".to_vec(), b"h3".to_vec()], now }
+}
+
+fn only(suite: Suite, group: u16) -> Choices {
+    Choices { suites: vec![suite], groups: vec![group] }
+}
+
+fn groups(list: &[u16]) -> Choices {
+    Choices { suites: Choices::all().suites, groups: list.to_vec() }
+}
+
+fn split(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let len = (bytes[at + 1] as usize) << 16 | (bytes[at + 2] as usize) << 8 | bytes[at + 3] as usize;
+        out.push(bytes[at..at + 4 + len].to_vec());
+        at += 4 + len;
+    }
+    out
+}
+
+/// One message of a handshake.
+#[derive(Clone)]
+struct Sent {
+    from_client: bool,
+    level: Level,
+    bytes: Vec<u8>,
+}
+
+/// A handshake that is taken one message at a time.
+struct Run {
+    client: Tls<Rng>,
+    server: Tls<Rng>,
+    queue: VecDeque<Sent>,
+    log: Vec<Sent>,
+    /// The first error of a side.
+    error: Option<u64>,
+}
+
+impl Run {
+    fn new(kind: Kind, client: &Choices, server: &Choices) -> Run {
+        let mut run = Run {
+            client: Tls::client_with(&client_config(kind), client, CLIENT_PARAMS.to_vec(), &DCID, Rng::new(1)),
+            server: Tls::server_with(&server_config(kind), server, SERVER_PARAMS.to_vec(), &DCID, Rng::new(2)),
+            queue: VecDeque::new(),
+            log: Vec::new(),
+            error: None,
+        };
+        run.collect();
+        run
+    }
+
+    fn collect(&mut self) {
+        for from_client in [true, false] {
+            let side = if from_client { &mut self.client } else { &mut self.server };
+            while let Some((level, bytes)) = side.write() {
+                for message in split(&bytes) {
+                    let sent = Sent { from_client, level, bytes: message };
+                    self.log.push(sent.clone());
+                    self.queue.push_back(sent);
+                }
+            }
+        }
+    }
+
+    fn give(&mut self, to_server: bool, level: Level, bytes: &[u8]) -> Result<(), u64> {
+        let side = if to_server { &mut self.server } else { &mut self.client };
+        let result = side.read(level, bytes);
+        if let Err(error) = result {
+            self.error = self.error.or(Some(error));
+        }
+        self.collect();
+        result
+    }
+
+    /// Takes `count` messages to where they go.
+    fn take(&mut self, count: usize) {
+        for _ in 0..count {
+            let sent = self.queue.pop_front().expect("a message on the way");
+            self.give(sent.from_client, sent.level, &sent.bytes).expect("an honest message");
+        }
+    }
+
+    /// Takes all that is on the way until a side refuses or nothing is left.
+    fn finish(&mut self) {
+        while self.error.is_none() {
+            let Some(sent) = self.queue.pop_front() else {
+                break;
+            };
+            let _ = self.give(sent.from_client, sent.level, &sent.bytes);
+        }
+    }
+
+    fn done(&self) -> bool {
+        !self.client.handshaking() && !self.server.handshaking()
+    }
+}
+
+fn exchange(from: &mut Tls<Rng>, to: &mut Tls<Rng>, level: Level, pn: u64) {
+    let first = if level == Level::OneRtt { 0x40 } else { 0xe0 };
+    let mut packet = vec![first, 1, 2, 3, 4, pn as u8];
+    let payload = [0x5a; 24];
+    packet.extend_from_slice(&payload);
+    assert!(from.seal(level, None, pn, 5, &mut packet));
+    let opened = to.open(level, None, None, 5, &mut packet).expect("the keys of both sides fit");
+    assert!(opened.pn == pn && packet[opened.start..opened.end] == payload);
+}
+
+/// Both sides are done and hold the same to be true.
+fn agree(run: &mut Run) {
+    assert!(run.error.is_none() && run.done());
+    assert!(run.client.alpn() == Some(&b"h3"[..]) && run.server.alpn() == Some(&b"h3"[..]));
+    assert!(run.client.peer_params() == Some(SERVER_PARAMS.to_vec()));
+    assert!(run.server.peer_params() == Some(CLIENT_PARAMS.to_vec()));
+    assert!(run.server.server_name() == Some(&b"example.com"[..]) && run.client.server_name().is_none());
+    for level in [Level::Handshake, Level::OneRtt] {
+        exchange(&mut run.client, &mut run.server, level, 7);
+        exchange(&mut run.server, &mut run.client, level, 7);
+    }
+}
+
+// -- the traces
+
+fn trace_config() -> ClientConfig {
+    ClientConfig { trust: Trust::Roots(Vec::new()), name: Name::Dns(b"server".to_vec()), alpn: Vec::new(), now: NOW }
+}
+
+fn sent(step: &Output) -> Vec<u8> {
+    match step {
+        Output::Send(_, bytes) => bytes.clone(),
+        _ => panic!("not a message"),
+    }
+}
+
+fn secrets_of(step: &Output) -> Secrets {
+    match step {
+        Output::Keys(_, _, secrets) => *secrets,
+        _ => panic!("not keys"),
+    }
+}
+
+fn hello_of(bytes: &[u8]) -> Hello {
+    match decode(bytes) {
+        Ok(Message::ClientHello(hello)) | Ok(Message::ServerHello(hello)) => hello,
+        _ => panic!("not a hello"),
+    }
+}
+
+fn shares_of(hello: &Hello) -> Vec<Share> {
+    for extension in &hello.extensions {
+        match extension {
+            Extension::KeyShares(shares) => return shares.clone(),
+            Extension::KeyShare(share) => return vec![share.clone()],
+            _ => {}
+        }
+    }
+    Vec::new()
+}
+
+fn simple_trace() {
+    let mut script = Script(hex(SIMPLE_PRIVATE));
+    let share = KeyShare::generate(X25519, &mut script).expect("a share");
+    let first = hex(SIMPLE_CLIENT_HELLO);
+    assert!(shares_of(&hello_of(&first))[0].key == share.public);
+    let mut out = Vec::new();
+    let mut client = Client::with_hello(&trace_config(), first.clone(), vec![share], &mut out).expect("its hello");
+    assert!(out.len() == 1 && sent(&out[0]) == first);
+    out.clear();
+    client.handle(&hex(SIMPLE_SERVER_HELLO), &mut script, &mut out).expect("its ServerHello");
+    assert!(out.len() == 1);
+    let secrets = secrets_of(&out[0]);
+    assert!(secrets.client.as_slice() == &hex(SIMPLE_CLIENT_SECRET)[..]);
+    assert!(secrets.server.as_slice() == &hex(SIMPLE_SERVER_SECRET)[..]);
+    // The trace is not of QUIC: it says nothing of a protocol or of transport parameters.
+    assert!(client.handle(&hex(SIMPLE_ENCRYPTED), &mut script, &mut out) == Err(NO_APPLICATION_PROTOCOL));
+}
+
+fn retry_trace() {
+    let mut script = Script(hex(RETRY_PRIVATE));
+    let share = KeyShare::generate(X25519, &mut script).expect("a share");
+    let first = hex(RETRY_FIRST_HELLO);
+    let mut out = Vec::new();
+    let mut client = Client::with_hello(&trace_config(), first.clone(), vec![share], &mut out).expect("its hello");
+    out.clear();
+    let mut script = Script(hex(RETRY_P256_PRIVATE));
+    client.handle(&hex(RETRY_REQUEST), &mut script, &mut out).expect("its HelloRetryRequest");
+    assert!(out.len() == 1);
+    let ours = hello_of(&sent(&out[0]));
+    let theirs = hello_of(&hex(RETRY_SECOND_HELLO));
+    // The trace pads its second hello and puts the cookie elsewhere; the rest is the same.
+    assert!(ours.random == theirs.random && ours.suites == theirs.suites && ours.session_id == theirs.session_id);
+    let unpadded = theirs.extensions.iter().filter(|extension| extension.kind() != PADDING).count();
+    assert!(ours.extensions.len() == unpadded);
+    for extension in &ours.extensions {
+        assert!(theirs.extensions.contains(extension));
+    }
+    // The transcript with the message_hash that stands for the first hello.
+    let mut transcript = Hasher::new(Alg::Sha256);
+    transcript.update(&message_hash(Alg::Sha256, &first));
+    for part in [RETRY_REQUEST, RETRY_SECOND_HELLO, RETRY_SERVER_HELLO] {
+        transcript.update(&hex(part));
+    }
+    let server = shares_of(&hello_of(&hex(RETRY_SERVER_HELLO)));
+    let shared = ecdh(Curve::P256, &hex(RETRY_P256_PRIVATE), &server[0].key).expect("the secret of the trace");
+    let mut schedule = Schedule::new(Alg::Sha256);
+    let secrets = schedule.handshake(&shared, &transcript.finish());
+    assert!(secrets.client.as_slice() == &hex(RETRY_CLIENT_SECRET)[..]);
+    assert!(secrets.server.as_slice() == &hex(RETRY_SERVER_SECRET)[..]);
+    out.clear();
+    client.handle(&hex(RETRY_SERVER_HELLO), &mut script, &mut out).expect("its ServerHello");
+    assert!(out.len() == 1);
+}
+
+// -- with each other
+
+/// The suite, the group, the signature scheme and whether there was a HelloRetryRequest.
+fn negotiated(log: &[Sent]) -> (u16, u16, u16, bool) {
+    let mut out = (0, 0, 0, false);
+    for message in log {
+        match decode(&message.bytes) {
+            Ok(Message::ServerHello(hello)) if hello.random == RETRY_RANDOM => out.3 = true,
+            Ok(Message::ServerHello(hello)) => {
+                out.0 = hello.suites[0];
+                out.1 = shares_of(&hello)[0].group;
+            }
+            Ok(Message::CertificateVerify(scheme, _)) => out.2 = scheme,
+            _ => {}
+        }
+    }
+    out
+}
+
+fn matrix() {
+    let all = Choices::all();
+    let kinds = [
+        (Kind::P256, signature::ECDSA_SECP256R1_SHA256),
+        (Kind::P384, signature::ECDSA_SECP384R1_SHA384),
+        (Kind::Ed25519, signature::ED25519),
+        (Kind::Rsa, signature::RSA_PSS_RSAE_SHA256),
+        (Kind::Pinned, signature::ECDSA_SECP256R1_SHA256),
+    ];
+    for (i, suite) in all.suites.iter().enumerate() {
+        for (j, group) in all.groups.iter().enumerate() {
+            for (k, (kind, scheme)) in kinds.iter().enumerate() {
+                // Each pair of the three once, and the side that narrows the choice by turns.
+                if (i + j + k) % 3 != 0 && *kind != Kind::Ed25519 {
+                    continue;
+                }
+                for narrow_server in [true, false] {
+                    let chosen = only(*suite, *group);
+                    let mut run = if narrow_server {
+                        Run::new(*kind, &all, &chosen)
+                    } else {
+                        Run::new(*kind, &chosen, &all)
+                    };
+                    run.finish();
+                    agree(&mut run);
+                    let asked = narrow_server && (*group == SECP256R1 || *group == SECP384R1);
+                    assert!(negotiated(&run.log) == (suite.code(), *group, *scheme, asked));
+                }
+            }
+        }
+    }
+    // With nothing narrowed, and a retry to the post-quantum group for a client that shared another.
+    let mut run = Run::new(Kind::P256, &all, &all);
+    run.finish();
+    agree(&mut run);
+    assert!(negotiated(&run.log) == (0x1301, X25519MLKEM768, 0x0403, false));
+    let late = groups(&[X25519, SECP256R1, X25519MLKEM768]);
+    let mut run = Run::new(Kind::P256, &late, &all);
+    run.finish();
+    agree(&mut run);
+    assert!(negotiated(&run.log) == (0x1301, X25519MLKEM768, 0x0403, true));
+    // A group that has a share goes before one that the server likes better and would have to ask for.
+    let mut run = Run::new(Kind::P256, &groups(&[SECP256R1, SECP384R1, X25519]), &all);
+    run.finish();
+    agree(&mut run);
+    assert!(negotiated(&run.log) == (0x1301, SECP256R1, 0x0403, false));
+    // An address for a name is in no server_name.
+    let mut config = client_config(Kind::P256);
+    config.name = Name::Ip(vec![127, 0, 0, 1]);
+    let mut run = Run::new(Kind::P256, &all, &all);
+    run.client = Tls::client(&config, CLIENT_PARAMS.to_vec(), &DCID, Rng::new(1));
+    run.queue.clear();
+    run.log.clear();
+    run.collect();
+    run.finish();
+    assert!(run.error.is_none() && run.done() && run.server.server_name().is_none());
+}
+
+/// Passes on what a client and a server say without their packet keys; gives all of it.
+fn low(client: &mut Client, server: &mut Server, first: Vec<Output>, random: &mut Rng) -> Vec<Vec<u8>> {
+    let mut log = Vec::new();
+    let mut steps = first;
+    let mut to_server = true;
+    while !steps.is_empty() {
+        let mut answers = Vec::new();
+        for step in &steps {
+            let Output::Send(_, bytes) = step else {
+                continue;
+            };
+            for message in split(bytes) {
+                if to_server {
+                    server.handle(&message, random, &mut answers).expect("an honest client");
+                } else {
+                    client.handle(&message, random, &mut answers).expect("an honest server");
+                }
+                log.push(message);
+            }
+        }
+        steps = answers;
+        to_server = !to_server;
+    }
+    log
+}
+
+fn every_rsa_scheme() {
+    let config = client_config(Kind::Rsa);
+    for scheme in [signature::RSA_PSS_RSAE_SHA256, signature::RSA_PSS_RSAE_SHA384, signature::RSA_PSS_RSAE_SHA512] {
+        let mut random = Rng::new(3);
+        let mut out = Vec::new();
+        Client::new(&config, &groups(&[X25519]), CLIENT_PARAMS.to_vec(), &mut random, &mut out);
+        let mut hello = hello_of(&sent(&out[0]));
+        let share = KeyShare::generate(X25519, &mut random).expect("a share");
+        set(&mut hello, Extension::SignatureAlgorithms(vec![scheme]));
+        set(&mut hello, Extension::KeyShares(vec![Share { group: X25519, key: share.public.clone() }]));
+        out.clear();
+        let bytes = encode(&Message::ClientHello(hello));
+        let mut client = Client::with_hello(&config, bytes, vec![share], &mut out).expect("a hello");
+        let mut server = Server::new(&server_config(Kind::Rsa), &Choices::all(), SERVER_PARAMS.to_vec());
+        let log = low(&mut client, &mut server, out, &mut random);
+        assert!(client.connected() && server.connected());
+        let signed = log.iter().any(|message| matches!(decode(message), Ok(Message::CertificateVerify(used, _)) if used == scheme));
+        assert!(signed);
+    }
+}
+
+/// The messages in pieces of a size, or all that is said at one level at once.
+fn pieces() {
+    let all = Choices::all();
+    for server in [all.clone(), groups(&[SECP256R1])] {
+        for size in [1, 2, 3, 5, 64, 1000, usize::MAX] {
+            let mut run = Run::new(Kind::Ed25519, &all, &server);
+            run.queue.clear();
+            let mut at = 0;
+            while at < run.log.len() {
+                let from_client = run.log[at].from_client;
+                let level = run.log[at].level;
+                let mut bytes = Vec::new();
+                while at < run.log.len() && run.log[at].from_client == from_client && run.log[at].level == level {
+                    bytes.extend_from_slice(&run.log[at].bytes);
+                    at += 1;
+                }
+                for part in bytes.chunks(size) {
+                    run.give(from_client, level, part).expect("a piece");
+                }
+            }
+            agree(&mut run);
+        }
+    }
+}
+
+// -- what each side says at the level of Tls
+
+fn narrow() -> Choices {
+    groups(&[X25519])
+}
+
+fn fresh() -> Run {
+    Run::new(Kind::Ed25519, &narrow(), &Choices::all())
+}
+
+fn levels_and_leftovers() {
+    // ClientHello, ServerHello, EncryptedExtensions, Certificate, CertificateVerify, the two Finished.
+    // A byte after the message that changes the keys, in the same read.
+    for count in [0, 1, 5, 6] {
+        let mut run = fresh();
+        run.take(count);
+        let sent = run.queue.pop_front().expect("a message");
+        let mut bytes = sent.bytes.clone();
+        bytes.push(0);
+        assert!(run.give(sent.from_client, sent.level, &bytes) == Err(PROTOCOL_VIOLATION), "after {}", count);
+    }
+    // New bytes of a level that was left, and bytes of a level not reached.
+    for (count, to_server, level, error) in [
+        (0, false, Level::Handshake, UNEXPECTED_MESSAGE),
+        (0, false, Level::OneRtt, UNEXPECTED_MESSAGE),
+        (0, true, Level::Handshake, UNEXPECTED_MESSAGE),
+        (2, false, Level::Initial, PROTOCOL_VIOLATION),
+        (2, false, Level::OneRtt, UNEXPECTED_MESSAGE),
+        (1, true, Level::Initial, PROTOCOL_VIOLATION),
+        (1, true, Level::OneRtt, UNEXPECTED_MESSAGE),
+        (7, true, Level::Handshake, PROTOCOL_VIOLATION),
+        (7, false, Level::Handshake, PROTOCOL_VIOLATION),
+        (7, false, Level::Initial, PROTOCOL_VIOLATION),
+    ] {
+        let mut run = fresh();
+        run.take(count);
+        assert!(run.give(to_server, level, &[20]) == Err(error), "{} {:?}", count, level);
+    }
+}
+
+fn headers() {
+    // Refused from the header: a kind that may not come, or more than the limit.
+    let mut run = fresh();
+    assert!(run.give(true, Level::Initial, &[1, 1, 0, 0]) == Ok(()));
+    let mut run = fresh();
+    assert!(run.give(true, Level::Initial, &[1, 1, 0, 1]) == Err(DECODE_ERROR));
+    let mut run = fresh();
+    assert!(run.give(true, Level::Initial, &[2, 0, 0, 1]) == Err(UNEXPECTED_MESSAGE));
+    // Nothing is taken or said after an error, but the keys seal the close.
+    assert!(run.give(true, Level::Initial, &run.log[0].bytes.clone()) == Err(UNEXPECTED_MESSAGE));
+    assert!(run.server.write().is_none() && run.server.handshaking() && run.server.peer_params().is_none());
+    assert!(run.server.alpn().is_none() && run.server.ready(Level::Initial));
+    let mut run = fresh();
+    run.take(6);
+    let finished = run.queue.pop_front().expect("the client's Finished");
+    let mut wrong = finished.bytes.clone();
+    wrong[5] ^= 1;
+    assert!(run.give(true, Level::Handshake, &wrong) == Err(DECRYPT_ERROR));
+    assert!(run.server.handshaking() && run.server.peer_params().is_none() && run.server.server_name().is_none());
+    assert!(run.give(true, Level::Handshake, &finished.bytes) == Err(DECRYPT_ERROR));
+}
+
+fn ticket(extensions: Vec<Extension>) -> Vec<u8> {
+    encode(&Message::NewSessionTicket(Ticket { lifetime: 7200, age_add: 1, nonce: vec![0], ticket: vec![1, 2, 3], extensions }))
+}
+
+fn after_the_handshake() {
+    let early = |size: u8| Extension::Other(EARLY_DATA, vec![0xff, 0xff, 0xff, size]);
+    let request = encode(&Message::CertificateRequest(vec![1], vec![Extension::SignatureAlgorithms(vec![0x0807])]));
+    let cases = [
+        (false, ticket(Vec::new()), Ok(())),
+        (false, ticket(vec![early(0xff)]), Ok(())),
+        (false, ticket(vec![early(0)]), Err(PROTOCOL_VIOLATION)),
+        (false, encode(&Message::KeyUpdate(0)), Err(UNEXPECTED_MESSAGE)),
+        (false, encode(&Message::KeyUpdate(1)), Err(UNEXPECTED_MESSAGE)),
+        (false, request.clone(), Err(PROTOCOL_VIOLATION)),
+        (false, encode(&Message::Finished(vec![0; 32])), Err(UNEXPECTED_MESSAGE)),
+        (false, vec![4, 0, 0, 1, 0], Err(DECODE_ERROR)),
+        (true, ticket(Vec::new()), Err(UNEXPECTED_MESSAGE)),
+        (true, encode(&Message::KeyUpdate(0)), Err(UNEXPECTED_MESSAGE)),
+        (true, request, Err(UNEXPECTED_MESSAGE)),
+    ];
+    for (to_server, message, expected) in cases {
+        let mut run = fresh();
+        run.finish();
+        agree(&mut run);
+        assert!(run.give(to_server, Level::OneRtt, &message) == expected);
+        if expected.is_ok() {
+            // And the next one, a byte at a time.
+            for byte in &message {
+                assert!(run.give(to_server, Level::OneRtt, &[*byte]) == Ok(()));
+            }
+        }
+    }
+}
+
+// -- certificates and protocols that do not fit
+
+fn refusal<F: Fn(&mut ClientConfig, &mut ServerConfig)>(kind: Kind, change: F) -> (bool, u64) {
+    let mut client = client_config(kind);
+    let mut server = server_config(kind);
+    change(&mut client, &mut server);
+    let mut run = Run::new(kind, &Choices::all(), &Choices::all());
+    run.client = Tls::client(&client, CLIENT_PARAMS.to_vec(), &DCID, Rng::new(1));
+    run.server = Tls::server(&server, SERVER_PARAMS.to_vec(), &DCID, Rng::new(2));
+    run.queue.clear();
+    run.log.clear();
+    run.collect();
+    let mut refused = None;
+    while refused.is_none() {
+        let sent = run.queue.pop_front().expect("a refusal before the end");
+        if let Err(error) = run.give(sent.from_client, sent.level, &sent.bytes) {
+            refused = Some((sent.from_client, error));
+        }
+    }
+    assert!(!run.done());
+    let (by_server, error) = refused.unwrap_or((false, 0));
+    (by_server, error)
+}
+
+fn refusals() {
+    let client = false;
+    let server = true;
+    assert!(refusal(Kind::P256, |c, _| c.name = Name::Dns(b"example.org".to_vec())) == (client, 0x12a));
+    assert!(refusal(Kind::P256, |c, _| c.name = Name::Ip(vec![127, 0, 0, 2])) == (client, 0x12a));
+    assert!(refusal(Kind::P256, |c, _| c.now = 7_000_000_000) == (client, 0x12d));
+    assert!(refusal(Kind::P256, |c, _| c.trust = Trust::Roots(vec![certificate_of(Kind::Pinned)])) == (client, 0x130));
+    assert!(refusal(Kind::Pinned, |c, _| c.trust = Trust::Fingerprints(vec![[0; 32]])) == (client, 0x130));
+    assert!(refusal(Kind::Pinned, |c, _| c.now = PINNED_NOW + 30 * 86400) == (client, 0x12d));
+    // The certificate of an authority is not one of a server.
+    assert!(refusal(Kind::P256, |_, s| s.chain = vec![hex(CA)]) == (client, 0x12a));
+    // The key does not belong to the certificate.
+    assert!(refusal(Kind::P384, |_, s| s.key = key_of(Kind::P256)) == (client, DECRYPT_ERROR));
+    assert!(refusal(Kind::P256, |c, _| c.alpn = vec![b"smtp".to_vec()]) == (server, NO_APPLICATION_PROTOCOL));
+    assert!(refusal(Kind::P256, |c, _| c.alpn = Vec::new()) == (server, NO_APPLICATION_PROTOCOL));
+    assert!(refusal(Kind::P256, |_, s| s.alpn = Vec::new()) == (server, NO_APPLICATION_PROTOCOL));
+    assert!(refusal(Kind::P256, |_, s| s.chain = Vec::new()) == (server, INTERNAL_ERROR));
+}
+
+// -- a server made of parts
+
+fn rsa_private() -> rsa::PrivateKey {
+    let der = hex(RSA_KEY);
+    let mut info = Reader::new(single(&der, SEQUENCE).expect("PKCS 8"));
+    info.integer().expect("version");
+    info.read(SEQUENCE).expect("algorithm");
+    let key = info.read(OCTET_STRING).expect("key");
+    let mut fields = Reader::new(single(key, SEQUENCE).expect("PKCS 1"));
+    let mut numbers = Vec::new();
+    for _ in 0..9 {
+        numbers.push(fields.unsigned().expect("a number").to_vec());
+    }
+    rsa::PrivateKey::new(&numbers[1], &numbers[2], &numbers[4], &numbers[5], &numbers[6], &numbers[7], &numbers[8])
+        .expect("an RSA key")
+}
+
+struct Puppet {
+    client: Client,
+    random: Rng,
+    transcript: Hasher,
+    out: Vec<Output>,
+}
+
+impl Puppet {
+    fn say(&mut self, message: &Message) -> Result<(), u64> {
+        let bytes = encode(message);
+        self.transcript.update(&bytes);
+        self.client.handle(&bytes, &mut self.random, &mut self.out)
+    }
+
+    fn hash(&self) -> Vec<u8> {
+        self.transcript.clone().finish().as_slice().to_vec()
+    }
+}
+
+/// Plays the server to the client. `change` sees each message before it is signed over, and with
+/// CertificateVerify what was signed.
+fn puppet<F: Fn(&mut Message, &[u8])>(config: &ClientConfig, kind: Kind, request: bool, change: F) -> Result<(), u64> {
+    let mut random = Rng::new(7);
+    let mut first = Vec::new();
+    let client = Client::new(config, &Choices::all(), CLIENT_PARAMS.to_vec(), &mut random, &mut first);
+    let hello = sent(&first[0]);
+    let offered = shares_of(&hello_of(&hello));
+    let share = offered.iter().find(|share| share.group == X25519).expect("an X25519 share");
+    let (ours, shared) = respond(X25519, &share.key, &mut random).expect("its share");
+    let mut play = Puppet { client, random, transcript: Hasher::new(Alg::Sha256), out: Vec::new() };
+    play.transcript.update(&hello);
+
+    let mut message = Message::ServerHello(Hello {
+        version: 0x0303,
+        random: [3; 32],
+        session_id: Vec::new(),
+        suites: vec![0x1301],
+        compression: vec![0],
+        extensions: vec![Extension::KeyShare(Share { group: X25519, key: ours }), Extension::SelectedVersion(0x0304)],
+    });
+    change(&mut message, &[]);
+    play.say(&message)?;
+    let mut schedule = Schedule::new(Alg::Sha256);
+    let secrets = schedule.handshake(&shared, &play.transcript.clone().finish());
+
+    let mut message = Message::EncryptedExtensions(vec![
+        Extension::Alpn(vec![b"h3".to_vec()]),
+        Extension::TransportParameters(SERVER_PARAMS.to_vec()),
+    ]);
+    change(&mut message, &[]);
+    play.say(&message)?;
+    if request {
+        let mut message = Message::CertificateRequest(Vec::new(), vec![Extension::SignatureAlgorithms(vec![0x0807])]);
+        change(&mut message, &[]);
+        play.say(&message)?;
+    }
+    let entry = CertificateEntry { data: certificate_of(kind), extensions: Vec::new() };
+    let mut message = Message::Certificate(Vec::new(), vec![entry]);
+    change(&mut message, &[]);
+    play.say(&message)?;
+
+    let key = key_of(kind);
+    let content = signed_content(true, &play.hash());
+    let scheme = key.schemes()[0];
+    let signature = key.sign(scheme, &content, &mut play.random).expect("a signature");
+    let mut message = Message::CertificateVerify(scheme, signature);
+    change(&mut message, &content);
+    play.say(&message)?;
+
+    let data = schedule::verify_data(Alg::Sha256, secrets.server.as_slice(), &play.hash());
+    let mut message = Message::Finished(data.as_slice().to_vec());
+    change(&mut message, &[]);
+    play.out.clear();
+    play.say(&message)?;
+    assert!(play.client.connected() && play.client.alpn == Some(b"h3".to_vec()));
+    assert!(play.client.peer_params == Some(SERVER_PARAMS.to_vec()));
+    // The keys of 1-RTT, then the client's answer: an empty certificate if asked, and Finished.
+    let mut said = Vec::new();
+    for step in &play.out[1..] {
+        said.push(sent(step));
+    }
+    assert!(said.len() == if request { 2 } else { 1 });
+    if request {
+        assert!(said[0] == encode(&Message::Certificate(Vec::new(), Vec::new())));
+        play.transcript.update(&said[0]);
+    }
+    let data = schedule::verify_data(Alg::Sha256, secrets.client.as_slice(), &play.hash());
+    assert!(said[said.len() - 1] == encode(&Message::Finished(data.as_slice().to_vec())));
+    Ok(())
+}
+
+/// Sets the extension in place of one of its kind, or adds it.
+fn set(hello: &mut Hello, extension: Extension) {
+    for old in hello.extensions.iter_mut() {
+        if old.kind() == extension.kind() {
+            *old = extension;
+            return;
+        }
+    }
+    hello.extensions.push(extension);
+}
+
+fn remove(hello: &mut Hello, kind: u16) {
+    hello.extensions.retain(|extension| extension.kind() != kind);
+}
+
+fn client_rules_of_server_hello() {
+    let config = client_config(Kind::P256);
+    let hello = |change: &dyn Fn(&mut Hello)| {
+        puppet(&config, Kind::P256, false, |message, _| {
+            if let Message::ServerHello(hello) = message {
+                change(hello);
+            }
+        })
+    };
+    assert!(hello(&|_| {}) == Ok(()));
+    for last in [0, 1] {
+        let downgrade = |h: &mut Hello| {
+            h.random[24..31].copy_from_slice(b"DOWNGRD");
+            h.random[31] = last;
+            remove(h, SUPPORTED_VERSIONS);
+        };
+        assert!(hello(&downgrade) == Err(ILLEGAL_PARAMETER));
+    }
+    assert!(hello(&|h| remove(h, SUPPORTED_VERSIONS)) == Err(PROTOCOL_VERSION));
+    assert!(hello(&|h| set(h, Extension::SelectedVersion(0x0303))) == Err(ILLEGAL_PARAMETER));
+    assert!(hello(&|h| h.session_id = vec![1]) == Err(ILLEGAL_PARAMETER));
+    assert!(hello(&|h| h.suites = vec![0x1304]) == Err(ILLEGAL_PARAMETER));
+    assert!(hello(&|h| h.compression = vec![1]) == Err(ILLEGAL_PARAMETER));
+    assert!(hello(&|h| remove(h, KEY_SHARE)) == Err(MISSING_EXTENSION));
+    assert!(hello(&|h| set(h, Extension::Other(PRE_SHARED_KEY, vec![0, 0]))) == Err(UNSUPPORTED_EXTENSION));
+    assert!(hello(&|h| set(h, Extension::Other(0xfafa, Vec::new()))) == Err(UNSUPPORTED_EXTENSION));
+    for (group, len) in [(SECP256R1, 65), (0x0019, 133), (X25519, 31), (X25519, 32), (X25519MLKEM768, 32)] {
+        // No share of that group, a wrong length, and the point of small order.
+        let share = |h: &mut Hello| set(h, Extension::KeyShare(Share { group, key: vec![0; len] }));
+        assert!(hello(&share) == Err(ILLEGAL_PARAMETER), "{:x} {}", group, len);
+    }
+}
+
+fn client_rules_of_the_flight() {
+    let config = client_config(Kind::P256);
+    let extensions = |change: &dyn Fn(&mut Vec<Extension>)| {
+        puppet(&config, Kind::P256, false, |message, _| {
+            if let Message::EncryptedExtensions(list) = message {
+                change(list);
+            }
+        })
+    };
+    assert!(extensions(&|list| list.truncate(1)) == Err(MISSING_EXTENSION));
+    assert!(extensions(&|list| {
+        list.remove(0);
+    }) == Err(NO_APPLICATION_PROTOCOL));
+    assert!(extensions(&|list| list[0] = Extension::Alpn(vec![b"h2".to_vec()])) == Err(NO_APPLICATION_PROTOCOL));
+    assert!(extensions(&|list| list[0] = Extension::Alpn(vec![b"h3".to_vec(), b"hq".to_vec()])) == Err(ILLEGAL_PARAMETER));
+    assert!(extensions(&|list| list.push(Extension::Other(EARLY_DATA, Vec::new()))) == Err(UNSUPPORTED_EXTENSION));
+    assert!(extensions(&|list| list.push(Extension::Other(0xfafa, Vec::new()))) == Err(UNSUPPORTED_EXTENSION));
+    assert!(extensions(&|list| list.push(Extension::ServerNameAck)) == Ok(()));
+    assert!(extensions(&|list| list.push(Extension::SupportedGroups(vec![X25519]))) == Ok(()));
+    // A server name that was not sent is not to be answered.
+    let mut by_address = client_config(Kind::P256);
+    by_address.name = Name::Ip(vec![127, 0, 0, 1]);
+    let answered = puppet(&by_address, Kind::P256, false, |message, _| {
+        if let Message::EncryptedExtensions(list) = message {
+            list.push(Extension::ServerNameAck);
+        }
+    });
+    assert!(answered == Err(UNSUPPORTED_EXTENSION));
+
+    // CertificateRequest.
+    assert!(puppet(&config, Kind::P256, true, |_, _| {}) == Ok(()));
+    let request = |change: &dyn Fn(&mut Vec<u8>, &mut Vec<Extension>)| {
+        puppet(&config, Kind::P256, true, |message, _| {
+            if let Message::CertificateRequest(context, list) = message {
+                change(context, list);
+            }
+        })
+    };
+    assert!(request(&|context, _| context.push(1)) == Err(ILLEGAL_PARAMETER));
+    assert!(request(&|_, list| list.clear()) == Err(MISSING_EXTENSION));
+    assert!(request(&|_, list| list.push(Extension::Other(0xfafa, Vec::new()))) == Ok(()));
+
+    let certificate = |change: &dyn Fn(&mut Vec<u8>, &mut Vec<CertificateEntry>)| {
+        puppet(&config, Kind::P256, false, |message, _| {
+            if let Message::Certificate(context, entries) = message {
+                change(context, entries);
+            }
+        })
+    };
+    assert!(certificate(&|context, _| context.push(1)) == Err(ILLEGAL_PARAMETER));
+    assert!(certificate(&|_, entries| entries.clear()) == Err(DECODE_ERROR));
+    assert!(
+        certificate(&|_, entries| entries[0].extensions.push(Extension::Other(5, Vec::new()))) == Err(UNSUPPORTED_EXTENSION)
+    );
+    assert!(certificate(&|_, entries| entries[0].data[40] ^= 1).is_err());
+}
+
+fn client_rules_of_the_proof() {
+    let config = client_config(Kind::P256);
+    let verify = |change: &dyn Fn(&mut u16, &mut Vec<u8>, &[u8])| {
+        puppet(&config, Kind::P256, false, |message, content| {
+            if let Message::CertificateVerify(scheme, signature) = message {
+                change(scheme, signature, content);
+            }
+        })
+    };
+    assert!(verify(&|_, signature, _| signature[10] ^= 1) == Err(DECRYPT_ERROR));
+    assert!(verify(&|scheme, _, _| *scheme = 0x0503) == Err(DECRYPT_ERROR));
+    assert!(verify(&|scheme, _, _| *scheme = 0x0603) == Err(ILLEGAL_PARAMETER));
+    assert!(verify(&|scheme, _, _| *scheme = 0x0201) == Err(ILLEGAL_PARAMETER));
+    // A signature over the same transcript with the context of a client.
+    let wrong_side = verify(&|_, signature, content| {
+        let content = signed_content(false, &content[content.len() - 32..]);
+        *signature = key_of(Kind::P256).sign(0x0403, &content, &mut Rng::new(9)).expect("a signature");
+    });
+    assert!(wrong_side == Err(DECRYPT_ERROR));
+    // A good RSA PKCS #1 signature, which certificates may have and a handshake may not.
+    let rsa = client_config(Kind::Rsa);
+    assert!(puppet(&rsa, Kind::Rsa, false, |_, _| {}) == Ok(()));
+    let old = puppet(&rsa, Kind::Rsa, false, |message, content| {
+        if let Message::CertificateVerify(scheme, signature) = message {
+            *scheme = signature::RSA_PKCS1_SHA256;
+            let hash = digest(Alg::Sha256, content);
+            *signature = rsa_private().sign_pkcs1(Alg::Sha256, hash.as_slice()).expect("a signature");
+            assert!(key_of(Kind::Rsa).public_key().verify(*scheme, content, signature));
+        }
+    });
+    assert!(old == Err(ILLEGAL_PARAMETER));
+
+    let finished = |change: &dyn Fn(&mut Vec<u8>)| {
+        puppet(&config, Kind::P256, false, |message, _| {
+            if let Message::Finished(data) = message {
+                change(data);
+            }
+        })
+    };
+    assert!(finished(&|data| data[0] ^= 1) == Err(DECRYPT_ERROR));
+    assert!(finished(&|data| data[31] ^= 0x80) == Err(DECRYPT_ERROR));
+    assert!(finished(&|data| data.truncate(31)) == Err(DECODE_ERROR));
+    assert!(finished(&|data| data.push(0)) == Err(DECODE_ERROR));
+}
+
+// -- HelloRetryRequest
+
+fn request_for(group: u16) -> Hello {
+    Hello {
+        version: 0x0303,
+        random: RETRY_RANDOM,
+        session_id: Vec::new(),
+        suites: vec![0x1301],
+        compression: vec![0],
+        extensions: vec![Extension::RetryGroup(group), Extension::SelectedVersion(0x0304)],
+    }
+}
+
+/// A client that has its ClientHello sent, and that hello.
+fn offering() -> (Client, Rng, Vec<u8>) {
+    let mut random = Rng::new(4);
+    let mut out = Vec::new();
+    let client = Client::new(&client_config(Kind::P256), &Choices::all(), CLIENT_PARAMS.to_vec(), &mut random, &mut out);
+    let hello = sent(&out[0]);
+    (client, random, hello)
+}
+
+fn retry_answer<F: Fn(&mut Hello)>(change: F) -> Result<Vec<u8>, u64> {
+    let (mut client, mut random, _) = offering();
+    let mut request = request_for(SECP256R1);
+    change(&mut request);
+    let mut out = Vec::new();
+    client.handle(&encode(&Message::ServerHello(request)), &mut random, &mut out)?;
+    Ok(sent(&out[0]))
+}
+
+fn client_rules_of_retry() {
+    let (_, _, first) = offering();
+    let first = hello_of(&first);
+    let second = hello_of(&retry_answer(|_| {}).expect("a second hello"));
+    let shares = shares_of(&second);
+    assert!(shares.len() == 1 && shares[0].group == SECP256R1 && shares[0].key.len() == 65);
+    let mut expected = first.clone();
+    set(&mut expected, Extension::KeyShares(shares));
+    assert!(second == expected);
+    // A cookie is returned, with or without a group.
+    let cookie = Extension::Cookie(b"oreo".to_vec());
+    let only_cookie = hello_of(&retry_answer(|h| h.extensions[0] = cookie.clone()).expect("a second hello"));
+    let mut expected = first.clone();
+    expected.extensions.push(cookie.clone());
+    assert!(only_cookie == expected);
+    let both = hello_of(&retry_answer(|h| h.extensions.push(cookie.clone())).expect("a second hello"));
+    assert!(both.extensions.contains(&cookie) && shares_of(&both)[0].group == SECP256R1);
+    // One that the second hello has no room for.
+    let large = |len: usize| retry_answer(|h| h.extensions[0] = Extension::Cookie(vec![7; len])).map(|_| ());
+    assert!(large(60000) == Ok(()));
+    assert!(large(65000) == Err(ILLEGAL_PARAMETER));
+
+    for group in [X25519, X25519MLKEM768, 0x0019] {
+        assert!(retry_answer(|h| h.extensions[0] = Extension::RetryGroup(group)) == Err(ILLEGAL_PARAMETER));
+    }
+    assert!(retry_answer(|h| remove(h, KEY_SHARE)) == Err(ILLEGAL_PARAMETER));
+    assert!(retry_answer(|h| h.suites = vec![0x1304]) == Err(ILLEGAL_PARAMETER));
+    assert!(retry_answer(|h| h.session_id = vec![0]) == Err(ILLEGAL_PARAMETER));
+    assert!(retry_answer(|h| set(h, Extension::Other(0xfafa, Vec::new()))) == Err(UNSUPPORTED_EXTENSION));
+    assert!(retry_answer(|h| remove(h, SUPPORTED_VERSIONS)) == Err(PROTOCOL_VERSION));
+
+    // Once only, and the ServerHello holds to it.
+    let after = |suite: u16, group: u16, again: bool| {
+        let (mut client, mut random, _) = offering();
+        let mut out = Vec::new();
+        client.handle(&encode(&Message::ServerHello(request_for(SECP256R1))), &mut random, &mut out).expect("a retry");
+        if again {
+            return client.handle(&encode(&Message::ServerHello(request_for(SECP384R1))), &mut random, &mut out);
+        }
+        let second = shares_of(&hello_of(&sent(&out[0])));
+        let peer = if group == SECP256R1 { second[0].key.clone() } else { KeyShare::generate(group, &mut random).expect("a share").public.clone() };
+        let (key, _) = respond(group, &peer, &mut random).expect("its share");
+        let hello = Hello {
+            version: 0x0303,
+            random: [3; 32],
+            session_id: Vec::new(),
+            suites: vec![suite],
+            compression: vec![0],
+            extensions: vec![Extension::KeyShare(Share { group, key }), Extension::SelectedVersion(0x0304)],
+        };
+        client.handle(&encode(&Message::ServerHello(hello)), &mut random, &mut out)
+    };
+    assert!(after(0x1301, SECP256R1, false) == Ok(()));
+    assert!(after(0x1303, SECP256R1, false) == Err(ILLEGAL_PARAMETER));
+    assert!(after(0x1301, X25519, false) == Err(ILLEGAL_PARAMETER));
+    assert!(after(0x1301, SECP256R1, true) == Err(UNEXPECTED_MESSAGE));
+}
+
+// -- the server's rules
+
+fn serve<F: Fn(&mut Hello)>(change: F) -> Result<(), u64> {
+    let (_, mut random, bytes) = offering();
+    let mut hello = hello_of(&bytes);
+    change(&mut hello);
+    let mut server = Server::new(&server_config(Kind::P256), &Choices::all(), SERVER_PARAMS.to_vec());
+    server.handle(&encode(&Message::ClientHello(hello)), &mut random, &mut Vec::new())
+}
+
+fn entry(group: u16, random: &mut Rng) -> Share {
+    Share { group, key: KeyShare::generate(group, random).expect("a share").public.clone() }
+}
+
+fn server_rules() {
+    assert!(serve(|_| {}) == Ok(()));
+    assert!(serve(|h| h.version = 0x0304) == Ok(()));
+    assert!(serve(|h| h.session_id = vec![0; 32]) == Err(PROTOCOL_VIOLATION));
+    assert!(serve(|h| h.compression = vec![1, 0]) == Err(ILLEGAL_PARAMETER));
+    assert!(serve(|h| h.compression = vec![1]) == Err(ILLEGAL_PARAMETER));
+    assert!(serve(|h| set(h, Extension::SupportedVersions(vec![0x0303]))) == Err(PROTOCOL_VERSION));
+    assert!(serve(|h| remove(h, SUPPORTED_VERSIONS)) == Err(PROTOCOL_VERSION));
+    for kind in [TRANSPORT_PARAMETERS, SUPPORTED_GROUPS, KEY_SHARE, SIGNATURE_ALGORITHMS] {
+        assert!(serve(|h| remove(h, kind)) == Err(MISSING_EXTENSION), "{}", kind);
+    }
+    assert!(serve(|h| remove(h, ALPN)) == Err(NO_APPLICATION_PROTOCOL));
+    assert!(serve(|h| remove(h, SERVER_NAME)) == Ok(()));
+    assert!(serve(|h| h.suites = vec![0x1304, 0x00ff]) == Err(HANDSHAKE_FAILURE));
+    assert!(serve(|h| h.suites = vec![0x1a1a, 0x1302]) == Ok(()));
+    assert!(serve(|h| set(h, Extension::SignatureAlgorithms(vec![0x0503, 0x0401]))) == Err(HANDSHAKE_FAILURE));
+
+    let mut random = Rng::new(5);
+    let x = entry(X25519, &mut random);
+    let hybrid = entry(X25519MLKEM768, &mut random);
+    let p256 = entry(SECP256R1, &mut random);
+    let offer = |listed: &[u16], shares: &[Share]| {
+        serve(|h| {
+            set(h, Extension::SupportedGroups(listed.to_vec()));
+            set(h, Extension::KeyShares(shares.to_vec()));
+        })
+    };
+    assert!(offer(&[X25519], &[x.clone()]) == Ok(()));
+    assert!(offer(&[0x1a1a, X25519], &[x.clone()]) == Ok(()));
+    // No share: it is asked for.
+    assert!(offer(&[X25519], &[]) == Ok(()));
+    assert!(offer(&[0x0100], &[]) == Err(HANDSHAKE_FAILURE));
+    assert!(offer(&[SECP256R1], &[x.clone()]) == Err(ILLEGAL_PARAMETER));
+    assert!(offer(&[X25519, SECP256R1], &[p256.clone(), x.clone()]) == Err(ILLEGAL_PARAMETER));
+    assert!(offer(&[X25519, SECP256R1], &[x.clone(), x.clone()]) == Err(ILLEGAL_PARAMETER));
+    for (share, len) in [(&x, 31), (&x, 33), (&hybrid, 1215), (&hybrid, 1217), (&p256, 64)] {
+        let mut wrong = share.clone();
+        wrong.key.resize(len, 0);
+        assert!(offer(&[wrong.group], &[wrong.clone()]) == Err(ILLEGAL_PARAMETER), "{}", len);
+    }
+    // A point of small order, a point off the curve, and a key of ML-KEM with a number out of range.
+    let low = Share { group: X25519, key: vec![0; 32] };
+    assert!(offer(&[X25519], &[low]) == Err(ILLEGAL_PARAMETER));
+    let mut off = p256.clone();
+    off.key[64] ^= 1;
+    assert!(offer(&[SECP256R1], &[off]) == Err(ILLEGAL_PARAMETER));
+    let mut high = hybrid.clone();
+    high.key[0] = 0xff;
+    high.key[1] = 0xff;
+    assert!(offer(&[X25519MLKEM768], &[high]) == Err(ILLEGAL_PARAMETER));
+}
+
+/// What a server that asked for secp256r1 makes of the second ClientHello after a change.
+fn second<F: Fn(&mut Hello, &Hello)>(change: F) -> Result<(), u64> {
+    let (mut client, mut random, first) = offering();
+    let mut server = Server::new(&server_config(Kind::P256), &groups(&[SECP256R1]), SERVER_PARAMS.to_vec());
+    let mut request = Vec::new();
+    server.handle(&first, &mut random, &mut request).expect("a first hello");
+    let mut out = Vec::new();
+    client.handle(&sent(&request[0]), &mut random, &mut out).expect("its retry");
+    let mut hello = hello_of(&sent(&out[0]));
+    change(&mut hello, &hello_of(&first));
+    server.handle(&encode(&Message::ClientHello(hello)), &mut random, &mut Vec::new())
+}
+
+fn server_rules_of_the_second_hello() {
+    assert!(second(|_, _| {}) == Ok(()));
+    assert!(second(|h, _| set(h, Extension::Other(PADDING, vec![0; 9]))) == Ok(()));
+    let changes: [fn(&mut Hello, &Hello); 9] = [
+        |h, _| h.random[0] ^= 1,
+        |h, _| h.suites.truncate(1),
+        |h, _| set(h, Extension::Other(0xfafa, Vec::new())),
+        |h, _| set(h, Extension::TransportParameters(b"others".to_vec())),
+        |h, _| remove(h, SERVER_NAME),
+        |h, _| set(h, Extension::Other(EARLY_DATA, Vec::new())),
+        |h, _| set(h, Extension::Cookie(vec![1])),
+        |h, first| {
+            let mut shares = shares_of(first);
+            shares.extend(shares_of(h));
+            set(h, Extension::KeyShares(shares));
+        },
+        |h, first| *h = first.clone(),
+    ];
+    for (i, change) in changes.iter().enumerate() {
+        assert!(second(change) == Err(ILLEGAL_PARAMETER), "change {}", i);
+    }
+}
+
+fn hybrid_order() {
+    let (d, z, x, y) = ([1; 32], [2; 32], [3; 32], [4; 32]);
+    let mut script = Script([d, z, x].concat());
+    let share = KeyShare::generate(X25519MLKEM768, &mut script).expect("a share");
+    let key = DecapsKey::from_seed(Size::K768, &d, &z);
+    let mut public = key.encaps_key().to_vec();
+    public.extend_from_slice(&x25519_public(&x));
+    assert!(share.public == public);
+    let mut script = Script([[5; 32], y].concat());
+    let (answer, secret) = respond(X25519MLKEM768, &share.public, &mut script).expect("an answer");
+    assert!(answer.len() == 1120 && secret.len() == 64);
+    // ML-KEM first, then X25519 (draft-ietf-tls-ecdhe-mlkem, 4.3).
+    assert!(secret[..32] == key.decaps(&answer[..1088]).expect("a ciphertext"));
+    assert!(secret[32..] == x25519(&y, &x25519_public(&x)).expect("a secret"));
+    assert!(share.shared(&answer) == Ok(secret));
+}
+
+// -- an adversary
+
+/// What an honest handshake says.
+fn honest(client: &Choices, server: &Choices) -> Vec<Sent> {
+    let mut run = Run::new(Kind::Ed25519, client, server);
+    run.finish();
+    agree(&mut run);
+    run.log
+}
+
+/// At each step, each other message there is, the same one twice, and the one left out.
+fn out_of_turn(client: &Choices, server: &Choices) {
+    let log = honest(client, server);
+    let mut pool: Vec<Vec<u8>> = log.iter().map(|sent| sent.bytes.clone()).collect();
+    pool.push(ticket(Vec::new()));
+    pool.push(encode(&Message::KeyUpdate(0)));
+    pool.push(encode(&Message::EndOfEarlyData));
+    pool.push(encode(&Message::CertificateRequest(Vec::new(), vec![Extension::SignatureAlgorithms(vec![0x0807])])));
+    pool.push(encode(&Message::Certificate(Vec::new(), Vec::new())));
+    pool.push(message_hash(Alg::Sha256, b"a"));
+    for at in 0..log.len() {
+        let step = &log[at];
+        for other in &pool {
+            if other[0] == step.bytes[0] {
+                continue;
+            }
+            let mut run = Run::new(Kind::Ed25519, client, server);
+            run.take(at);
+            run.queue.pop_front();
+            let result = run.give(step.from_client, step.level, other);
+            // A request for a certificate may come before the certificate; its Finished then fails.
+            if other[0] == CERTIFICATE_REQUEST && step.bytes[0] == CERTIFICATE {
+                run.finish();
+                assert!(!run.done());
+                continue;
+            }
+            assert!(result == Err(UNEXPECTED_MESSAGE), "{} before {}", other[0], step.bytes[0]);
+            assert!(!run.done());
+        }
+        // Twice.
+        let mut run = Run::new(Kind::Ed25519, client, server);
+        run.take(at);
+        run.take(1);
+        let again = run.give(step.from_client, step.level, &step.bytes);
+        assert!(
+            again == Err(UNEXPECTED_MESSAGE) || again == Err(PROTOCOL_VIOLATION) || again == Err(ILLEGAL_PARAMETER),
+            "{} twice",
+            step.bytes[0]
+        );
+        // Left out.
+        let mut run = Run::new(Kind::Ed25519, client, server);
+        run.take(at);
+        run.queue.pop_front();
+        run.finish();
+        assert!(!run.done(), "{} left out", step.bytes[0]);
+    }
+    // After the end nothing but a ticket to the client.
+    for other in &pool {
+        for to_server in [true, false] {
+            let mut run = Run::new(Kind::Ed25519, client, server);
+            run.finish();
+            let result = run.give(to_server, Level::OneRtt, other);
+            if !to_server && other[0] == NEW_SESSION_TICKET {
+                assert!(result == Ok(()));
+            } else if !to_server && other[0] == CERTIFICATE_REQUEST {
+                assert!(result == Err(PROTOCOL_VIOLATION));
+            } else {
+                assert!(result == Err(UNEXPECTED_MESSAGE));
+            }
+        }
+    }
+}
+
+/// Delivers `bytes` in place of the message at `at`, and all that follows: the two sides must not
+/// both come to an end.
+fn tampered(client: &Choices, server: &Choices, at: usize, bytes: &[u8]) {
+    let mut run = Run::new(Kind::Ed25519, client, server);
+    run.take(at);
+    let step = run.queue.pop_front().expect("a message");
+    let _ = run.give(step.from_client, step.level, bytes);
+    run.finish();
+    assert!(!run.done(), "message {} changed", at);
+}
+
+/// Truncations and single-byte changes, at every `stride`th place.
+fn damage(client: &Choices, server: &Choices, stride: usize) {
+    let log = honest(client, server);
+    for (at, step) in log.iter().enumerate() {
+        let original = &step.bytes;
+        for end in (0..original.len()).step_by(stride) {
+            tampered(client, server, at, &original[..end]);
+            if end >= 4 {
+                let mut short = original[..end].to_vec();
+                short[1] = ((end - 4) >> 16) as u8;
+                short[2] = ((end - 4) >> 8) as u8;
+                short[3] = (end - 4) as u8;
+                tampered(client, server, at, &short);
+            }
+        }
+        let mut changed = original.clone();
+        for place in (0..original.len()).step_by(stride) {
+            for bit in [0x01, 0x80] {
+                changed[place] ^= bit;
+                tampered(client, server, at, &changed);
+                changed[place] ^= bit;
+            }
+        }
+    }
+}
+
+fn adversary() {
+    let all = Choices::all();
+    let asked = groups(&[SECP384R1]);
+    out_of_turn(&narrow(), &all);
+    out_of_turn(&groups(&[X25519, SECP256R1, SECP384R1]), &asked);
+    damage(&narrow(), &all, 1);
+    damage(&groups(&[X25519, SECP256R1, SECP384R1]), &asked, 11);
+    damage(&all, &all, 13);
+}
+
+// -- whole connections
+
+/// A packet on the way: when it arrives, at which side, on which route.
+struct Flight {
+    at: u64,
+    to_server: bool,
+    route: u32,
+    data: Vec<u8>,
+}
+
+fn pattern(seed: u8, len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8 ^ seed ^ (i >> 8) as u8).collect()
+}
+
+struct End {
+    conn: Connection<Tls<Rng>>,
+    connected: bool,
+    stream: Option<u64>,
+    written: usize,
+    finished: bool,
+    got: Vec<u8>,
+    done: bool,
+}
+
+impl End {
+    fn new(conn: Connection<Tls<Rng>>) -> End {
+        End { conn, connected: false, stream: None, written: 0, finished: false, got: Vec::new(), done: false }
+    }
+
+    fn events(&mut self) {
+        while let Some(event) = self.conn.event() {
+            match event {
+                Event::Connected => self.connected = true,
+                Event::Closed(reason) => panic!("closed: {:?}", reason),
+                _ => {}
+            }
+        }
+    }
+
+    fn write(&mut self, data: &[u8]) {
+        let Some(id) = self.stream else {
+            return;
+        };
+        while self.written < data.len() {
+            match self.conn.streams().write(id, &data[self.written..]) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => self.written += n,
+            }
+        }
+        if !self.finished {
+            self.finished = self.conn.streams().finish(id).is_ok();
+        }
+    }
+
+    fn read(&mut self) {
+        let Some(id) = self.stream else {
+            return;
+        };
+        let mut part = [0; 4096];
+        loop {
+            match self.conn.streams().read(id, &mut part) {
+                Ok(Read::Data(n)) => self.got.extend_from_slice(&part[..n]),
+                Ok(Read::Finished) => {
+                    self.done = true;
+                    return;
+                }
+                _ => return,
+            }
+        }
+    }
+}
+
+/// A connection with two paths and many key updates over links that lose `loss` of 1000 datagrams.
+fn connection(loss: u64, seed: u64, choices: &Choices) {
+    let mut config = Config::new();
+    config.max_paths = 2;
+    config.key_update_after = 30;
+    let cid = |n: u8| vec![n; 8];
+    let client_ids = Ids { local: cid(1), original: cid(2), peer: None };
+    let server_ids = Ids { local: cid(3), original: cid(2), peer: Some(cid(1)) };
+    let client_params = params::encode(&config.params_for(Side::Client, &client_ids));
+    let server_params = params::encode(&config.params_for(Side::Server, &server_ids));
+    let client_tls = Tls::client(&client_config(Kind::P256), client_params, &client_ids.original, Rng::new(seed));
+    let server_tls =
+        Tls::server_with(&server_config(Kind::P256), choices, server_params, &server_ids.original, Rng::new(seed + 1));
+    let mut client = End::new(Connection::client(config.clone(), client_tls, client_ids, 0, 0));
+    let mut server = End::new(Connection::server(config, server_tls, server_ids, 0, 0));
+
+    let request = pattern(1, 200_000);
+    let answer = pattern(2, 150_000);
+    let mut lost = Rng::new(seed + 2);
+    let mut chance = move || {
+        let mut bytes = [0; 8];
+        lost.fill(&mut bytes);
+        u64::from_be_bytes(bytes) % 1000
+    };
+    let mut air: Vec<Flight> = Vec::new();
+    let mut buffer = Vec::new();
+    let mut now = 0;
+    let mut second_path = false;
+    let mut rounds = 0;
+    while !(client.done && server.done) {
+        rounds += 1;
+        assert!(rounds < 200_000 && now < 600_000_000, "no progress");
+        client.events();
+        server.events();
+        if client.connected {
+            if client.stream.is_none() {
+                client.stream = client.conn.streams().open(Dir::Bi);
+            }
+            if !second_path {
+                second_path = client.conn.open_path(now, 1) == Ok(1);
+            }
+        }
+        if server.stream.is_none() {
+            server.stream = server.conn.streams().accept(Dir::Bi);
+        }
+        client.write(&request);
+        server.read();
+        if server.done {
+            server.write(&answer);
+        }
+        client.read();
+        for to_server in [true, false] {
+            let side = if to_server { &mut client.conn } else { &mut server.conn };
+            while let Some(route) = side.transmit(now, &mut buffer) {
+                if chance() >= loss {
+                    let at = now + if route == 0 { 10_000 } else { 25_000 } + chance() * 3;
+                    air.push(Flight { at, to_server, route, data: buffer.clone() });
+                }
+            }
+        }
+        let mut next = u64::MAX;
+        for flight in &air {
+            next = next.min(flight.at);
+        }
+        for timeout in [client.conn.timeout(), server.conn.timeout()] {
+            next = next.min(timeout.unwrap_or(u64::MAX));
+        }
+        assert!(next != u64::MAX, "nothing left to happen");
+        now = next.max(now + 1);
+        let mut i = 0;
+        while i < air.len() {
+            if air[i].at <= now {
+                let mut flight = air.remove(i);
+                let side = if flight.to_server { &mut server.conn } else { &mut client.conn };
+                side.receive(now, flight.route, &mut flight.data);
+            } else {
+                i += 1;
+            }
+        }
+        for side in [&mut client.conn, &mut server.conn] {
+            if side.timeout().map_or(false, |at| at <= now) {
+                side.on_timeout(now);
+            }
+        }
+    }
+    assert!(server.got == request && client.got == answer);
+    assert!(second_path);
+    for side in [&client.conn, &server.conn] {
+        assert!(side.stats().key_updates >= 2, "key updates {}", side.stats().key_updates);
+        let paths = side.paths();
+        assert!(paths.len() == 2 && paths.iter().all(|path| path.bytes_sent > 3000), "both paths carry");
+    }
+}
+
+fn connections() {
+    connection(0, 11, &Choices::all());
+    connection(50, 22, &Choices::all());
+    connection(200, 33, &groups(&[SECP256R1]));
+}
+
+fn main() {
+    simple_trace();
+    retry_trace();
+    hybrid_order();
+    matrix();
+    every_rsa_scheme();
+    pieces();
+    levels_and_leftovers();
+    headers();
+    after_the_handshake();
+    refusals();
+    client_rules_of_server_hello();
+    client_rules_of_the_flight();
+    client_rules_of_the_proof();
+    client_rules_of_retry();
+    server_rules();
+    server_rules_of_the_second_hello();
+    connections();
+    adversary();
+    println!("tls_handshake ok");
+}
