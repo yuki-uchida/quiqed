@@ -193,6 +193,10 @@ def rsa_of(bits):
     return lambda root, ca, server: server.fields.update(spki=made.rsa_spki((1 << bits - 1) + 1, 65537))
 
 
+def like_its_issuer(root, ca, server):
+    server.key, server.subject = ca.key, ca.subject
+
+
 def decided():
     """Cases that random_x509.py found the languages to differ on, or that they both had wrong, with the answer of the
     RFC or of docs/tls.md."""
@@ -242,6 +246,8 @@ def decided():
         # docs/tls.md: RSA keys of 2048 to 4096 bits.
         ("an RSA key of 4096 bits", "ok", rsa_of(4096)),
         ("an RSA key of 4097 bits", "no", rsa_of(4097)),
+        # RFC 5280, 6.1: a path holds no certificate twice; a server is not its issuer for having its name and key.
+        ("a server with the name and key of its issuer", "ok", like_its_issuer),
     ]
     for name, answer, change in cases:
         yield f"decided, {name}", small(change), answer
