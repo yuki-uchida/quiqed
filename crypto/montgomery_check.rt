@@ -1,0 +1,80 @@
+#![dialect(Rust)]
+mod constant_time;
+mod montgomery;
+
+use crate::montgomery::{from_bytes, minus, to_bytes, Modulus};
+
+/// The laws of arithmetic with the numbers at both ends, where carries run through all limbs.
+fn laws<const N: usize>(m: [u64; N]) {
+    let modulus = Modulus::new(m).unwrap();
+    let small = |x: u64| {
+        let mut out = [0; N];
+        out[0] = x;
+        out
+    };
+    let mut values = Vec::new();
+    for x in 0..4 {
+        values.push(small(x));
+        values.push(minus(&m, &small(x + 1)).0);
+    }
+    values.push([1 << 63; N]);
+    values.push([u64::MAX; N]);
+    values.push(modulus.one);
+    // All below m, times R.
+    let values: Vec<[u64; N]> = values.iter().map(|x| modulus.enter(x)).collect();
+    let [zero, minus_one, one] = [values[0], values[1], values[2]];
+    assert_eq!(modulus.one, one);
+    assert_eq!(modulus.leave(&minus_one), minus(&m, &small(1)).0);
+    assert_eq!(modulus.mul(&minus_one, &minus_one), one);
+    let mut six = small(0);
+    six[0] = 6;
+    for a in &values {
+        assert_eq!(minus(a, &m).1, 1);
+        assert_eq!(modulus.enter(&modulus.leave(a)), *a);
+        assert_eq!(modulus.mul(a, &one), *a);
+        assert_eq!(modulus.sub(a, a), zero);
+        let a2 = modulus.mul(a, a);
+        assert_eq!(modulus.power(a, &six), modulus.mul(&modulus.mul(&a2, &a2), &a2));
+        for b in &values {
+            assert_eq!(modulus.mul(a, b), modulus.mul(b, a));
+            assert_eq!(modulus.add(&modulus.sub(a, b), b), *a);
+            assert_eq!(minus(&modulus.add(a, b), &m).1, 1);
+            for c in &values {
+                let sum = modulus.add(&modulus.mul(a, c), &modulus.mul(b, c));
+                assert_eq!(modulus.mul(&modulus.add(a, b), c), sum);
+                assert_eq!(modulus.mul(&modulus.mul(a, b), c), modulus.mul(a, &modulus.mul(b, c)));
+            }
+        }
+    }
+}
+
+/// One limb, against the remainder that the processor computes.
+fn remainders(m: u64) {
+    let modulus = Modulus::new([m]).unwrap();
+    for a in [0, 1, m / 2, m - 1, u64::MAX] {
+        for b in [0, 1, 2, m / 3, m - 1] {
+            let product = modulus.mul(&modulus.enter(&[a]), &[b]);
+            assert_eq!(product[0] as u128, a as u128 * b as u128 % m as u128);
+        }
+    }
+}
+
+fn main() {
+    for m in [3, 5, 65537, (1 << 63) - 1, (1 << 63) + 1, u64::MAX - 2, u64::MAX] {
+        remainders(m);
+        laws([m, 7]);
+    }
+    laws([u64::MAX; 3]);
+    laws([1, 0, 0, 1 << 63]);
+    laws([1, 0, 0, 1]);
+    laws([u64::MAX, u64::MAX, 1, 0]);
+    assert!(Modulus::new([1, 0]).is_none());
+    assert!(Modulus::new([0, 1]).is_none());
+
+    let bytes = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    assert_eq!(from_bytes(&bytes), Some([0x0203040506070809, 1]));
+    assert_eq!(from_bytes::<1>(&bytes), None);
+    assert_eq!(from_bytes(&bytes[..2]), Some([1]));
+    assert_eq!(to_bytes(&[0x0203040506070809, 1], 10), bytes);
+    println!("montgomery ok");
+}
