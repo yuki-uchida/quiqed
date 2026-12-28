@@ -158,6 +158,9 @@ def decided():
         ("as it is", "ok", lambda root, ca, server: None),
         # docs/tls.md: serverAuth in every certificate that names its uses, the root too.
         ("a root for clients", "no", lambda root, ca, server: root.put(made.EKU, made.uses(made.CLIENT_AUTH))),
+        # RFC 5280, 4.2: a critical extension that cannot be processed refuses; policies are not processed (4.2.1.4).
+        ("critical certificatePolicies", "no",
+         lambda root, ca, server: server.extensions.append(made.Extension(made.POLICIES, made.seq(), True))),
     ]
     for name, answer, change in cases:
         yield f"decided, {name}", small(change), answer
