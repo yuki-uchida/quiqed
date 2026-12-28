@@ -14,6 +14,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
+import random_x509 as made
 from limbo import load
 
 # Cases that cannot be asked or answered here, by what they are about.
@@ -131,9 +132,41 @@ def constrained():
         yield f"constrained, {name}", ("x509", 1798488341, "dns", server.encode().hex(), read("root"), chain), answer
 
 
+# Beside the certificates of the three below, unless a case says otherwise.
+AT = 1800000000
+
+
+def small(change):
+    """A root, a CA and a server a.example.com that both languages accept, after `change`: the question."""
+    certificate = lambda label: made.Cert(label, made.name_of(made.attribute(made.CN, label)), made.key("p256", len(label)))
+    root, ca, server = certificate("root"), certificate("ca"), certificate("server")
+    for cert, issuer in [(root, root), (ca, root), (server, ca)]:
+        cert.issuer, cert.signer, cert.algorithm = issuer.subject, issuer.key, ("ecdsa", 256)
+        cert.not_before, cert.not_after = AT - 86400, AT + 86400
+    for cert in [root, ca]:
+        cert.put(made.BASIC, made.basic(True), True)
+    server.alternatives = [made.dns("a.example.com")]
+    server.put(made.SAN)
+    change(root, ca, server)
+    return "x509", AT, "dns", b"a.example.com".hex(), root.der().hex(), f"{server.der().hex()},{ca.der().hex()}"
+
+
+def decided():
+    """Cases that random_x509.py found the languages to differ on, or that they both had wrong, with the answer of the
+    RFC or of docs/tls.md."""
+    cases = [
+        ("as it is", "ok", lambda root, ca, server: None),
+        # docs/tls.md: serverAuth in every certificate that names its uses, the root too.
+        ("a root for clients", "no", lambda root, ca, server: root.put(made.EKU, made.uses(made.CLIENT_AUTH))),
+    ]
+    for name, answer, change in cases:
+        yield f"decided, {name}", small(change), answer
+
+
 def questions():
     yield from pinned()
     yield from constrained()
+    yield from decided()
     cases = [case for case in json.loads(load())["testcases"] if case["validation_kind"] == "SERVER"]
     expected = {case["id"]: "ok" if case["expected_result"] == "SUCCESS" else "no" for case in cases}
     for table, ours in [(STRICTER, "no"), (LAXER, "ok")]:
