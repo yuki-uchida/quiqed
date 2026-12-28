@@ -16,6 +16,8 @@ python spec/check.py rattle blood --random-handshake 8000 --seed 5   # ハンド
 
 `handshake.py`は、ハンドシェイクそのものへの問題を作る。相手の役はRFC 8446のとおりにPythonで演じ、実際に送るメッセージに署名してFinishedを計算する。変えた所は、署名が合わなくなることではなく、それを禁じる規則で断られる。期待する答えは終わりの状態で、アラートは本文が決めている所だけ書く。本文が何も決めていない問題は、2つの言語を比べるだけにする。2つの言語は、書くバイト列も同じでなければならない（同じレベルで続けて書いたものはつないで比べる）。本文が決めていない所のアラートの違いは、数えて表示する。`--random-handshake`は、正しいやり取りの1か所（バイト、長さ、拡張の削除・切り詰め・重複・移動、メッセージの順）を変えて比べる。ServerHelloから後を変えたものには署名し直す。
 
+こちら側が書くバイト列も、問題だけからPythonで求めて比べる: ClientHello、HelloRetryRequestへの2つ目、クライアントのFinished、サーバーのHelloRetryRequest、ServerHello、EncryptedExtensions、Certificate、CertificateVerify、Finished。根拠はRFC 8446とRFC 9001で、そこで決まらない所は[TLSの設計](../docs/tls.md)、ハイブリッドの鍵交換はdraft-ietf-tls-ecdhe-mlkem。拡張の順のように決まっていない所は項目ごとに比べ、署名が毎回同じにならない鍵（ECDSA、RSA-PSS）は検証する。食い違いは`written:`の行で表示する。ML-KEM-768は`fips203.py`にあり、`python spec/fips203.py`でWycheproofの試験データと比べる。
+
 言語ごとに「答えるプログラム」を1つ書く（`rattle/answer.rt`、`blood/answer/`）。標準入力の1行が1つの問題で、標準出力に1行ずつ答える。3つ目の言語を足すときも、このプログラムを書けば同じ問題で確かめられる。
 
 - 行は空白で区切った語。最初の語が問題の種類、残りが引数。
