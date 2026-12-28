@@ -113,31 +113,33 @@ impl<C: Crypto> Entry<C> {
 
 // Destination connection ID to connection.
 struct Table {
-    cids: BTreeMap<Vec<u8>, u64>,
-    // How many IDs have each length: a short header does not say how long its ID is.
+    // The connection, and whether the ID is one of ours. The others are first IDs that clients chose.
+    cids: BTreeMap<Vec<u8>, (u64, bool)>,
+    // How many of our IDs have each length: a short header does not say how long its ID is.
+    // It never carries the choice of a client, which may begin with the ID of another connection.
     lengths: [usize; MAX_CID_LEN + 1],
 }
 
 impl Table {
     // An ID that already leads to a connection stays with it.
-    fn add(&mut self, handle: u64, id: Vec<u8>, owned: &mut BTreeSet<Vec<u8>>) {
+    fn add(&mut self, handle: u64, id: Vec<u8>, ours: bool, owned: &mut BTreeSet<Vec<u8>>) {
         if !self.cids.contains_key(&id) {
-            self.lengths[id.len()] += 1;
+            self.lengths[id.len()] += ours as usize;
             owned.insert(id.clone());
-            self.cids.insert(id, handle);
+            self.cids.insert(id, (handle, ours));
         }
     }
 
     fn remove(&mut self, id: &[u8]) {
-        if self.cids.remove(id).is_some() {
-            self.lengths[id.len()] -= 1;
+        if let Some((_, ours)) = self.cids.remove(id) {
+            self.lengths[id.len()] -= ours as usize;
         }
     }
 
     fn find(&self, datagram: &[u8]) -> Option<u64> {
         if datagram[0] & 0x80 != 0 {
             let (_, dcid, _) = invariants(datagram)?;
-            return self.cids.get(dcid).copied();
+            return self.cids.get(dcid).map(|(handle, _)| *handle);
         }
         let mut len = MAX_CID_LEN + 1;
         while len > 0 {
@@ -145,7 +147,7 @@ impl Table {
             if self.lengths[len] == 0 {
                 continue;
             }
-            if let Some(handle) = datagram.get(1..1 + len).and_then(|id| self.cids.get(id)) {
+            if let Some((handle, true)) = datagram.get(1..1 + len).and_then(|id| self.cids.get(id)) {
                 return Some(*handle);
             }
         }
@@ -283,7 +285,7 @@ impl<C: Crypto> Endpoint<C> {
         let handle = self.insert(conn, local, socket, peer);
         // The client goes on sending to its own choice until it has heard from us.
         if let Some(entry) = self.connections.get_mut(&handle) {
-            self.table.add(handle, original, &mut entry.cids);
+            self.table.add(handle, original, false, &mut entry.cids);
         }
         if let Some(pending) = pending {
             for mut datagram in pending.datagrams {
@@ -467,7 +469,7 @@ impl<C: Crypto> Endpoint<C> {
     // IDs, timers, turns, borrowed connections, replies, events, attempts, their IDs and addresses.
     pub fn table_sizes(&self) -> [usize; 10] {
         let lengths: usize = self.table.lengths.iter().sum();
-        assert!(lengths == self.table.cids.len());
+        assert!(lengths == self.table.cids.values().filter(|(_, ours)| *ours).count());
         let routes: usize = self.connections.values().map(|e| e.routes.len()).sum();
         assert!(routes == self.addresses.len());
         [
@@ -508,7 +510,7 @@ impl<C: Crypto> Endpoint<C> {
             queued: false,
             touched: false,
         };
-        self.table.add(handle, local, &mut entry.cids);
+        self.table.add(handle, local, true, &mut entry.cids);
         self.addresses.insert(address_key(socket, peer, handle));
         self.connections.insert(handle, entry);
         handle
@@ -650,7 +652,7 @@ impl<C: Crypto> Endpoint<C> {
         let mut drained = false;
         while let Some(event) = entry.conn.event() {
             match event {
-                Event::CidIssued(id) => self.table.add(handle, id, &mut entry.cids),
+                Event::CidIssued(id) => self.table.add(handle, id, true, &mut entry.cids),
                 Event::CidRetired(id) => {
                     if entry.cids.remove(&id) {
                         self.table.remove(&id);

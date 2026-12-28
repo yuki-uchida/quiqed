@@ -1,0 +1,58 @@
+namespace quiqed.engine.core
+
+// Properties of the variable-length integer of RFC 9000 section 16.
+
+test "every value is written in its shortest form and read back" {
+    verify.property(seed: 16, trials: 4000) { mut t =>
+        let n = quiqed.engine.gen.number(mut t)
+        let size = t.pick(10)
+        let out: Vec<u8> = Vec.filled(size, 0xaau8)
+        let width: u64 = if n < 64 { 1 } else if n < 16384 { 2 } else if n < 1073741824 { 4 } else { 8 }
+        t.show("n", n)
+        t.show("size", size)
+        match encode(n, mut out) {
+            .Some(used) => used == width && width <= size && decode(out[..used]) == .Some((n, width))
+                && std.slice.eq(out[used..], Vec.filled(size - used, 0xaau8).view_of()),
+            .None => width > size && std.slice.eq(out.view_of(), Vec.filled(size, 0xaau8).view_of()),
+        }
+    }
+}
+
+test "a value above 2^62 - 1 is not written" {
+    verify.property(seed: 62, trials: 500) { mut t =>
+        let n = std.num.max(t.draw<u64>(), MAX_VARINT + 1)
+        let out = [0u8; 8]
+        encode(n, mut out).is_none()
+    }
+}
+
+test "any bytes read as a number say how many they were" {
+    verify.property(seed: 8, trials: 4000) { mut t =>
+        let data = quiqed.engine.gen.noise(mut t, 10)
+        t.show("bytes", quiqed.engine.gen.hex(data.view_of()))
+        match decode(data.view_of()) {
+            .Some((n, used)) => {
+                // The width is in the first byte; nothing after it takes part, and a longer form
+                // of a value is as good as the shortest.
+                let again = std.slice.to_vec(data[..used])
+                again.push(0xff)
+                used <= data.len() && used == 1 << (data[0] >> 6).to_u64() && n <= MAX_VARINT
+                    && decode(again.view_of()) == .Some((n, used))
+            }
+            .None => data.is_empty() || data.len() < 1 << (data[0] >> 6).to_u64(),
+        }
+    }
+}
+
+test "no bytes make the number reader trap" {
+    provide { std.sys.Host } {
+        for seed in 0..20u64 {
+            let t = quiqed.engine.gen.tape(seed)
+            let inputs = t.vec(200) { mut t => quiqed.engine.gen.noise(mut t, 10) }
+            for data in inputs {
+                std.sys.Stdio.eprintln(quiqed.engine.gen.hex(data.view_of()))
+                let _ = decode(data.view_of())
+            }
+        }
+    }
+}

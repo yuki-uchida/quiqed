@@ -1,0 +1,442 @@
+namespace quiqed.engine.frames
+
+// Properties of the frame reader. The frames are written here field by field from the layouts of
+// RFC 9000 section 19 and RFC 9221, by an encoder of the test's own, so that no frame is judged by
+// the code under test.
+
+priv const TOP: u64 = 4611686018427387903
+
+/// A field of a frame on the wire.
+@derive(Eq, Show)
+pub enum Field {
+    Int(u64)
+    Raw(Vec<u8>)
+}
+
+/// A frame to write: its type and fields, and what a reader has to find in them.
+pub struct Drawn {
+    pub wire: Vec<Field>
+    pub value: Vec<Field>
+    // Ends only where the packet ends.
+    pub open: bool
+}
+
+priv fn int(n: u64) -> Field {
+    Field.Int(n)
+}
+
+priv fn raw(data: [u8]) -> Field {
+    Field.Raw(std.slice.to_vec(data))
+}
+
+priv fn shortest(n: u64) -> u64 {
+    if n < 64 { 1 } else if n < 16384 { 2 } else if n < 1073741824 { 4 } else { 8 }
+}
+
+/// RFC 9000 section 16: the two highest bits give the width, the rest is the value.
+pub fn put_varint_wide(mut out: Vec<u8>, n: u64, width: u64) {
+    let tag: u8 = if width == 1 { 0 } else if width == 2 { 0x40 } else if width == 4 { 0x80 } else { 0xc0 }
+    for i in 0..width {
+        let byte = (n >> (8 * (width - 1 - i))).to_u8()
+        out.push(if i == 0 { byte | tag } else { byte })
+    }
+}
+
+/// The fields as bytes. `wide` draws a width for every number after the type, which is always
+/// shortest (RFC 9000 section 12.4).
+pub fn encoded(fields: [Field], mut t: std.Tape, wide: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..fields.len() {
+        match fields[i] {
+            .Int(n) => {
+                let width = shortest(n)
+                if wide && i > 0 {
+                    let wider = [1u64, 2, 4, 8][t.pick(4)]
+                    width = std.num.max(width, wider)
+                }
+                put_varint_wide(mut out, n, width)
+            }
+            .Raw(data) => out.push_bytes(data.view_of()),
+        }
+    }
+    out
+}
+
+priv fn canonical(fields: [Field]) -> Vec<u8> {
+    let t = std.tape.zeros()
+    encoded(fields, mut t, false)
+}
+
+/// A number no larger than `max`.
+pub fn up_to(mut t: std.Tape, max: u64) -> u64 {
+    let n = quiqed.engine.gen.number(mut t)
+    if n <= max { n } else if t.bool() { max } else { n % (max + 1) }
+}
+
+priv fn payload(mut t: std.Tape) -> Vec<u8> {
+    let n = quiqed.engine.gen.length(mut t)
+    quiqed.engine.gen.filled(mut t, n)
+}
+
+/// The fields of an ACK after its type, with the path ID of a PATH_ACK before them.
+pub fn draw_ack(mut t: std.Tape, ecn: bool) -> Vec<Field> {
+    let count = match t.pick(10) {
+        0 => 0,
+        7 => t.pick(64),
+        8 => 64 + t.pick(2),
+        9 => if t.pick(10) == 9 { 1_500 } else { 5 },
+        _ => t.pick(4),
+    }
+    // Large enough for as many ranges as were drawn.
+    let largest = if count > 8 { 100_000 + up_to(mut t, TOP - 100_000) } else { quiqed.engine.gen.number(mut t) }
+    let delay = quiqed.engine.gen.number(mut t)
+    let first = if t.pick(4) == 0 { up_to(mut t, largest) } else { up_to(mut t, std.num.min(largest, 30)) }
+    let smallest = largest - first
+    let pairs: Vec<Field> = []
+    let ranges: u64 = 0
+    while ranges < count && smallest >= 2 {
+        let gap = if count > 8 { up_to(mut t, std.num.min(smallest - 2, 5)) } else { up_to(mut t, smallest - 2) }
+        let next = smallest - gap - 2
+        let len = if count > 8 { up_to(mut t, std.num.min(next, 5)) } else { up_to(mut t, next) }
+        pairs.push(int(gap))
+        pairs.push(int(len))
+        smallest = next - len
+        ranges += 1
+    }
+    let out: Vec<Field> = [int(largest), int(delay), int(ranges), int(first)]
+    for field in move pairs {
+        out.push(field)
+    }
+    if ecn {
+        for _ in 0..3 {
+            out.push(int(quiqed.engine.gen.number(mut t)))
+        }
+    }
+    out
+}
+
+priv fn plain(move wire: Vec<Field>) -> Drawn {
+    let value = wire.clone()
+    Drawn { wire, value, open: false }
+}
+
+/// Any frame of RFC 9000 and the DATAGRAM of RFC 9221, within what a sender may write.
+pub fn draw_frame(mut t: std.Tape) -> Drawn {
+    match t.pick(21) {
+        0 => plain([int([0x00u64, 0x01, 0x1e][t.pick(3)])]),
+        1 => {
+            let ecn = t.bool()
+            let wire: Vec<Field> = [int(if ecn { 0x03 } else { 0x02 })]
+            for field in move draw_ack(mut t, ecn) {
+                wire.push(field)
+            }
+            plain(move wire)
+        }
+        2 => plain([int(0x04), int(quiqed.engine.gen.number(mut t)), int(quiqed.engine.gen.number(mut t)), int(quiqed.engine.gen.number(mut t))]),
+        3 => plain([int(0x05), int(quiqed.engine.gen.number(mut t)), int(quiqed.engine.gen.number(mut t))]),
+        4 => {
+            let data = payload(mut t)
+            let offset = up_to(mut t, TOP - data.len())
+            Drawn {
+                wire: [int(0x06), int(offset), int(data.len()), raw(data.view_of())],
+                value: [int(0x06), int(offset), int(data.len()), raw(data.view_of())],
+                open: false,
+            }
+        }
+        5 => {
+            let token = payload(mut t)
+            if token.is_empty() {
+                token.push(9)
+            }
+            plain([int(0x07), int(token.len()), raw(token.view_of())])
+        }
+        6 => {
+            // STREAM, RFC 9000 section 19.8: OFF 0x04, LEN 0x02, FIN 0x01.
+            let bits = t.pick(8)
+            let id = quiqed.engine.gen.number(mut t)
+            let data = payload(mut t)
+            let offset = if bits & 4 != 0 { up_to(mut t, TOP - data.len()) } else { 0 }
+            let wire: Vec<Field> = [int(0x08 + bits), int(id)]
+            if bits & 4 != 0 {
+                wire.push(int(offset))
+            }
+            if bits & 2 != 0 {
+                wire.push(int(data.len()))
+            }
+            wire.push(raw(data.view_of()))
+            Drawn {
+                wire,
+                value: [int(0x08), int(id), int(offset), int(bits & 1), raw(data.view_of())],
+                open: bits & 2 == 0,
+            }
+        }
+        7 => plain([int([0x10u64, 0x14, 0x19][t.pick(3)]), int(quiqed.engine.gen.number(mut t))]),
+        8 => plain([int([0x11u64, 0x15][t.pick(2)]), int(quiqed.engine.gen.number(mut t)), int(quiqed.engine.gen.number(mut t))]),
+        9 => plain([int([0x12u64, 0x13, 0x16, 0x17][t.pick(4)]), int(up_to(mut t, MAX_STREAM_COUNT))]),
+        10 => {
+            let sequence = quiqed.engine.gen.number(mut t)
+            let retire = up_to(mut t, sequence)
+            let len = 1 + t.pick(20)
+            let id = quiqed.engine.gen.filled(mut t, len)
+            let token = quiqed.engine.gen.filled(mut t, 16)
+            plain([int(0x18), int(sequence), int(retire), raw([len.to_u8()]), raw(id.view_of()), raw(token.view_of())])
+        }
+        11 => {
+            let data = quiqed.engine.gen.filled(mut t, 8)
+            plain([int([0x1au64, 0x1b][t.pick(2)]), raw(data.view_of())])
+        }
+        12 => {
+            let application = t.bool()
+            let wire: Vec<Field> = [int(if application { 0x1d } else { 0x1c }), int(quiqed.engine.gen.number(mut t))]
+            if !application {
+                wire.push(int(quiqed.engine.gen.number(mut t)))
+            }
+            let reason = payload(mut t)
+            wire.push(int(reason.len()))
+            wire.push(raw(reason.view_of()))
+            plain(move wire)
+        }
+        13 => {
+            let data = payload(mut t)
+            Drawn { wire: [int(0x30), raw(data.view_of())], value: [int(0x30), raw(data.view_of())], open: true }
+        }
+        14 => {
+            let data = payload(mut t)
+            Drawn {
+                wire: [int(0x31), int(data.len()), raw(data.view_of())],
+                value: [int(0x30), raw(data.view_of())],
+                open: false,
+            }
+        }
+        _ => {
+            let data = payload(mut t)
+            let id = quiqed.engine.gen.number(mut t)
+            let offset = up_to(mut t, TOP - data.len())
+            Drawn {
+                wire: [int(0x0e), int(id), int(offset), int(data.len()), raw(data.view_of())],
+                value: [int(0x08), int(id), int(offset), int(0), raw(data.view_of())],
+                open: false,
+            }
+        }
+    }
+}
+
+/// The fields of an ACK after its type, as a reader of the parsed value finds them.
+pub fn ack_fields(ack: Ack, mut out: Vec<Field>) {
+    let ranges = ack.ranges()
+    let .Some(top) = ranges.next() else { return }
+    out.push(int(top.largest))
+    out.push(int(ack.delay))
+    out.push(int(ack.range_count))
+    out.push(int(top.largest - top.smallest))
+    let below = top.smallest
+    while ranges.next() is .Some(range) {
+        out.push(int(below - range.largest - 2))
+        out.push(int(range.largest - range.smallest))
+        below = range.smallest
+    }
+    if ack.ecn is .Some(counts) {
+        out.push(int(counts.ect0))
+        out.push(int(counts.ect1))
+        out.push(int(counts.ce))
+    }
+}
+
+priv fn fields_of(frame: Frame) -> Vec<Field> {
+    let out: Vec<Field> = []
+    match frame {
+        .Padding => out.push(int(0x00)),
+        .Ping => out.push(int(0x01)),
+        .Ack(ack) => {
+            out.push(int(if ack.ecn.is_some() { 0x03 } else { 0x02 }))
+            ack_fields(ack, mut out)
+        }
+        .ResetStream { id, code, final_size } => {
+            out = [int(0x04), int(id), int(code), int(final_size)]
+        }
+        .StopSending { id, code } => out = [int(0x05), int(id), int(code)],
+        .Crypto { offset, data } => out = [int(0x06), int(offset), int(data.len()), raw(data)],
+        .NewToken { token } => out = [int(0x07), int(token.len()), raw(token)],
+        .Stream(s) => out = [int(0x08), int(s.id), int(s.offset), int(if s.fin { 1 } else { 0 }), raw(s.data)],
+        .MaxData(limit) => out = [int(0x10), int(limit)],
+        .MaxStreamData { id, limit } => out = [int(0x11), int(id), int(limit)],
+        .MaxStreams { bidi, limit } => out = [int(if bidi { 0x12 } else { 0x13 }), int(limit)],
+        .DataBlocked(limit) => out = [int(0x14), int(limit)],
+        .StreamDataBlocked { id, limit } => out = [int(0x15), int(id), int(limit)],
+        .StreamsBlocked { bidi, limit } => out = [int(if bidi { 0x16 } else { 0x17 }), int(limit)],
+        .NewConnectionId { sequence, retire_prior, cid, reset_token } => {
+            out = [int(0x18), int(sequence), int(retire_prior), raw([cid.len().to_u8()]), raw(cid), raw(reset_token)]
+        }
+        .RetireConnectionId(sequence) => out = [int(0x19), int(sequence)],
+        .PathChallenge(data) => out = [int(0x1a), raw(data)],
+        .PathResponse(data) => out = [int(0x1b), raw(data)],
+        .ConnectionClose { application, code, frame_type, reason } => {
+            out = [int(if application { 0x1d } else { 0x1c }), int(code)]
+            if frame_type is .Some(kind) {
+                out.push(int(kind))
+            }
+            out.push(int(reason.len()))
+            out.push(raw(reason))
+        }
+        .HandshakeDone => out.push(int(0x1e)),
+        .Datagram(data) => out = [int(0x30), raw(data)],
+    }
+    out
+}
+
+/// What the reader makes of the first frame of `data`, and how many bytes it says it used.
+priv fn read(data: [u8]) -> Option<(Vec<Field>, u64)> {
+    try {
+        let parsed = parse(data)?
+        .Some((fields_of(parsed.0), parsed.1))
+    } catch {
+        _ => .None
+    }
+}
+
+/// A frame that says what `value` says, in the form this library writes.
+priv fn rewritten(value: [Field]) -> Vec<u8> {
+    let wire: Vec<Field> = []
+    for field in value {
+        wire.push(field.clone())
+    }
+    if wire[0] == int(0x08) && wire.len() == 5 {
+        // id, offset, fin, data: the FIN bit is part of the type and a length goes before the data.
+        let fin = if wire[3] == int(1) { 1 } else { 0 }
+        wire[0] = int(0x0e + fin)
+        if wire[4] is .Raw(data) {
+            wire[3] = int(data.len())
+        }
+    } else if wire[0] == int(0x30) {
+        if wire[1] is .Raw(data) {
+            let len = data.len()
+            wire.insert(1, int(len)) ?? ()
+            wire[0] = int(0x31)
+        }
+    }
+    canonical(wire.view_of())
+}
+
+test "a written frame is read back as the same value" {
+    verify.property(seed: 9000, trials: 4000) { mut t =>
+        let drawn = draw_frame(mut t)
+        let data = encoded(drawn.wire.view_of(), mut t, false)
+        let len = data.len()
+        // What follows a frame is not part of it.
+        if !drawn.open {
+            let after = quiqed.engine.gen.noise(mut t, 6)
+            data.push_bytes(after.view_of())
+        }
+        t.show("bytes", quiqed.engine.gen.hex(data.view_of()))
+        read(data.view_of()) is .Some((value, used)) && value == drawn.value && used == len
+    }
+}
+
+test "a number written longer than it needs says the same" {
+    verify.property(seed: 16, trials: 3000) { mut t =>
+        let drawn = draw_frame(mut t)
+        let data = encoded(drawn.wire.view_of(), mut t, true)
+        t.show("bytes", quiqed.engine.gen.hex(data.view_of()))
+        read(data.view_of()) is .Some((value, used)) && value == drawn.value && used == data.len()
+    }
+}
+
+priv fn input(mut t: std.Tape) -> Vec<u8> {
+    let first = draw_frame(mut t)
+    let second = draw_frame(mut t)
+    let wide = t.pick(4) == 3
+    let a = encoded(first.wire.view_of(), mut t, wide)
+    let b = encoded(second.wire.view_of(), mut t, false)
+    match t.pick(8) {
+        0 => quiqed.engine.gen.noise(mut t, 40),
+        1 => {
+            // A frame type that the reader knows, and anything behind it.
+            let out: Vec<u8> = [t.pick(0x32).to_u8()]
+            let rest = quiqed.engine.gen.noise(mut t, 40)
+            out.push_bytes(rest.view_of())
+            out
+        }
+        _ => quiqed.engine.gen.damaged(mut t, a.view_of(), b.view_of()),
+    }
+}
+
+// The law for any bytes that are read as a frame: no byte after those used takes part, what was
+// read can be written again, and the same type written again never takes more bytes. Where it
+// takes the same number it is the same bytes: only longer varints may differ (RFC 9000 section 16).
+priv fn honest(data: [u8]) -> bool {
+    let .Some((value, used)) = read(data) else { return true }
+    if used == 0 || used > data.len() {
+        return false
+    }
+    if !(read(data[..used]) is .Some((again, n)) && again == value && n == used) {
+        return false
+    }
+    let out = rewritten(value.view_of())
+    if !(read(out.view_of()) is .Some((back, n)) && back == value && n == out.len()) {
+        return false
+    }
+    out[0] != data[0] || out.len() < used || out.len() == used && out.view_of() == data[..used]
+}
+
+test "any bytes that are read can be written again" {
+    verify.property(seed: 19, trials: 6000) { mut t =>
+        let data = input(mut t)
+        t.show("bytes", quiqed.engine.gen.hex(data.view_of()))
+        honest(data.view_of())
+    }
+}
+
+// The count of ranges is not bounded by anything but the bytes that carry them: a reader that
+// trusted it would loop for 2^62 rounds, which the timeout of the test would end.
+test "an ACK takes work by its bytes, not by its count" {
+    verify.property(seed: 3, trials: 1000) { mut t =>
+        let largest = quiqed.engine.gen.number(mut t)
+        let count = std.num.max(quiqed.engine.gen.number(mut t), 40)
+        let data: Vec<u8> = [if t.bool() { 2 } else { 3 }]
+        for n in [largest, 0u64, count, 0u64] {
+            put_varint_wide(mut data, n, 8)
+        }
+        let pairs = t.pick(32)
+        for _ in 0..pairs {
+            data.push(0)
+        }
+        t.show("bytes", quiqed.engine.gen.hex(data.view_of()))
+        read(data.view_of()).is_none()
+    }
+}
+
+priv fn walk(data: [u8]) {
+    try {
+        let parsed = parse(data)?
+        if parsed.0 is .Ack(ack) {
+            let ranges = ack.ranges()
+            while ranges.next() is .Some(_) {}
+        }
+    } catch {
+        _ => {}
+    }
+    // The path frames read their ACK through this, from the place after the path ID.
+    let start = std.num.min(data.len(), 2)
+    try {
+        let at = start
+        let _ = parse_ack(data, data.len() % 2 == 0, mut at)?
+    } catch {
+        _ => {}
+    }
+}
+
+priv fn inputs(mut t: std.Tape) -> Vec<Vec<u8>> {
+    t.vec(200) { mut t => input(mut t) }
+}
+
+test "no bytes make the frame reader trap" {
+    provide { std.sys.Host } {
+        for seed in 0..20u64 {
+            let t = quiqed.engine.gen.tape(seed)
+            for data in inputs(mut t) {
+                std.sys.Stdio.eprintln(quiqed.engine.gen.hex(data.view_of()))
+                walk(data.view_of())
+            }
+        }
+    }
+}

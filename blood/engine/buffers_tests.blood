@@ -1,0 +1,379 @@
+namespace quiqed.engine.buffers
+
+// The send buffer against a byte string and what has become of each of its bytes, and the
+// receive buffer against a byte string and which of its bytes have arrived.
+
+priv const NEVER: u8 = 0
+priv const FLYING: u8 = 1
+priv const LOST: u8 = 2
+priv const ACKED: u8 = 3
+
+priv struct Sending {
+    bytes: Vec<u8>
+    // What has become of each byte.
+    state: Vec<u8>
+    sent: u64
+    finished: bool
+    fin_sent: bool
+    fin_lost: bool
+    fin_acked: bool
+    flying: Vec<Chunk>
+}
+
+priv fn Sending.first_lost(m: Sending) -> Option<u64> {
+    for i in 0..m.state.len() {
+        if m.state[i] == LOST {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn Sending.fin_owed(m: Sending) -> bool {
+    m.finished && !m.fin_acked && m.sent == m.bytes.len() && (m.fin_lost || !m.fin_sent)
+}
+
+priv fn Sending.owes(m: Sending, limit: u64) -> bool {
+    m.first_lost().is_some() || m.sent < m.bytes.len() && m.sent < limit || m.fin_owed()
+}
+
+// What has to hold of a chunk that the buffer gives out, and what it then means.
+priv fn Sending.takes(mut m: Sending, chunk: Chunk, max: u64, limit: u64) -> bool {
+    if chunk.len > max || chunk.offset + chunk.len > m.bytes.len() {
+        return false
+    }
+    if chunk.fin && !(m.finished && !m.fin_acked && chunk.offset + chunk.len == m.bytes.len()) {
+        return false
+    }
+    if chunk.len == 0 {
+        if !(chunk.fin && chunk.offset == m.bytes.len() && m.fin_owed() && m.first_lost().is_none()) {
+            return false
+        }
+    } else if m.first_lost() is .Some(at) {
+        // What is lost goes first, from the lowest byte.
+        if chunk.offset != at {
+            return false
+        }
+        for i in chunk.offset..chunk.offset + chunk.len {
+            if m.state[i] != LOST {
+                return false
+            }
+            m.state[i] = FLYING
+        }
+    } else {
+        // New bytes are the next ones, and none beyond the limit.
+        if chunk.offset != m.sent || chunk.offset + chunk.len > limit {
+            return false
+        }
+        for i in chunk.offset..chunk.offset + chunk.len {
+            m.state[i] = FLYING
+        }
+        m.sent += chunk.len
+    }
+    if chunk.fin {
+        m.fin_sent = true
+        m.fin_lost = false
+    }
+    m.flying.push(chunk)
+    true
+}
+
+priv fn Sending.acked(mut m: Sending, chunk: Chunk) {
+    for i in chunk.offset..chunk.offset + chunk.len {
+        m.state[i] = ACKED
+    }
+    if chunk.fin {
+        m.fin_acked = true
+        m.fin_lost = false
+    }
+}
+
+priv fn Sending.lost(mut m: Sending, chunk: Chunk) {
+    for i in chunk.offset..chunk.offset + chunk.len {
+        if m.state[i] != ACKED {
+            m.state[i] = LOST
+        }
+    }
+    if chunk.fin && !m.fin_acked {
+        m.fin_lost = true
+    }
+}
+
+priv fn Sending.agrees(m: Sending, s: SendBuffer, limit: u64) -> bool {
+    let done_to: u64 = 0
+    while done_to < m.state.len() && m.state[done_to] == ACKED {
+        done_to += 1
+    }
+    let lost: u64 = 0
+    for i in 0..m.state.len() {
+        if m.state[i] == LOST {
+            lost += 1
+        }
+    }
+    s.end() == m.bytes.len()
+        && s.sent() == m.sent
+        && s.buffered() == m.bytes.len() - done_to
+        && s.unsent() == m.bytes.len() - m.sent + lost
+        && s.pending(limit) == m.owes(limit)
+        && s.done() == (m.finished && m.fin_acked && done_to == m.bytes.len())
+}
+
+priv fn sending() -> Sending {
+    Sending { bytes: [], state: [], sent: 0, finished: false, fin_sent: false, fin_lost: false, fin_acked: false, flying: [] }
+}
+
+// One poll, checked. `.None` when something does not hold.
+priv fn poll(mut s: SendBuffer, mut m: Sending, max: u64, limit: u64) -> Option<bool> {
+    let owed = m.owes(limit)
+    match s.poll(max, limit) {
+        .Some(chunk) => {
+            if !m.takes(chunk, max, limit) {
+                return .None
+            }
+            let out: Vec<u8> = Vec.filled(chunk.len, 0u8)
+            s.copy_to(chunk.offset, mut out)
+            if out.view_of() != m.bytes[chunk.offset..chunk.offset + chunk.len] {
+                return .None
+            }
+            .Some(true)
+        }
+        .None => {
+            // Nothing that is owed is held back, unless there is no room for a byte of it.
+            if owed && (max > 0 || m.first_lost().is_none() && m.fin_owed()) {
+                return .None
+            }
+            .Some(false)
+        }
+    }
+}
+
+test "a send buffer gives out what is owed, the lost bytes first, and all of it in the end" {
+    verify.property(seed: 3, trials: 2000) { mut t =>
+        let s = SendBuffer.new()
+        let m = sending()
+        let limit = t.pick(40)
+        let steps = t.pick(60)
+        for _ in 0..steps {
+            match t.pick(8) {
+                0 => {
+                    let n = t.pick(30)
+                    let data: Vec<u8> = []
+                    for _ in 0..n {
+                        data.push(((m.bytes.len() + data.len()) % 251).to_u8())
+                    }
+                    t.show("write", n)
+                    s.write(data.view_of())
+                    if !m.finished {
+                        for b in data {
+                            m.bytes.push(b)
+                            m.state.push(NEVER)
+                        }
+                    }
+                }
+                1 => {
+                    t.show("finish", true)
+                    s.finish()
+                    m.finished = true
+                }
+                2 | 3 => {
+                    let max = t.pick(20)
+                    t.show("poll", max)
+                    if poll(mut s, mut m, max, limit).is_none() {
+                        return false
+                    }
+                }
+                4 | 5 => {
+                    if !m.flying.is_empty() {
+                        let at = t.pick(m.flying.len())
+                        let chunk = m.flying[at]
+                        // A copy may still be acknowledged after it was taken for lost.
+                        if t.pick(4) != 3 {
+                            let _ = m.flying.try_remove(at)
+                        }
+                        t.show("acked", "${chunk}")
+                        s.acked(chunk)
+                        m.acked(chunk)
+                    }
+                }
+                6 => {
+                    if !m.flying.is_empty() {
+                        let at = t.pick(m.flying.len())
+                        let chunk = m.flying[at]
+                        t.show("lost", "${chunk}")
+                        s.lost(chunk)
+                        m.lost(chunk)
+                    }
+                }
+                _ => {
+                    let more = t.pick(30)
+                    limit += more
+                    t.show("limit", limit)
+                }
+            }
+            if !m.agrees(s, limit) {
+                return false
+            }
+        }
+        // Everything under way is lost, and from then on every chunk arrives.
+        for chunk in m.flying.clone() {
+            s.lost(chunk)
+            m.lost(chunk)
+        }
+        m.flying.clear()
+        limit = std.num.max(limit, m.bytes.len())
+        let rounds: u64 = 0
+        while rounds < 2000 {
+            match poll(mut s, mut m, 7, limit) {
+                .Some(true) => {
+                    let chunk = m.flying[m.flying.len() - 1]
+                    s.acked(chunk)
+                    m.acked(chunk)
+                }
+                .Some(false) => break,
+                .None => return false,
+            }
+            rounds += 1
+        }
+        m.agrees(s, limit) && s.done() == m.finished && s.buffered() == 0 && !s.pending(limit)
+    }
+}
+
+priv struct Receiving {
+    // Which bytes of the stream have arrived.
+    here: Vec<bool>
+    read_to: u64
+    highest: u64
+    last: Option<u64>
+}
+
+priv fn byte_of(at: u64) -> u8 {
+    ((at * 7 + 3) % 251).to_u8()
+}
+
+priv fn Receiving.readable(m: Receiving) -> u64 {
+    let end = m.read_to
+    while end < m.here.len() && m.here[end] {
+        end += 1
+    }
+    end - m.read_to
+}
+
+priv fn Receiving.agrees(m: Receiving, r: RecvBuffer) -> bool {
+    r.readable() == m.readable() && r.offset() == m.read_to && r.highest() == m.highest
+        && r.finished() == (m.last == .Some(m.read_to) && m.highest == m.read_to)
+}
+
+priv const STREAM: u64 = 64
+
+priv fn inserted(mut r: RecvBuffer, offset: u64, data: [u8], fin: bool) -> Result<u64, quiqed.engine.stream.StreamError> {
+    try {
+        .Ok(r.insert(offset, data, fin)?)
+    } catch {
+        e => .Err(e)
+    }
+}
+
+priv fn reset_to(mut r: RecvBuffer, size: u64) -> Result<u64, quiqed.engine.stream.StreamError> {
+    try {
+        .Ok(r.reset(size)?)
+    } catch {
+        e => .Err(e)
+    }
+}
+
+// RFC 9000 sections 4.5 and 2.2: bytes may come in any order and more than once, are read in
+// order, and the final size neither changes nor lies below a byte that has arrived.
+test "a receive buffer reads the stream in order and keeps the final size" {
+    verify.property(seed: 45, trials: 3000) { mut t =>
+        let r = RecvBuffer.new()
+        let m = Receiving { here: Vec.filled(STREAM, false), read_to: 0, highest: 0, last: .None }
+        let steps = t.pick(40)
+        for _ in 0..steps {
+            match t.pick(6) {
+                0 | 1 | 2 => {
+                    let offset = t.pick(STREAM + 1)
+                    let len = t.pick(std.num.min(STREAM - offset, 20) + 1)
+                    let fin = t.pick(5) == 4
+                    let data: Vec<u8> = []
+                    for i in offset..offset + len {
+                        data.push(byte_of(i))
+                    }
+                    let end = offset + len
+                    t.show("insert", "${(offset, len, fin)}")
+                    let wrong = match m.last {
+                        .Some(size) => end > size || fin && end != size,
+                        .None => fin && end < m.highest,
+                    }
+                    let got = inserted(mut r, offset, data.view_of(), fin)
+                    if wrong {
+                        if got != .Err(.FinalSize) {
+                            return false
+                        }
+                    } else {
+                        if got != .Ok(std.num.max(m.highest, end) - m.highest) {
+                            return false
+                        }
+                        m.highest = std.num.max(m.highest, end)
+                        if fin {
+                            m.last = .Some(end)
+                        }
+                        for i in offset..end {
+                            m.here[i] = true
+                        }
+                    }
+                }
+                3 => {
+                    let size = t.pick(STREAM + 3)
+                    t.show("reset", size)
+                    let wrong = size < m.highest || m.last.is_some() && m.last != .Some(size)
+                    let got = reset_to(mut r, size)
+                    if wrong {
+                        if got != .Err(.FinalSize) {
+                            return false
+                        }
+                    } else {
+                        if got != .Ok(size - m.highest) {
+                            return false
+                        }
+                        m.highest = size
+                        m.last = .Some(size)
+                    }
+                }
+                _ => {
+                    let room = t.pick(24)
+                    let out: Vec<u8> = Vec.filled(room, 0u8)
+                    let expected = std.num.min(m.readable(), room)
+                    t.show("read", room)
+                    if r.read(mut out) != expected {
+                        return false
+                    }
+                    for i in 0..expected {
+                        if out[i] != byte_of(m.read_to + i) {
+                            return false
+                        }
+                    }
+                    m.read_to += expected
+                }
+            }
+            if !m.agrees(r) {
+                return false
+            }
+        }
+        true
+    }
+}
+
+test "no offset past the last byte of a stream is taken" {
+    verify.property(seed: 46, trials: 1000) { mut t =>
+        let r = RecvBuffer.new()
+        let len = t.pick(8)
+        let data: Vec<u8> = Vec.filled(len, 1u8)
+        let offset = if t.bool() {
+            quiqed.engine.core.MAX_VARINT - len + 1 + t.pick(3)
+        } else {
+            std.num.max(t.draw<u64>(), quiqed.engine.core.MAX_VARINT + 1)
+        }
+        inserted(mut r, offset, data.view_of(), t.bool()) == .Err(.Offset) && r.highest() == 0
+            && reset_to(mut r, std.num.max(offset, quiqed.engine.core.MAX_VARINT + 1)) == .Err(.Offset)
+    }
+}

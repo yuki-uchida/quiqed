@@ -1,0 +1,471 @@
+namespace quiqed.peer
+
+// The program `peer` of docs/endpoint.md: a server and a client of hq-interop on the Blood
+// library alone, from the cryptography up to the UDP driver.
+
+const ALPN: str = "hq-interop"
+// Byte i of an answer is i % 251.
+const PERIOD: u64 = 251
+const CHUNK: u64 = 65536
+const CID_LEN: u64 = 8
+// Random bytes that a connection has at hand.
+const STOCK: u64 = 16384
+// How often the server looks whether its input has ended, in microseconds.
+const INPUT_CHECK: u64 = 50_000
+
+priv struct Failure {
+    reason: str
+}
+
+// Random bytes of the operating system (std.sys.Random), drawn ahead: the traits of TLS and of the
+// engine have no `needs`, so nothing can ask the system from inside a connection. Every turn of the
+// program stocks each connection again, long before it runs out.
+priv struct Stock {
+    bytes: Vec<u8>
+}
+
+impl quiqed.tls.signature.Random for Stock {
+    fn fill(mut s: Stock, mut out: [u8]) {
+        // Without random bytes nothing may be sent.
+        assert s.bytes.len() >= out.len()
+        for i in 0..out.len() {
+            out[i] = s.bytes.pop() ?? 0
+        }
+    }
+}
+
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Failure } {
+    try {
+        std.sys.Random.bytes(n)?
+    } catch {
+        _ => fail Failure { reason: "the system gives no random bytes" },
+    }
+}
+
+// Stocks a connection again once half of its random bytes are gone.
+priv fn restock(
+    mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Stock>>,
+) needs { std.sys.Random } fails { Failure } {
+    let used: u64 = 0
+    c.tls.with_source { (mut s: Stock) -> () => used = STOCK - s.bytes.len() }
+    if used > STOCK / 2 {
+        let drawn = random_bytes(used)?
+        c.tls.with_source { (mut s: Stock) -> () => s.bytes.push_bytes(drawn.view_of()) }
+    }
+}
+
+priv fn config(paths: u64) -> quiqed.engine.connection.Config {
+    let c = quiqed.engine.connection.Config.new()
+    c.max_paths = paths.to_u32()
+    c
+}
+
+// The data from any offset is a slice of this block: its byte at `offset % PERIOD`, and on.
+priv fn pattern() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(PERIOD + CHUNK)
+    for i in 0..PERIOD + CHUNK {
+        out.push((i % PERIOD).to_u8())
+    }
+    out
+}
+
+priv fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Failure } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail Failure { reason: "cannot read $path" },
+    }
+}
+
+priv fn number(text: str) -> u64 fails { Failure } {
+    try {
+        std.num.parse_u64(text)?
+    } catch {
+        _ => fail Failure { reason: "not a number: $text" },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The server
+// ---------------------------------------------------------------------------
+
+// One stream of a client: its request, then what of the answer is written.
+priv struct Answer {
+    connection: quiqed.net.endpoint.Handle
+    stream: u64
+    request: std.bytes.Bytes
+    size: Option<u64>
+    sent: u64
+    done: bool
+}
+
+// Reads the request and writes as much of the answer as the stream takes.
+priv fn Answer.go_on(
+    mut a: Answer,
+    mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Stock>>,
+    data: [u8],
+    mut buf: Vec<u8>,
+) {
+    try {
+        while a.size.is_none() {
+            match c.streams.read(a.stream, mut buf.slice_mut(0, buf.len()))? {
+                .Data(n) => a.request.push_bytes(buf.view_of()[..n]),
+                .Blocked => return,
+                .Finished => a.size = .Some(requested(a.request.view_of())?),
+            }
+            if a.request.len() > 1024 {
+                a.done = true
+                return
+            }
+        }
+        let size = a.size ?? 0
+        while a.sent < size {
+            let from = a.sent % PERIOD
+            let n = std.num.min(size - a.sent, CHUNK)
+            let wrote = c.streams.write(a.stream, data[from..from + n])?
+            a.sent += wrote
+            if wrote < n {
+                return
+            }
+        }
+        c.streams.finish(a.stream)?
+        a.done = true
+    } catch {
+        // The client gave the stream up, or asked for something else.
+        _ => a.done = true,
+    }
+}
+
+// The size in "GET /size" and a line end.
+priv fn requested(request: [u8]) -> u64 fails { std.Malformed, std.Overflow } {
+    let line = std.text.from_utf8_slice(request)?
+    if !line.starts_with("GET /") {
+        fail std.Malformed { at: 0 }
+    }
+    std.num.parse_u64(line[5..line.len()].trim())?
+}
+
+priv fn wait_for_end_of_input(ended: std.sync.Atomic<bool>) needs { std.sys.Stdio } {
+    let sink = std.bytes.Bytes.new()
+    loop {
+        sink.clear()
+        if (std.sys.Stdio.read_in(mut sink) ?? 0) == 0 {
+            break
+        }
+    }
+    ended.store(true, .Release)
+}
+
+priv fn server(listen: str, certificates: str, key: str, paths: u64) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { Failure, std.sys.IoError, std.Malformed } {
+    let chain: Vec<Vec<u8>> = Vec.new()
+    for path in certificates.split(",") {
+        chain.push(read_file(path)?)
+    }
+    let .Some(signing) = quiqed.tls.signature.SigningKey.from_pkcs8(read_file(key)?.view_of()) else {
+        fail Failure { reason: "no usable private key in $key" }
+    }
+    let tls = quiqed.tls.session.ServerConfig { chain, key: signing, alpn: [std.bytes.of_str(ALPN)] }
+    let endpoint: quiqed.net.endpoint.Endpoint<quiqed.tls.session.Tls<Stock>> =
+        quiqed.net.endpoint.Endpoint.new(.Some(config(paths)))
+    let driver = quiqed.net.udp.Driver.new(move endpoint)?
+    defer quiqed.net.udp.Driver.close(move driver)
+    let socket = driver.bind(listen)?
+    let port = driver.local_address(socket)?.port
+    let host = listen.split(":")[0].clone()
+    std.sys.Stdio.write_out(std.bytes.of_str("listening $host:$port\n").view_of())?
+
+    let data = pattern()
+    let buf: Vec<u8> = Vec.filled(CHUNK, 0u8)
+    let connections: Vec<quiqed.net.endpoint.Handle> = Vec.new()
+    let answers: Vec<Answer> = Vec.new()
+    let ended = std.sync.Atomic.new(false)
+    scope {
+        let reader = fork { wait_for_end_of_input(ended) }
+        defer std.tasks.Task.join_ok(move reader)
+        while !ended.load(.Acquire) {
+            driver.step(driver.now() + INPUT_CHECK)?
+            while driver.endpoint.incoming(random_bytes(CID_LEN)?) is .Some(attempt) {
+                let random = Stock { bytes: random_bytes(STOCK)? }
+                let session = quiqed.tls.session.Tls.server(tls, attempt.params.clone(), attempt.original.view_of(), move random)
+                let now = driver.now()
+                connections.push(driver.endpoint.accept(move attempt, move session, now))
+            }
+            while driver.endpoint.event() is .Some((handle, event)) {
+                if event is .Drained {
+                    connections.retain { c => c != handle }
+                    answers.retain { a => a.connection != handle }
+                }
+            }
+            for handle in connections {
+                let turn = driver.endpoint.connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Stock>>) -> Result<Vec<u64>, Failure> =>
+                    try {
+                        restock(mut c)?
+                        let ids: Vec<u64> = Vec.new()
+                        while c.streams.accept(.Bi) is .Some(id) {
+                            ids.push(id)
+                        }
+                        ids
+                    }
+                }
+                let .Some(accepted) = turn else { continue }
+                for stream in accepted? {
+                    answers.push(Answer { connection: handle, stream, request: std.bytes.Bytes.new(), size: .None, sent: 0, done: false })
+                }
+            }
+            for a in mut answers {
+                let handle = a.connection
+                let _ = driver.endpoint.connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Stock>>) -> () =>
+                    a.go_on(mut c, data.view_of(), mut buf)
+                }
+            }
+            answers.retain { a => !a.done }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The client
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Fetch {
+    stream: u64
+    got: u64
+    done: bool
+}
+
+@derive(Copy)
+priv struct Request {
+    streams: u64
+    size: u64
+}
+
+// Opens the streams that the server allows and reads what has arrived; true once all is there.
+priv fn fetch(
+    mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Stock>>,
+    request: Request,
+    mut fetches: Vec<Fetch>,
+    data: [u8],
+    mut buf: Vec<u8>,
+) -> bool fails { Failure } {
+    try {
+        while fetches.len() < request.streams {
+            let .Some(stream) = c.streams.open(.Bi) else { break }
+            let line = std.bytes.of_str("GET /${request.size}\r\n")
+            if c.streams.write(stream, line.view_of())? != line.len() {
+                fail Failure { reason: "the stream does not take the request" }
+            }
+            c.streams.finish(stream)?
+            fetches.push(Fetch { stream, got: 0, done: false })
+        }
+        let all = fetches.len() == request.streams
+        for f in mut fetches {
+            while !f.done {
+                match c.streams.read(f.stream, mut buf.slice_mut(0, buf.len()))? {
+                    .Data(n) => {
+                        let from = f.got % PERIOD
+                        if !std.slice.eq(buf.view_of()[..n], data[from..from + n]) {
+                            fail Failure { reason: "wrong data after ${f.got} bytes" }
+                        }
+                        f.got += n
+                    }
+                    .Blocked => break,
+                    .Finished => {
+                        if f.got != request.size {
+                            fail Failure { reason: "${f.got} bytes instead of ${request.size}" }
+                        }
+                        f.done = true
+                    }
+                }
+            }
+            all = all && f.done
+        }
+        all
+    } catch {
+        quiqed.engine.streams.WriteError.Closed
+        | quiqed.engine.streams.WriteError.Stopped(_)
+        | quiqed.engine.streams.WriteError.InvalidStream => fail Failure { reason: "the server does not take the request" },
+        quiqed.engine.streams.ReadError.Closed
+        | quiqed.engine.streams.ReadError.Reset(_)
+        | quiqed.engine.streams.ReadError.InvalidStream => fail Failure { reason: "the server broke off a stream" },
+        Failure { reason } => fail Failure { reason },
+    }
+}
+
+priv fn why(reason: quiqed.engine.connection.Reason) -> str {
+    match reason {
+        .Local(close) => "closed the connection with error ${close.code}",
+        .Peer(close) => "the server closed the connection with error ${close.code}",
+        .TimedOut => "the connection timed out",
+        .Reset => "the server has lost the connection",
+        .VersionMismatch => "the server does not speak QUIC version 1",
+    }
+}
+
+// The name of the certificate: an IPv4 address or a DNS name.
+priv fn server_name(text: str) -> quiqed.tls.x509.Name {
+    try {
+        match std.sys.SocketAddr.parse("$text:0")? {
+            .V4 { ip, .. } => {
+                let bytes: Vec<u8> = Vec.new()
+                for shift in [24u32, 16, 8, 0] {
+                    bytes.push(((ip.addr >> shift) & 0xff).to_u8())
+                }
+                .Ip(bytes)
+            }
+            _ => .Dns(std.bytes.of_str(text)),
+        }
+    } catch {
+        _ => .Dns(std.bytes.of_str(text)),
+    }
+}
+
+priv fn client(address: str, name: str, root: str, request: Request, locals: [str]) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+} fails { Failure, std.sys.IoError, std.Malformed } {
+    let tls = quiqed.tls.session.ClientConfig {
+        trust: .Roots([read_file(root)?]),
+        name: server_name(name),
+        alpn: [std.bytes.of_str(ALPN)],
+        now: (std.time.wall_ns() / 1_000_000_000).to_u64(),
+    }
+    let peer = quiqed.net.udp.from_socket(std.sys.SocketAddr.parse(address)?)
+    let settings = config(1 + locals.len())
+    let endpoint: quiqed.net.endpoint.Endpoint<quiqed.tls.session.Tls<Stock>> =
+        quiqed.net.endpoint.Endpoint.new(.None)
+    let driver = quiqed.net.udp.Driver.new(move endpoint)?
+    defer quiqed.net.udp.Driver.close(move driver)
+    // Socket 0 carries the first path, the others one more each.
+    let _ = driver.bind("127.0.0.1:0")?
+    for local in locals {
+        let _ = driver.bind(local)?
+    }
+
+    let began = std.sys.Clock.now()
+    let start = quiqed.net.endpoint.Endpoint.prepare(settings, random_bytes(CID_LEN)?, random_bytes(CID_LEN)?)
+    let random = Stock { bytes: random_bytes(STOCK)? }
+    let session = quiqed.tls.session.Tls.client(tls, start.params.clone(), start.original.view_of(), move random)
+    let now = driver.now()
+    let handle = driver.endpoint.connect(move settings, move start, move session, 0, peer, now)
+
+    let data = pattern()
+    let buf: Vec<u8> = Vec.filled(CHUNK, 0u8)
+    let fetches: Vec<Fetch> = Vec.new()
+    let connected = false
+    let complete = false
+    let paths: u64 = 1
+    loop {
+        driver.step(std.u64.MAX)?
+        while driver.endpoint.event() is .Some((_, event)) {
+            match event {
+                .Connected => connected = true,
+                .Closed(reason) => {
+                    if !complete {
+                        fail Failure { reason: why(reason) }
+                    }
+                }
+                .Drained => return,
+                _ => {}
+            }
+        }
+        if !connected || complete {
+            continue
+        }
+        // Refused until the server has sent connection IDs for one more path. A path that it never
+        // allows stays unused, and the others carry the download.
+        while paths <= locals.len() {
+            let now = driver.now()
+            let opened = try driver.endpoint.open_path(now, handle, paths.to_u32(), peer)
+            if opened.is_err() {
+                break
+            }
+            paths += 1
+        }
+        let fetched = driver.endpoint.connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Stock>>) -> Result<bool, Failure> =>
+            try {
+                restock(mut c)?
+                fetch(mut c, request, mut fetches, data.view_of(), mut buf)?
+            }
+        }
+        if fetched is .Some(result) {
+            complete = result?
+        }
+        if complete {
+            let ms = (std.sys.Clock.now() - began) / 1_000_000
+            let bytes = request.streams * request.size
+            std.sys.Stdio.write_out(std.bytes.of_str("ok $bytes $ms\n").view_of())?
+            let now = driver.now()
+            let _ = driver.endpoint.connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Stock>>) -> () =>
+                c.close(now, 0, b"")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The command line
+// ---------------------------------------------------------------------------
+
+priv fn run(args: [str]) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} fails { Failure, std.sys.IoError, std.Malformed } {
+    if args.len() >= 4 && args[0] == "server" && (args.len() == 4 || args.len() == 6 && args[4] == "--paths") {
+        let paths = if args.len() == 6 { number(args[5])? } else { 1 }
+        server(args[1], args[2], args[3], paths)?
+    } else if args.len() >= 6 && args[0] == "client" && args.len() % 2 == 0 {
+        let locals: Vec<str> = Vec.new()
+        let i: u64 = 6
+        while i < args.len() {
+            if args[i] != "--local" {
+                fail Failure { reason: "wrong arguments, see docs/endpoint.md" }
+            }
+            locals.push(args[i + 1].clone())
+            i += 2
+        }
+        let request = Request { streams: number(args[4])?, size: number(args[5])? }
+        client(args[1], args[2], args[3], request, locals.view_of())?
+    } else {
+        fail Failure { reason: "wrong arguments, see docs/endpoint.md" }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            run(std.os.args().view_of())?
+            0
+        } catch {
+            Failure { reason } => {
+                std.sys.Stdio.eprintln(reason)
+                1
+            }
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("network: $kind $path")
+                1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("not an address")
+                1
+            }
+        }
+    }
+}

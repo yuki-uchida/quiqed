@@ -28,7 +28,7 @@ CHECKS = {
     "Blood answers of the specifications": lambda: run(sys.executable, "spec/check.py", "blood", "--only", "hash,aead,curve,rsa,mlkem,tls,x509"),
     "Rattle and Blood give the same answers": lambda: run(sys.executable, "spec/check.py", "rattle", "blood", "--random", "4000"),
     "Rattle and Blood give the same answers on random certificates": lambda: run(sys.executable, "spec/check.py", "rattle", "blood", "--random-x509", "12000"),
-    "Blood tests": lambda: run(TOOLS / "bin/blood.exe", "test", cwd=ROOT / "blood"),
+    "Blood tests": lambda: run(TOOLS / "bin/blood.exe", "test", "--release", cwd=ROOT / "blood"),
     "AnTT proofs": lambda: run(TOOLS / "antt-x86_64-windows/antt.exe", "check", "proof", "--no-cache"),
     "receive model matches Rattle": lambda: run(sys.executable, "proof/check_receive.py"),
     "receive check finds a broken set": lambda: run(sys.executable, "proof/check_receive.py", "--mutate"),
@@ -45,6 +45,13 @@ CHECKS = {
     "Blood port matches Rattle": lambda: run(sys.executable, "interop/compare_engines.py"),
     "Blood comparison finds planted mistakes": lambda: run(sys.executable, "interop/compare_engines.py", "--mutate"),
     "interoperability runner finds out programs that pretend": lambda: run(sys.executable, "interop/run.py", "--mutate"),
+    "Rattle talks to Rattle": lambda: run(sys.executable, "interop/run.py", "--servers", "rattle", "--clients", "rattle"),
+    "Quinn talks to the Rattle server": lambda: run(sys.executable, "interop/run.py", "--servers", "rattle", "--clients", "quinn"),
+    "the Rattle client talks to Quinn": lambda: run(sys.executable, "interop/run.py", "--servers", "quinn", "--clients", "rattle"),
+    "the Blood server with the Blood, Rattle and Quinn clients": lambda: run(
+        sys.executable, "interop/run.py", "--servers", "blood", "--clients", "blood,rattle,quinn"),
+    "the Blood client with the Rattle and Quinn servers": lambda: run(
+        sys.executable, "interop/run.py", "--servers", "rattle,quinn", "--clients", "blood"),
 }
 
 

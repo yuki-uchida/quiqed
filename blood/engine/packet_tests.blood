@@ -1,0 +1,417 @@
+namespace quiqed.engine.packet
+
+// Properties of the packet headers of RFC 9000 section 17 and the packet numbers of its appendix A.
+
+priv const TOP: u64 = 4611686018427387903
+
+/// What a packet is written from.
+priv struct Plan {
+    kind: PacketType
+    dcid: Vec<u8>
+    scid: Vec<u8>
+    token: Vec<u8>
+    spin: bool
+    key_phase: bool
+    pn: u64
+    pn_len: u64
+    payload: Vec<u8>
+    written: u64
+    tag_len: u64
+}
+
+priv fn id(mut t: std.Tape) -> Vec<u8> {
+    let n = [0u64, 1, 8, 20, 19, 4][t.pick(6)]
+    quiqed.engine.gen.filled(mut t, n)
+}
+
+priv fn plan(mut t: std.Tape) -> Plan {
+    let kind = [PacketType.Initial, PacketType.ZeroRtt, PacketType.Handshake, PacketType.Short][t.pick(4)]
+    let dcid = id(mut t)
+    let scid = if kind == PacketType.Short { [] } else { id(mut t) }
+    let token = if kind == PacketType.Initial {
+        let n = quiqed.engine.gen.length(mut t)
+        quiqed.engine.gen.filled(mut t, n)
+    } else {
+        []
+    }
+    let pn = quiqed.engine.gen.number(mut t)
+    let len = quiqed.engine.gen.length(mut t)
+    let payload = quiqed.engine.gen.filled(mut t, len)
+    let written = if t.bool() { len } else { t.pick(len + 1) }
+    Plan {
+        kind,
+        dcid,
+        scid,
+        token,
+        spin: t.bool(),
+        key_phase: t.bool(),
+        pn,
+        pn_len: 1 + t.pick(4),
+        payload,
+        written,
+        tag_len: if t.pick(4) == 3 { 0 } else { AEAD_TAG_LEN },
+    }
+}
+
+// Writes the packet at the front of `out`; the error when it does not.
+priv fn build(plan: Plan, mut out: [u8]) -> Result<u64, PacketError> {
+    let params = HeaderParams {
+        kind: plan.kind,
+        dcid: plan.dcid.view_of(),
+        scid: plan.scid.view_of(),
+        token: plan.token.view_of(),
+        spin: plan.spin,
+        key_phase: plan.key_phase,
+    }
+    try {
+        let writer = begin(mut out, params, plan.pn, plan.pn_len, plan.payload.len(), plan.tag_len)?
+        writer.write(plan.payload[..plan.written])?
+        .Ok(writer.finish())
+    } catch {
+        e => .Err(e)
+    }
+}
+
+priv fn mask(width: u64) -> u64 {
+    (1u64 << (8 * width)) - 1
+}
+
+// Whether the packet at `at` in `data` reads as what the plan says.
+priv fn reads_as(data: [u8], at: u64, plan: Plan, len: u64) -> bool {
+    try {
+        let header = parse(data, at, plan.dcid.len())?
+        let unmasked = header.with_unmasked_first(data[at])?
+        let end = at + len
+        let payload = unmasked.payload_offset
+        let pn = read_truncated_pn(data[unmasked.pn_offset..payload]) ?? TOP
+        unmasked.kind == plan.kind
+            && unmasked.version == VERSION_1
+            && unmasked.dcid == plan.dcid.view_of()
+            && unmasked.scid == plan.scid.view_of()
+            && unmasked.token == plan.token.view_of()
+            && unmasked.integrity_tag.len() == 0
+            && unmasked.pn_len == plan.pn_len
+            && unmasked.packet_end == end
+            && payload == unmasked.pn_offset + plan.pn_len
+            && end - payload == plan.payload.len() + plan.tag_len
+            && unmasked.long_length == (if plan.kind == PacketType.Short { 0 } else { end - unmasked.pn_offset })
+            && pn == plan.pn & mask(plan.pn_len)
+            && std.slice.eq(data[payload..payload + plan.written], plan.payload[..plan.written])
+            // Zero is PADDING, and the tag is still to come.
+            && std.slice.eq(data[payload + plan.written..end], Vec.filled(end - payload - plan.written, 0u8).view_of())
+    } catch {
+        _ => false
+    }
+}
+
+test "a written packet is read back as the same header" {
+    verify.property(seed: 9000, trials: 3000) { mut t =>
+        let plan = plan(mut t)
+        let out: Vec<u8> = Vec.filled(plan.payload.len() + plan.token.len() + 100, 0xaau8)
+        let built = build(plan, mut out)
+        let .Ok(len) = built else { return false }
+        // Another packet of the same datagram may come before it; a short one is the last.
+        let before = t.pick(3)
+        let data: Vec<u8> = Vec.filled(before, 0xc0u8)
+        data.push_bytes(out[..len])
+        t.show("packet", quiqed.engine.gen.hex(data.view_of()))
+        let long = plan.kind != PacketType.Short
+        if long {
+            let after = quiqed.engine.gen.noise(mut t, 8)
+            data.push_bytes(after.view_of())
+        }
+        reads_as(data.view_of(), before, plan, len)
+    }
+}
+
+test "a packet goes into a buffer that holds it, and into no smaller one" {
+    verify.property(seed: 17, trials: 1500) { mut t =>
+        let plan = plan(mut t)
+        let out: Vec<u8> = Vec.filled(plan.payload.len() + plan.token.len() + 100, 0u8)
+        let .Ok(len) = build(plan, mut out) else { return false }
+        let exact: Vec<u8> = Vec.filled(len, 0u8)
+        let short: Vec<u8> = Vec.filled(len - 1, 0xaau8)
+        build(plan, mut exact) == .Ok(len) && exact.view_of() == out[..len]
+            && build(plan, mut short) == .Err(.Output)
+            && std.slice.eq(short.view_of(), Vec.filled(len - 1, 0xaau8).view_of())
+    }
+}
+
+test "a Retry is read back" {
+    verify.property(seed: 58, trials: 1000) { mut t =>
+        let dcid = id(mut t)
+        let scid = id(mut t)
+        let n = quiqed.engine.gen.length(mut t)
+        let token = quiqed.engine.gen.filled(mut t, n)
+        let tag = quiqed.engine.gen.filled(mut t, RETRY_TAG_LEN)
+        let out: Vec<u8> = Vec.filled(token.len() + 100, 0u8)
+        try {
+            let len = write_retry(mut out, dcid.view_of(), scid.view_of(), token.view_of(), tag.view_of())?
+            let header = parse(out[..len], 0, 0)?
+            header.kind == PacketType.Retry && header.version == VERSION_1
+                && header.dcid == dcid.view_of() && header.scid == scid.view_of()
+                && header.token == token.view_of() && header.integrity_tag == tag.view_of()
+                && header.packet_end == len && header.pn_len == 0
+        } catch {
+            _ => false
+        }
+    }
+}
+
+// Whether what was read lies in the datagram where RFC 9000 section 17 puts it, and, for the
+// headers this library writes, can be written again.
+priv fn honest(data: [u8], at: u64, cid_len: u64) -> bool {
+    try {
+        let h = parse(data, at, cid_len)?
+        // The connection goes on at `packet_end`, so it must move.
+        if h.packet_end <= at || h.packet_end > data.len() || h.pn_offset > h.packet_end {
+            return false
+        }
+        if h.kind == PacketType.Short {
+            return h.dcid == data[at + 1..at + 1 + cid_len] && h.pn_offset == at + 1 + cid_len
+                && h.pn_offset < h.packet_end && h.packet_end == data.len()
+        }
+        let dcid_len = data[at + 5].to_u64()
+        let scid_at = at + 6 + dcid_len
+        let scid_len = data[scid_at].to_u64()
+        let ids_end = scid_at + 1 + scid_len
+        if dcid_len > 20 || scid_len > 20 || h.dcid != data[at + 6..scid_at] || h.scid != data[scid_at + 1..ids_end] {
+            return false
+        }
+        if h.kind == PacketType.VersionNegotiation {
+            return data[at + 1..at + 5] == [0u8; 4][..] && (data.len() - ids_end) % 4 == 0 && h.packet_end == data.len()
+        }
+        if h.kind == PacketType.Retry {
+            return h.packet_end == data.len() && h.token == data[ids_end..data.len() - 16]
+                && h.integrity_tag == data[data.len() - 16..]
+        }
+        if h.long_length == 0 || h.long_length != h.packet_end - h.pn_offset {
+            return false
+        }
+        // Written again with minimal lengths it is never longer, and at the same length the same.
+        let pn_len = pn_len_from_first(data[at])
+        if pn_len > h.long_length {
+            return true
+        }
+        let out: Vec<u8> = Vec.filled(h.packet_end - at + 8, 0u8)
+        let params = HeaderParams { kind: h.kind, dcid: h.dcid, scid: h.scid, token: h.token, spin: false, key_phase: false }
+        let pn = read_truncated_pn(data[h.pn_offset..h.pn_offset + pn_len]) ?? 0
+        let writer = begin(mut out, params, pn, pn_len, h.long_length - pn_len, 0)?
+        let header = h.pn_offset - at + pn_len
+        let written = writer.pn_offset() + pn_len
+        written < header || written == header
+            && out[0] & 0xf3 == data[at] & 0xf3
+            && std.slice.eq(out[1..written], data[at + 1..at + header])
+    } catch {
+        _ => true
+    }
+}
+
+priv fn length_of(built: Result<u64, PacketError>) -> u64 {
+    match built { .Ok(len) => len, .Err(_) => 0 }
+}
+
+// A datagram near a packet of the kinds there are, and where in it to read.
+priv fn input(mut t: std.Tape) -> Vec<u8> {
+    let one = plan(mut t)
+    let two = plan(mut t)
+    let a: Vec<u8> = Vec.filled(one.payload.len() + one.token.len() + 100, 0u8)
+    let b: Vec<u8> = Vec.filled(two.payload.len() + two.token.len() + 100, 0u8)
+    a.truncate(length_of(build(one, mut a)))
+    b.truncate(length_of(build(two, mut b)))
+    match t.pick(10) {
+        0 => quiqed.engine.gen.noise(mut t, 60),
+        1 => {
+            // A long header of version 1, a Version Negotiation, or a short one.
+            let out: Vec<u8> = [[0xc0u8, 0xd0, 0xe0, 0xf0, 0x80, 0x40][t.pick(6)]]
+            out.push_bytes([0u8, 0, 0, t.pick(2).to_u8()])
+            let rest = quiqed.engine.gen.noise(mut t, 60)
+            out.push_bytes(rest.view_of())
+            out
+        }
+        2 => {
+            // A Retry around the length of its tag, or a Version Negotiation.
+            let out: Vec<u8> = [0xf0, 0, 0, 0, t.pick(2).to_u8(), 0, 0]
+            let n = 12 + t.pick(10)
+            let rest = quiqed.engine.gen.filled(mut t, n)
+            out.push_bytes(rest.view_of())
+            out
+        }
+        _ => quiqed.engine.gen.damaged(mut t, a.view_of(), b.view_of()),
+    }
+}
+
+test "any datagram that reads as a packet holds what was read" {
+    verify.property(seed: 8999, trials: 6000) { mut t =>
+        let data = input(mut t)
+        let at = if t.pick(8) == 7 { t.pick(data.len() + 2) } else { 0 }
+        let cid_len = t.pick(22)
+        t.show("datagram", quiqed.engine.gen.hex(data.view_of()))
+        t.show("at", at)
+        t.show("cid_len", cid_len)
+        honest(data.view_of(), at, cid_len)
+    }
+}
+
+priv fn unmasks(data: [u8], cid_len: u64, first: u8) -> bool {
+    try {
+        let header = parse(data, 0, cid_len)?
+        let short = header.kind == PacketType.Short
+        let fixed: u8 = if short { 0xe0 } else { 0xf0 }
+        let reserved: u8 = if short { 0x18 } else { 0x0c }
+        let protected = header.kind != PacketType.Retry && header.kind != PacketType.VersionNegotiation
+        let allowed = protected && first & fixed == header.first & fixed && first & reserved == 0
+            && (first & 3).to_u64() + 1 <= header.packet_end - header.pn_offset
+        let pn_offset = header.pn_offset
+        let end = header.packet_end
+        try {
+            let u = header.with_unmasked_first(first)?
+            allowed && u.pn_len == (first & 3).to_u64() + 1 && u.payload_offset == u.pn_offset + u.pn_len
+                && u.payload_offset <= u.packet_end && u.pn_offset == pn_offset && u.packet_end == end
+        } catch {
+            _ => !allowed
+        }
+    } catch {
+        _ => true
+    }
+}
+
+test "the unmasked first byte moves the payload only within the packet" {
+    verify.property(seed: 54, trials: 3000) { mut t =>
+        let data = input(mut t)
+        let drawn = t.draw<u8>()
+        // Often one that fits the packet.
+        let first = if t.bool() && !data.is_empty() { (data[0] & 0xf0) | (drawn & 3) } else { drawn }
+        t.show("datagram", quiqed.engine.gen.hex(data.view_of()))
+        t.show("first", first)
+        unmasks(data.view_of(), t.pick(21), first)
+    }
+}
+
+priv fn packet_number(mut t: std.Tape) -> u64 {
+    match t.pick(4) {
+        0 => t.pick(300),
+        1 => TOP - t.pick(300),
+        2 => [127u64, 128, 32767, 32768, 8388607, 8388608, 2147483647, 2147483648][t.pick(8)] + t.pick(3),
+        _ => quiqed.engine.gen.number(mut t),
+    }
+}
+
+// Appendix A.2: the receiver, which has at least all that was acknowledged, finds the number
+// again whatever it has received since.
+test "a truncated packet number is found again" {
+    verify.property(seed: 93, trials: 6000) { mut t =>
+        let pn = packet_number(mut t)
+        let acked: Option<u64> = if pn == 0 || t.pick(4) == 0 {
+            .None
+        } else {
+            let back = 1 + [0u64, 1, 126, 127, 128, 32766, 32767, 32768, 8388607, 8388608, 2147483647, 2147483648][t.pick(12)]
+            .Some(pn - std.num.min(pn, back))
+        }
+        // The largest number the receiver has: somewhere from the acknowledged one to the one
+        // before this, both ends often.
+        let low = match acked { .Some(a) => a, .None => 0 }
+        let received: Option<u64> = if pn == 0 || acked.is_none() && t.pick(3) == 0 {
+            .None
+        } else {
+            .Some(match t.pick(3) {
+                0 => low,
+                1 => pn - 1,
+                _ => low + t.pick(pn - low),
+            })
+        }
+        t.show("pn", pn)
+        t.show("acked", "${acked}")
+        t.show("received", "${received}")
+        let span = match acked { .Some(a) => pn - a, .None => pn + 1 }
+        let .Some(width) = choose_pn_len(pn, acked) else { return span > 2147483648 }
+        let out = [0u8; 4]
+        let .Some(n) = encode_pn(pn, width, mut out) else { return false }
+        let .Some(truncated) = read_truncated_pn(out[..n]) else { return false }
+        // The shortest width whose window is at least twice what is not acknowledged.
+        let needed: u64 = if span <= 128 { 1 } else if span <= 32768 { 2 } else if span <= 8388608 { 3 } else { 4 }
+        width == needed && decode_pn(received, truncated, width) == .Some(pn)
+    }
+}
+
+// Appendix A.3 in words: the number with these low bytes that is closest to the expected one,
+// more than half a window below it excluded, within 0 to 2^62 - 1.
+priv fn closest(expected: u64, truncated: u64, width: u64) -> u64 {
+    let window = 1u64 << (8 * width)
+    let half = window / 2
+    // The one number with these low bytes in (expected - half, expected + half].
+    let base = expected - expected % window + truncated
+    let found = if base > expected + half && base >= window {
+        base - window
+    } else if base + half <= expected {
+        base + window
+    } else {
+        base
+    }
+    if found > TOP { found - window } else { found }
+}
+
+test "any truncated number is read as the closest one" {
+    verify.property(seed: 94, trials: 4000) { mut t =>
+        let largest: Option<u64> = if t.pick(5) == 0 { .None } else { .Some(std.num.min(packet_number(mut t), TOP - 1)) }
+        let width = 1 + t.pick(4)
+        let window = 1u64 << (8 * width)
+        let truncated = match t.pick(4) {
+            0 => 0,
+            1 => window - 1,
+            2 => window / 2 + t.pick(3) - 1,
+            _ => t.pick(window),
+        }
+        t.show("largest", "${largest}")
+        t.show("truncated", truncated)
+        t.show("width", width)
+        let expected = match largest { .Some(n) => n + 1, .None => 0 }
+        decode_pn(largest, truncated, width) == .Some(closest(expected, truncated, width))
+    }
+}
+
+priv fn walk(data: [u8], at: u64, cid_len: u64, first: u8) {
+    try {
+        let header = parse(data, at, cid_len)?
+        let _ = header.with_unmasked_first(first)?
+    } catch {
+        _ => {}
+    }
+}
+
+test "no bytes make the header reader trap" {
+    provide { std.sys.Host } {
+        for seed in 0..20u64 {
+            let t = quiqed.engine.gen.tape(seed)
+            let inputs = t.vec(120) { mut t => input(mut t) }
+            for data in inputs {
+                let at = if t.pick(8) == 7 { t.pick(data.len() + 2) } else { 0 }
+                let cid_len = if t.pick(8) == 7 { t.draw<u64>() } else { t.pick(22) }
+                let first = t.draw<u8>()
+                std.sys.Stdio.eprintln("at ${at} cid_len ${cid_len} first ${first} ${quiqed.engine.gen.hex(data.view_of())}")
+                walk(data.view_of(), at, cid_len, first)
+            }
+        }
+    }
+}
+
+test "no arguments make the packet number functions trap" {
+    provide { std.sys.Host } {
+        for seed in 0..20u64 {
+            let t = quiqed.engine.gen.tape(seed)
+            for _ in 0..200 {
+                let pn = if t.bool() { t.draw<u64>() } else { packet_number(mut t) }
+                let largest: Option<u64> = if t.bool() { .None } else { .Some(if t.bool() { t.draw<u64>() } else { packet_number(mut t) }) }
+                let width = if t.bool() { t.pick(6) } else { t.draw<u64>() }
+                let truncated = t.draw<u64>()
+                let read = t.pick(5)
+                std.sys.Stdio.eprintln("pn ${pn} largest ${largest ?? 0} (${largest.is_some()}) width ${width} truncated ${truncated} read ${read}")
+                let _ = choose_pn_len(pn, largest)
+                let _ = decode_pn(largest, truncated, width)
+                let out = [0u8; 4]
+                let _ = encode_pn(pn, width, mut out)
+                let _ = read_truncated_pn(out[..read])
+            }
+        }
+    }
+}

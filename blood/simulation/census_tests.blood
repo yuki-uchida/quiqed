@@ -5,6 +5,9 @@ namespace quiqed.simulation.census
 //   SIM_CHECK=name           with SIM_RUNS: shrink the first failure of that check.
 //   SIM_TRIAL=n [SIM_SEED=s] show one run by its number.
 //   SIM_REPLAY=token         show one run.
+//   SIM_TLS=1                with the library's own TLS in place of the stand-in.
+//   SIM_ENDPOINTS=1          the runs of endpoint_tests.blood instead: SIM_RUNS, SIM_TRIAL or
+//                            SIM_REPLAY, with SIM_SEED, which is 4 in the normal test.
 
 priv struct Bucket {
     check: str
@@ -58,7 +61,7 @@ priv fn show(w: quiqed.simulation.world.World) needs { std.sys.Stdio } {
     say("closing paths (server, path, at): ${w.abandoned}")
 }
 
-priv fn count_failures(seed: u64, runs: u64) needs { std.sys.Stdio } {
+priv fn count_failures(seed: u64, runs: u64, real: bool) needs { std.sys.Stdio } {
     let buckets: Vec<Bucket> = Vec.new()
     let total = Total {
         datagrams: 0, bytes: 0, virtual_us: 0, connected: 0, multipath: 0, several_paths: 0, timed_out: 0,
@@ -66,7 +69,7 @@ priv fn count_failures(seed: u64, runs: u64) needs { std.sys.Stdio } {
     }
     for trial in 0..runs {
         let t = trial_tape(seed, trial)
-        let w = quiqed.simulation.world.run(mut t)
+        let w = quiqed.simulation.world.run(mut t, real)
         let seen = w.seen
         total.datagrams += seen.datagrams
         total.bytes += seen.bytes
@@ -108,9 +111,9 @@ priv fn count_failures(seed: u64, runs: u64) needs { std.sys.Stdio } {
     }
 }
 
-priv fn shrink(seed: u64, runs: u64, check: str) needs { std.sys.Stdio } {
+priv fn shrink(seed: u64, runs: u64, check: str, real: bool) needs { std.sys.Stdio } {
     let proof = verify.check(.{ seed, trials: runs, shrink_replays: 4_000 }) { mut t =>
-        let w = quiqed.simulation.world.run(mut t)
+        let w = quiqed.simulation.world.run(mut t, real)
         match w.failure {
             .Some(f) => f.0 != check,
             .None => true,
@@ -126,25 +129,57 @@ priv fn shrink(seed: u64, runs: u64, check: str) needs { std.sys.Stdio } {
     }
 }
 
+priv fn endpoint_run(mut t: std.Tape, name: str) needs { std.sys.Stdio } {
+    if quiqed.simulation.endpoints.run(mut t) is .Some(failure) {
+        say("${name}: ${failure}")
+    }
+}
+
+priv fn endpoint_runs() needs { std.sys.Env, std.sys.Stdio } {
+    let seed = number("SIM_SEED", 4)
+    if std.sys.Env.var("SIM_REPLAY") is .Some(token) {
+        try {
+            let replay = std.tape.decode_token(token)?
+            let t = std.Tape.replaying_strict(replay.draws.clone())
+            endpoint_run(mut t, "replay")
+        } catch {
+            _ => say("not a replay token")
+        }
+    }
+    if std.sys.Env.var("SIM_TRIAL") is .Some(_) {
+        let t = trial_tape(seed, number("SIM_TRIAL", 0))
+        endpoint_run(mut t, "trial")
+    }
+    for trial in 0..number("SIM_RUNS", 0) {
+        let t = trial_tape(seed, trial)
+        endpoint_run(mut t, "trial ${trial}")
+    }
+}
+
 // Long runs are the point, so the limit of an ordinary test does not apply.
 @timeout(ms: 3_600_000)
 test "census" {
     provide { std.sys.Host } {
+        if number("SIM_ENDPOINTS", 0) != 0 {
+            endpoint_runs()
+            return
+        }
+        let real = number("SIM_TLS", 0) != 0
         if std.sys.Env.var("SIM_REPLAY") is .Some(token) {
             let replay = std.tape.decode_token(token)?
             let t = std.Tape.replaying_strict(replay.draws.clone())
-            show(quiqed.simulation.world.run(mut t))
+            show(quiqed.simulation.world.run(mut t, real))
         }
         if std.sys.Env.var("SIM_TRIAL") is .Some(_) {
             let t = trial_tape(number("SIM_SEED", 1), number("SIM_TRIAL", 0))
-            show(quiqed.simulation.world.run(mut t))
+            show(quiqed.simulation.world.run(mut t, real))
         }
         let runs = number("SIM_RUNS", 0)
         if runs > 0 {
             let seed = number("SIM_SEED", 1)
             match std.sys.Env.var("SIM_CHECK") {
-                .Some(check) => shrink(seed, runs, check),
-                .None => count_failures(seed, runs),
+                .Some(check) => shrink(seed, runs, check, real),
+                .None => count_failures(seed, runs, real),
             }
         }
     }

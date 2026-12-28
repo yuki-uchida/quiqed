@@ -27,7 +27,8 @@ namespace quiqed.simulation.world
 // Stall after a line is cut on a clean network: 2 PTO_x + 4R, where PTO_x is the larger PTO
 //   that either side has for the path on that line. The sender notices after one PTO_x and
 //   moves on; the receiver may then send its flow control update on the same line, as it has
-//   had nothing to lose there yet, and needs one PTO_x itself.
+//   had nothing to lose there yet, and needs one PTO_x itself. If every other path was already
+//   suspect at the cut, nothing moves before one of them is probed: max(PTO, 1 s) more.
 
 const A: u64 = 25_000
 const MAX_ROUNDS: u64 = 16
@@ -93,9 +94,13 @@ pub struct World {
 }
 
 pub fn World.new(move s: quiqed.simulation.scenario.Scenario) -> World {
+    World.with_tls(move s, false)
+}
+
+pub fn World.with_tls(move s: quiqed.simulation.scenario.Scenario, real: bool) -> World {
     let net = quiqed.simulation.net.Net.new(s)
-    let client = quiqed.simulation.host.Host.new(false, s)
-    let server = quiqed.simulation.host.Host.new(true, s)
+    let client = quiqed.simulation.host.Host.new(false, s, real)
+    let server = quiqed.simulation.host.Host.new(true, s, real)
     let step_at = if s.steps.len() > 0 { s.steps[0].gap } else { 0 }
     let deadline = s.faults
     let w = World {
@@ -230,6 +235,27 @@ priv fn World.common_paths(w: World) -> Vec<(u32, u64)> {
     out
 }
 
+// The line of a path that neither side has given up.
+priv fn World.open_line(w: World) -> Option<u64> {
+    for p in w.client.conn.paths {
+        for q in w.server.conn.paths {
+            if p.id == q.id && p.abandon_code.is_none() && q.abandon_code.is_none() {
+                return .Some(p.route.to_u64() % quiqed.simulation.scenario.LINES)
+            }
+        }
+    }
+    .None
+}
+
+priv fn suspects(h: quiqed.simulation.host.Host, id: u32) -> bool {
+    for p in h.conn.paths {
+        if p.id == id {
+            return p.suspect
+        }
+    }
+    false
+}
+
 priv fn World.line_up(w: World, line: u64) -> bool {
     w.net.up(line, 0, w.now) && w.net.up(line, 1, w.now)
 }
@@ -273,8 +299,15 @@ priv fn World.heal(mut w: World) {
         }
     }
     if !up {
-        // Path 0 is all there is before the handshake ends.
-        let line = if common.len() > 0 && w.client.conn.handshake_confirmed { common[0].1 } else { 0 }
+        // Path 0 is all there is before the handshake ends. A path in the middle of a migration is
+        // not validated, yet may be the only one that both sides still have.
+        let line = if !w.client.conn.handshake_confirmed {
+            0
+        } else if common.len() > 0 {
+            common[0].1
+        } else {
+            w.open_line() ?? 0
+        }
         w.net.restore(line)
     }
     // A path that has been silent for the idle timeout is rightly given up, whether or not its
@@ -676,6 +709,22 @@ priv fn due_to_go(p: quiqed.engine.connection.Path, now: u64) -> bool {
     }
 }
 
+// When the last of the closed paths that are about to go is dropped.
+priv fn World.last_drop(w: World) -> u64 {
+    let last: u64 = 0
+    for p in w.client.conn.paths {
+        if due_to_go(p, w.now) {
+            last = std.num.max(last, p.abandon_deadline ?? 0)
+        }
+    }
+    for p in w.server.conn.paths {
+        if due_to_go(p, w.now) {
+            last = std.num.max(last, p.abandon_deadline ?? 0)
+        }
+    }
+    last
+}
+
 // After a rebinding the server knows the new address only once the client sends from it.
 priv fn World.address_unknown(w: World) -> bool {
     for p in w.server.conn.paths {
@@ -686,6 +735,27 @@ priv fn World.address_unknown(w: World) -> bool {
         }
     }
     false
+}
+
+// The server learns a new address only from what the client sends (RFC 9000 section 9). A client
+// that has nothing in flight and no keep-alive sends nothing, so no path reaches it any more.
+priv fn World.stranded(w: World) -> bool {
+    if w.s.keep_alive.is_some() {
+        return false
+    }
+    for p in w.client.conn.paths {
+        if p.abandon_code.is_none() && p.congestion.in_flight != 0 {
+            return false
+        }
+    }
+    for p in w.server.conn.paths {
+        let route = p.route.to_u64()
+        let line = route % quiqed.simulation.scenario.LINES
+        if p.abandon_code.is_none() && route / quiqed.simulation.scenario.LINES == w.net.lines[line].generation.to_u64() {
+            return false
+        }
+    }
+    true
 }
 
 // What has to hold once nothing is under way any more.
@@ -750,7 +820,10 @@ priv fn quiet_problem(
     // answer for it.
     if w.s.keep_alive.is_none() && w.s.stay_cut == 0 && !w.address_unknown() {
         for p in h.conn.paths {
-            if w.line_up(p.route.to_u64() % quiqed.simulation.scenario.LINES) && p.congestion.in_flight != 0 {
+            // A closed path is not probed again, and the server cannot probe one on which three
+            // times what came from the address leaves no room for a datagram (RFC 9000 section 8.1).
+            let held = h.server && !p.validated && p.bytes_sent + p.congestion.mtu > 3 * p.bytes_received
+            if w.line_up(p.route.to_u64() % quiqed.simulation.scenario.LINES) && p.congestion.in_flight != 0 && p.abandon_code.is_none() && !held {
                 return .Some(("leak", "${who} has ${p.congestion.in_flight} bytes in flight on path ${p.id} with nothing under way"))
             }
         }
@@ -830,6 +903,15 @@ priv fn World.cut_under_way(mut w: World) {
         w.server.abandon(w.now, chosen.0)
     }
     w.stall = 2 * std.num.min(worst, w.pto()) + 4 * w.r()
+    let sound = false
+    for c in up {
+        if c.0 != chosen.0 && !suspects(w.client, c.0) && !suspects(w.server, c.0) {
+            sound = true
+        }
+    }
+    if !sound {
+        w.stall += std.num.max(w.pto(), SECOND)
+    }
     w.progress_at = w.now
 }
 
@@ -855,7 +937,7 @@ priv fn World.advance_phase(mut w: World) {
                 w.deadline = w.now + 2 * w.idle() + 2 * w.r() + SECOND
                 return
             }
-            w.several = w.client.conn.paths.len() > 1 && w.server.conn.paths.len() > 1
+            w.several = open_ids(w.client).len() > 1 && open_ids(w.server).len() > 1
             w.heard = [w.client.last_rx, w.server.last_rx]
             w.healed_at = std.num.max(w.now, 1)
             w.heal()
@@ -871,7 +953,14 @@ priv fn World.advance_phase(mut w: World) {
                 // Longer than it takes to close a path: a PTO to hand over its ABANDON and
                 // three after the answer.
                 let settle = 5 * w.pto() + 2 * SECOND
-                if w.s.idle_ms != 0 && w.s.keep_alive.is_none() && w.s.idle_ms * 1000 < settle + 3 * SECOND {
+                // A keep-alive that is due only after the idle timeout keeps nothing alive.
+                let kept = match w.s.keep_alive {
+                    .Some(interval) => interval < w.s.idle_ms * 1000,
+                    .None => false,
+                }
+                // The idle timeout runs from the last packet, which may be long before now.
+                let expires = std.num.min(w.client.last_rx, w.server.last_rx) + w.s.idle_ms * 1000
+                if w.s.idle_ms != 0 && !kept && expires < w.now + settle + 3 * SECOND {
                     if !w.enter_cut() {
                         w.enter_closing()
                     }
@@ -880,7 +969,11 @@ priv fn World.advance_phase(mut w: World) {
                 w.phase = .Settle
                 w.deadline = w.now + settle
             } else if w.now >= w.progress_at + w.stall || w.now >= w.deadline {
-                w.fail("stall", "nothing reached an application for ${w.now - w.progress_at} us after the faults, bound ${w.stall}")
+                if w.stranded() {
+                    w.enter_closing()
+                } else {
+                    w.fail("stall", "nothing reached an application for ${w.now - w.progress_at} us after the faults, bound ${w.stall}")
+                }
             }
         }
         .Settle => {
@@ -889,6 +982,13 @@ priv fn World.advance_phase(mut w: World) {
             }
             match w.quiet_from {
                 .None => {
+                    // Dropping a closed path makes both sides send. Its timer may run far past the
+                    // network's after one late sample, so the quiet second begins after it.
+                    let drop = w.last_drop()
+                    if drop > w.now {
+                        w.deadline = drop + w.pto()
+                        return
+                    }
                     w.quiet_from = .Some((w.now, w.net.sent))
                     w.deadline = w.now + SECOND
                 }
@@ -984,6 +1084,10 @@ priv fn World.next_time(w: World) -> u64 {
     if w.phase == .Recover || w.phase == .Cut {
         next = std.num.min(next, w.progress_at + w.stall)
     }
+    // What is all delivered must not wait for the next timer, which may be the idle timeout.
+    if w.phase == .Recover && w.complete() {
+        next = w.now + 1
+    }
     std.num.max(next, w.now + 1)
 }
 
@@ -1050,8 +1154,8 @@ priv fn World.note_seen(mut w: World) {
 }
 
 // The scenario drawn from the tape, run to its end.
-pub fn run(mut t: std.Tape) -> World {
-    let w = World.new(quiqed.simulation.scenario.draw(mut t))
+pub fn run(mut t: std.Tape, real_tls: bool) -> World {
+    let w = World.with_tls(quiqed.simulation.scenario.draw(mut t), real_tls)
     w.run()
     w
 }

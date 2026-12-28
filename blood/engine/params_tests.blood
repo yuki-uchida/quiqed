@@ -1,0 +1,385 @@
+namespace quiqed.engine.params
+
+// Properties of the transport parameters, RFC 9000 section 18. The test writes its own lists of
+// identifier, length and value, in any order, with any widths and with identifiers nobody knows.
+
+priv const TOP: u64 = 4611686018427387903
+
+priv struct Entry {
+    id: u64
+    value: Vec<u8>
+}
+
+priv fn number(mut t: std.Tape) -> u64 {
+    quiqed.engine.gen.number(mut t)
+}
+
+priv fn above(mut t: std.Tape, least: u64) -> u64 {
+    std.num.max(number(mut t), least)
+}
+
+priv fn upto(mut t: std.Tape, most: u64) -> u64 {
+    quiqed.engine.frames.up_to(mut t, most)
+}
+
+priv fn cid(mut t: std.Tape) -> Option<Vec<u8>> {
+    if t.bool() {
+        return .None
+    }
+    let n = [0u64, 1, 8, 20][t.pick(4)]
+    .Some(quiqed.engine.gen.filled(mut t, n))
+}
+
+/// Parameters as a server may send them, each often at a limit of what RFC 9000 allows.
+priv fn draw(mut t: std.Tape) -> Params {
+    let p = Params.new()
+    p.original_dcid = cid(mut t)
+    if t.bool() { p.max_idle_timeout = number(mut t) }
+    if t.bool() {
+        let token = [0u8; 16]
+        for i in 0..16 { token[i] = t.draw<u8>() }
+        p.stateless_reset_token = .Some(token)
+    }
+    if t.bool() { p.max_udp_payload_size = above(mut t, 1200) }
+    if t.bool() { p.initial_max_data = number(mut t) }
+    if t.bool() { p.initial_max_stream_data_bidi_local = number(mut t) }
+    if t.bool() { p.initial_max_stream_data_bidi_remote = number(mut t) }
+    if t.bool() { p.initial_max_stream_data_uni = number(mut t) }
+    if t.bool() { p.initial_max_streams_bidi = upto(mut t, MAX_STREAMS) }
+    if t.bool() { p.initial_max_streams_uni = upto(mut t, MAX_STREAMS) }
+    if t.bool() { p.ack_delay_exponent = t.pick(21) }
+    if t.bool() { p.max_ack_delay = upto(mut t, 16383) }
+    p.disable_active_migration = t.bool()
+    if t.bool() { p.active_connection_id_limit = above(mut t, 2) }
+    p.initial_source_cid = cid(mut t)
+    p.retry_source_cid = cid(mut t)
+    if t.bool() { p.max_datagram_frame_size = number(mut t) }
+    if t.bool() { p.initial_max_path_id = .Some(if t.bool() { t.draw<u32>() } else { 4294967295u32 }) }
+    p
+}
+
+priv fn same_bytes(a: Option<Vec<u8>>, b: Option<Vec<u8>>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x.view_of() == y.view_of(),
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+priv fn same(a: Params, b: Params) -> bool {
+    let tokens = match (a.stateless_reset_token, b.stateless_reset_token) {
+        (.Some(x), .Some(y)) => x == y,
+        (.None, .None) => true,
+        _ => false,
+    }
+    tokens
+        && same_bytes(a.original_dcid, b.original_dcid)
+        && same_bytes(a.initial_source_cid, b.initial_source_cid)
+        && same_bytes(a.retry_source_cid, b.retry_source_cid)
+        && a.max_idle_timeout == b.max_idle_timeout
+        && a.max_udp_payload_size == b.max_udp_payload_size
+        && a.initial_max_data == b.initial_max_data
+        && a.initial_max_stream_data_bidi_local == b.initial_max_stream_data_bidi_local
+        && a.initial_max_stream_data_bidi_remote == b.initial_max_stream_data_bidi_remote
+        && a.initial_max_stream_data_uni == b.initial_max_stream_data_uni
+        && a.initial_max_streams_bidi == b.initial_max_streams_bidi
+        && a.initial_max_streams_uni == b.initial_max_streams_uni
+        && a.ack_delay_exponent == b.ack_delay_exponent
+        && a.max_ack_delay == b.max_ack_delay
+        && a.disable_active_migration == b.disable_active_migration
+        && a.active_connection_id_limit == b.active_connection_id_limit
+        && a.max_datagram_frame_size == b.max_datagram_frame_size
+        && a.initial_max_path_id == b.initial_max_path_id
+}
+
+priv fn put(mut out: Vec<u8>, mut t: std.Tape, n: u64, wide: bool) {
+    let width: u64 = if n < 64 { 1 } else if n < 16384 { 2 } else if n < 1073741824 { 4 } else { 8 }
+    if wide {
+        width = std.num.max(width, [1u64, 2, 4, 8][t.pick(4)])
+    }
+    quiqed.engine.frames.put_varint_wide(mut out, n, width)
+}
+
+priv fn integer(mut t: std.Tape, n: u64, wide: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put(mut out, mut t, n, wide)
+    out
+}
+
+// One entry for every parameter that differs from its default, and some that hold the default.
+priv fn entries(p: Params, mut t: std.Tape, wide: bool) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    if p.original_dcid is .Some(v) { out.push(Entry { id: 0x00, value: v.clone() }) }
+    if p.stateless_reset_token is .Some(v) { out.push(Entry { id: 0x02, value: std.slice.to_vec(v) }) }
+    let numbers: [(u64, u64, u64); 11] = [
+        (0x01, p.max_idle_timeout, 0),
+        (0x03, p.max_udp_payload_size, 65527),
+        (0x04, p.initial_max_data, 0),
+        (0x05, p.initial_max_stream_data_bidi_local, 0),
+        (0x06, p.initial_max_stream_data_bidi_remote, 0),
+        (0x07, p.initial_max_stream_data_uni, 0),
+        (0x08, p.initial_max_streams_bidi, 0),
+        (0x09, p.initial_max_streams_uni, 0),
+        (0x0a, p.ack_delay_exponent, 3),
+        (0x0b, p.max_ack_delay, 25),
+        (0x0e, p.active_connection_id_limit, 2),
+    ]
+    for (id, value, default) in numbers {
+        if value != default || t.pick(6) == 5 {
+            out.push(Entry { id, value: integer(mut t, value, wide) })
+        }
+    }
+    if p.disable_active_migration { out.push(Entry { id: 0x0c, value: [] }) }
+    if p.initial_source_cid is .Some(v) { out.push(Entry { id: 0x0f, value: v.clone() }) }
+    if p.retry_source_cid is .Some(v) { out.push(Entry { id: 0x10, value: v.clone() }) }
+    if p.max_datagram_frame_size != 0 { out.push(Entry { id: 0x20, value: integer(mut t, p.max_datagram_frame_size, wide) }) }
+    if p.initial_max_path_id is .Some(v) { out.push(Entry { id: 0x3e, value: integer(mut t, v.to_u64(), wide) }) }
+    out
+}
+
+priv fn wire(entries: [Entry], mut t: std.Tape, wide: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for e in entries {
+        put(mut out, mut t, e.id, wide)
+        put(mut out, mut t, e.value.len(), wide)
+        out.push_bytes(e.value.view_of())
+    }
+    out
+}
+
+priv fn read(data: [u8], from_client: bool) -> Result<Params, ParamError> {
+    try {
+        .Ok(decode(data, from_client)?)
+    } catch {
+        e => .Err(e)
+    }
+}
+
+priv fn refused(data: [u8], error: ParamError) -> bool {
+    match read(data, false) {
+        .Ok(_) => false,
+        .Err(e) => e == error,
+    }
+}
+
+priv fn server_only(p: Params) -> bool {
+    p.original_dcid.is_some() || p.stateless_reset_token.is_some() || p.retry_source_cid.is_some()
+}
+
+test "parameters are read back as they were written" {
+    verify.property(seed: 18, trials: 3000) { mut t =>
+        let p = draw(mut t)
+        let data = encode(p)
+        t.show("bytes", quiqed.engine.gen.hex(data.view_of()))
+        let client = match read(data.view_of(), true) {
+            .Ok(back) => !server_only(p) && same(back, p),
+            .Err(e) => server_only(p) && e == .ServerOnly,
+        }
+        client && read(data.view_of(), false) is .Ok(back) && same(back, p)
+    }
+}
+
+// RFC 9000 sections 7.4 and 18: the order is free, numbers may be longer than they need, a value
+// may be the default, and an unknown identifier is ignored.
+test "another writing of the same parameters says the same" {
+    verify.property(seed: 74, trials: 3000) { mut t =>
+        let p = draw(mut t)
+        let list = entries(p, mut t, true)
+        // Identifiers of the form 31 * N + 27 are reserved to be ignored.
+        let unknown = t.vec(3) { mut t =>
+            let n = t.pick(1000)
+            let id = 31 * (n + 3) + 27
+            let len = t.pick(12)
+            Entry { id, value: quiqed.engine.gen.filled(mut t, len) }
+        }
+        let seen: Vec<u64> = []
+        for e in move unknown {
+            if !seen.contains(e.id) {
+                seen.push(e.id)
+                list.insert(t.pick(list.len() + 1), e) ?? ()
+            }
+        }
+        // A preferred address is checked and not used. Section 18.2: a server with a connection ID of
+        // no bytes must not send one.
+        let forbidden = false
+        if t.bool() {
+            let id_len = 1 + t.pick(20)
+            list.push(Entry { id: 0x0d, value: preferred(41 + id_len, id_len) })
+            forbidden = p.initial_source_cid is .Some(id) && id.is_empty()
+        }
+        // Any order.
+        for i in 0..list.len() {
+            let j = i + t.pick(list.len() - i)
+            list.swap(i, j)
+        }
+        let data = wire(list.view_of(), mut t, true)
+        t.show("bytes", quiqed.engine.gen.hex(data.view_of()))
+        if forbidden {
+            refused(data.view_of(), .Invalid)
+        } else {
+            read(data.view_of(), false) is .Ok(back) && same(back, p)
+        }
+    }
+}
+
+// RFC 9000 figure 22: two addresses of 6 and 18 bytes, the length of the connection ID, the ID and
+// a token of 16 bytes. The ID has 1 to 20 bytes.
+priv fn preferred(len: u64, id_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(len, 0u8)
+    out[24] = id_len.to_u8()
+    out
+}
+
+priv fn broken_number(which: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if which == 1 {
+        out.push(0x40)
+    } else if which == 2 {
+        out.push(1)
+        out.push(0)
+    } else if which == 3 {
+        out.push(0x80)
+        out.push(0)
+        out.push(0)
+    }
+    out
+}
+
+test "a value outside its limits, a second copy and a part of an entry are refused" {
+    verify.property(seed: 182, trials: 3000) { mut t =>
+        let p = draw(mut t)
+        let list = entries(p, mut t, false)
+        let bad = match t.pick(11) {
+            0 => Entry { id: 0x03, value: integer(mut t, if t.bool() { 1199 } else { t.pick(1200) }, false) },
+            1 => Entry { id: [0x08u64, 0x09][t.pick(2)], value: integer(mut t, MAX_STREAMS + 1 + t.pick(2), false) },
+            2 => Entry { id: 0x0a, value: integer(mut t, 21 + t.pick(2), false) },
+            3 => Entry { id: 0x0b, value: integer(mut t, 16384 + t.pick(2), false) },
+            4 => Entry { id: 0x0e, value: integer(mut t, t.pick(2), false) },
+            5 => Entry { id: 0x3e, value: integer(mut t, 4294967296 + t.pick(2), false) },
+            6 => Entry { id: 0x02, value: quiqed.engine.gen.filled(mut t, [0u64, 15, 17][t.pick(3)]) },
+            7 => Entry { id: [0x00u64, 0x0f, 0x10][t.pick(3)], value: quiqed.engine.gen.filled(mut t, 21 + t.pick(2)) },
+            8 => Entry { id: 0x0c, value: [0] },
+            9 => {
+                let id_len = [0u64, 21, 4][t.pick(3)]
+                let len = if id_len == 4 { [44u64, 46][t.pick(2)] } else { 41 + id_len }
+                Entry { id: 0x0d, value: preferred(len, id_len) }
+            }
+            // A number that does not fill its entry, or does not fit in it.
+            _ => Entry {
+                id: [0x01u64, 0x04, 0x05, 0x06, 0x07, 0x20][t.pick(6)],
+                value: broken_number(t.pick(4)),
+            },
+        }
+        let with: Vec<Entry> = []
+        for e in list {
+            if e.id != bad.id {
+                with.push(Entry { id: e.id, value: e.value.clone() })
+            }
+        }
+        with.insert(t.pick(with.len() + 1), bad) ?? ()
+        let data = wire(with.view_of(), mut t, false)
+        if !refused(data.view_of(), .Invalid) {
+            t.show("invalid", quiqed.engine.gen.hex(data.view_of()))
+            return false
+        }
+
+        let good = wire(list.view_of(), mut t, false)
+        if list.len() > 0 {
+            let again = list[t.pick(list.len())]
+            let twice = std.slice.to_vec(good.view_of())
+            let copy = Entry { id: again.id, value: again.value.clone() }
+            let extra = wire([move copy], mut t, false)
+            twice.push_bytes(extra.view_of())
+            if !refused(twice.view_of(), .Duplicate) {
+                t.show("duplicate", quiqed.engine.gen.hex(twice.view_of()))
+                return false
+            }
+        }
+        // Cut inside an entry it is truncated; cut between two it is a shorter list.
+        if good.is_empty() {
+            return true
+        }
+        let ends: Vec<u64> = [0]
+        let at: u64 = 0
+        for e in list {
+            let one = wire([Entry { id: e.id, value: e.value.clone() }], mut t, false)
+            at += one.len()
+            ends.push(at)
+        }
+        let cut = t.pick(good.len())
+        t.show("list", quiqed.engine.gen.hex(good.view_of()))
+        t.show("cut", cut)
+        if ends.contains(cut) {
+            read(good[..cut], false) is .Ok(_)
+        } else {
+            refused(good[..cut], .Truncated)
+        }
+    }
+}
+
+priv fn input(mut t: std.Tape) -> Vec<u8> {
+    let first = draw(mut t)
+    let second = draw(mut t)
+    let wide = t.pick(4) == 3
+    let list = entries(first, mut t, wide)
+    let a = wire(list.view_of(), mut t, wide)
+    let b = encode(second)
+    if t.pick(8) == 0 {
+        quiqed.engine.gen.noise(mut t, 60)
+    } else {
+        quiqed.engine.gen.damaged(mut t, a.view_of(), b.view_of())
+    }
+}
+
+test "any bytes that are read as parameters can be written again" {
+    verify.property(seed: 183, trials: 6000) { mut t =>
+        let data = input(mut t)
+        t.show("bytes", quiqed.engine.gen.hex(data.view_of()))
+        match read(data.view_of(), false) {
+            .Ok(p) => {
+                let out = encode(p)
+                read(out.view_of(), false) is .Ok(back) && same(back, p)
+            }
+            .Err(_) => true,
+        }
+    }
+}
+
+// Only the doubled identifiers are looked for, by sorting, so a long list of unknown ones costs
+// little. A list longer than 65535 bytes, which no TLS extension holds, is refused.
+test "a long list of unknown identifiers" {
+    let t = std.tape.zeros()
+    let out: Vec<u8> = []
+    let id: u64 = 1000
+    while out.len() + 4 <= 65535 {
+        put(mut out, mut t, id, false)
+        put(mut out, mut t, 0, false)
+        id += 1
+    }
+    assert read(out.view_of(), false) is .Ok(_)
+    while out.len() <= 65535 {
+        out.push(0)
+    }
+    assert refused(out.view_of(), .Invalid)
+}
+
+priv fn walk(data: [u8]) {
+    let _ = read(data, false)
+    let _ = read(data, true)
+}
+
+priv fn inputs(mut t: std.Tape) -> Vec<Vec<u8>> {
+    t.vec(60) { mut t => input(mut t) }
+}
+
+test "no bytes make the parameter reader trap" {
+    provide { std.sys.Host } {
+        for seed in 0..20u64 {
+            let t = quiqed.engine.gen.tape(seed)
+            for data in inputs(mut t) {
+                std.sys.Stdio.eprintln(quiqed.engine.gen.hex(data.view_of()))
+                walk(data.view_of())
+            }
+        }
+    }
+}

@@ -1,0 +1,103 @@
+namespace quiqed.engine.gen
+
+// What the property tests of the readers and writers draw from a tape.
+//
+// A trap ends a native test without saying what caused it, so the "no bytes trap" tests print every
+// input before it is read: a failed run shows its output, and the last input printed is the one.
+
+/// The largest varint and the values at which the width of a varint changes.
+pub const EDGES: [u64; 9] = [0, 1, 63, 64, 16383, 16384, 1073741823, 1073741824, 4611686018427387903]
+
+/// Any value a varint holds, often one at a limit.
+pub fn number(mut t: std.Tape) -> u64 {
+    match t.pick(4) {
+        0 => t.pick(64),
+        1 => EDGES[t.pick(EDGES.len())],
+        2 => t.pick(20_000),
+        _ => t.draw<u64>() >> 2,
+    }
+}
+
+pub fn filled(mut t: std.Tape, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let seed = t.pick(256)
+    for i in 0..len {
+        out.push(((seed + i * 7) % 256).to_u8())
+    }
+    out
+}
+
+/// A length at which something changes, and now and then a long one.
+pub fn length(mut t: std.Tape) -> u64 {
+    match t.pick(8) {
+        0 => 0,
+        1 => 1,
+        2 => 63,
+        3 => 64,
+        4 => if t.pick(8) == 7 { 16383 + t.pick(2) } else { 255 + t.pick(2) },
+        _ => t.pick(40),
+    }
+}
+
+priv fn odd_byte(mut t: std.Tape) -> u8 {
+    if t.bool() {
+        [0u8, 1, 2, 0x3f, 0x40, 0x7f, 0x80, 0xbf, 0xc0, 0xfe, 0xff][t.pick(11)]
+    } else {
+        t.draw<u8>()
+    }
+}
+
+/// `valid` with one place changed, cut, or joined with `other`.
+pub fn damaged(mut t: std.Tape, valid: [u8], other: [u8]) -> Vec<u8> {
+    let out = std.slice.to_vec(valid)
+    let kind = t.pick(8)
+    if out.is_empty() {
+        out.push_bytes(other)
+        return out
+    }
+    let at = t.pick(out.len())
+    match kind {
+        0 => {}
+        1 => out[at] = odd_byte(mut t),
+        2 => out[at] ^= 1u8 << t.pick(8).to_u8(),
+        3 => out.truncate(at),
+        4 => out = std.slice.to_vec(valid[at..]),
+        5 => {
+            out.truncate(at)
+            let from = if other.is_empty() { 0 } else { t.pick(other.len()) }
+            out.push_bytes(other[from..])
+        }
+        6 => out.insert(at, odd_byte(mut t)) ?? (),
+        _ => {
+            let _ = out.try_remove(at)
+        }
+    }
+    out
+}
+
+/// Bytes nobody wrote with care: a few of any kind, the edge bytes of varints often among them.
+pub fn noise(mut t: std.Tape, max: u64) -> Vec<u8> {
+    let n = t.pick(max + 1)
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n {
+        out.push(odd_byte(mut t))
+    }
+    out
+}
+
+pub fn hex(data: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    for byte in data {
+        let high = (byte >> 4).to_u64()
+        let low = (byte & 15).to_u64()
+        out.push(digits[high..high + 1])
+        out.push(digits[low..low + 1])
+    }
+    out
+}
+
+/// One of the tapes of the trap tests, the same in every run.
+pub fn tape(seed: u64) -> std.Tape {
+    std.tape.fresh(std.rand.splitmix_mix(seed))
+}

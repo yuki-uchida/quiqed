@@ -1,0 +1,368 @@
+#![dialect(Rust)]
+// The program of docs/endpoint.md that the interoperability runner starts: the whole library over UDP.
+//
+//   peer server 127.0.0.1:0 CERTIFICATE.der[,ISSUER.der...] KEY.der [--paths N]
+//   peer client 127.0.0.1:PORT NAME ROOT.der STREAMS SIZE [--local ADDRESS]...
+
+mod crypto;
+mod engine;
+mod net;
+mod tls;
+
+use std::io::Read as _;
+use std::io::Write as _;
+use std::net::{IpAddr, SocketAddr};
+use std::thread;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use crate::engine::connection::{Config, Event, PathError, Reason};
+use crate::engine::streams::{Dir, Read, StreamEvent};
+use crate::net::endpoint::{Address, Endpoint, Handle};
+use crate::net::random;
+use crate::net::udp::Driver;
+use crate::tls::session::{ClientConfig, ServerConfig, Tls};
+use crate::tls::signature::{Random, SigningKey};
+use crate::tls::x509::{Name, Trust};
+
+const ALPN: &[u8] = b"hq-interop";
+const CID_LEN: usize = 8;
+const MAX_REQUEST: usize = 1024;
+const PERIOD: usize = 251;
+const READ: usize = 65536;
+
+struct OsRandom;
+
+impl Random for OsRandom {
+    fn fill(&mut self, out: &mut [u8]) {
+        random::fill(out);
+    }
+}
+
+fn connection_id() -> Vec<u8> {
+    let mut id = vec![0u8; CID_LEN];
+    random::fill(&mut id);
+    id
+}
+
+// Byte `i` of every answer is `i` modulo 251. The block holds `READ` bytes from any offset in a
+// period, so that a whole read or write is one slice of it.
+fn pattern() -> Vec<u8> {
+    (0..PERIOD + READ).map(|i| (i % PERIOD) as u8).collect()
+}
+
+fn read_file(path: &str) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|e| format!("{path}: {e}"))
+}
+
+fn socket_address(text: &str) -> Result<SocketAddr, String> {
+    text.parse().map_err(|_| format!("{text} is no address"))
+}
+
+fn number(text: &str) -> Result<usize, String> {
+    text.parse().map_err(|_| format!("{text} is no number"))
+}
+
+fn endpoint_address(address: SocketAddr) -> Address {
+    let ip = match address.ip() {
+        IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+        IpAddr::V6(ip) => ip,
+    };
+    Address {
+        ip: ip.octets(),
+        port: address.port(),
+    }
+}
+
+fn bind(driver: &mut Driver<Tls<OsRandom>>, address: &str) -> Result<u32, String> {
+    driver.bind(address).map_err(|e| format!("{address}: {e}"))
+}
+
+fn step(driver: &mut Driver<Tls<OsRandom>>) -> Result<(), String> {
+    driver.step(u64::MAX).map_err(|e| format!("the socket failed: {e}"))
+}
+
+// A request that the server is reading or answering.
+struct Answer {
+    handle: Handle,
+    stream: u64,
+    request: Vec<u8>,
+    size: Option<usize>,
+    sent: usize,
+}
+
+impl Answer {
+    // Goes as far as the stream lets it. True once nothing is left to do.
+    fn advance(&mut self, driver: &mut Driver<Tls<OsRandom>>, block: &[u8]) -> bool {
+        let conn = match driver.endpoint().connection(self.handle) {
+            Some(conn) => conn,
+            None => return true,
+        };
+        let streams = conn.streams();
+        let mut buffer = [0u8; MAX_REQUEST];
+        while self.size.is_none() {
+            match streams.read(self.stream, &mut buffer) {
+                Ok(Read::Data(n)) if self.request.len() + n <= MAX_REQUEST => {
+                    self.request.extend_from_slice(&buffer[..n]);
+                }
+                Ok(Read::Blocked) => return false,
+                Ok(Read::Finished) => {
+                    self.size = std::str::from_utf8(&self.request)
+                        .ok()
+                        .and_then(|text| text.trim_end().strip_prefix("GET /"))
+                        .and_then(|size| size.parse().ok());
+                    if self.size.is_none() {
+                        let _ = streams.reset(self.stream, 1);
+                        return true;
+                    }
+                }
+                _ => {
+                    let _ = streams.reset(self.stream, 1);
+                    return true;
+                }
+            }
+        }
+        let size = self.size.unwrap_or(0);
+        while self.sent < size {
+            let at = self.sent % PERIOD;
+            let len = (size - self.sent).min(READ);
+            match streams.write(self.stream, &block[at..at + len]) {
+                Ok(0) => return false,
+                Ok(n) => self.sent += n,
+                Err(_) => return true,
+            }
+        }
+        let _ = streams.finish(self.stream);
+        true
+    }
+}
+
+fn server(listen: &str, certificates: &str, key: &str, paths: u32) -> Result<(), String> {
+    let chain = certificates
+        .split(',')
+        .map(read_file)
+        .collect::<Result<Vec<_>, _>>()?;
+    let key = SigningKey::from_pkcs8(&read_file(key)?).ok_or_else(|| format!("{key}: no key that can sign"))?;
+    let tls = ServerConfig {
+        chain,
+        key,
+        alpn: vec![ALPN.to_vec()],
+    };
+    let mut config = Config::new();
+    config.max_paths = paths;
+    let mut driver: Driver<Tls<OsRandom>> = Driver::new(Endpoint::new(Some(config)));
+    let socket = bind(&mut driver, listen)?;
+    let port = driver.local_address(socket).map_err(|e| e.to_string())?.port;
+    println!("listening {}", SocketAddr::new(socket_address(listen)?.ip(), port));
+    std::io::stdout().flush().map_err(|e| e.to_string())?;
+    // Whoever started the server ends it by closing its input.
+    thread::spawn(|| {
+        let _ = std::io::stdin().read_to_end(&mut Vec::new());
+        std::process::exit(0);
+    });
+
+    let block = pattern();
+    let mut answers: Vec<Answer> = Vec::new();
+    loop {
+        step(&mut driver)?;
+        let now = driver.now();
+        let endpoint = driver.endpoint();
+        while let Some(attempt) = endpoint.incoming(connection_id()) {
+            let session = Tls::server(&tls, attempt.params.clone(), &attempt.original, OsRandom);
+            endpoint.accept(attempt, session, now);
+        }
+        while let Some((handle, event)) = endpoint.event() {
+            match event {
+                Event::Stream(StreamEvent::Opened(Dir::Bi)) => {
+                    if let Some(conn) = endpoint.connection(handle) {
+                        while let Some(stream) = conn.streams().accept(Dir::Bi) {
+                            answers.push(Answer {
+                                handle,
+                                stream,
+                                request: Vec::new(),
+                                size: None,
+                                sent: 0,
+                            });
+                        }
+                    }
+                }
+                Event::Closed(Reason::Peer(close)) if close.application && close.code == 0 => {}
+                Event::Closed(reason) => eprintln!("connection {}: {:?}", handle.0, reason),
+                _ => {}
+            }
+        }
+        answers.retain_mut(|answer| !answer.advance(&mut driver, &block));
+    }
+}
+
+// A stream on which the client waits for its answer.
+struct Download {
+    stream: u64,
+    got: usize,
+}
+
+struct Request<'a> {
+    server: SocketAddr,
+    name: &'a str,
+    root: &'a str,
+    streams: usize,
+    size: usize,
+    locals: Vec<&'a str>,
+}
+
+fn client(wanted: &Request<'_>) -> Result<(), String> {
+    let name = match wanted.name.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => Name::Ip(ip.octets().to_vec()),
+        Ok(IpAddr::V6(ip)) => Name::Ip(ip.octets().to_vec()),
+        Err(_) => Name::Dns(wanted.name.as_bytes().to_vec()),
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "the clock is before 1970".to_string())?;
+    let tls = ClientConfig {
+        trust: Trust::Roots(vec![read_file(wanted.root)?]),
+        name,
+        alpn: vec![ALPN.to_vec()],
+        now: now.as_secs(),
+    };
+    let mut config = Config::new();
+    config.max_paths = 1 + wanted.locals.len() as u32;
+    let mut driver: Driver<Tls<OsRandom>> = Driver::new(Endpoint::new(None));
+    // Socket 0 carries the first path, socket `i` the path from the i-th --local.
+    bind(&mut driver, "127.0.0.1:0")?;
+    for local in &wanted.locals {
+        bind(&mut driver, local)?;
+    }
+
+    let block = pattern();
+    let request = format!("GET /{}\r\n", wanted.size);
+    let server = endpoint_address(wanted.server);
+    let start = Instant::now();
+    let prepared = Endpoint::<Tls<OsRandom>>::prepare(&config, connection_id(), connection_id());
+    let session = Tls::client(&tls, prepared.params.clone(), &prepared.original, OsRandom);
+    let now = driver.now();
+    let handle = driver.endpoint().connect(config, prepared, session, 0, server, now);
+
+    let mut connected = false;
+    let mut asked = 0;
+    let mut requested = 0;
+    let mut finished = 0;
+    let mut downloads: Vec<Download> = Vec::new();
+    let mut buffer = vec![0u8; READ];
+    while finished < wanted.streams {
+        step(&mut driver)?;
+        let now = driver.now();
+        let endpoint = driver.endpoint();
+        while let Some((_, event)) = endpoint.event() {
+            match event {
+                Event::Connected => connected = true,
+                // As many as the server allows: what it does not, the other paths carry.
+                Event::PathAvailable if asked < wanted.locals.len() => {
+                    match endpoint.open_path(now, handle, asked as u32 + 1, server) {
+                        Ok(_) => asked += 1,
+                        Err(PathError::Unavailable) => {}
+                        Err(e) => return Err(format!("cannot open a path: {e:?}")),
+                    }
+                }
+                Event::Closed(reason) => {
+                    // What says why it ends goes out before this program does.
+                    step(&mut driver)?;
+                    return Err(format!("the connection closed: {reason:?}"));
+                }
+                _ => {}
+            }
+        }
+        if !connected {
+            continue;
+        }
+        let conn = match endpoint.connection(handle) {
+            Some(conn) => conn,
+            None => return Err("the connection is gone".to_string()),
+        };
+        let streams = conn.streams();
+        while requested < wanted.streams {
+            let stream = match streams.open(Dir::Bi) {
+                Some(stream) => stream,
+                None => break,
+            };
+            if streams.write(stream, request.as_bytes()) != Ok(request.len()) || streams.finish(stream).is_err() {
+                return Err(format!("cannot send the request on stream {stream}"));
+            }
+            downloads.push(Download { stream, got: 0 });
+            requested += 1;
+        }
+        let mut i = 0;
+        while i < downloads.len() {
+            let download = &mut downloads[i];
+            let done = loop {
+                match streams.read(download.stream, &mut buffer) {
+                    Ok(Read::Data(n)) => {
+                        let at = download.got % PERIOD;
+                        if buffer[..n] != block[at..at + n] {
+                            return Err(format!("wrong data after {} bytes", download.got));
+                        }
+                        download.got += n;
+                    }
+                    Ok(Read::Blocked) => break false,
+                    Ok(Read::Finished) => break true,
+                    Err(e) => return Err(format!("stream {}: {e:?}", download.stream)),
+                }
+            };
+            if !done {
+                i += 1;
+                continue;
+            }
+            if download.got != wanted.size {
+                return Err(format!("{} bytes instead of {}", download.got, wanted.size));
+            }
+            downloads.swap_remove(i);
+            finished += 1;
+        }
+    }
+    println!("ok {} {}", wanted.streams * wanted.size, start.elapsed().as_millis());
+    let now = driver.now();
+    if let Some(conn) = driver.endpoint().connection(handle) {
+        conn.close(now, 0, b"");
+    }
+    step(&mut driver)
+}
+
+fn run(args: &[&str]) -> Result<(), String> {
+    let usage = || "wrong arguments, see docs/endpoint.md".to_string();
+    match args {
+        ["server", listen, certificates, key, options @ ..] => {
+            let paths = match options {
+                [] => 1,
+                ["--paths", n] => number(n)? as u32,
+                _ => return Err(usage()),
+            };
+            server(listen, certificates, key, paths)
+        }
+        ["client", address, name, root, streams, size, options @ ..] => {
+            let mut locals = Vec::new();
+            for option in options.chunks(2) {
+                match option {
+                    ["--local", local] => locals.push(*local),
+                    _ => return Err(usage()),
+                }
+            }
+            client(&Request {
+                server: socket_address(address)?,
+                name,
+                root,
+                streams: number(streams)?,
+                size: number(size)?,
+                locals,
+            })
+        }
+        _ => Err(usage()),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Err(error) = run(&args) {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+}

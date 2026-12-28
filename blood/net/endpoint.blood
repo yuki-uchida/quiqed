@@ -99,9 +99,11 @@ pub struct Endpoint<C> {
     slots: Vec<Slot<C>>
     // Handle to position in `slots`.
     index: Map<u64, u64>
-    // Ordered, not hashed: clients choose some of the keys.
-    cids: std.BTreeMap<Cid, u64>
-    // How many keys of `cids` have each length, as a short header does not say it.
+    // The connection, and whether the ID is one of ours. The others are first IDs that clients
+    // chose. Ordered, not hashed, for their sake.
+    cids: std.BTreeMap<Cid, (u64, bool)>
+    // How many of our IDs have each length, as a short header does not say it. It never carries
+    // the choice of a client, which may begin with the ID of another connection.
     lengths: [u64; 21]
     // The routes of all connections by address, for stateless resets.
     addresses: std.BTreeSet<AddressKey>
@@ -156,7 +158,7 @@ pub fn Endpoint.connect<C: quiqed.engine.crypto.Crypto>(
     let ids = quiqed.engine.connection.Ids { local: start.local.clone(), original: start.original.clone(), peer: .None }
     let conn = quiqed.engine.connection.Connection.client(move config, move crypto, move ids, 0, now)
     let at = e.add(move conn, Route { socket, peer })
-    e.register(at, local.view_of())
+    e.register(at, local.view_of(), true)
     let handle = e.slots[at].handle
     e.mark(at)
     e.settle(at)
@@ -198,8 +200,8 @@ pub fn Endpoint.accept<C: quiqed.engine.crypto.Crypto>(
     let datagrams = e.take_waiting(attempt.original.view_of())
     let conn = e.server_connection(attempt, move crypto, now)
     let at = e.add(move conn, Route { socket: attempt.socket, peer: attempt.peer })
-    e.register(at, attempt.local.view_of())
-    e.register(at, attempt.original.view_of())
+    e.register(at, attempt.local.view_of(), true)
+    e.register(at, attempt.original.view_of(), false)
     let handle = e.slots[at].handle
     for d in move datagrams {
         e.feed(at, move d, now)
@@ -478,13 +480,15 @@ priv fn Endpoint.add<C: quiqed.engine.crypto.Crypto>(
 }
 
 // An ID that leads elsewhere already stays there.
-priv fn Endpoint.register<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, at: u64, id: [u8]) {
+priv fn Endpoint.register<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, at: u64, id: [u8], ours: bool) {
     let key = cid(id)
     if e.cids.contains(key) {
         return
     }
-    e.cids.insert(key, e.slots[at].handle)
-    e.lengths[id.len()] += 1
+    e.cids.insert(key, (e.slots[at].handle, ours))
+    if ours {
+        e.lengths[id.len()] += 1
+    }
     e.slots[at].ids.push(key)
 }
 
@@ -494,8 +498,9 @@ priv fn Endpoint.unregister<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, 
     while i < e.slots[at].ids.len() {
         if e.slots[at].ids[i] == key {
             let _ = e.slots[at].ids.try_remove(i)
-            let _ = e.cids.remove(key)
-            e.lengths[id.len()] -= 1
+            if e.cids.remove(key) is .Some((_, true)) {
+                e.lengths[id.len()] -= 1
+            }
             return
         }
         i += 1
@@ -503,7 +508,7 @@ priv fn Endpoint.unregister<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, 
 }
 
 priv fn Endpoint.owner<C: quiqed.engine.crypto.Crypto>(e: Endpoint<C>, id: [u8]) -> Option<u64> {
-    let handle = e.cids.get_cloned(cid(id))?
+    let (handle, _) = e.cids.get_cloned(cid(id))?
     e.index.lookup(handle)
 }
 
@@ -512,8 +517,8 @@ priv fn Endpoint.short_owner<C: quiqed.engine.crypto.Crypto>(e: Endpoint<C>, dat
     let len = MAX_CID
     while len > 0 {
         if e.lengths[len] > 0 && len < datagram.len() {
-            if e.owner(datagram[1..1 + len]) is .Some(at) {
-                return .Some(at)
+            if e.cids.get_cloned(cid(datagram[1..1 + len])) is .Some((handle, true)) {
+                return e.index.lookup(handle)
             }
         }
         len -= 1
@@ -624,7 +629,7 @@ priv fn Endpoint.settle<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, at: 
             .None => break,
         }
         match event {
-            .CidIssued(id) => e.register(at, id.view_of()),
+            .CidIssued(id) => e.register(at, id.view_of(), true),
             .CidRetired(id) => e.unregister(at, id.view_of()),
             .Drained => {
                 drained = true
