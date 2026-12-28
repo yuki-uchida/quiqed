@@ -1,0 +1,198 @@
+namespace quiqed.tls.schedule
+
+// The key schedule of TLS 1.3 without PSK (RFC 8446, section 7) and the secrets and keys that
+// QUIC derives (RFC 9001, sections 5 and 6).
+
+@derive(Copy, Eq, Show)
+pub enum Suite {
+    Aes128GcmSha256
+    Aes256GcmSha384
+    ChaCha20Poly1305Sha256
+}
+
+/// The number of the suite in TLS.
+pub fn Suite.code(s: Suite) -> u16 {
+    match s {
+        .Aes128GcmSha256 => 0x1301,
+        .Aes256GcmSha384 => 0x1302,
+        .ChaCha20Poly1305Sha256 => 0x1303,
+    }
+}
+
+pub fn Suite.from_code(code: u16) -> Option<Suite> {
+    if code == 0x1301 {
+        .Some(.Aes128GcmSha256)
+    } else if code == 0x1302 {
+        .Some(.Aes256GcmSha384)
+    } else if code == 0x1303 {
+        .Some(.ChaCha20Poly1305Sha256)
+    } else {
+        .None
+    }
+}
+
+pub fn Suite.hash(s: Suite) -> quiqed.crypto.hash.Alg {
+    if s == .Aes256GcmSha384 { .Sha384 } else { .Sha256 }
+}
+
+/// Bytes of the packet protection key and of the header protection key.
+pub fn Suite.key_len(s: Suite) -> u64 {
+    if s == .Aes128GcmSha256 { 16 } else { 32 }
+}
+
+/// The two traffic secrets of one level.
+@derive(Copy)
+pub struct Secrets {
+    pub client: quiqed.crypto.hash.Digest
+    pub server: quiqed.crypto.hash.Digest
+}
+
+/// HKDF-Expand-Label. False, and `out` as it was, when the label, the context or the length do
+/// not fit their fields, or HKDF cannot give that many bytes.
+pub fn expand_label(
+    alg: quiqed.crypto.hash.Alg,
+    secret: [u8],
+    label: [u8],
+    context: [u8],
+    mut out: [u8],
+) -> bool {
+    if label.is_empty() || label.len() > 249 || context.len() > 255 || out.len() > 0xffff {
+        return false
+    }
+    // HkdfLabel: the length, "tls13 " and the label, the context.
+    let info = [0u8; 514]
+    info[0] = (out.len() >> 8).to_u8()
+    info[1] = out.len().to_u8()
+    info[2] = (label.len() + 6).to_u8()
+    let prefix = b"tls13 "
+    for i in 0..6 {
+        info[3 + i] = prefix[i]
+    }
+    let at: u64 = 9
+    for byte in label {
+        info[at] = byte
+        at += 1
+    }
+    info[at] = context.len().to_u8()
+    at += 1
+    for byte in context {
+        info[at] = byte
+        at += 1
+    }
+    quiqed.crypto.hkdf.expand(alg, secret, info[0..at], mut out)
+}
+
+/// The digest of those bytes, at most 64 of them.
+pub fn digest_of(bytes: [u8]) -> quiqed.crypto.hash.Digest {
+    let own = [0u8; 64]
+    let len = std.num.min(bytes.len(), 64)
+    for i in 0..len {
+        own[i] = bytes[i]
+    }
+    quiqed.crypto.hash.Digest { bytes: own, len }
+}
+
+// For the labels of this file, which fit, and a secret of the length of the hash.
+priv fn expand_digest(
+    alg: quiqed.crypto.hash.Alg,
+    secret: quiqed.crypto.hash.Digest,
+    label: [u8],
+    context: [u8],
+) -> quiqed.crypto.hash.Digest {
+    let out = [0u8; 64]
+    let len = alg.len()
+    let done = expand_label(alg, secret.as_slice(), label, context, mut out[0..len])
+    assert done
+    quiqed.crypto.hash.Digest { bytes: out, len }
+}
+
+/// The secrets of the Initial level, from the first connection ID that the client sent to.
+pub fn initial(dcid: [u8]) -> Secrets {
+    let salt: [u8; 20] = [
+        0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17,
+        0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
+    ]
+    let root = quiqed.crypto.hkdf.extract(.Sha256, salt, dcid)
+    Secrets {
+        client: expand_digest(.Sha256, root, b"client in", b""),
+        server: expand_digest(.Sha256, root, b"server in", b""),
+    }
+}
+
+/// The secrets that the handshake goes through, one call for each level.
+pub struct Schedule {
+    alg: quiqed.crypto.hash.Alg
+    /// The secret that the next step starts from.
+    secret: quiqed.crypto.hash.Digest
+}
+
+pub fn Schedule.new(alg: quiqed.crypto.hash.Alg) -> Schedule {
+    let zeros = [0u8; 64]
+    let secret = quiqed.crypto.hkdf.extract(alg, zeros[0..alg.len()], zeros[0..alg.len()])
+    Schedule { alg, secret }
+}
+
+// Derive-Secret(secret, "derived", ""), then HKDF-Extract with what is new.
+priv fn Schedule.advance(mut s: Schedule, input: [u8]) {
+    let empty = quiqed.crypto.hash.digest(s.alg, b"")
+    let salt = expand_digest(s.alg, s.secret, b"derived", empty.as_slice())
+    s.secret = quiqed.crypto.hkdf.extract(s.alg, salt.as_slice(), input)
+}
+
+/// The handshake secrets; `shared` comes from the key exchange and `transcript` is the hash up
+/// to ServerHello. Call once, before `application`.
+pub fn Schedule.handshake(mut s: Schedule, shared: [u8], transcript: quiqed.crypto.hash.Digest) -> Secrets {
+    s.advance(shared)
+    Secrets {
+        client: expand_digest(s.alg, s.secret, b"c hs traffic", transcript.as_slice()),
+        server: expand_digest(s.alg, s.secret, b"s hs traffic", transcript.as_slice()),
+    }
+}
+
+/// The application secrets; `transcript` is the hash up to the server's Finished.
+pub fn Schedule.application(mut s: Schedule, transcript: quiqed.crypto.hash.Digest) -> Secrets {
+    let zeros = [0u8; 64]
+    s.advance(zeros[0..s.alg.len()])
+    let secrets = Secrets {
+        client: expand_digest(s.alg, s.secret, b"c ap traffic", transcript.as_slice()),
+        server: expand_digest(s.alg, s.secret, b"s ap traffic", transcript.as_slice()),
+    }
+    s.secret = digest_of(zeros[0..s.alg.len()])
+    secrets
+}
+
+/// The `verify_data` of Finished, from the handshake secret of the side that sends it.
+pub fn finished(
+    alg: quiqed.crypto.hash.Alg,
+    secret: quiqed.crypto.hash.Digest,
+    transcript: quiqed.crypto.hash.Digest,
+) -> quiqed.crypto.hash.Digest {
+    let key = expand_digest(alg, secret, b"finished", b"")
+    let mac = quiqed.crypto.hmac.Hmac.new(alg, key.as_slice())
+    mac.update(transcript.as_slice())
+    mac.finish()
+}
+
+/// The secret after a key update.
+pub fn next(alg: quiqed.crypto.hash.Alg, secret: quiqed.crypto.hash.Digest) -> quiqed.crypto.hash.Digest {
+    expand_digest(alg, secret, b"quic ku", b"")
+}
+
+/// The keys of one direction. Of `key` and `hp`, the first `Suite.key_len` bytes count.
+@derive(Copy)
+pub struct Keys {
+    pub key: [u8; 32]
+    pub iv: [u8; 12]
+    pub hp: [u8; 32]
+}
+
+pub fn keys(suite: Suite, secret: quiqed.crypto.hash.Digest) -> Keys {
+    let alg = suite.hash()
+    let len = suite.key_len()
+    let out = Keys { key: [0; 32], iv: [0; 12], hp: [0; 32] }
+    let done = expand_label(alg, secret.as_slice(), b"quic key", b"", mut out.key[0..len])
+        && expand_label(alg, secret.as_slice(), b"quic iv", b"", mut out.iv)
+        && expand_label(alg, secret.as_slice(), b"quic hp", b"", mut out.hp[0..len])
+    assert done
+    out
+}

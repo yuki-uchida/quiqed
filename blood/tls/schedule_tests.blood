@@ -1,0 +1,73 @@
+namespace quiqed.tls.schedule
+
+priv fn hex(text: str) -> Vec<u8> {
+    quiqed.answer.hex(text)
+}
+
+priv fn is(digest: quiqed.crypto.hash.Digest, text: str) -> bool {
+    digest.as_slice().to_vec() == hex(text)
+}
+
+test "the secrets of the simple handshake of RFC 8448, section 3" {
+    let schedule = Schedule.new(.Sha256)
+    let handshake = schedule.handshake(
+        hex("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d"),
+        digest_of(hex("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8")),
+    )
+    assert is(handshake.client, "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21")
+    assert is(handshake.server, "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38")
+    let application = schedule.application(
+        digest_of(hex("9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13")),
+    )
+    assert is(application.client, "9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5")
+    assert is(application.server, "a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643")
+    let verify = finished(
+        .Sha256,
+        handshake.server,
+        digest_of(hex("edb7725fa7a3473b031ec8ef65a2485493900138a2b91291407d7951a06110ed")),
+    )
+    assert is(verify, "9b9b141d906337fbd2cbdce71df4deda4ab42c309572cb7fffee5454b78f0718")
+}
+
+test "the Initial secrets and keys of RFC 9001, appendix A.1" {
+    let secrets = initial(hex("8394c8f03e515708"))
+    assert is(secrets.client, "c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea")
+    assert is(secrets.server, "3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b")
+    let client = keys(.Aes128GcmSha256, secrets.client)
+    assert client.key[0..16].to_vec() == hex("1f369613dd76d5467730efcbe3b1a22d")
+    assert client.iv.to_vec() == hex("fa044b2f42a3fd3b46fb255c")
+    assert client.hp[0..16].to_vec() == hex("9f50449e04a0e810283a1e9933adedd2")
+}
+
+test "the ChaCha20 keys and the next secret of RFC 9001, appendix A.5" {
+    let secret = digest_of(hex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b"))
+    let made = keys(.ChaCha20Poly1305Sha256, secret)
+    assert made.key.to_vec() == hex("c6d98ff3441c3fe1b2182094f69caa2ed4b716b65488960a7a984979fb23e1c8")
+    assert made.iv.to_vec() == hex("e0459b3474bdd0e44a41c144")
+    assert made.hp.to_vec() == hex("25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4")
+    assert is(next(.Sha256, secret), "1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9")
+}
+
+test "a label, a context or a length that does not fit is refused and leaves the output" {
+    let secret = [7u8; 32]
+    let long = Vec.filled(256, 0x61u8)
+    let out = [9u8; 16]
+    assert !expand_label(.Sha256, secret, b"", b"", mut out)
+    assert !expand_label(.Sha256, secret, long[0..250], b"", mut out)
+    assert !expand_label(.Sha256, secret, b"key", long, mut out)
+    let huge = Vec.filled(255 * 32 + 1, 9u8)
+    assert !expand_label(.Sha256, secret, b"key", b"", mut huge)
+    assert out == [9u8; 16]
+    assert expand_label(.Sha256, secret, long[0..249], long[0..255], mut out)
+}
+
+test "the suites have the numbers of TLS" {
+    assert Suite.from_code(0x1301) == .Some(.Aes128GcmSha256)
+    assert Suite.from_code(0x1302) == .Some(.Aes256GcmSha384)
+    assert Suite.from_code(0x1303) == .Some(.ChaCha20Poly1305Sha256)
+    assert Suite.from_code(0x1304) == .None
+    for code in 0x1301..=0x1303 {
+        let .Some(suite) = Suite.from_code(code.to_u16()) else { assert false }
+        assert suite.code() == code.to_u16()
+    }
+}
