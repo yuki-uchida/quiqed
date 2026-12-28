@@ -203,6 +203,9 @@ def decided():
         # docs/tls.md: one dot at the end of the wanted name is passed over (RFC 6066, 3 sends none).
         ("the wanted name with a dot", "ok", named("a.example.com", "a.example.com.")),
         ("the wanted name with two dots", "no", named("a.example.com", "a.example.com..")),
+        # X.690, 11.5, the DER of RFC 5280, 4.1: a value that is the default is left out.
+        ("critical written as FALSE", "no", lambda root, ca, server: setattr(server.find(made.SAN), "critical", made.FALSE)),
+        ("cA written as FALSE", "no", lambda root, ca, server: server.put(made.BASIC, made.seq(made.FALSE))),
     ]
     for name, answer, change in cases:
         yield f"decided, {name}", small(change), answer
