@@ -1,0 +1,144 @@
+#![dialect(Rust)]
+mod aes;
+mod constant_time;
+mod gcm;
+
+use crate::aes::Aes;
+use crate::gcm::{product, AesGcm};
+
+fn hex(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..text.len() / 2 {
+        out.push(u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap());
+    }
+    out
+}
+
+fn block(text: &str) -> [u8; 16] {
+    let mut out = [0; 16];
+    out.copy_from_slice(&hex(text));
+    out
+}
+
+/// Multiplication of SP 800-38D, algorithm 1, a bit at a time.
+fn multiply(x: u128, y: u128) -> u128 {
+    let (mut z, mut v) = (0, y);
+    for i in 0..128 {
+        if x >> (127 - i) & 1 != 0 {
+            z ^= v;
+        }
+        v = v >> 1 ^ if v & 1 != 0 { 0xe1 << 120 } else { 0 };
+    }
+    z
+}
+
+/// SP 800-38D with one block at a time: the ciphertext and the tag.
+fn plain(key: &[u8], nonce: &[u8; 12], aad: &[u8], data: &[u8]) -> (Vec<u8>, [u8; 16]) {
+    let aes = Aes::new(key).unwrap();
+    let encrypt = |mut b: [u8; 16]| {
+        aes.encrypt(&mut b);
+        b
+    };
+    let counter = |count: u32| {
+        let mut b = [0; 16];
+        b[..12].copy_from_slice(nonce);
+        b[12..].copy_from_slice(&count.to_be_bytes());
+        encrypt(b)
+    };
+    let mut out = data.to_vec();
+    for i in 0..out.len() {
+        out[i] ^= counter(2 + (i / 16) as u32)[i % 16];
+    }
+    let h = u128::from_be_bytes(encrypt([0; 16]));
+    let mut hash = 0;
+    for part in [aad, &out[..]] {
+        for chunk in part.chunks(16) {
+            let mut b = [0; 16];
+            b[..chunk.len()].copy_from_slice(chunk);
+            hash = multiply(hash ^ u128::from_be_bytes(b), h);
+        }
+    }
+    hash = multiply(hash ^ ((aad.len() as u128 * 8) << 64 | data.len() as u128 * 8), h);
+    (out, (hash ^ u128::from_be_bytes(counter(1))).to_be_bytes())
+}
+
+/// Factors that are dense, so that the holes of the multiplication count as far as they can, or
+/// have single bits, so that every bit of the product goes through the reduction by itself.
+fn factors() {
+    let mut factors = vec![0, u128::MAX, u128::MAX >> 1, u128::MAX << 1, u64::MAX as u128, (u64::MAX as u128) << 64];
+    for i in 0..128 {
+        factors.push(1 << i);
+    }
+    for i in 0..4 {
+        factors.push(0x11111111111111111111111111111111 << i);
+        factors.push(!(0x11111111111111111111111111111111 << i));
+        factors.push(u128::MAX >> (4 * i) & u128::MAX << (4 * i));
+    }
+    for &a in &factors {
+        for &b in &factors {
+            assert_eq!(product(a, b), multiply(a, b));
+        }
+    }
+}
+
+fn main() {
+    factors();
+    // The GCM vectors of the NIST validation program.
+    let vectors = [
+        ["11754cd72aec309bf52f7687212e8957", "3c819d9a9bed087615030b65", "", "", "", "250327c674aaf477aef2675748cf6971"],
+        ["7fddb57453c241d03efbed3ac44e371c", "ee283a3fc75575e33efd4887", "", "d5de42b461646c255c87bd2962d3b9a2", "2ccda4a5415cb91e135c2a0f78c9b2fd", "b36d1df9b9d5e596f83e8b7f52971cb3"],
+        ["fe47fcce5fc32665d2ae399e4eec72ba", "5adb9609dbaeb58cbd6e7275", "88319d6e1d3ffa5f987199166c8a9b56c2aeba5a", "7c0e88c88899a779228465074797cd4c2e1498d259b54390b85e3eef1c02df60e743f1b840382c4bccaf3bafb4ca8429bea063", "98f4826f05a265e6dd2be82db241c0fbbbf9ffb1c173aa83964b7cf5393043736365253ddbc5db8778371495da76d269e5db3e", "291ef1982e4defedaa2249f898556b47"],
+        ["2c1f21cf0f6fb3661943155c3e3d8492", "23cb5ff362e22426984d1907", "5d3624879d35e46849953e45a32a624d6a6c536ed9857c613b572b0333e701557a713e3f010ecdf9a6bd6c9e3e44b065208645aff4aabee611b391528514170084ccf587177f4488f33cfb5e979e42b6e1cfc0a60238982a7aec", "42f758836986954db44bf37c6ef5e4ac0adaf38f27252a1b82d02ea949c8a1a2dbc0d68b5615ba7c1220ff6510e259f06655d8", "81824f0e0d523db30d3da369fdc0d60894c7a0a20646dd015073ad2732bd989b14a222b6ad57af43e1895df9dca2a5344a62cc", "57a3ee28136e94c74838997ae9823f3a"],
+        ["b52c505a37d78eda5dd34f20c22540ea1b58963cf8e5bf8ffa85f9f2492505b4", "516c33929df5a3284ff463d7", "", "", "", "bdc1ac884d332457a1d2664f168c76f0"],
+        ["31bdadd96698c204aa9ce1448ea94ae1fb4a9a0b3c9d773b51bb1822666b8f22", "0d18e06c7c725ac9e362e1ce", "", "2db5168e932556f8089a0622981d017d", "fa4362189661d163fcd6a56d8bf0405a", "d636ac1bbedd5cc3ee727dc2ab4a9489"],
+        ["24501ad384e473963d476edcfe08205237acfd49b5b8f33857f8114e863fec7f", "9ff18563b978ec281b3f2794", "adb5ec720ccf9898500028bf34afccbcaca126ef", "27f348f9cdc0c5bd5e66b1ccb63ad920ff2219d14e8d631b3872265cf117ee86757accb158bd9abb3868fdc0d0b074b5f01b2c", "eb7cb754c824e8d96f7c6d9b76c7d26fb874ffbf1d65c6f64a698d839b0b06145dae82057ad55994cf59ad7f67c0fa5e85fab8", "bc95c532fecc594c36d1550286a7a3f0"],
+        ["148579a3cbca86d5520d66c0ec71ca5f7e41ba78e56dc6eebd566fed547fe691", "b08a5ea1927499c6ecbfd4e0", "e4f963f015ffbb99ee3349bbaf7e8e8e6c2a71c230a48f9d59860a29091d2747e01a5ca572347e247d25f56ba7ae8e05cde2be3c97931292c02370208ecd097ef692687fecf2f419d3200162a6480a57dad408a0dfeb492e2c5d", "9d0b15fdf1bd595f91f8b3abc0f7dec927dfd4799935a1795d9ce00c9b879434420fe42c275a7cd7b39d638fb81ca52b49dc41", "2097e372950a5e9383c675e89eea1c314f999159f5611344b298cda45e62843716f215f82ee663919c64002a5c198d7878fd3f", "adbecdb0d5c2224d804d2886ff9a5760"],
+    ];
+    for [key, nonce, aad, message, ciphertext, tag] in vectors {
+        let aead = AesGcm::new(&hex(key)).unwrap();
+        let mut iv = [0; 12];
+        iv.copy_from_slice(&hex(nonce));
+        let mut data = hex(message);
+        assert_eq!(aead.seal(&iv, &hex(aad), &mut data), block(tag));
+        assert_eq!(data, hex(ciphertext));
+        assert!(aead.open(&iv, &hex(aad), &mut data, &hex(tag)));
+        assert_eq!(data, hex(message));
+    }
+
+    // Every length, against one block at a time.
+    let nonce = [9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0xff, 0xfe];
+    for size in [16, 32] {
+        let key = vec![0x5a; size];
+        let aead = AesGcm::new(&key).unwrap();
+        for len in 0..301 {
+            let mut message = vec![0; len];
+            for i in 0..len {
+                message[i] = (i * 7 + len) as u8;
+            }
+            // All ones for every third length, the densest input there is.
+            if len % 3 == 0 {
+                message = vec![0xff; len];
+            }
+            let aad = &message[..(len * 5 + 3) % (len + 1)];
+            let (ciphertext, tag) = plain(&key, &nonce, aad, &message);
+            let mut data = message.clone();
+            assert_eq!(aead.seal(&nonce, aad, &mut data), tag);
+            assert_eq!(data, ciphertext);
+            assert!(aead.open(&nonce, aad, &mut data, &tag));
+            assert_eq!(data, message);
+
+            // One wrong bit, at every place of the tag in turn.
+            let mut wrong = tag;
+            wrong[len % 16] ^= 1 << (len % 8);
+            data = ciphertext.clone();
+            assert!(!aead.open(&nonce, aad, &mut data, &wrong));
+            assert_eq!(data, vec![0; len]);
+            data = ciphertext;
+            assert!(!aead.open(&nonce, aad, &mut data, &tag[..15]));
+            assert_eq!(data, vec![0; len]);
+        }
+    }
+
+    assert!(AesGcm::new(&[0; 24]).is_none());
+    println!("gcm ok");
+}

@@ -1,0 +1,297 @@
+//! AES-128 and AES-256 encryption (FIPS 197) without CPU instructions for it. The key and the blocks
+//! are secret. Only the length of the key, which is public, decides a branch or an index.
+//!
+//! Four blocks are computed at once, bitsliced: word `b` holds bit `b` of all their 64 bytes, at
+//! bit `16 row + 4 column + block`.
+
+pub(crate) const LANES: usize = 4;
+
+type Planes = [u64; 8];
+
+/// The bytes of a column, moved to every second byte.
+fn spread(column: u32) -> u64 {
+    let x = column as u64;
+    let x = (x | x << 16) & 0x0000ffff0000ffff;
+    (x | x << 8) & 0x00ff00ff00ff00ff
+}
+
+/// The opposite of `spread`, which ignores the other bytes.
+fn gather(x: u64) -> u32 {
+    let x = x & 0x00ff00ff00ff00ff;
+    let x = (x | x >> 8) & 0x0000ffff0000ffff;
+    (x | x >> 16) as u32
+}
+
+/// Exchanges bit `i` of word `w` with bit `w` of word `i`, in each byte of the words. Its own inverse.
+fn transpose(q: &mut Planes) {
+    for (shift, mask) in [(1, 0x5555555555555555u64), (2, 0x3333333333333333), (4, 0x0f0f0f0f0f0f0f0f)] {
+        for a in 0..8 {
+            if a & shift == 0 {
+                let t = (q[a] >> shift ^ q[a + shift]) & mask;
+                q[a + shift] ^= t;
+                q[a] ^= t << shift;
+            }
+        }
+    }
+}
+
+fn slice(blocks: &[[u8; 16]; LANES]) -> Planes {
+    let mut q = [0; 8];
+    for n in 0..LANES {
+        let whole = u128::from_le_bytes(blocks[n]);
+        q[n] = spread(whole as u32) | spread((whole >> 64) as u32) << 8;
+        q[n + 4] = spread((whole >> 32) as u32) | spread((whole >> 96) as u32) << 8;
+    }
+    transpose(&mut q);
+    q
+}
+
+fn unslice(mut q: Planes, blocks: &mut [[u8; 16]; LANES]) {
+    transpose(&mut q);
+    for n in 0..LANES {
+        let (even, odd) = (q[n], q[n + 4]);
+        let whole = gather(even) as u128
+            | (gather(odd) as u128) << 32
+            | (gather(even >> 8) as u128) << 64
+            | (gather(odd >> 8) as u128) << 96;
+        blocks[n] = whole.to_le_bytes();
+    }
+}
+
+/// The S-box for all 64 bytes, as the circuit of Boyar and Peralta.
+fn sub_bytes(q: &mut Planes) {
+    let [x7, x6, x5, x4, x3, x2, x1, x0] = *q;
+
+    let y14 = x3 ^ x5;
+    let y13 = x0 ^ x6;
+    let y9 = x0 ^ x3;
+    let y8 = x0 ^ x5;
+    let t0 = x1 ^ x2;
+    let y1 = t0 ^ x7;
+    let y4 = y1 ^ x3;
+    let y12 = y13 ^ y14;
+    let y2 = y1 ^ x0;
+    let y5 = y1 ^ x6;
+    let y3 = y5 ^ y8;
+    let t1 = x4 ^ y12;
+    let y15 = t1 ^ x5;
+    let y20 = t1 ^ x1;
+    let y6 = y15 ^ x7;
+    let y10 = y15 ^ t0;
+    let y11 = y20 ^ y9;
+    let y7 = x7 ^ y11;
+    let y17 = y10 ^ y11;
+    let y19 = y10 ^ y8;
+    let y16 = t0 ^ y11;
+    let y21 = y13 ^ y16;
+    let y18 = x0 ^ y16;
+
+    let t2 = y12 & y15;
+    let t3 = y3 & y6;
+    let t4 = t3 ^ t2;
+    let t5 = y4 & x7;
+    let t6 = t5 ^ t2;
+    let t7 = y13 & y16;
+    let t8 = y5 & y1;
+    let t9 = t8 ^ t7;
+    let t10 = y2 & y7;
+    let t11 = t10 ^ t7;
+    let t12 = y9 & y11;
+    let t13 = y14 & y17;
+    let t14 = t13 ^ t12;
+    let t15 = y8 & y10;
+    let t16 = t15 ^ t12;
+    let t17 = t4 ^ t14;
+    let t18 = t6 ^ t16;
+    let t19 = t9 ^ t14;
+    let t20 = t11 ^ t16;
+    let t21 = t17 ^ y20;
+    let t22 = t18 ^ y19;
+    let t23 = t19 ^ y21;
+    let t24 = t20 ^ y18;
+
+    let t25 = t21 ^ t22;
+    let t26 = t21 & t23;
+    let t27 = t24 ^ t26;
+    let t28 = t25 & t27;
+    let t29 = t28 ^ t22;
+    let t30 = t23 ^ t24;
+    let t31 = t22 ^ t26;
+    let t32 = t31 & t30;
+    let t33 = t32 ^ t24;
+    let t34 = t23 ^ t33;
+    let t35 = t27 ^ t33;
+    let t36 = t24 & t35;
+    let t37 = t36 ^ t34;
+    let t38 = t27 ^ t36;
+    let t39 = t29 & t38;
+    let t40 = t25 ^ t39;
+
+    let t41 = t40 ^ t37;
+    let t42 = t29 ^ t33;
+    let t43 = t29 ^ t40;
+    let t44 = t33 ^ t37;
+    let t45 = t42 ^ t41;
+    let z0 = t44 & y15;
+    let z1 = t37 & y6;
+    let z2 = t33 & x7;
+    let z3 = t43 & y16;
+    let z4 = t40 & y1;
+    let z5 = t29 & y7;
+    let z6 = t42 & y11;
+    let z7 = t45 & y17;
+    let z8 = t41 & y10;
+    let z9 = t44 & y12;
+    let z10 = t37 & y3;
+    let z11 = t33 & y4;
+    let z12 = t43 & y13;
+    let z13 = t40 & y5;
+    let z14 = t29 & y2;
+    let z15 = t42 & y9;
+    let z16 = t45 & y14;
+    let z17 = t41 & y8;
+
+    let t46 = z15 ^ z16;
+    let t47 = z10 ^ z11;
+    let t48 = z5 ^ z13;
+    let t49 = z9 ^ z10;
+    let t50 = z2 ^ z12;
+    let t51 = z2 ^ z5;
+    let t52 = z7 ^ z8;
+    let t53 = z0 ^ z3;
+    let t54 = z6 ^ z7;
+    let t55 = z16 ^ z17;
+    let t56 = z12 ^ t48;
+    let t57 = t50 ^ t53;
+    let t58 = z4 ^ t46;
+    let t59 = z3 ^ t54;
+    let t60 = t46 ^ t57;
+    let t61 = z14 ^ t57;
+    let t62 = t52 ^ t58;
+    let t63 = t49 ^ t58;
+    let t64 = z4 ^ t59;
+    let t65 = t61 ^ t62;
+    let t66 = z1 ^ t63;
+    let s0 = t59 ^ t63;
+    let s6 = t56 ^ !t62;
+    let s7 = t48 ^ !t60;
+    let t67 = t64 ^ t65;
+    let s3 = t53 ^ t66;
+    let s4 = t51 ^ t66;
+    let s5 = t47 ^ t65;
+    let s1 = t64 ^ !s3;
+    let s2 = t55 ^ !t67;
+
+    *q = [s7, s6, s5, s4, s3, s2, s1, s0];
+}
+
+/// Row `r` moves `r` columns, which is `4 r` bits within its 16.
+fn shift_rows(q: &mut Planes) {
+    for x in q {
+        let v = *x;
+        *x = v & 0x000000000000ffff
+            | (v & 0x00000000fff00000) >> 4
+            | (v & 0x00000000000f0000) << 12
+            | (v & 0x0000ff0000000000) >> 8
+            | (v & 0x000000ff00000000) << 8
+            | (v & 0xf000000000000000) >> 12
+            | (v & 0x0fff000000000000) << 4;
+    }
+}
+
+/// Each byte becomes `2 (a ^ b) ^ b ^ c ^ d`, where `b`, `c` and `d` follow `a` down its column.
+/// The next row is 16 bits higher.
+fn mix_columns(q: &mut Planes) {
+    let next = q.map(|x| x.rotate_right(16));
+    let mut pair = [0; 8];
+    for i in 0..8 {
+        pair[i] = q[i] ^ next[i];
+    }
+    // Twice a byte: the bits move up, and the top one comes back as x^4 + x^3 + x + 1.
+    let top = pair[7];
+    let twice = [top, pair[0] ^ top, pair[1], pair[2] ^ top, pair[3] ^ top, pair[4], pair[5], pair[6]];
+    for i in 0..8 {
+        q[i] = twice[i] ^ next[i] ^ pair[i].rotate_right(32);
+    }
+}
+
+fn add_key(q: &mut Planes, key: &Planes) {
+    for i in 0..8 {
+        q[i] ^= key[i];
+    }
+}
+
+/// The S-box for each byte of a word of the key schedule.
+fn sub_word(word: u32) -> u32 {
+    let mut blocks = [[0; 16]; LANES];
+    blocks[0][..4].copy_from_slice(&word.to_le_bytes());
+    let mut q = slice(&blocks);
+    sub_bytes(&mut q);
+    unslice(q, &mut blocks);
+    u128::from_le_bytes(blocks[0]) as u32
+}
+
+#[derive(Clone)]
+pub struct Aes {
+    /// The first is added before the first round. 11 or 15 are in use.
+    keys: [Planes; 15],
+    rounds: usize,
+}
+
+impl Aes {
+    /// `None` when the key has not 16 or 32 bytes.
+    pub fn new(key: &[u8]) -> Option<Aes> {
+        if key.len() != 16 && key.len() != 32 {
+            return None;
+        }
+        let words = key.len() / 4;
+        let rounds = words + 6;
+        let mut schedule = [0u32; 60];
+        let mut constant = 1u32;
+        for i in 0..4 * (rounds + 1) {
+            if i < words {
+                schedule[i] = u32::from_le_bytes([key[4 * i], key[4 * i + 1], key[4 * i + 2], key[4 * i + 3]]);
+                continue;
+            }
+            let mut word = schedule[i - 1];
+            if i % words == 0 {
+                word = sub_word(word.rotate_right(8)) ^ constant;
+                constant = (constant << 1 ^ (constant >> 7) * 0x11b) & 0xff;
+            } else if words == 8 && i % 8 == 4 {
+                word = sub_word(word);
+            }
+            schedule[i] = schedule[i - words] ^ word;
+        }
+        let mut keys = [[0; 8]; 15];
+        for round in 0..rounds + 1 {
+            let mut block = [0; 16];
+            for i in 0..4 {
+                block[4 * i..4 * i + 4].copy_from_slice(&schedule[4 * round + i].to_le_bytes());
+            }
+            keys[round] = slice(&[block; LANES]);
+        }
+        Some(Aes { keys, rounds })
+    }
+
+    /// Takes hardly longer than one block.
+    pub(crate) fn encrypt_lanes(&self, blocks: &mut [[u8; 16]; LANES]) {
+        let mut q = slice(blocks);
+        add_key(&mut q, &self.keys[0]);
+        for round in 1..self.rounds {
+            sub_bytes(&mut q);
+            shift_rows(&mut q);
+            mix_columns(&mut q);
+            add_key(&mut q, &self.keys[round]);
+        }
+        sub_bytes(&mut q);
+        shift_rows(&mut q);
+        add_key(&mut q, &self.keys[self.rounds]);
+        unslice(q, blocks);
+    }
+
+    pub fn encrypt(&self, block: &mut [u8; 16]) {
+        let mut blocks = [*block; LANES];
+        self.encrypt_lanes(&mut blocks);
+        *block = blocks[0];
+    }
+}

@@ -1,0 +1,157 @@
+//! AES-GCM (NIST SP 800-38D) with nonces of 96 bits, without CPU instructions for it. The key, the
+//! hash key H and the plaintext are secret. Only lengths, which are public, decide a branch, an
+//! index or a loop count. Multiplications of 64 bits take the same time for all data on x86-64
+//! and AArch64.
+use super::aes::{Aes, LANES};
+use super::constant_time::equal;
+
+/// Every fourth bit, so that the carries of a multiplication stay in the gaps.
+const HOLES: u64 = 0x1111111111111111;
+const WIDE_HOLES: u128 = 0x11111111111111111111111111111111;
+
+/// The product of two polynomials over GF(2).
+fn carryless(x: u64, y: u64) -> u128 {
+    // A gap of 4 bits counts to 15, so 15 bits of each class of x take part here.
+    let low = x & 0x0fffffffffffffff;
+    let mut classes = [0u128; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            classes[(i + j) % 4] ^= (low & HOLES << i) as u128 * (y & HOLES << j) as u128;
+        }
+    }
+    let mut out = 0;
+    for i in 0..4 {
+        out |= classes[i] & WIDE_HOLES << i;
+    }
+    // The other 4 bits one at a time: each factor is zero or a power of two.
+    for bit in 60..64 {
+        out ^= y as u128 * (x & 1 << bit) as u128;
+    }
+    out
+}
+
+/// The halves of a factor and their sum, for the method of Karatsuba.
+fn split(x: u128) -> [u64; 3] {
+    let (low, high) = (x as u64, (x >> 64) as u64);
+    [low, high, low ^ high]
+}
+
+/// Adds the three products of the halves to the sum.
+fn accumulate(sum: &mut [u128; 3], a: u128, b: &[u64; 3]) {
+    let a = split(a);
+    for i in 0..3 {
+        sum[i] ^= carryless(a[i], b[i]);
+    }
+}
+
+/// The remainder of a sum of products by x^128 + x^7 + x^2 + x + 1. GCM numbers the bits from the
+/// other end, which makes the product one bit too low and the shifts go to the right.
+fn reduce(sum: [u128; 3]) -> u128 {
+    let [low, high, both] = sum;
+    let middle = both ^ low ^ high;
+    let (low, high) = (low ^ middle << 64, high ^ middle >> 64);
+    let (low, high) = (low << 1, high << 1 | low >> 127);
+    let low = low ^ low << 127 ^ low << 126 ^ low << 121;
+    high ^ low ^ low >> 1 ^ low >> 2 ^ low >> 7
+}
+
+/// The product in the field of GHASH, of blocks read as big-endian numbers.
+pub(crate) fn product(a: u128, b: u128) -> u128 {
+    let mut sum = [0; 3];
+    accumulate(&mut sum, a, &split(b));
+    reduce(sum)
+}
+
+#[derive(Clone)]
+pub struct AesGcm {
+    aes: Aes,
+    /// H to the powers 1 to 4, each split.
+    powers: [[u64; 3]; LANES],
+}
+
+impl AesGcm {
+    /// `None` when the key has not 16 or 32 bytes.
+    pub fn new(key: &[u8]) -> Option<AesGcm> {
+        let aes = Aes::new(key)?;
+        let mut block = [0; 16];
+        aes.encrypt(&mut block);
+        let h = u128::from_be_bytes(block);
+        let mut power = h;
+        let mut powers = [[0; 3]; LANES];
+        for i in 0..LANES {
+            powers[i] = split(power);
+            power = product(power, h);
+        }
+        Some(AesGcm { aes, powers })
+    }
+
+    /// Continues the hash: `(hash + first block) H^n + second block H^(n - 1) + ...`, reduced once
+    /// for every `n` blocks. A block that is not full counts as filled with zeros.
+    fn update(&self, mut hash: u128, data: &[u8]) -> u128 {
+        for chunk in data.chunks(16 * LANES) {
+            let mut sum = [0; 3];
+            let mut power = (chunk.len() + 15) / 16;
+            for part in chunk.chunks(16) {
+                let mut block = [0; 16];
+                block[..part.len()].copy_from_slice(part);
+                power -= 1;
+                accumulate(&mut sum, u128::from_be_bytes(block) ^ hash, &self.powers[power]);
+                hash = 0;
+            }
+            hash = reduce(sum);
+        }
+        hash
+    }
+
+    /// The counter blocks from `count` on, encrypted.
+    fn stream(&self, nonce: &[u8; 12], mut count: u32) -> [[u8; 16]; LANES] {
+        let mut blocks = [[0; 16]; LANES];
+        for block in &mut blocks {
+            block[..12].copy_from_slice(nonce);
+            block[12..].copy_from_slice(&count.to_be_bytes());
+            count = count.wrapping_add(1);
+        }
+        self.aes.encrypt_lanes(&mut blocks);
+        blocks
+    }
+
+    /// Encrypts and decrypts. The first counter block is left for the tag.
+    fn crypt(&self, nonce: &[u8; 12], data: &mut [u8]) {
+        let mut count = 2u32;
+        for chunk in data.chunks_mut(16 * LANES) {
+            let stream = self.stream(nonce, count);
+            for (part, key) in chunk.chunks_mut(16).zip(stream.iter()) {
+                for i in 0..part.len() {
+                    part[i] ^= key[i];
+                }
+            }
+            count = count.wrapping_add(LANES as u32);
+        }
+    }
+
+    /// The tag of the data as it is sent, which is encrypted.
+    fn tag(&self, nonce: &[u8; 12], aad: &[u8], data: &[u8]) -> [u8; 16] {
+        let lengths = (aad.len() as u128 * 8) << 64 | data.len() as u128 * 8;
+        let hash = self.update(self.update(0, aad), data);
+        let hash = self.update(hash, &lengths.to_be_bytes());
+        (hash ^ u128::from_be_bytes(self.stream(nonce, 1)[0])).to_be_bytes()
+    }
+
+    /// Encrypts the data and returns the tag.
+    pub fn seal(&self, nonce: &[u8; 12], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
+        self.crypt(nonce, data);
+        self.tag(nonce, aad, data)
+    }
+
+    /// Decrypts the data. If the tag is wrong, zeros are left and the result is `false`.
+    #[must_use]
+    pub fn open(&self, nonce: &[u8; 12], aad: &[u8], data: &mut [u8], tag: &[u8]) -> bool {
+        let genuine = equal(&self.tag(nonce, aad, data), tag);
+        if genuine {
+            self.crypt(nonce, data);
+        } else {
+            data.fill(0);
+        }
+        genuine
+    }
+}

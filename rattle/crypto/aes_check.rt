@@ -1,0 +1,162 @@
+#![dialect(Rust)]
+mod aes;
+
+use crate::aes::{Aes, LANES};
+
+fn hex(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..text.len() / 2 {
+        out.push(u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap());
+    }
+    out
+}
+
+fn block(text: &str) -> [u8; 16] {
+    let mut out = [0; 16];
+    out.copy_from_slice(&hex(text));
+    out
+}
+
+/// Multiplication in the field of AES, a bit at a time.
+fn times(mut a: u8, mut b: u8) -> u8 {
+    let mut out = 0;
+    while b != 0 {
+        if b & 1 != 0 {
+            out ^= a;
+        }
+        a = (a << 1) ^ if a & 0x80 != 0 { 0x1b } else { 0 };
+        b >>= 1;
+    }
+    out
+}
+
+/// The S-box from its definition: the inverse, then an affine map.
+fn sbox(a: u8) -> u8 {
+    let mut inverse = 1;
+    for _ in 0..254 {
+        inverse = times(inverse, a);
+    }
+    let b: u8 = inverse;
+    b ^ b.rotate_left(1) ^ b.rotate_left(2) ^ b.rotate_left(3) ^ b.rotate_left(4) ^ 0x63
+}
+
+/// FIPS 197, a byte at a time, as the oracle for the bitsliced one.
+fn plain(table: &[u8], key: &[u8], input: [u8; 16]) -> [u8; 16] {
+    let words = key.len() / 4;
+    let rounds = words + 6;
+    let mut schedule = key.to_vec();
+    let mut constant = 1;
+    for i in words..4 * (rounds + 1) {
+        let mut word = [0; 4];
+        word.copy_from_slice(&schedule[4 * i - 4..]);
+        if i % words == 0 {
+            word = [table[word[1] as usize] ^ constant, table[word[2] as usize], table[word[3] as usize], table[word[0] as usize]];
+            constant = times(constant, 2);
+        } else if words == 8 && i % 8 == 4 {
+            for j in 0..4 {
+                word[j] = table[word[j] as usize];
+            }
+        }
+        for j in 0..4 {
+            let byte = schedule[4 * (i - words) + j] ^ word[j];
+            schedule.push(byte);
+        }
+    }
+    let mut state = input;
+    for i in 0..16 {
+        state[i] ^= schedule[i];
+    }
+    for round in 1..rounds + 1 {
+        let mut next = [0; 16];
+        for i in 0..16 {
+            next[i] = table[state[(i + 4 * (i % 4)) % 16] as usize];
+        }
+        if round < rounds {
+            let old = next;
+            for i in 0..16 {
+                let at = |k: usize| old[i / 4 * 4 + (i + k) % 4];
+                next[i] = times(at(0), 2) ^ times(at(1), 3) ^ at(2) ^ at(3);
+            }
+        }
+        for i in 0..16 {
+            state[i] = next[i] ^ schedule[16 * round + i];
+        }
+    }
+    state
+}
+
+fn main() {
+    // FIPS 197, appendix B, and the known answers of the AES validation program.
+    let vectors = [
+        ["2b7e151628aed2a6abf7158809cf4f3c", "3243f6a8885a308d313198a2e0370734", "3925841d02dc09fbdc118597196a0b32"],
+        ["00000000000000000000000000000000", "f34481ec3cc627bacd5dc3fb08f273e6", "0336763e966d92595a567cc9ce537f5e"],
+        ["00000000000000000000000000000000", "6a118a874519e64e9963798a503f1d35", "dc43be40be0e53712f7e2bf5ca707209"],
+        ["00000000000000000000000000000000", "58c8e00b2631686d54eab84b91f0aca1", "08a4e2efec8a8e3312ca7460b9040bbf"],
+        ["0000000000000000000000000000000000000000000000000000000000000000", "014730f80ac625fe84f026c60bfd547d", "5c9d844ed46f9885085e5d6a4f94c7d7"],
+        ["0000000000000000000000000000000000000000000000000000000000000000", "761c1fe41a18acf20d241650611d90f1", "623a52fcea5d443e48d9181ab32c7421"],
+        ["0000000000000000000000000000000000000000000000000000000000000000", "91fbef2d15a97816060bee1feaa49afe", "1bc704f1bce135ceb810341b216d7abe"],
+        ["10a58869d74be5a374cf867cfb473859", "00000000000000000000000000000000", "6d251e6944b051e04eaa6fb4dbf78465"],
+        ["da84367f325d42d601b4326964802e8e", "00000000000000000000000000000000", "bba071bcb470f8f6586e5d3add18bc66"],
+        ["febd9a24d8b65c1c787d50a4ed3619a9", "00000000000000000000000000000000", "f4a70d8af877f9b02b4c40df57d45b17"],
+        ["c47b0294dbbbee0fec4757f22ffeee3587ca4730c3d33b691df38bab076bc558", "00000000000000000000000000000000", "46f2fb342d6f0ab477476fc501242c5f"],
+        ["797f8b3d176dac5b7e34a2d539c4ef367a16f8635f6264737591c5c07bf57a3e", "00000000000000000000000000000000", "a74289fe73a4c123ca189ea1e1b49ad5"],
+        ["fca02f3d5011cfc5c1e23165d413a049d4526a991827424d896fe3435e0bf68e", "00000000000000000000000000000000", "179a49c712154bbffbe6e7a84a18e220"],
+        ["00000000000000000000000000000000", "80000000000000000000000000000000", "3ad78e726c1ec02b7ebfe92b23d9ec34"],
+        ["00000000000000000000000000000000", "ffffffffffffffff8000000000000000", "41f992a856fb278b389a62f5d274d7e9"],
+        ["00000000000000000000000000000000", "ffffffffffffffffffffffffffffffff", "3f5b8cc9ea855a0afa7347d23e8d664e"],
+        ["0000000000000000000000000000000000000000000000000000000000000000", "80000000000000000000000000000000", "ddc6bf790c15760d8d9aeb6f9a75fd4e"],
+        ["0000000000000000000000000000000000000000000000000000000000000000", "ffffffffffffffff8000000000000000", "77f392089042e478ac16c0c86a0b5db5"],
+        ["0000000000000000000000000000000000000000000000000000000000000000", "ffffffffffffffffffffffffffffffff", "acdace8078a32b1a182bfa4987ca1347"],
+        ["80000000000000000000000000000000", "00000000000000000000000000000000", "0edd33d3c621e546455bd8ba1418bec8"],
+        ["ffffffffffffffff8000000000000000", "00000000000000000000000000000000", "32cd652842926aea4aa6137bb2be2b5e"],
+        ["ffffffffffffffffffffffffffffffff", "00000000000000000000000000000000", "a1f6258c877d5fcd8964484538bfc92c"],
+        ["8000000000000000000000000000000000000000000000000000000000000000", "00000000000000000000000000000000", "e35a6dcb19b201a01ebcfa8aa22b5759"],
+        ["ffffffffffffffffffffffffffffffff80000000000000000000000000000000", "00000000000000000000000000000000", "e3714e94a5778955cc0346358e94783a"],
+        ["ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "00000000000000000000000000000000", "4bf85f1b5d54adbc307b0a048389adcb"],
+    ];
+    for [key, input, output] in vectors {
+        let mut data = block(input);
+        Aes::new(&hex(key)).unwrap().encrypt(&mut data);
+        assert_eq!(data, block(output));
+    }
+
+    let mut table = [0; 256];
+    for i in 0..256 {
+        table[i] = sbox(i as u8);
+    }
+    // Different bytes in every lane, so that a mix-up of lanes, rows or columns shows.
+    for size in [16, 32] {
+        let mut seed = 1u64;
+        let mut byte = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 56) as u8
+        };
+        for _ in 0..40 {
+            let mut key = vec![0; size];
+            for k in &mut key {
+                *k = byte();
+            }
+            let mut blocks = [[0; 16]; LANES];
+            for b in blocks.iter_mut() {
+                for k in b.iter_mut() {
+                    *k = byte();
+                }
+            }
+            let aes = Aes::new(&key).unwrap();
+            let mut all = blocks;
+            aes.encrypt_lanes(&mut all);
+            for n in 0..LANES {
+                let expected = plain(&table, &key, blocks[n]);
+                assert_eq!(all[n], expected);
+                let mut one = blocks[n];
+                aes.encrypt(&mut one);
+                assert_eq!(one, expected);
+            }
+        }
+    }
+
+    for size in [0, 15, 17, 24, 31, 33] {
+        assert!(Aes::new(&vec![0; size]).is_none());
+    }
+    println!("aes ok");
+}
