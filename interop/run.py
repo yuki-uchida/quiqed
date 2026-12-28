@@ -26,6 +26,8 @@ from toolchain import RATTLE, ROOT, WORK, build_blood
 
 TIMEOUT = 60
 START = 10
+# A refusal answers a certificate at once. One that comes later is a connection that timed out.
+REFUSAL = 10
 # More than a handshake takes, so that the count of the relay shows whether the data came.
 SMALL = 100_000
 PURE = ["rattle", "blood"]
@@ -194,10 +196,13 @@ class Server:
             raise RuntimeError(f"the server ended with {self.process.returncode}: {errors[-500:]}")
 
 
-def client(program, line, *args, streams=1, size=SMALL, name="localhost", root="root.der", folder):
+def client(program, line, *args, streams=1, size=SMALL, name="localhost", root="root.der", limit=TIMEOUT, folder):
     before = sum(line.bytes.values())
-    done = subprocess.run([*program, "client", line.address, name, folder / root, str(streams), str(size), *args],
-                          capture_output=True, text=True, timeout=TIMEOUT)
+    try:
+        done = subprocess.run([*program, "client", line.address, name, folder / root, str(streams), str(size), *args],
+                              capture_output=True, text=True, timeout=limit)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"the client is not done after {limit} s")
     if done.returncode == 0 and done.stdout.split()[:2] != ["ok", str(streams * size)]:
         raise RuntimeError(f"the client printed {done.stdout!r}")
     carried = sum(line.bytes.values()) - before
@@ -246,7 +251,7 @@ def transfer(streams, size, *args):
 
 def refusal(**wrong):
     def run(program, line, folder):
-        refuses(client(program, line, folder=folder, **wrong))
+        refuses(client(program, line, limit=REFUSAL, folder=folder, **wrong))
         # The server goes on for others.
         return works(client(program, line, folder=folder))
     return run
@@ -301,8 +306,8 @@ def cases(server, client_):
 
 def pretend(folder):
     """What the runner believes of programs that only pretend."""
-    global START
-    START = 3
+    global START, REFUSAL
+    START, REFUSAL = 3, 2
     certificates(folder)
     both = {**CASES, **MULTIPATH}
     # What a lie is, the cases that find it out, and why they have to.
@@ -311,6 +316,7 @@ def pretend(folder):
             ("one-line", ["three paths"], "not all lines were used"),
             ("one-line", ["a path cut"], "but the server sent"),
             ("crash", ["wrong name", "wrong root"], "instead of refusing"),
+            ("late", ["wrong name", "wrong root"], "is not done after"),
             ("silent", ["empty"], "the server does not start")]
 
     def told(lie, name, reason):

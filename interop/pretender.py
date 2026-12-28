@@ -4,12 +4,14 @@ python pretender.py LIE server|client ...    with the arguments of `peer`
 
 LIE is `nothing` (the client reports success and transfers nothing), `handshake` (as many bytes come as a handshake
 takes, and no data), `one-line` (the bytes come, but over one line only), `crash` (the client breaks down over a
-certificate that it has to refuse) or `silent` (the server never says that it listens).
+certificate that it has to refuse), `late` (it ends as after a refusal, but only once the connection would have timed out)
+or `silent` (the server never says that it listens).
 """
 import os
 import socket
 import sys
 import threading
+import time
 
 DATAGRAM = 1200
 
@@ -40,6 +42,8 @@ def fetch(lie, address, name, root, streams, size, *more):
     wrong = name != "localhost" or root.endswith("stranger.der")
     if lie == "crash" and wrong:
         raise IndexError("index out of bounds")
+    if lie == "late" and wrong:
+        time.sleep(4)
     if lie == "handshake":
         line = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         line.settimeout(0.5)
