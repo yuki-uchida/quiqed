@@ -83,6 +83,7 @@ pub struct ServerConfig { pub chain: Vec<Vec<u8>>, pub key: SigningKey, pub alpn
 impl<R: Random> Tls<R> {                                        // Cryptoを実装する
     pub fn client(config: &ClientConfig, params: Vec<u8>, dcid: &[u8], random: R) -> Tls<R>;
     pub fn server(config: &ServerConfig, params: Vec<u8>, dcid: &[u8], random: R) -> Tls<R>;
+    // client_withとserver_withは、使う暗号スイートと鍵交換をChoicesで絞る
     pub fn alpn(&self) -> Option<&[u8]>;                        // 決まったもの
     pub fn server_name(&self) -> Option<&[u8]>;                 // サーバー側: 相手が求めた名前
 }
@@ -92,6 +93,10 @@ impl<R: Random> Tls<R> {                                        // Cryptoを実�
 
 - 失敗は、QUICのエラー番号`0x100 + アラート`で返す。RFC 9001が`PROTOCOL_VIOLATION`（0x0a）と決めているものだけは、その番号で返す: 空でない`legacy_session_id`（8.4）、鍵が次の段階に進んだときに前の段階のデータが余っていること（4.1.3）、ハンドシェイクの後の`CertificateRequest`（4.4）、`early_data`が`0xffffffff`でない`NewSessionTicket`（4.6.1）。どの検査に落ちたかは、相手にも利用者にもアラートより詳しくは伝えない。
 - ALPNは必ず使う。合うものがなければ`no_application_protocol`（RFC 9001 8.1）。
+- メッセージは64 KiBまで。長さはヘッダーで分かるので、超えるものは貯める前に断る。普通の証明書の列は16 KiBに収まる。
+- サーバーは、相手も使えるなら、鍵が送られてきていなくても`X25519MLKEM768`を選び、`HelloRetryRequest`で頼む。量子コンピューターに備える価値が1往復より大きいため。ほかの鍵交換は、送られてきたものを優先する。接続が状態を持っているので、cookieは付けない。
+- ハンドシェイクが失敗した後も、すでにあるパケットの鍵は使える。`CONNECTION_CLOSE`を送るため。
+- サーバーの証明書と秘密鍵が対になっているかは、ここでは確かめない。違っていれば、クライアントが`decrypt_error`で断る。
 - TLSの`KeyUpdate`を受け取ったら`unexpected_message`。鍵の更新はQUICの仕組みで行う。
 - CAの名前の制約（RFC 5280 4.2.1.10）は、DNS名、IPアドレス、ディレクトリ名を比べる。ディレクトリ名は、許す側の制約だけをバイト列のまま先頭のRDNから比べ、除く側の制約があればディレクトリ名を持つ証明書はすべて断る。文字の種類や大文字の違いを同じとみなす規則は入れないので、断りすぎることはあっても、許しすぎることはない。`.example.com`のように点で始まるDNS名の制約は、RFCがURIにしか認めていないので断る。OpenSSLは受け入れる。
 - RSAの秘密鍵は、読み込むときに一度署名してみて、壊れていれば断る。壊れた鍵のサーバーが起動だけして、すべてのハンドシェイクに失敗するのを防ぐ。
