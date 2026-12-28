@@ -1,0 +1,913 @@
+namespace quiqed.tls.x509
+
+// Chains are built from a tape with a small DER writer and signed with our own keys: a chain that
+// is right by construction is accepted, and refused after one defect. What another implementation
+// encodes is checked with certificates of openssl at the end.
+
+/// 2027-01-15T08:00:00Z, between NOT_BEFORE and NOT_AFTER.
+priv const NOW: u64 = 1800000000
+priv const NOT_BEFORE: str = "250101000000Z"
+priv const NOT_AFTER: str = "350101000000Z"
+priv const CLIENT_AUTH: [u8; 8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02]
+priv const CRL_SIGN: u64 = 64
+/// An identifier that no one knows.
+priv const PRIVATE_EXTENSION: [u8; 4] = [0x2b, 0x06, 0x01, 0x04]
+
+/// A source of random bytes that is as weak as can be.
+priv struct Fixed {
+    byte: u8
+}
+
+impl quiqed.tls.signature.Random for Fixed {
+    fn fill(mut s: Fixed, mut out: [u8]) {
+        for i in 0..out.len() {
+            out[i] = s.byte
+        }
+    }
+}
+
+priv fn join(parts: [view [u8]]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts {
+        for byte in part {
+            out.push(byte)
+        }
+    }
+    out
+}
+
+priv fn element(tag: u8, parts: [view [u8]]) -> Vec<u8> {
+    quiqed.tls.der.element(tag, join(parts))
+}
+
+priv fn sequence(parts: [view [u8]]) -> Vec<u8> {
+    element(quiqed.tls.der.SEQUENCE, parts)
+}
+
+priv fn oid(id: [u8]) -> Vec<u8> {
+    quiqed.tls.der.element(quiqed.tls.der.OID, id)
+}
+
+priv fn octets(value: [u8]) -> Vec<u8> {
+    quiqed.tls.der.element(quiqed.tls.der.OCTET_STRING, value)
+}
+
+priv fn integer(value: u8) -> Vec<u8> {
+    let body: Vec<u8> = []
+    if value >= 0x80 {
+        body.push(0)
+    }
+    body.push(value)
+    quiqed.tls.der.element(quiqed.tls.der.INTEGER, body)
+}
+
+/// A private key in PKCS 8 from 48 bytes: Ed25519, P-256 or P-384.
+priv fn key_from(kind: u64, seed: [u8]) -> Option<quiqed.tls.signature.SigningKey> {
+    let none: [u8; 0] = []
+    let version = integer(0)
+    if kind == 0 {
+        let algorithm = sequence([oid(b"\x2b\x65\x70").view_of()])
+        let secret = octets(octets(seed[..32]))
+        return quiqed.tls.signature.SigningKey.from_pkcs8(sequence([version.view_of(), algorithm.view_of(), secret.view_of()]))
+    }
+    let (curve, len): (Vec<u8>, u64) = if kind == 1 {
+        (oid(b"\x2a\x86\x48\xce\x3d\x03\x01\x07"), 32)
+    } else {
+        (oid(b"\x2b\x81\x04\x00\x22"), 48)
+    }
+    let scalar = seed[..len].to_vec()
+    // Below the order of the curve and not zero.
+    scalar[0] = scalar[0] & 0x7f | 1
+    let algorithm = sequence([oid(b"\x2a\x86\x48\xce\x3d\x02\x01").view_of(), curve.view_of()])
+    let inner = sequence([integer(1).view_of(), octets(scalar).view_of()])
+    let secret = octets(inner)
+    quiqed.tls.signature.SigningKey.from_pkcs8(sequence([version.view_of(), algorithm.view_of(), secret.view_of(), none[..]]))
+}
+
+/// The AlgorithmIdentifier of the signatures of a scheme.
+priv fn algorithm_of(scheme: u16) -> Vec<u8> {
+    if scheme == quiqed.tls.signature.ECDSA_SECP256R1_SHA256 {
+        sequence([ECDSA_SHA256[..]])
+    } else if scheme == quiqed.tls.signature.ECDSA_SECP384R1_SHA384 {
+        sequence([ECDSA_SHA384[..]])
+    } else if scheme == quiqed.tls.signature.ED25519 {
+        sequence([ED25519[..]])
+    } else {
+        // RSASSA-PSS with SHA-256 and a salt of 32 bytes (RFC 4055).
+        let sha = sequence([oid(b"\x60\x86\x48\x01\x65\x03\x04\x02\x01").view_of(), b"\x05\x00"[..]])
+        let mask = sequence([oid(MGF1[..]).view_of(), sha.view_of()])
+        let parameters = sequence([
+            element(0xa0, [sha.view_of()]).view_of(),
+            element(0xa1, [mask.view_of()]).view_of(),
+            element(0xa2, [integer(32).view_of()]).view_of(),
+        ])
+        sequence([RSA_PSS[..], parameters.view_of()])
+    }
+}
+
+/// What a certificate to be written says, and every part that a defect changes.
+priv struct Draft {
+    key: quiqed.tls.signature.SigningKey
+    subject: str
+    issuer: str
+    version: u8
+    not_before: str
+    not_after: str
+    ca: bool
+    path_len: Option<u64>
+    key_usage: Option<u64>
+    purposes: Vec<Vec<u8>>
+    names: Vec<GeneralName>
+    permitted: Vec<GeneralName>
+    excluded: Vec<GeneralName>
+    unknown_critical: bool
+    twice: bool
+}
+
+priv fn draft(move key: quiqed.tls.signature.SigningKey, subject: str, issuer: str) -> Draft {
+    Draft {
+        key,
+        subject: subject.clone(),
+        issuer: issuer.clone(),
+        version: 2,
+        not_before: NOT_BEFORE.clone(),
+        not_after: NOT_AFTER.clone(),
+        ca: false,
+        path_len: .None,
+        key_usage: .None,
+        purposes: [],
+        names: [],
+        permitted: [],
+        excluded: [],
+        unknown_critical: false,
+        twice: false,
+    }
+}
+
+priv fn distinguished_name(text: str) -> Vec<u8> {
+    if text.is_empty() {
+        return sequence([])
+    }
+    let value = quiqed.tls.der.element(0x0c, std.bytes.of_str(text))
+    let attribute = sequence([oid(b"\x55\x04\x03").view_of(), value.view_of()])
+    sequence([quiqed.tls.der.element(quiqed.tls.der.SET, attribute).view_of()])
+}
+
+priv fn moment(text: str) -> Vec<u8> {
+    let tag = if text.len() == 13 { quiqed.tls.der.UTC_TIME } else { quiqed.tls.der.GENERALIZED_TIME }
+    quiqed.tls.der.element(tag, std.bytes.of_str(text))
+}
+
+priv fn extension(id: [u8], critical: bool, value: [u8]) -> Vec<u8> {
+    let flag: Vec<u8> = if critical { [1, 1, 0xff] } else { [] }
+    sequence([oid(id).view_of(), flag.view_of(), octets(value).view_of()])
+}
+
+priv fn key_usage(bits: u64) -> Vec<u8> {
+    let highest: u64 = 0
+    for i in 0..16u64 {
+        if bits >> i & 1 == 1 {
+            highest = i
+        }
+    }
+    let body: Vec<u8> = [(7 - highest % 8).to_u8()]
+    for byte in 0..highest / 8 + 1 {
+        let value: u8 = 0
+        for i in 0..8u64 {
+            if bits >> (8 * byte + i) & 1 == 1 {
+                value |= 0x80u8 >> i.to_u8()
+            }
+        }
+        body.push(value)
+    }
+    quiqed.tls.der.element(quiqed.tls.der.BIT_STRING, body)
+}
+
+priv fn general(list: [GeneralName]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for name in list {
+        for byte in quiqed.tls.der.element(name.tag, name.value) {
+            out.push(byte)
+        }
+    }
+    out
+}
+
+priv fn bases(tag: u8, list: [GeneralName]) -> Vec<u8> {
+    if list.len() == 0 {
+        return []
+    }
+    let out: Vec<u8> = []
+    for name in list {
+        let base = quiqed.tls.der.element(name.tag, name.value)
+        for byte in sequence([base.view_of()]) {
+            out.push(byte)
+        }
+    }
+    quiqed.tls.der.element(tag, out)
+}
+
+priv fn extensions_of(d: Draft) -> Vec<u8> {
+    let out: Vec<Vec<u8>> = []
+    if d.ca {
+        let flag: [u8; 3] = [1, 1, 0xff]
+        let length: Vec<u8> = if d.path_len is .Some(n) { integer(n.to_u8()) } else { [] }
+        out.push(extension(BASIC_CONSTRAINTS[..], true, sequence([flag[..], length.view_of()])))
+        if d.twice {
+            out.push(extension(BASIC_CONSTRAINTS[..], true, sequence([flag[..]])))
+        }
+    } else if d.twice {
+        out.push(extension(BASIC_CONSTRAINTS[..], false, sequence([])))
+        out.push(extension(BASIC_CONSTRAINTS[..], false, sequence([])))
+    }
+    if d.key_usage is .Some(bits) {
+        out.push(extension(KEY_USAGE[..], true, key_usage(bits)))
+    }
+    if d.purposes.len() != 0 {
+        let list: Vec<u8> = []
+        for purpose in d.purposes {
+            for byte in oid(purpose) {
+                list.push(byte)
+            }
+        }
+        out.push(extension(EXTENDED_KEY_USAGE[..], false, sequence([list.view_of()])))
+    }
+    if d.names.len() != 0 {
+        out.push(extension(SUBJECT_ALT_NAME[..], d.subject.is_empty(), sequence([general(d.names).view_of()])))
+    }
+    if d.permitted.len() != 0 || d.excluded.len() != 0 {
+        let permitted = bases(0xa0, d.permitted)
+        let excluded = bases(0xa1, d.excluded)
+        out.push(extension(NAME_CONSTRAINTS[..], true, sequence([permitted.view_of(), excluded.view_of()])))
+    }
+    if d.unknown_critical {
+        out.push(extension(PRIVATE_EXTENSION[..], true, sequence([])))
+    }
+    let all: Vec<u8> = []
+    for one in out {
+        for byte in one {
+            all.push(byte)
+        }
+    }
+    all
+}
+
+/// The certificate of `d`, signed with `signer`.
+priv fn write(d: Draft, signer: quiqed.tls.signature.SigningKey) -> Vec<u8> {
+    let scheme = signer.schemes()[0]
+    let algorithm = algorithm_of(scheme)
+    let public = d.key.public_key()
+    let list = extensions_of(d)
+    let extensions: Vec<u8> = if list.len() == 0 { [] } else { element(0xa3, [sequence([list.view_of()]).view_of()]) }
+    let version = element(0xa0, [integer(d.version).view_of()])
+    let serial = integer(1)
+    let issuer = distinguished_name(d.issuer)
+    let validity = sequence([moment(d.not_before).view_of(), moment(d.not_after).view_of()])
+    let subject = distinguished_name(d.subject)
+    let tbs = sequence([
+        version.view_of(), serial.view_of(), algorithm.view_of(), issuer.view_of(), validity.view_of(),
+        subject.view_of(), public.spki(), extensions.view_of(),
+    ])
+    let signature = signer.sign(scheme, tbs, mut Fixed { byte: 7 }) ?? []
+    let zero: [u8; 1] = [0]
+    let bits = element(quiqed.tls.der.BIT_STRING, [zero[..], signature.view_of()])
+    sequence([tbs.view_of(), algorithm.view_of(), bits.view_of()])
+}
+
+priv fn dns(text: str) -> GeneralName {
+    GeneralName { tag: DNS_NAME, value: std.bytes.of_str(text) }
+}
+
+priv fn address(bytes: [u8]) -> GeneralName {
+    GeneralName { tag: IP_ADDRESS, value: bytes.to_vec() }
+}
+
+/// An address and the mask of a prefix of `bits` bits.
+priv fn prefix(bytes: [u8], bits: u64) -> GeneralName {
+    let value = bytes.to_vec()
+    for i in 0..bytes.len() {
+        let ones = std.num.min(if bits > 8 * i { bits - 8 * i } else { 0 }, 8)
+        let mask: u8 = if ones == 0 { 0 } else { 0xffu8 << (8 - ones).to_u8() }
+        value.push(mask)
+    }
+    GeneralName { tag: IP_ADDRESS, value }
+}
+
+/// A leaf, then its authorities up to the root, and the name the leaf is asked for.
+priv struct World {
+    drafts: Vec<Draft>
+    host: Vec<u8>
+    address: bool
+}
+
+priv fn World.name(w: World) -> Name {
+    if w.address { .Ip(w.host.clone()) } else { .Dns(w.host.clone()) }
+}
+
+priv fn random_bytes(mut t: std.Tape, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..len {
+        out.push(t.draw<u8>())
+    }
+    out
+}
+
+priv fn random_key(mut t: std.Tape) -> quiqed.tls.signature.SigningKey {
+    // Ed25519 is by far the fastest, so most keys are of that kind.
+    let kind = [0u64, 0, 0, 0, 1, 2][t.pick(6)]
+    let seed: Vec<u8> = Vec.filled(48, t.draw<u8>())
+    seed[1] = t.draw<u8>()
+    seed[31] = t.draw<u8>()
+    must(key_from(kind, seed))
+}
+
+/// Traps when there is no key.
+priv fn must(move key: Option<quiqed.tls.signature.SigningKey>) -> quiqed.tls.signature.SigningKey {
+    let keys: Vec<quiqed.tls.signature.SigningKey> = []
+    if key is .Some(found) {
+        keys.push(found.clone())
+    }
+    keys[0].clone()
+}
+
+/// An Ed25519 key.
+priv fn ed(byte: u8) -> quiqed.tls.signature.SigningKey {
+    must(key_from(0, Vec.filled(48, byte)))
+}
+
+/// A chain that is right, with `depth` intermediates.
+priv fn world(mut t: std.Tape, depth: u64) -> World {
+    let drafts: Vec<Draft> = []
+    let titles: [str; 5] = ["leaf", "first", "second", "third", "fourth"]
+    for i in 0..depth + 2 {
+        let subject: str = if i == depth + 1 { "root".clone() } else { titles[i].clone() }
+        let issuer: str = if i == depth + 1 {
+            "root".clone()
+        } else if i == depth {
+            "root".clone()
+        } else {
+            titles[i + 1].clone()
+        }
+        drafts.push(draft(random_key(mut t), subject, issuer))
+    }
+    for i in 1..depth + 2 {
+        drafts[i].ca = true
+        if t.pick(2) == 0 {
+            drafts[i].key_usage = .Some(KEY_CERT_SIGN | (if t.pick(2) == 0 { CRL_SIGN } else { 0 }))
+        }
+        if t.pick(3) == 0 {
+            drafts[i].purposes = [SERVER_AUTH[..].to_vec()]
+        }
+        if t.pick(3) == 0 {
+            // Exactly what is below, or one more.
+            drafts[i].path_len = .Some(i - 1 + t.pick(2))
+        }
+    }
+    if t.pick(2) == 0 {
+        drafts[0].key_usage = .Some(DIGITAL_SIGNATURE)
+    }
+    if t.pick(2) == 0 {
+        drafts[0].purposes = [CLIENT_AUTH[..].to_vec(), SERVER_AUTH[..].to_vec()]
+    }
+    let is_address = t.pick(3) == 0
+    let constrained = if t.pick(2) == 0 { 1 + t.pick(depth + 1) } else { 0 }
+    let host: Vec<u8> = []
+    if is_address {
+        let size: u64 = if t.pick(2) == 0 { 4 } else { 16 }
+        host = random_bytes(mut t, size)
+        drafts[0].names = [address(host), dns("www.example.com")]
+        if constrained != 0 {
+            drafts[constrained].permitted = [prefix(host, t.pick(8 * size + 1)), dns("example.com")]
+            let other = host.clone()
+            other[0] ^= 0x80
+            drafts[constrained].excluded = [prefix(other, 1 + t.pick(8 * size)), dns("other.test")]
+        }
+    } else {
+        let label: str = ["www", "a", "xn--bcher-kva", "A-1"][t.pick(4)].clone()
+        let written = label.clone()
+        written.push(".Example.com")
+        host = std.bytes.of_str(written)
+        let presented: str = if t.pick(2) == 0 { "*.example.com".clone() } else { written.clone() }
+        drafts[0].names = [dns("unused.example.com"), dns(presented)]
+        if constrained != 0 {
+            drafts[constrained].permitted = [dns("example.com")]
+            drafts[constrained].excluded = [dns("other.example.org"), prefix(b"\x0a\x00\x00\x00", 8)]
+        }
+    }
+    World { drafts, host, address: is_address }
+}
+
+/// The certificates of the drafts, the leaf first and the root last, each signed by the next.
+priv fn certificates(w: World) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for i in 0..w.drafts.len() {
+        let signer = std.num.min(i + 1, w.drafts.len() - 1)
+        out.push(write(w.drafts[i], w.drafts[signer].key))
+    }
+    out
+}
+
+/// An authority that has the name of another and a key of its own, which leads nowhere.
+priv fn decoy(mut t: std.Tape, subject: str, issuer: str, signer: quiqed.tls.signature.SigningKey) -> Vec<u8> {
+    let d = draft(random_key(mut t), subject, issuer)
+    d.ca = true
+    write(d, signer)
+}
+
+/// The server's chain, the leaf first and what else it sends in any order, and the roots.
+priv struct Sent {
+    chain: Vec<Vec<u8>>
+    roots: Vec<Vec<u8>>
+}
+
+priv fn sent(w: World, all: [Vec<u8>], mut t: std.Tape) -> Sent {
+    let root = w.drafts.len() - 1
+    let others: Vec<Vec<u8>> = []
+    for i in 1..root {
+        others.push(all[i].clone())
+        if t.pick(3) == 0 {
+            // Same name, wrong key: the search has to go on past it.
+            others.push(decoy(mut t, w.drafts[i].subject, w.drafts[i].issuer, w.drafts[root].key))
+        }
+    }
+    if t.pick(4) == 0 {
+        others.push(all[root].clone())
+    }
+    if t.pick(4) == 0 {
+        others.push(random_bytes(mut t, 20))
+    }
+    let chain: Vec<Vec<u8>> = [all[0].clone()]
+    while others.len() != 0 {
+        chain.push(others.swap_remove(t.pick(others.len())) ?? [])
+    }
+    let roots: Vec<Vec<u8>> = []
+    if t.pick(3) == 0 {
+        roots.push(decoy(mut t, "root", "root", w.drafts[root].key))
+    }
+    roots.push(all[root].clone())
+    Sent { chain, roots }
+}
+
+priv fn verdict(s: Sent, name: Name, now: u64) -> Option<u8> {
+    match verify_server(.Roots(s.roots.clone()), name, now, s.chain) {
+        .Ok(_) => .None,
+        .Err(alert) => .Some(alert),
+    }
+}
+
+priv fn accepted(w: World, s: Sent) -> bool {
+    match verify_server(.Roots(s.roots.clone()), w.name(), NOW, s.chain) {
+        .Ok(key) => key == w.drafts[0].key.public_key(),
+        .Err(_) => false,
+    }
+}
+
+/// The first `SAID` defects are in what a certificate says, the others in what is sent.
+priv const SAID: u64 = 19
+priv const DEFECTS: u64 = 25
+
+/// Puts one defect into the drafts. `false` if this chain has no place for it.
+priv fn spoil(mut w: World, defect: u64, mut t: std.Tape) -> bool {
+    let depth = w.drafts.len() - 2
+    let any = t.pick(depth + 2)
+    let authority = 1 + t.pick(depth + 1)
+    if defect == 0 {
+        w.drafts[any].not_after = "270115075959Z".clone()
+    } else if defect == 1 {
+        w.drafts[any].not_before = "270115080001Z".clone()
+    } else if defect == 2 {
+        if w.address {
+            w.host[w.host.len() - 1] ^= 1
+        } else {
+            let other: str = "www.example.net"
+            w.host = std.bytes.of_str(other)
+        }
+    } else if defect == 3 {
+        w.drafts[authority].ca = false
+        w.drafts[authority].path_len = .None
+        w.drafts[authority].key_usage = .None
+    } else if defect == 4 {
+        // One intermediate more below it than it allows.
+        if authority < 2 {
+            return false
+        }
+        w.drafts[authority].path_len = .Some(authority - 2)
+    } else if defect == 5 {
+        let excluded = if w.address {
+            prefix(w.host, 8 * w.host.len())
+        } else if t.pick(2) == 0 {
+            dns("EXAMPLE.com")
+        } else {
+            dns("unused.example.com")
+        }
+        w.drafts[authority].excluded = [excluded]
+    } else if defect == 6 {
+        let elsewhere = if w.address {
+            let other = w.host.clone()
+            other[0] ^= 1
+            prefix(other, 8 * w.host.len())
+        } else {
+            dns("example.net")
+        }
+        w.drafts[authority].permitted = [elsewhere]
+    } else if defect == 7 {
+        w.drafts[authority].key_usage = .Some(CRL_SIGN)
+        w.drafts[authority].path_len = .None
+    } else if defect == 8 {
+        w.drafts[any].purposes = [CLIENT_AUTH[..].to_vec()]
+    } else if defect == 9 {
+        w.drafts[any].unknown_critical = true
+    } else if defect == 10 {
+        w.drafts[any].twice = true
+    } else if defect == 11 {
+        // Version 1 or 2.
+        w.drafts[any].version = t.pick(2).to_u8()
+    } else if defect == 12 {
+        if any == depth + 1 {
+            return false
+        }
+        w.drafts[any].issuer = "somebody else".clone()
+    } else if defect == 13 {
+        w.drafts[0].ca = true
+    } else if defect == 14 {
+        w.drafts[0].key_usage = .Some(CRL_SIGN)
+    } else if defect == 15 {
+        w.drafts[0].names = []
+    } else if defect == 16 {
+        w.drafts[0].permitted = [dns("example.com")]
+    } else if defect == 17 {
+        // An empty subject, without a critical subjectAltName only for a leaf that has none.
+        w.drafts[0].subject = "".clone()
+        w.drafts[0].names = []
+    } else if defect == 18 {
+        w.drafts[authority].key_usage = .Some(DIGITAL_SIGNATURE)
+        w.drafts[authority].path_len = .None
+    } else {
+        return false
+    }
+    true
+}
+
+/// Puts one defect into what is sent. `false` if this chain has no place for it.
+priv fn damage(w: World, mut s: Sent, all: [Vec<u8>], defect: u64, mut t: std.Tape) -> bool {
+    let depth = w.drafts.len() - 2
+    if defect == 19 {
+        // One byte of a certificate on the path, not of the root, whose own signature says nothing.
+        let target = all[t.pick(depth + 1)].view_of()
+        let at = t.pick(target.len())
+        let flip = 1 + t.pick(255).to_u8()
+        for i in 0..s.chain.len() {
+            if s.chain[i].view_of() == target {
+                s.chain[i][at] ^= flip
+            }
+        }
+    } else if defect == 20 {
+        if depth == 0 {
+            return false
+        }
+        let gone = all[1 + t.pick(depth)].view_of()
+        let kept: Vec<Vec<u8>> = []
+        for der in s.chain {
+            if der.view_of() != gone {
+                kept.push(der.clone())
+            }
+        }
+        s.chain = kept
+    } else if defect == 21 {
+        s.roots = [decoy(mut t, "root", "root", w.drafts[depth + 1].key)]
+    } else if defect == 22 {
+        // Signed by a key that is not the issuer's.
+        let victim = t.pick(depth + 1)
+        let other = random_key(mut t)
+        if other.public_key() == w.drafts[victim + 1].key.public_key() {
+            return false
+        }
+        let forged = write(w.drafts[victim], other)
+        for i in 0..s.chain.len() {
+            if s.chain[i].view_of() == all[victim].view_of() {
+                s.chain[i] = forged.clone()
+            }
+        }
+    } else if defect == 23 {
+        // Cut short.
+        let victim = all[t.pick(depth + 1)].view_of()
+        for i in 0..s.chain.len() {
+            if s.chain[i].view_of() == victim {
+                s.chain[i] = victim[..t.pick(victim.len())].to_vec()
+            }
+        }
+    } else if defect == 24 {
+        // Something behind the leaf.
+        s.chain[0].push(0)
+    } else {
+        return false
+    }
+    true
+}
+
+test "a chain that is right by construction is accepted" {
+    verify.property(seed: 31, trials: 40) { mut t =>
+        let w = world(mut t, t.pick(4))
+        let all = certificates(w)
+        let s = sent(w, all, mut t)
+        accepted(w, s)
+    }
+}
+
+/// Whether the chain is accepted as built and refused with the defect.
+priv fn refused_after(defect: u64, depth: u64, mut t: std.Tape) -> bool {
+    let w = world(mut t, depth)
+    if defect < SAID {
+        if !spoil(mut w, defect, mut t) {
+            return true
+        }
+        let all = certificates(w)
+        let s = sent(w, all, mut t)
+        return verdict(s, w.name(), NOW).is_some()
+    }
+    let all = certificates(w)
+    let s = sent(w, all, mut t)
+    if !accepted(w, s) {
+        return false
+    }
+    !damage(w, mut s, all, defect, mut t) || verdict(s, w.name(), NOW).is_some()
+}
+
+// In two tests, so that each stays within the time of one in a --dev build.
+test "one defect in what a certificate says is refused, each of them" {
+    for defect in 0..SAID {
+        verify.property(seed: 400 + defect, trials: 3) { mut t =>
+            refused_after(defect, 2, mut t) && refused_after(defect, t.pick(4), mut t)
+        }
+    }
+}
+
+test "one defect in what is sent is refused, each of them" {
+    for defect in SAID..DEFECTS {
+        verify.property(seed: 400 + defect, trials: 5) { mut t =>
+            refused_after(defect, 2, mut t) && refused_after(defect, t.pick(4), mut t)
+        }
+    }
+}
+
+/// The alert for a chain of one intermediate with this defect.
+priv fn alert(defect: u64, mut t: std.Tape) -> Option<u8> {
+    let w = world(mut t, 1)
+    if !spoil(mut w, defect, mut t) {
+        return .None
+    }
+    let all = certificates(w)
+    let s = sent(w, all, mut t)
+    verdict(s, w.name(), NOW)
+}
+
+test "the alert says what is wrong" {
+    verify.property(seed: 41, trials: 8) { mut t =>
+        let w = world(mut t, 1)
+        let all = certificates(w)
+        let s = sent(w, all, mut t)
+        let outdated = alert(0, mut t) == .Some(CERTIFICATE_EXPIRED) && alert(1, mut t) == .Some(CERTIFICATE_EXPIRED)
+        let others = alert(2, mut t) == .Some(BAD_CERTIFICATE) && alert(13, mut t) == .Some(UNSUPPORTED_CERTIFICATE)
+        let unknown = damage(w, mut s, all, 21, mut t) && verdict(s, w.name(), NOW) == .Some(UNKNOWN_CA)
+        outdated && others && unknown
+    }
+}
+
+test "validity begins and ends with the named second" {
+    let now: str = "270115080000Z"
+    for (before, after, fine) in [
+        (now.clone(), NOT_AFTER, true),
+        (NOT_BEFORE, now, true),
+        ("270115080001Z", NOT_AFTER, false),
+        (NOT_BEFORE, "270115075959Z", false),
+        ("19600101000000Z", "99991231235959Z", true),
+    ] {
+        let root = draft(ed(1u8), "root", "root")
+        root.ca = true
+        let leaf = draft(ed(2u8), "leaf", "root")
+        leaf.names = [dns("www.example.com")]
+        leaf.not_before = before.clone()
+        leaf.not_after = after.clone()
+        let s = Sent { chain: [write(leaf, root.key)], roots: [write(root, root.key)] }
+        assert verdict(s, .Dns(std.bytes.of_str("www.example.com")), NOW).is_none() == fine
+    }
+}
+
+test "names, wildcards and constraints" {
+    for (presented, host, fine) in [
+        ("www.example.com", "WWW.Example.COM", true),
+        ("*.example.com", "www.example.com", true),
+        ("*.example.com", "example.com", false),
+        ("*.example.com", ".example.com", false),
+        ("*.example.com", "a.b.example.com", false),
+        ("*.example.com", "*.example.com", false),
+        ("*.example.com", "wwwexample.com", false),
+        ("w*.example.com", "www.example.com", false),
+        ("www.*.com", "www.example.com", false),
+        ("*.com", "example.com", false),
+        ("*", "example", false),
+        ("www.example.com", "www.example.com.", false),
+        ("a_b.example.com", "a_b.example.com", false),
+        ("-a.example.com", "-a.example.com", false),
+        ("a-.example.com", "a-.example.com", false),
+        ("1.2.3.4", "1.2.3.4", false),
+    ] {
+        let wanted: Vec<u8> = std.bytes.of_str(host)
+        assert (is_host(wanted) && matches(dns(presented), .Dns(wanted.clone()))) == fine
+    }
+    assert matches(address(b"\x01\x02\x03\x04"), .Ip([1, 2, 3, 4]))
+    assert !matches(address(b"\x01\x02\x03\x04"), .Ip([1, 2, 3, 5]))
+    assert !matches(address(b"\x01\x02\x03\x04"), .Dns([1, 2, 3, 4]))
+    assert !matches(dns("abcd"), .Ip([97, 98, 99, 100]))
+    // Whether all names lie in the subtree, and whether some do.
+    for (name, domain, all, some) in [
+        ("example.com", "example.com", true, true),
+        ("a.b.example.com", "example.com", true, true),
+        ("badexample.com", "example.com", false, false),
+        ("example.com", "a.example.com", false, false),
+        ("*.example.com", "example.com", true, true),
+        ("*.example.com", "a.example.com", false, true),
+        ("*.example.com", "b.a.example.com", false, false),
+        ("*.example.com", "example.net", false, false),
+        ("*.example.com", "", true, true),
+    ] {
+        assert in_subtree(dns(name), dns(domain), true) == all
+        assert in_subtree(dns(name), dns(domain), false) == some
+    }
+    assert is_mask(b"\xff\xff\x80\x00") && is_mask(b"\x00\x00") && is_mask(b"\xff")
+    assert !is_mask(b"\x00\xff") && !is_mask(b"\xff\x01") && !is_mask(b"\x80\x80")
+    for bytes in [dns(".example.com"), dns("*.example.com"), address(b"\x7f\x00\x00\x01"), prefix(b"\x0a\x00", 8)] {
+        assert subtrees(sequence([quiqed.tls.der.element(bytes.tag, bytes.value).view_of()])).is_none()
+    }
+    assert subtrees(sequence([general([dns("")]).view_of()])).is_some()
+}
+
+test "a path of eight intermediates is found, and no longer one" {
+    verify.property(seed: 51, trials: 1) { mut t =>
+        let found = true
+        for depth in [8u64, 9] {
+            let keys: Vec<quiqed.tls.signature.SigningKey> = []
+            for i in 0..depth + 2 {
+                keys.push(ed((i + 1).to_u8()))
+            }
+            let drafts: Vec<Draft> = []
+            for i in 0..depth + 2 {
+                let subject: str = "c".clone()
+                std.text.push_u64(mut subject, i)
+                let issuer: str = "c".clone()
+                std.text.push_u64(mut issuer, std.num.min(i + 1, depth + 1))
+                let d = draft(keys[i].clone(), subject, issuer)
+                d.ca = i != 0
+                drafts.push(d)
+            }
+            drafts[0].names = [dns("www.example.com")]
+            let w = World { drafts, host: std.bytes.of_str("www.example.com"), address: false }
+            let all = certificates(w)
+            let s = sent(w, all, mut t)
+            found = found && verdict(s, w.name(), NOW).is_none() == (depth == 8)
+        }
+        found
+    }
+}
+
+test "authorities that sign each other and many of one name end the search" {
+    let key = ed(9u8)
+    let leaf = draft(key.clone(), "leaf", "ca")
+    leaf.names = [dns("www.example.com")]
+    let chain: Vec<Vec<u8>> = [write(leaf, key)]
+    // Sixty of one name, each with its own key and signed by that key alone, sign one another.
+    for i in 0..60u8 {
+        let own = ed(100 + i)
+        let d = draft(own.clone(), "ca", "ca")
+        d.ca = true
+        chain.push(write(d, own))
+        chain.push(write(d, key))
+    }
+    let other = draft(key.clone(), "root", "root")
+    other.ca = true
+    let s = Sent { chain, roots: [write(other, key)] }
+    assert verdict(s, .Dns(std.bytes.of_str("www.example.com")), NOW) == .Some(UNKNOWN_CA)
+}
+
+/// A root that permits and excludes `constraints` names, and a leaf with `names` names.
+priv fn crowded(constraints: u64, names: u64) -> Option<u8> {
+    let key = ed(3u8)
+    let root = draft(key.clone(), "root", "root")
+    root.ca = true
+    for _ in 0..constraints {
+        root.permitted.push(dns("example.com"))
+        root.excluded.push(dns("example.net"))
+    }
+    let leaf = draft(key.clone(), "leaf", "root")
+    for _ in 0..names {
+        leaf.names.push(dns("www.example.com"))
+    }
+    let s = Sent { chain: [write(leaf, key)], roots: [write(root, key)] }
+    verdict(s, .Dns(std.bytes.of_str("www.example.com")), NOW)
+}
+
+test "name constraints are compared up to a limit" {
+    assert crowded(100, 100).is_none()
+    // Twice 1000 times 200 is more than the limit.
+    assert crowded(1000, 200).is_some()
+}
+
+test "no bytes make it trap" {
+    verify.property(seed: 61, trials: 40) { mut t =>
+        let w = world(mut t, t.pick(3))
+        let all = certificates(w)
+        let s = sent(w, all, mut t)
+        for _ in 0..20 {
+            let which = t.pick(all.len())
+            let changed = all[which].clone()
+            for _ in 0..1 + t.pick(4) {
+                let at = t.pick(changed.len())
+                changed[at] = t.draw<u8>()
+            }
+            // A certificate with its signature spoiled is still read in full.
+            let _ = parse(changed)
+            let chain = s.chain.clone()
+            let roots = s.roots.clone()
+            if which == all.len() - 1 {
+                roots = [changed]
+            } else {
+                chain[t.pick(chain.len())] = changed
+            }
+            let _ = verify_server(.Roots(roots), w.name(), t.draw<u64>(), chain)
+        }
+        let random = random_bytes(mut t, t.pick(100))
+        let _ = parse(random)
+        let _ = verify_server(.Roots([random.clone()]), .Dns(random.clone()), t.draw<u64>(), [random])
+        true
+    }
+}
+
+test "every beginning of a certificate is refused" {
+    verify.property(seed: 71, trials: 3) { mut t =>
+        let w = world(mut t, 1)
+        let all = certificates(w)
+        let fine = true
+        for der in all {
+            for len in 0..der.len() {
+                fine = fine && parse(der[..len]).is_none()
+            }
+        }
+        fine
+    }
+}
+
+test "extensions that are cut short do not trap" {
+    let key = ed(5)
+    let d = draft(key.clone(), "leaf", "root")
+    d.ca = true
+    d.path_len = .Some(1)
+    d.key_usage = .Some(KEY_CERT_SIGN)
+    d.purposes = [SERVER_AUTH[..].to_vec()]
+    d.names = [dns("www.example.com"), address(b"\x01\x02\x03\x04")]
+    d.permitted = [dns("example.com")]
+    d.excluded = [prefix(b"\x0a\x00\x00\x00", 8)]
+    let list = extensions_of(d)
+    let written = write(d, key)
+    for len in 0..=list.len() {
+        let .Some(c) = parse(written) else {
+            assert false
+            return
+        }
+        let critical = false
+        let read = extensions(mut c, list[..len], mut critical)
+        assert len != list.len() || read
+    }
+}
+
+// Certificates of `openssl req -x509` and `openssl x509 -req` 3.1: a leaf for openssl.example.com
+// with a P-256 key, signed by an RSA, P-384 or Ed25519 root with each of their algorithms.
+const LEAF_ECDSA_512: str = "308201c83082014ea003020102020107300a06082a8648ce3d04030430143112301006035504030c09726f6f7420703338343020170d3236313232383138353534325a180f32313236313230343138353534325a300f310d300b06035504030c046c6561663059301306072a8648ce3d020106082a8648ce3d0301070342000417203541fff032bcd37a140a8ddd9491176d53c3a9bcec204e53456461ff50e98b9d94a8236aafd3d7f9913c2354f9b614930694ee4022837459ee022caec9d6a3819330819030090603551d1304023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301301e0603551d110417301582136f70656e73736c2e6578616d706c652e636f6d301d0603551d0e0416041439f2baac59c0e5a0adfd56982096b43ceadc4cd8301f0603551d23041830168014a743fb5a09c17eb975997da6ade08e7ab59aef67300a06082a8648ce3d0403040368003065023100a572e4f9e05b346d84dc554a76c58985aebf82679fd4ff1de05bf27257e6f298d066bacd993175bfe15cf31866d215c0023047929edc692ed0bd59d51eb5ab8274832cf05a83c6bcf13e3b9359e3063265b82457e1dcb144757c33dfc5597e72dfc0"
+const LEAF_ED: str = "3082019530820147a003020102020107300506032b657030123110300e06035504030c07726f6f742065643020170d3236313232383138353534325a180f32313236313230343138353534325a300f310d300b06035504030c046c6561663059301306072a8648ce3d020106082a8648ce3d0301070342000417203541fff032bcd37a140a8ddd9491176d53c3a9bcec204e53456461ff50e98b9d94a8236aafd3d7f9913c2354f9b614930694ee4022837459ee022caec9d6a3819330819030090603551d1304023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301301e0603551d110417301582136f70656e73736c2e6578616d706c652e636f6d301d0603551d0e0416041439f2baac59c0e5a0adfd56982096b43ceadc4cd8301f0603551d2304183016801431c98254d45809a5131dfb20346a0386fc57139a300506032b6570034100dfa568e5d12f0ed7dbe5f8c58e7e358818d59e412e4c8e1c62fcf62b9b0a89ffdb55382bc2035ac303ad2bd3066b948eea06970cb9215be2de22f1e7c88c0d0e"
+const LEAF_PKCS1_256: str = "3082026830820150a003020102020107300d06092a864886f70d01010b050030133111300f06035504030c08726f6f74207273613020170d3236313232383138353534305a180f32313236313230343138353534305a300f310d300b06035504030c046c6561663059301306072a8648ce3d020106082a8648ce3d0301070342000417203541fff032bcd37a140a8ddd9491176d53c3a9bcec204e53456461ff50e98b9d94a8236aafd3d7f9913c2354f9b614930694ee4022837459ee022caec9d6a3819330819030090603551d1304023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301301e0603551d110417301582136f70656e73736c2e6578616d706c652e636f6d301d0603551d0e0416041439f2baac59c0e5a0adfd56982096b43ceadc4cd8301f0603551d230418301680141f20d67f595af919dfd18a40889db202f82e1ac9300d06092a864886f70d01010b05000382010100053f188e5a2aff352fb48aa0d2d9a37c1b1b9bafa2e0dc6fcc11a655165223f1f546dae80539b6e2d0b1ed9b9f08e7139fe15e995b5011a298b4de20a3c84056d800695388a6975b15980043a3e2b8f1d76d1edce489a6b3a0cc3810e079e9ddc94cecc30e3e5e92342a56bb88940d8ae597aa94731250447bd5a81059a8725f73cb214ff3f2c71f6e3b2d91e95c99f5c5126366f664b7d19d4b84c7ccdb2f5c0f855662fd9007fdf3a26825e2039585a2cfaee3e2de83281a3fb2f5bb90c10c4aef1a00817b5bcfc662d25f88527fdf65f43dd9efa03793e5212ab17d60f0b1429db87487897c7a3cbfbcaf7117f553d1d93799936c55897490310190a4e43d"
+const LEAF_PKCS1_384: str = "3082026830820150a003020102020107300d06092a864886f70d01010c050030133111300f06035504030c08726f6f74207273613020170d3236313232383138353534315a180f32313236313230343138353534315a300f310d300b06035504030c046c6561663059301306072a8648ce3d020106082a8648ce3d0301070342000417203541fff032bcd37a140a8ddd9491176d53c3a9bcec204e53456461ff50e98b9d94a8236aafd3d7f9913c2354f9b614930694ee4022837459ee022caec9d6a3819330819030090603551d1304023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301301e0603551d110417301582136f70656e73736c2e6578616d706c652e636f6d301d0603551d0e0416041439f2baac59c0e5a0adfd56982096b43ceadc4cd8301f0603551d230418301680141f20d67f595af919dfd18a40889db202f82e1ac9300d06092a864886f70d01010c0500038201010076d0eec05db708c0abfd06f3faef4a4c8aa9b7802f0c265f78abaa6d060021f453e1d46cea710e1d045f4741b3979e569993f65de8bd2476e12cb065065a93d3fb67ba1382d6a76b86c5c746b5c586575059a5de71c2910e06f927c417e81f356ae26da43c1462e30a836441955e6d41be23674bf50e37b2701c430308287f3f3c2115fe9d4616259197bd5a8ff11ce10e31a0c1181e8474a9da1860ebf0e1d0f4c78bc89de9ef973688f5056d2555bdc71a74038654090ee58edc91707cd7ac7f5559dd7925a02cb19f9b62611245824d6a8874f490de45942fa40ea57fbe4bd9c20fc97adb68aa2aa26b1de110292b70a097fb8108d63fee6b102424b74666"
+const LEAF_PKCS1_512: str = "3082026830820150a003020102020107300d06092a864886f70d01010d050030133111300f06035504030c08726f6f74207273613020170d3236313232383138353534315a180f32313236313230343138353534315a300f310d300b06035504030c046c6561663059301306072a8648ce3d020106082a8648ce3d0301070342000417203541fff032bcd37a140a8ddd9491176d53c3a9bcec204e53456461ff50e98b9d94a8236aafd3d7f9913c2354f9b614930694ee4022837459ee022caec9d6a3819330819030090603551d1304023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301301e0603551d110417301582136f70656e73736c2e6578616d706c652e636f6d301d0603551d0e0416041439f2baac59c0e5a0adfd56982096b43ceadc4cd8301f0603551d230418301680141f20d67f595af919dfd18a40889db202f82e1ac9300d06092a864886f70d01010d050003820101003f892cfc5484779ac90b712d6e27c1c42791cad9bf45f0a20d047167ee8dc0cd62f7dc7a67adbc98e78906326f14b82ee20d0f00b2b8184252acbb9262d7f36011820a3227cd317f603dab691dbfa414d46d20f14b5ca4e5f36279c60d8ee4c65082d37a9526367eed26355b9bcf281158ddbd1178ad88b796e5bce658a9adde1bc836b949266f56a2e4f403146ec9c9463a7b6236824272db26ea526c8ae7bb563e0f291ccddf87f0bb74691a4f5c248d8dcb1b72137c3156e57fd7c24262cb4fdce32bfa5596277cb419e2610c812e263ec124a6e19690fa03ac48e51d821271f56bc5b5085922a1b3887748b14ace0ae131aa8a7e0a6c0f36a23f4f497869"
+const LEAF_PSS_256: str = "308202d030820184a003020102020107304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a20302012030133111300f06035504030c08726f6f74207273613020170d3236313232383138353534315a180f32313236313230343138353534315a300f310d300b06035504030c046c6561663059301306072a8648ce3d020106082a8648ce3d0301070342000417203541fff032bcd37a140a8ddd9491176d53c3a9bcec204e53456461ff50e98b9d94a8236aafd3d7f9913c2354f9b614930694ee4022837459ee022caec9d6a3819330819030090603551d1304023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301301e0603551d110417301582136f70656e73736c2e6578616d706c652e636f6d301d0603551d0e0416041439f2baac59c0e5a0adfd56982096b43ceadc4cd8301f0603551d230418301680141f20d67f595af919dfd18a40889db202f82e1ac9304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120038201010072177bb277db34a04973b1d3eaed6921680720fb8d7f481e820c8dd06b709c9f13d81b91dbd030b081abbe978bac9b1cf45b0c28b9b822983cebf113e5d77ab53e47d26e9fd6eb89ae20615b35dc1c67a9c70b1dde394a58867fa884c8a3f8d9a11083cf2a997046520ab96f7371c9c83a2fe373248139b0e7c32cc6176b9c733585bebb28849ffdb217b7c78bdc53c984c97a60b747c680966728918e01fc6760535f8d4be9b477b54fb00d15ac9b7a72691db164c216945bd9e2ed25e631779a33946dc270177885f37ef3f1a3d8fe1b86a2f62d0a459724abdac51026b290b16e4b942499081c8a04bb3ca2f3a91620a044742a62640432901b6d6b85a3fb"
+const LEAF_PSS_384: str = "308202d030820184a003020102020107304106092a864886f70d01010a3034a00f300d06096086480165030402020500a11c301a06092a864886f70d010108300d06096086480165030402020500a20302013030133111300f06035504030c08726f6f74207273613020170d3236313232383138353534315a180f32313236313230343138353534315a300f310d300b06035504030c046c6561663059301306072a8648ce3d020106082a8648ce3d0301070342000417203541fff032bcd37a140a8ddd9491176d53c3a9bcec204e53456461ff50e98b9d94a8236aafd3d7f9913c2354f9b614930694ee4022837459ee022caec9d6a3819330819030090603551d1304023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301301e0603551d110417301582136f70656e73736c2e6578616d706c652e636f6d301d0603551d0e0416041439f2baac59c0e5a0adfd56982096b43ceadc4cd8301f0603551d230418301680141f20d67f595af919dfd18a40889db202f82e1ac9304106092a864886f70d01010a3034a00f300d06096086480165030402020500a11c301a06092a864886f70d010108300d06096086480165030402020500a203020130038201010087ef72093080fd68ad218ef7f1c24d939eb2ff49b6f6b021adf8e47f13341d886c7b3f473bcf38a426c3af2daf4fb604b4d6a743bf1ffc6ffbddcac78cbdd3ba95929d7d7f714c0223cecf9bc5d4f07aba35d72f18701c94216ce21408955ce0cb26e54a075d2ef1fae21fa1960421d8055f261d4b60c882d54a60d71c92791ff738a9ecaf626ab40a206fbf94223a657a5ddab5193cf8353ae99df735b2585420b160aeaf88f04fab07d6ae761c2bf356cf7385c090de47f2c9210d11fa06aaaf9a3d9c940d23bb98a78f8156490e58c775a5daefff869eacae0d6fb9ef6e7a2d804bb262118b3a36e897197a34b7ea0b9bc94fc1e3602e35db7ce50527a005"
+const LEAF_PSS_512: str = "308202d030820184a003020102020107304106092a864886f70d01010a3034a00f300d06096086480165030402030500a11c301a06092a864886f70d010108300d06096086480165030402030500a20302014030133111300f06035504030c08726f6f74207273613020170d3236313232383138353534325a180f32313236313230343138353534325a300f310d300b06035504030c046c6561663059301306072a8648ce3d020106082a8648ce3d0301070342000417203541fff032bcd37a140a8ddd9491176d53c3a9bcec204e53456461ff50e98b9d94a8236aafd3d7f9913c2354f9b614930694ee4022837459ee022caec9d6a3819330819030090603551d1304023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301301e0603551d110417301582136f70656e73736c2e6578616d706c652e636f6d301d0603551d0e0416041439f2baac59c0e5a0adfd56982096b43ceadc4cd8301f0603551d230418301680141f20d67f595af919dfd18a40889db202f82e1ac9304106092a864886f70d01010a3034a00f300d06096086480165030402030500a11c301a06092a864886f70d010108300d06096086480165030402030500a203020140038201010004ba71808b9170cd9297843d6623a8e088340563a6eacf8aa36f0a4654d64d3087d80f00768aa4c624441e49b45ebbbed9e18b1ebedf5a0a95663a0556dcab73d931d9e55f8c21efc7fedbb2b709b9169fe131f323395d34cf40ccd1353e29de159ba405bf05d566a50a69aa333895211e512bcb824702c0ac909f2d3a30e7b34c19d4ec023e33caf12fe1ba35eeb40174cb3ecec4947478c2e09a38a77c9e0e4b4110e8af2dc15d590b8533416b920f5a2996923ad09c2af7dd266c5591f205fb39bafba4e95e08f184e889556f0ee24a9c3788bdd364a0365f65438e06af9de4d7067bfe97e2fd5e83fecedd10d0e0cb1fb94e762a4b67070554821dac3096"
+const LEAF_PSS_SALT: str = "308202c63082017fa003020102020107303c06092a864886f70d01010a302fa00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d0609608648016503040201050030133111300f06035504030c08726f6f74207273613020170d3236313232383138353534325a180f32313236313230343138353534325a300f310d300b06035504030c046c6561663059301306072a8648ce3d020106082a8648ce3d0301070342000417203541fff032bcd37a140a8ddd9491176d53c3a9bcec204e53456461ff50e98b9d94a8236aafd3d7f9913c2354f9b614930694ee4022837459ee022caec9d6a3819330819030090603551d1304023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301301e0603551d110417301582136f70656e73736c2e6578616d706c652e636f6d301d0603551d0e0416041439f2baac59c0e5a0adfd56982096b43ceadc4cd8301f0603551d230418301680141f20d67f595af919dfd18a40889db202f82e1ac9303c06092a864886f70d01010a302fa00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d0609608648016503040201050003820101008df3dcdd2c58a2ea03f1a92b0830ef0540ef215f6df0d6e46e2d77e709d61fcf862d82fc1ef961f5cde8a58a5d0c72c255312ed8ff9b50a28003a9757e67f9f158a74cfbe90f4ddaab0f25f49e8ce3a2dd7c8d52856fdbe9f4f8eb90e2090ddd29919a462b184434d826324e3d6d5a1ac17833e10577c69d0e540e755a363a799b9032f5696d83207915743d8ccc7ec7a029190eabeafcafc4c1328ce56b3ae2eece29942b36696d3dc3c1611f8a7ab40031aa2681dec7ac4572f2621b2aadc0a4e67f6a3f6a016ceec3e0fd132842bc4941b3d7422d1463931c849dcc3646ed830886aa41e9252570ac5ea1e2cd2cd16fe6996145cc01108af90ec76272a5df"
+const ROOT_ED: str = "3082013a3081eda00302010202147d5cc9950088ca887febb13391fc0addaceba807300506032b657030123110300e06035504030c07726f6f742065643020170d3236313232383138353534305a180f32313236313230343138353534305a30123110300e06035504030c07726f6f74206564302a300506032b6570032100613582012e2f695f6840bb81d1d947e7d25ef7892b62c8794c6eb93e53005dbca3533051301d0603551d0e0416041431c98254d45809a5131dfb20346a0386fc57139a301f0603551d2304183016801431c98254d45809a5131dfb20346a0386fc57139a300f0603551d130101ff040530030101ff300506032b65700341003376f203847426fd328cb17991ce622b615e4ce54b785a95febc683a6cd19545ebfc8c4e95c8e34be9702980da8bf27706dd3beb93f7894ca108f32726113301"
+const ROOT_P384: str = "308201bc30820142a003020102021467df5e3e77c4a804bb5b8589b331ff4ffeb46192300a06082a8648ce3d04030330143112301006035504030c09726f6f7420703338343020170d3236313232383138353533395a180f32313236313230343138353533395a30143112301006035504030c09726f6f7420703338343076301006072a8648ce3d020106052b8104002203620004095091144ccd791b587a86c95bcb08111513adecc31fce234bf395006e12c2c6d89cc3695b577f37bb6442e38db0c02c95c191347565c224e7d6d9b90c410e7e8c2b128255725287d2a36b7f36053639a3cb080aa41f131f8ee5c018960bc266a3533051301d0603551d0e04160414a743fb5a09c17eb975997da6ade08e7ab59aef67301f0603551d23041830168014a743fb5a09c17eb975997da6ade08e7ab59aef67300f0603551d130101ff040530030101ff300a06082a8648ce3d0403030368003065023100efe53333d45a12f5916b9b87b2625de8828fa34603823d91a44fb2c674c0cbffc7bf53eb7f55e3a723723576a8665ee70230198971e96ac589acea2a0ce773d573fc30b5d4e94f7b077226154a3087ff35d7a5d6e704449c877c4954706b53267b0d"
+const ROOT_RSA: str = "30820309308201f1a00302010202146b9def025252292b9738f5b46e5328b5bfd29111300d06092a864886f70d01010b050030133111300f06035504030c08726f6f74207273613020170d3236313232383138353533395a180f32313236313230343138353533395a30133111300f06035504030c08726f6f742072736130820122300d06092a864886f70d01010105000382010f003082010a0282010100b463597d2a6d85470ddb316ada0371f9ad852524678cf7cdd295283e730b407986d97511c724eb788781e7bb43880e50450c0a1c48491857cb0141e2d4a538851ecd230ca1098a0d8f2bf271d3ca567d3c0efad893ca1e8246447771821736725cadc8ab4b22579d867fbee780a50dbec379cb4f396a300f7ef5205d0ebb00811f9177d0d16318aa9d052117dea28612926c9d1b2a8a897eb9641d7d23a7cbf6113ddae9ead1602926d006142bdcc9b8b5f12582efbcf1d366361ca5e789daadc9d2a05c3abc435bf55d2a90cf84c6b4efb8daca41ee5a73845be98ad9e9b45af40c54a9578684b2514e4926ee0f674268f1b442d76acd218f498c6de17ef26b0203010001a3533051301d0603551d0e041604141f20d67f595af919dfd18a40889db202f82e1ac9301f0603551d230418301680141f20d67f595af919dfd18a40889db202f82e1ac9300f0603551d130101ff040530030101ff300d06092a864886f70d01010b050003820101004e1021c61e2dd71a9a884db4fea49f9224ff2eba5f5983b9b6daa839c4fb4f623891aa8ae01691e43bca95fd7fd9866ec1810c4fc1d256a2c9d77dd1e3e4cd97e674c7519be69e29035af1b7a66b8de7d97ce55b3830094933564ac77ede1e666d12f739fa52828e8ae9d525393101987ae7796a1272991a20cb4c24fe2c642ac2279baf931d9c3ddae19a2ff65837de6f79095e2bdb02098a8a72975b3e9d54883bda911e8bb70ba11c661af1bbc98697510334ad1d64dceb74287ff09bd2ee7aa26cc67733b2b65ea4bd018f91fdd0b548934c7146add037f3ba0239bfdaca1789854120df6770e4f1d627b65221a5509acfe92fc8b6a1b8b6113ac0e5de42"
+
+priv fn of_openssl(leaf: str, root: str) -> bool {
+    let host: str = "openssl.example.com"
+    let chain: Vec<Vec<u8>> = [quiqed.answer.hex(leaf)]
+    let roots: Vec<Vec<u8>> = [quiqed.answer.hex(root)]
+    verify_server(.Roots(roots), .Dns(std.bytes.of_str(host)), NOW, chain).is_ok()
+}
+
+test "certificates that openssl signed, with every signature algorithm" {
+    for leaf in [LEAF_PKCS1_256, LEAF_PKCS1_384, LEAF_PKCS1_512, LEAF_PSS_256, LEAF_PSS_384, LEAF_PSS_512] {
+        assert of_openssl(leaf, ROOT_RSA)
+        assert !of_openssl(leaf, ROOT_P384)
+    }
+    assert of_openssl(LEAF_ECDSA_512, ROOT_P384)
+    assert of_openssl(LEAF_ED, ROOT_ED)
+    // A salt of another length than the hash is not one that TLS can name.
+    assert !of_openssl(LEAF_PSS_SALT, ROOT_RSA)
+}

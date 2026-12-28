@@ -1,0 +1,758 @@
+// Whether a server's certificates can be trusted: version 3 certificates (RFC 5280) in the
+// profile of the web, with names from subjectAltName only (RFC 6125). No revocation.
+//
+// All input comes from a stranger. Reading is linear in it, and building a path has fixed limits.
+namespace quiqed.tls.x509
+
+pub enum Trust {
+    /// The certificates of the authorities that are trusted, in DER.
+    Roots(Vec<Vec<u8>>)
+    /// SHA-256 of server certificates, under the conditions of WebTransport's
+    /// serverCertificateHashes.
+    Fingerprints(Vec<[u8; 32]>)
+}
+
+/// The name that the server must have. An address has 4 or 16 bytes.
+pub enum Name {
+    Dns(Vec<u8>)
+    Ip(Vec<u8>)
+}
+
+// Alerts of TLS (RFC 8446, 6.2).
+pub const BAD_CERTIFICATE: u8 = 42
+pub const UNSUPPORTED_CERTIFICATE: u8 = 43
+pub const CERTIFICATE_EXPIRED: u8 = 45
+pub const UNKNOWN_CA: u8 = 48
+
+priv const MAX_INTERMEDIATES: u64 = 8
+/// Signatures that building one path may check.
+priv const MAX_SIGNATURES: u64 = 64
+/// Names that may be compared with name constraints while building one path.
+priv const MAX_COMPARISONS: u64 = 250000
+priv const MAX_EXTENSIONS: u64 = 64
+priv const PINNED_SECONDS: u64 = 1209600
+
+// GeneralName (RFC 5280, 4.2.1.6).
+priv const OTHER_NAME: u8 = 0xa0
+priv const DNS_NAME: u8 = 0x82
+priv const DIRECTORY_NAME: u8 = 0xa4
+priv const IP_ADDRESS: u8 = 0x87
+
+priv const BASIC_CONSTRAINTS: [u8; 3] = [0x55, 0x1d, 0x13]
+priv const KEY_USAGE: [u8; 3] = [0x55, 0x1d, 0x0f]
+priv const EXTENDED_KEY_USAGE: [u8; 3] = [0x55, 0x1d, 0x25]
+priv const SUBJECT_ALT_NAME: [u8; 3] = [0x55, 0x1d, 0x11]
+priv const NAME_CONSTRAINTS: [u8; 3] = [0x55, 0x1d, 0x1e]
+priv const SERVER_AUTH: [u8; 8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
+
+// Named bits of keyUsage.
+priv const DIGITAL_SIGNATURE: u64 = 1
+priv const KEY_CERT_SIGN: u64 = 32
+
+// Signature algorithms: the contents of the identifiers.
+priv const RSA_SHA256: [u8; 11] = [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b]
+priv const RSA_SHA384: [u8; 11] = [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c]
+priv const RSA_SHA512: [u8; 11] = [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d]
+priv const RSA_PSS: [u8; 11] = [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a]
+priv const MGF1: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08]
+priv const ECDSA_SHA256: [u8; 10] = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
+priv const ECDSA_SHA384: [u8; 10] = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03]
+priv const ECDSA_SHA512: [u8; 10] = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04]
+priv const ED25519: [u8; 5] = [0x06, 0x03, 0x2b, 0x65, 0x70]
+/// id-sha256, id-sha384 and id-sha512 end with 1, 2 and 3.
+priv const SHA2: [u8; 8] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02]
+
+priv struct GeneralName {
+    tag: u8
+    value: Vec<u8>
+}
+
+priv struct Constraints {
+    permitted: Vec<GeneralName>
+    excluded: Vec<GeneralName>
+}
+
+priv struct Certificate {
+    tbs: Vec<u8>
+    /// The contents of signatureAlgorithm.
+    algorithm: Vec<u8>
+    signature: Vec<u8>
+    issuer: Vec<u8>
+    subject: Vec<u8>
+    /// Both in seconds since the year 0, and both inside the validity.
+    not_before: u64
+    not_after: u64
+    spki: Vec<u8>
+    ca: bool
+    path_len: Option<u64>
+    key_usage: Option<u64>
+    /// Whether extendedKeyUsage, if there is one, lets the key serve TLS.
+    server_auth: bool
+    names: Vec<GeneralName>
+    constraints: Option<Constraints>
+}
+
+priv fn lower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+/// Without regard to the case of letters, as names of the DNS are compared.
+priv fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if lower(a[i]) != lower(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// A host name in the preferred syntax of RFC 1034, 3.5, as RFC 1123 changed it. A name of
+/// digits alone at the end would be an address.
+priv fn is_host(name: [u8]) -> bool {
+    if name.len() == 0 || name.len() > 253 {
+        return false
+    }
+    let start: u64 = 0
+    let digits = true
+    for i in 0..=name.len() {
+        if i == name.len() || name[i] == '.' {
+            if i == start || i - start > 63 || name[start] == '-' || name[i - 1] == '-' {
+                return false
+            }
+            if i < name.len() {
+                start = i + 1
+                digits = true
+            }
+        } else {
+            let c = lower(name[i])
+            let digit = c >= '0' && c <= '9'
+            if !digit && !(c >= 'a' && c <= 'z') && c != '-' {
+                return false
+            }
+            digits = digits && digit
+        }
+    }
+    !digits
+}
+
+priv fn has_dot(name: [u8]) -> bool {
+    name.find_byte(0, name.len(), '.') < name.len()
+}
+
+priv fn is_wildcard(name: [u8]) -> bool {
+    name.len() > 2 && name[0] == '*' && name[1] == '.'
+}
+
+/// A dNSName of a certificate: a host name, or `*.` before at least two labels.
+priv fn is_presented(name: [u8]) -> bool {
+    if is_wildcard(name) {
+        let rest = name[2..]
+        has_dot(rest) && is_host(rest)
+    } else {
+        is_host(name)
+    }
+}
+
+/// Whether `name` is `domain` or lies below it. Every name lies below the empty domain.
+priv fn within(name: [u8], domain: [u8]) -> bool {
+    if domain.len() == 0 || same(name, domain) {
+        return true
+    }
+    name.len() > domain.len()
+        && name[name.len() - domain.len() - 1] == '.'
+        && same(name[name.len() - domain.len()..], domain)
+}
+
+/// Whether the certificate's name is the one that is asked for. A wildcard stands for one label.
+priv fn matches(name: GeneralName, wanted: Name) -> bool {
+    match wanted {
+        .Dns(host) => {
+            if name.tag != DNS_NAME || !is_presented(name.value) {
+                return false
+            }
+            if !is_wildcard(name.value) {
+                return same(name.value, host)
+            }
+            let suffix = name.value[1..]
+            if host.len() <= suffix.len() || !same(host[host.len() - suffix.len()..], suffix) {
+                return false
+            }
+            !has_dot(host[..host.len() - suffix.len()])
+        }
+        .Ip(address) => name.tag == IP_ADDRESS && name.value == address,
+    }
+}
+
+/// Whether some or all of the names that `name` stands for lie in the subtree.
+priv fn in_subtree(name: GeneralName, subtree: GeneralName, all: bool) -> bool {
+    if name.tag == IP_ADDRESS {
+        let len = name.value.len()
+        if subtree.value.len() != 2 * len {
+            return false
+        }
+        for i in 0..len {
+            if (name.value[i] ^ subtree.value[i]) & subtree.value[len + i] != 0 {
+                return false
+            }
+        }
+        return true
+    }
+    if !is_wildcard(name.value) {
+        return within(name.value, subtree.value)
+    }
+    let base = name.value[2..]
+    if within(base, subtree.value) {
+        return true
+    }
+    if all {
+        return false
+    }
+    // The subtree can also be one of the names: one label before the base.
+    let domain = subtree.value.view_of()
+    domain.len() > base.len()
+        && within(domain, base)
+        && !has_dot(domain[..domain.len() - base.len() - 1])
+}
+
+/// Whether the constraints of an authority allow all names of a certificate below it. Takes from
+/// `left` what it compares, and says no when that runs out.
+priv fn allows(constraints: Constraints, certificate: Certificate, mut left: u64) -> bool {
+    for name in certificate.names {
+        // Names of directories are not compared: no name of a server is one.
+        if name.tag == DIRECTORY_NAME {
+            continue
+        }
+        let readable = if name.tag == DNS_NAME {
+            is_presented(name.value)
+        } else {
+            name.tag == IP_ADDRESS && (name.value.len() == 4 || name.value.len() == 16)
+        }
+        let restricted = false
+        let permitted = false
+        for subtree in constraints.permitted {
+            if left == 0 {
+                return false
+            }
+            left -= 1
+            if subtree.tag == name.tag {
+                restricted = true
+                if readable && in_subtree(name, subtree, true) {
+                    permitted = true
+                }
+            }
+        }
+        if restricted && !permitted {
+            return false
+        }
+        for subtree in constraints.excluded {
+            if left == 0 {
+                return false
+            }
+            left -= 1
+            if subtree.tag == name.tag && (!readable || in_subtree(name, subtree, false)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn is_general_name(tag: u8) -> bool {
+    tag == OTHER_NAME || tag == 0x81 || tag == DNS_NAME || tag == 0xa3 || tag == DIRECTORY_NAME
+        || tag == 0xa5 || tag == 0x86 || tag == IP_ADDRESS || tag == 0x88
+}
+
+priv fn general_names(value: [u8]) -> Option<Vec<GeneralName>> {
+    let rest = quiqed.tls.der.only(value, quiqed.tls.der.SEQUENCE)?
+    let names: Vec<GeneralName> = []
+    while rest.len() != 0 {
+        let name = quiqed.tls.der.split(rest)?
+        if !is_general_name(name.tag) {
+            return .None
+        }
+        names.push(GeneralName { tag: name.tag, value: name.body.to_vec() })
+        rest = name.rest
+    }
+    if names.is_empty() {
+        return .None
+    }
+    .Some(names)
+}
+
+/// Ones followed by zeros, as the mask of a prefix is.
+priv fn is_mask(mask: [u8]) -> bool {
+    let ones = true
+    for byte in mask {
+        if !ones && byte != 0 {
+            return false
+        }
+        if byte != 0xff {
+            // The complement of a prefix is one less than a power of two.
+            let zeros = (~byte).to_u64()
+            if zeros & (zeros + 1) != 0 {
+                return false
+            }
+            ones = false
+        }
+    }
+    true
+}
+
+priv fn subtrees(list: [u8]) -> Option<Vec<GeneralName>> {
+    let rest = list
+    let out: Vec<GeneralName> = []
+    while rest.len() != 0 {
+        let subtree = quiqed.tls.der.take(rest, quiqed.tls.der.SEQUENCE)?
+        // minimum is 0 and left out, and maximum is never there.
+        let base = quiqed.tls.der.split(subtree.body)?
+        if base.rest.len() != 0 || !is_general_name(base.tag) {
+            return .None
+        }
+        if base.tag == DNS_NAME && base.body.len() != 0 && !is_host(base.body) {
+            return .None
+        }
+        if base.tag == IP_ADDRESS && !(base.body.len() == 8 && is_mask(base.body[4..]))
+            && !(base.body.len() == 32 && is_mask(base.body[16..]))
+        {
+            return .None
+        }
+        out.push(GeneralName { tag: base.tag, value: base.body.to_vec() })
+        rest = subtree.rest
+    }
+    if out.is_empty() {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn name_constraints(value: [u8]) -> Option<Constraints> {
+    let rest = quiqed.tls.der.only(value, quiqed.tls.der.SEQUENCE)?
+    if rest.len() == 0 {
+        return .None
+    }
+    let permitted: Vec<GeneralName> = []
+    let excluded: Vec<GeneralName> = []
+    if quiqed.tls.der.take(rest, 0xa0) is .Some(list) {
+        permitted = subtrees(list.body)?
+        rest = list.rest
+    }
+    if quiqed.tls.der.take(rest, 0xa1) is .Some(list) {
+        excluded = subtrees(list.body)?
+        rest = list.rest
+    }
+    if rest.len() != 0 {
+        return .None
+    }
+    .Some(Constraints { permitted, excluded })
+}
+
+/// The extension basicConstraints: whether this is an authority, and how many may follow it.
+priv fn basic_constraints(mut c: Certificate, value: [u8]) -> bool {
+    let .Some(rest) = quiqed.tls.der.only(value, quiqed.tls.der.SEQUENCE) else { return false }
+    if quiqed.tls.der.take(rest, quiqed.tls.der.BOOLEAN) is .Some(flag) {
+        // FALSE is the default, which DER leaves out.
+        if quiqed.tls.der.boolean(flag.body) != .Some(true) {
+            return false
+        }
+        c.ca = true
+        rest = flag.rest
+    }
+    if rest.len() != 0 {
+        let .Some(number) = quiqed.tls.der.only(rest, quiqed.tls.der.INTEGER) else { return false }
+        c.path_len = quiqed.tls.der.small(number)
+        return c.ca && c.path_len.is_some()
+    }
+    true
+}
+
+priv fn extended_key_usage(value: [u8]) -> Option<bool> {
+    let rest = quiqed.tls.der.only(value, quiqed.tls.der.SEQUENCE)?
+    if rest.len() == 0 {
+        return .None
+    }
+    let server = false
+    while rest.len() != 0 {
+        let purpose = quiqed.tls.der.take(rest, quiqed.tls.der.OID)?
+        if !quiqed.tls.der.is_oid(purpose.body) {
+            return .None
+        }
+        server = server || purpose.body == SERVER_AUTH[..]
+        rest = purpose.rest
+    }
+    .Some(server)
+}
+
+/// Reads the extensions into the certificate. `false` if they are malformed, one comes twice, or
+/// a critical one is not known.
+priv fn extensions(mut c: Certificate, list: [u8], mut alt_name_critical: bool) -> bool {
+    let rest = list
+    let seen: Vec<Vec<u8>> = []
+    while rest.len() != 0 {
+        let .Some(extension) = quiqed.tls.der.take(rest, quiqed.tls.der.SEQUENCE) else { return false }
+        rest = extension.rest
+        let .Some(id) = quiqed.tls.der.take(extension.body, quiqed.tls.der.OID) else { return false }
+        if !quiqed.tls.der.is_oid(id.body) || seen.len() == MAX_EXTENSIONS {
+            return false
+        }
+        for other in seen {
+            if other.view_of() == id.body {
+                return false
+            }
+        }
+        seen.push(id.body.to_vec())
+        let after = id.rest
+        let critical = false
+        if quiqed.tls.der.take(after, quiqed.tls.der.BOOLEAN) is .Some(flag) {
+            if quiqed.tls.der.boolean(flag.body) != .Some(true) {
+                return false
+            }
+            critical = true
+            after = flag.rest
+        }
+        let .Some(value) = quiqed.tls.der.only(after, quiqed.tls.der.OCTET_STRING) else { return false }
+        if id.body == BASIC_CONSTRAINTS[..] {
+            if !basic_constraints(mut c, value) {
+                return false
+            }
+        } else if id.body == KEY_USAGE[..] {
+            let .Some(bits) = quiqed.tls.der.only(value, quiqed.tls.der.BIT_STRING) else { return false }
+            c.key_usage = quiqed.tls.der.named_bits(bits)
+            // At least one bit is set (RFC 5280, 4.2.1.3).
+            if c.key_usage.is_none() || c.key_usage == .Some(0) {
+                return false
+            }
+        } else if id.body == EXTENDED_KEY_USAGE[..] {
+            let .Some(server) = extended_key_usage(value) else { return false }
+            c.server_auth = server
+        } else if id.body == SUBJECT_ALT_NAME[..] {
+            let .Some(names) = general_names(value) else { return false }
+            c.names = names
+            alt_name_critical = critical
+        } else if id.body == NAME_CONSTRAINTS[..] {
+            let .Some(constraints) = name_constraints(value) else { return false }
+            c.constraints = .Some(constraints)
+        } else if critical {
+            return false
+        }
+    }
+    true
+}
+
+/// `.None` for what is not a well formed certificate of version 3, or has a critical extension
+/// that is not known.
+priv fn parse(der: [u8]) -> Option<Certificate> {
+    let outer = quiqed.tls.der.only(der, quiqed.tls.der.SEQUENCE)?
+    let tbs = quiqed.tls.der.take(outer, quiqed.tls.der.SEQUENCE)?
+    let algorithm = quiqed.tls.der.take(tbs.rest, quiqed.tls.der.SEQUENCE)?
+    let signature = quiqed.tls.der.octets(quiqed.tls.der.only(algorithm.rest, quiqed.tls.der.BIT_STRING)?)?
+
+    let version = quiqed.tls.der.take(tbs.body, 0xa0)?
+    let v3: [u8; 1] = [2]
+    if quiqed.tls.der.only(version.body, quiqed.tls.der.INTEGER)? != v3[..] {
+        return .None
+    }
+    let serial = quiqed.tls.der.take(version.rest, quiqed.tls.der.INTEGER)?
+    let _ = quiqed.tls.der.unsigned(serial.body)?
+    let inner = quiqed.tls.der.take(serial.rest, quiqed.tls.der.SEQUENCE)?
+    if inner.raw != algorithm.raw {
+        return .None
+    }
+    let issuer = quiqed.tls.der.take(inner.rest, quiqed.tls.der.SEQUENCE)?
+    let validity = quiqed.tls.der.take(issuer.rest, quiqed.tls.der.SEQUENCE)?
+    let not_before = quiqed.tls.der.split(validity.body)?
+    let not_after = quiqed.tls.der.split(not_before.rest)?
+    let subject = quiqed.tls.der.take(validity.rest, quiqed.tls.der.SEQUENCE)?
+    let spki = quiqed.tls.der.take(subject.rest, quiqed.tls.der.SEQUENCE)?
+    if issuer.body.len() == 0 || not_after.rest.len() != 0 {
+        return .None
+    }
+
+    let c = Certificate {
+        tbs: tbs.raw.to_vec(),
+        algorithm: algorithm.body.to_vec(),
+        signature: signature.to_vec(),
+        issuer: issuer.raw.to_vec(),
+        subject: subject.raw.to_vec(),
+        not_before: quiqed.tls.der.time(not_before)?,
+        not_after: quiqed.tls.der.time(not_after)?,
+        spki: spki.raw.to_vec(),
+        ca: false,
+        path_len: .None,
+        key_usage: .None,
+        server_auth: true,
+        names: [],
+        constraints: .None,
+    }
+
+    let rest = spki.rest
+    // issuerUniqueID and subjectUniqueID, which say nothing about trust.
+    for tag in [0x81u8, 0x82] {
+        if quiqed.tls.der.take(rest, tag) is .Some(id) {
+            rest = id.rest
+        }
+    }
+    let alt_name_critical = false
+    if rest.len() != 0 {
+        let list = quiqed.tls.der.only(quiqed.tls.der.only(rest, 0xa3)?, quiqed.tls.der.SEQUENCE)?
+        if list.len() == 0 || !extensions(mut c, list, mut alt_name_critical) {
+            return .None
+        }
+    }
+    // Without a subject the certificate is named by subjectAltName, which then is critical.
+    if subject.body.len() == 0 && !alt_name_critical {
+        return .None
+    }
+    let signs = c.key_usage is .Some(bits) && bits & KEY_CERT_SIGN != 0
+    // keyCertSign belongs to authorities, and a path length to those that have it.
+    if signs && !c.ca || c.path_len.is_some() && c.key_usage.is_some() && !signs {
+        return .None
+    }
+    .Some(c)
+}
+
+/// The hash and the salt length of RSASSA-PSS parameters (RFC 4055), as TLS can name them.
+priv fn pss_scheme(parameters: [u8]) -> Option<u16> {
+    let fields = quiqed.tls.der.only(parameters, quiqed.tls.der.SEQUENCE)?
+    let hash = quiqed.tls.der.take(fields, 0xa0)?
+    let mask = quiqed.tls.der.take(hash.rest, 0xa1)?
+    let salt = quiqed.tls.der.only(mask.rest, 0xa2)?
+    let id = sha2(hash.body)?
+    let generator = quiqed.tls.der.only(mask.body, quiqed.tls.der.SEQUENCE)?
+    let mgf = quiqed.tls.der.take(generator, quiqed.tls.der.OID)?
+    if mgf.body != MGF1[..] || sha2(mgf.rest)? != id {
+        return .None
+    }
+    let len = quiqed.tls.der.small(quiqed.tls.der.only(salt, quiqed.tls.der.INTEGER)?)?
+    if id == 1 && len == 32 {
+        .Some(quiqed.tls.signature.RSA_PSS_RSAE_SHA256)
+    } else if id == 2 && len == 48 {
+        .Some(quiqed.tls.signature.RSA_PSS_RSAE_SHA384)
+    } else if id == 3 && len == 64 {
+        .Some(quiqed.tls.signature.RSA_PSS_RSAE_SHA512)
+    } else {
+        .None
+    }
+}
+
+/// The last number of the identifier of SHA-256, SHA-384 or SHA-512.
+priv fn sha2(identifier: [u8]) -> Option<u8> {
+    let fields = quiqed.tls.der.only(identifier, quiqed.tls.der.SEQUENCE)?
+    let id = quiqed.tls.der.take(fields, quiqed.tls.der.OID)?
+    let null: [u8; 2] = [quiqed.tls.der.NULL, 0]
+    if id.rest.len() != 0 && id.rest != null[..] {
+        return .None
+    }
+    if id.body.len() != 9 || id.body[..8] != SHA2[..] || id.body[8] < 1 || id.body[8] > 3 {
+        return .None
+    }
+    .Some(id.body[8])
+}
+
+/// Whether the identifier names this RSA algorithm, with NULL parameters or none (RFC 4055, 5).
+priv fn is_rsa(algorithm: [u8], wanted: [u8]) -> bool {
+    let null: [u8; 2] = [quiqed.tls.der.NULL, 0]
+    algorithm.len() >= wanted.len() && algorithm[..wanted.len()] == wanted
+        && (algorithm.len() == wanted.len() || algorithm[wanted.len()..] == null[..])
+}
+
+priv fn verifies(c: Certificate, key: quiqed.tls.signature.PublicKey) -> bool {
+    let algorithm = c.algorithm.view_of()
+    if algorithm == ECDSA_SHA256[..] {
+        key.verify_ecdsa(.Sha256, c.tbs, c.signature)
+    } else if algorithm == ECDSA_SHA384[..] {
+        key.verify_ecdsa(.Sha384, c.tbs, c.signature)
+    } else if algorithm == ECDSA_SHA512[..] {
+        key.verify_ecdsa(.Sha512, c.tbs, c.signature)
+    } else {
+        let scheme: u16 = if algorithm == ED25519[..] {
+            quiqed.tls.signature.ED25519
+        } else if is_rsa(algorithm, RSA_SHA256[..]) {
+            quiqed.tls.signature.RSA_PKCS1_SHA256
+        } else if is_rsa(algorithm, RSA_SHA384[..]) {
+            quiqed.tls.signature.RSA_PKCS1_SHA384
+        } else if is_rsa(algorithm, RSA_SHA512[..]) {
+            quiqed.tls.signature.RSA_PKCS1_SHA512
+        } else if algorithm.len() > RSA_PSS.len() && algorithm[..RSA_PSS.len()] == RSA_PSS[..] {
+            let .Some(scheme) = pss_scheme(algorithm[RSA_PSS.len()..]) else { return false }
+            scheme
+        } else {
+            return false
+        }
+        key.verify(scheme, c.tbs, c.signature)
+    }
+}
+
+priv fn current(c: Certificate, now: u64) -> bool {
+    c.not_before <= now && now <= c.not_after
+}
+
+priv struct Pool {
+    roots: Vec<Certificate>
+    intermediates: Vec<Certificate>
+    leaf: Certificate
+    now: u64
+}
+
+/// What one search for a path may still do, and what it saw.
+priv struct Search {
+    signatures: u64
+    comparisons: u64
+    /// An authority was left out only because it is not valid now.
+    outdated: bool
+}
+
+/// The certificate at this place of the path, which counts from the leaf.
+priv fn at(pool: Pool, path: [u64], place: u64) -> view Certificate from { pool } {
+    if place == 0 { pool.leaf } else { pool.intermediates[path[place - 1]] }
+}
+
+/// Whether `issuer` may have issued the last certificate of the path, and allows all of it.
+priv fn issues(pool: Pool, path: [u64], issuer: Certificate, mut search: Search) -> bool {
+    let child = at(pool, path, path.len())
+    if issuer.subject != child.issuer || !issuer.ca || !issuer.server_auth {
+        return false
+    }
+    if issuer.key_usage is .Some(bits) && bits & KEY_CERT_SIGN == 0 {
+        return false
+    }
+    // Certificates that an authority issues to itself do not count (RFC 5280, 6.1).
+    let below: u64 = 0
+    for place in 1..=path.len() {
+        let c = at(pool, path, place)
+        if c.issuer != c.subject {
+            below += 1
+        }
+        // The same authority twice only makes a detour.
+        if c.subject == issuer.subject && c.spki == issuer.spki {
+            return false
+        }
+    }
+    if issuer.path_len is .Some(limit) && below > limit {
+        return false
+    }
+    if !current(issuer, pool.now) {
+        search.outdated = true
+        return false
+    }
+    if search.signatures == 0 {
+        return false
+    }
+    search.signatures -= 1
+    let .Some(key) = quiqed.tls.signature.PublicKey.from_spki(issuer.spki) else { return false }
+    if !verifies(child, key) {
+        return false
+    }
+    if issuer.constraints is .Some(constraints) {
+        for place in 0..=path.len() {
+            let c = at(pool, path, place)
+            if (place == 0 || c.issuer != c.subject) && !allows(constraints, c, mut search.comparisons) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Depth first from the leaf towards a root, trying the intermediates in any order.
+priv fn extend(pool: Pool, mut path: Vec<u64>, mut search: Search) -> bool {
+    for root in pool.roots {
+        if issues(pool, path, root, mut search) {
+            return true
+        }
+    }
+    if path.len() == MAX_INTERMEDIATES {
+        return false
+    }
+    for i in 0..pool.intermediates.len() {
+        if issues(pool, path, pool.intermediates[i], mut search) {
+            path.push(i)
+            if extend(pool, mut path, mut search) {
+                return true
+            }
+            let _ = path.pop() ?? 0
+        }
+    }
+    false
+}
+
+/// The certificates that can be read; the others help no path.
+priv fn parsed(all: [Vec<u8>]) -> Vec<Certificate> {
+    let out: Vec<Certificate> = []
+    for der in all {
+        if parse(der) is .Some(c) {
+            out.push(c)
+        }
+    }
+    out
+}
+
+priv fn pinned(hashes: [[u8; 32]], now: u64, der: [u8]) -> Result<quiqed.tls.signature.PublicKey, u8> {
+    let digest = quiqed.crypto.hash.digest(.Sha256, der)
+    let listed = false
+    for hash in hashes {
+        listed = listed || hash[..] == digest.as_slice()
+    }
+    if !listed {
+        return .Err(BAD_CERTIFICATE)
+    }
+    let .Some(c) = parse(der) else { return .Err(BAD_CERTIFICATE) }
+    if !current(c, now) {
+        return .Err(CERTIFICATE_EXPIRED)
+    }
+    // A time span of at most 14 days, so that a fingerprint does not stand for long.
+    if c.not_after - c.not_before > PINNED_SECONDS {
+        return .Err(BAD_CERTIFICATE)
+    }
+    let .Some(key) = quiqed.tls.signature.PublicKey.from_spki(c.spki) else { return .Err(UNSUPPORTED_CERTIFICATE) }
+    if key.is_rsa() {
+        return .Err(UNSUPPORTED_CERTIFICATE)
+    }
+    .Ok(key)
+}
+
+/// Decides about the certificates a server sent, its own first. `now` is in seconds since 1970.
+/// The result is the server's public key, or the alert to send.
+pub fn verify_server(trust: Trust, name: Name, now: u64, chain: [Vec<u8>]) -> Result<quiqed.tls.signature.PublicKey, u8> {
+    if chain.len() == 0 {
+        return .Err(BAD_CERTIFICATE)
+    }
+    let now = now.saturating_add(quiqed.tls.der.UNIX_EPOCH)
+    let roots: view Vec<Vec<u8>> = match trust {
+        .Fingerprints(hashes) => return pinned(hashes, now, chain[0]),
+        .Roots(roots) => roots,
+    }
+    let .Some(leaf) = parse(chain[0]) else { return .Err(BAD_CERTIFICATE) }
+    // A certificate of an authority is not one of a server.
+    let usable = leaf.key_usage is .None || (leaf.key_usage is .Some(bits) && bits & DIGITAL_SIGNATURE != 0)
+    if leaf.ca || leaf.constraints.is_some() || !leaf.server_auth || !usable {
+        return .Err(UNSUPPORTED_CERTIFICATE)
+    }
+    if !current(leaf, now) {
+        return .Err(CERTIFICATE_EXPIRED)
+    }
+    let wanted = match name {
+        .Dns(host) => is_host(host),
+        .Ip(address) => address.len() == 4 || address.len() == 16,
+    }
+    let named = false
+    for presented in leaf.names {
+        named = named || matches(presented, name)
+    }
+    if !wanted || !named {
+        return .Err(BAD_CERTIFICATE)
+    }
+    let .Some(key) = quiqed.tls.signature.PublicKey.from_spki(leaf.spki) else { return .Err(UNSUPPORTED_CERTIFICATE) }
+    let pool = Pool { roots: parsed(roots[..]), intermediates: parsed(chain[1..]), leaf, now }
+    let search = Search { signatures: MAX_SIGNATURES, comparisons: MAX_COMPARISONS, outdated: false }
+    let path: Vec<u64> = []
+    if extend(pool, mut path, mut search) {
+        .Ok(key)
+    } else if search.outdated {
+        .Err(CERTIFICATE_EXPIRED)
+    } else {
+        .Err(UNKNOWN_CA)
+    }
+}
