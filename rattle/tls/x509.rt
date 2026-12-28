@@ -2,7 +2,7 @@
 //!
 //! The profile is that of the web: names from subjectAltName only (RFC 6125), and no revocation.
 //! What a certificate asks for in a critical extension that is not known here refuses it.
-use super::der::{single, Reader, GENERALIZED_TIME, OCTET_STRING, OID, SEQUENCE, UTC_TIME};
+use super::der::{single, Reader, GENERALIZED_TIME, NULL, OCTET_STRING, OID, SEQUENCE, UTC_TIME};
 use super::signature::{self, PublicKey};
 use crate::crypto::hash::{digest, Alg};
 
@@ -55,20 +55,58 @@ const KEY_CERT_SIGN: u8 = 0x04;
 const ECDSA_SHA256: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
 const ECDSA_SHA384: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
 const ED25519: &[u8] = &[0x06, 0x03, 0x2b, 0x65, 0x70];
-const RSA_SHA256: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05, 0x00];
-const RSA_SHA384: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c, 0x05, 0x00];
-const RSA_SHA512: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d, 0x05, 0x00];
+const RSA_SHA256: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+const RSA_SHA384: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
+const RSA_SHA512: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
+const RSA_PSS: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
+const MGF1: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08];
+/// id-sha256, id-sha384 and id-sha512 end with 1, 2 and 3.
+const SHA2: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02];
 
-/// RSASSA-PSS with one hash for the message and for MGF1, and a salt as long as it (RFC 4055). The
-/// three differ in the last byte of the hash's identifier and in the length of the salt.
-fn is_pss(algorithm: &[u8], hash: u8, salt: u8) -> bool {
-    let expected = [
-        0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a, 0x30, 0x34, 0xa0, 0x0f, 0x30, 0x0d, 0x06, 0x09,
-        0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, hash, 0x05, 0x00, 0xa1, 0x1c, 0x30, 0x1a, 0x06, 0x09, 0x2a, 0x86,
-        0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
-        hash, 0x05, 0x00, 0xa2, 0x03, 0x02, 0x01, salt,
-    ];
-    algorithm == expected
+/// Whether the identifier names this RSA algorithm, with NULL parameters or none (RFC 4055, 5).
+fn is_rsa(algorithm: &[u8], wanted: &[u8]) -> bool {
+    algorithm.strip_prefix(wanted).is_some_and(|parameters| parameters.is_empty() || parameters == &[NULL, 0][..])
+}
+
+/// The last number of the identifier of SHA-256, SHA-384 or SHA-512, whose parameters may be NULL or
+/// left out (RFC 4055, 2.1).
+fn sha2(identifier: &[u8]) -> Option<u8> {
+    let mut fields = Reader::new(identifier);
+    let (&number, front) = fields.read(OID)?.split_last()?;
+    if !fields.is_empty() && !fields.read(NULL)?.is_empty() {
+        return None;
+    }
+    fields.end()?;
+    if front == SHA2 && number >= 1 && number <= 3 {
+        Some(number)
+    } else {
+        None
+    }
+}
+
+/// RSASSA-PSS with one hash for the message and for MGF1, and a salt as long as it (RFC 4055), as
+/// TLS can name it.
+fn pss_scheme(parameters: &[u8]) -> Option<u16> {
+    let mut fields = Reader::new(single(parameters, SEQUENCE)?);
+    let hash = sha2(single(fields.read(0xa0)?, SEQUENCE)?)?;
+    let mut mask = Reader::new(single(fields.read(0xa1)?, SEQUENCE)?);
+    if mask.read(OID)? != MGF1 || sha2(mask.read(SEQUENCE)?)? != hash {
+        return None;
+    }
+    mask.end()?;
+    let mut salt = Reader::new(fields.read(0xa2)?);
+    let length = salt.unsigned()?;
+    salt.end()?;
+    fields.end()?;
+    if hash == 1 && length == [32] {
+        Some(signature::RSA_PSS_RSAE_SHA256)
+    } else if hash == 2 && length == [48] {
+        Some(signature::RSA_PSS_RSAE_SHA384)
+    } else if hash == 3 && length == [64] {
+        Some(signature::RSA_PSS_RSAE_SHA512)
+    } else {
+        None
+    }
 }
 
 /// What is read of a certificate. All slices are of its bytes.
@@ -390,18 +428,14 @@ impl<'a> Certificate<'a> {
         }
         let scheme = if algorithm == ED25519 {
             signature::ED25519
-        } else if algorithm == RSA_SHA256 {
+        } else if is_rsa(algorithm, RSA_SHA256) {
             signature::RSA_PKCS1_SHA256
-        } else if algorithm == RSA_SHA384 {
+        } else if is_rsa(algorithm, RSA_SHA384) {
             signature::RSA_PKCS1_SHA384
-        } else if algorithm == RSA_SHA512 {
+        } else if is_rsa(algorithm, RSA_SHA512) {
             signature::RSA_PKCS1_SHA512
-        } else if is_pss(algorithm, 1, 32) {
-            signature::RSA_PSS_RSAE_SHA256
-        } else if is_pss(algorithm, 2, 48) {
-            signature::RSA_PSS_RSAE_SHA384
-        } else if is_pss(algorithm, 3, 64) {
-            signature::RSA_PSS_RSAE_SHA512
+        } else if let Some(scheme) = algorithm.strip_prefix(RSA_PSS).and_then(pss_scheme) {
+            scheme
         } else {
             return false;
         };

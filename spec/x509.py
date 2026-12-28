@@ -151,6 +151,15 @@ def small(change):
     return "x509", AT, "dns", b"a.example.com".hex(), root.der().hex(), f"{server.der().hex()},{ca.der().hex()}"
 
 
+def rsa_signed(kind, identifier):
+    """A CA with an RSA key, and `identifier` as the algorithm of the signature it makes for the server."""
+    def change(root, ca, server):
+        ca.key = server.signer = made.key("rsa")
+        server.algorithm = kind, 256
+        server.fields.update(algorithm=identifier, outer=identifier)
+    return change
+
+
 def decided():
     """Cases that random_x509.py found the languages to differ on, or that they both had wrong, with the answer of the
     RFC or of docs/tls.md."""
@@ -165,6 +174,10 @@ def decided():
         ("subjectUniqueID", "no", lambda root, ca, server: server.fields.update(ids=made.tlv(0x82, b"\0"))),
         # docs/tls.md: only the signatures that the client offers (RFC 8446, 4.4.2.2 asks servers to keep to them).
         ("ECDSA with SHA-512", "no", lambda root, ca, server: setattr(server, "algorithm", ("ecdsa", 512))),
+        # RFC 4055, 2.1 and 5: implementations must accept the parameters of the hashes and of sha*WithRSAEncryption
+        # as NULL or absent.
+        ("PSS with hashes without NULL", "ok", rsa_signed("pss", made.seq(made.oid(made.PSS_OID), made.pss_parameters(256, 32, null=b"", mgf_null=b"")))),
+        ("sha256WithRSAEncryption without NULL", "ok", rsa_signed("rsa", made.seq(made.oid(made.RSA_OIDS[256])))),
     ]
     for name, answer, change in cases:
         yield f"decided, {name}", small(change), answer
