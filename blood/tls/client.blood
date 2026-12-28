@@ -1,0 +1,530 @@
+namespace quiqed.tls.client
+
+// The handshake of a TLS 1.3 client over QUIC (RFC 8446, section 4 and appendix A.1; RFC 9001,
+// sections 4 and 8). Whole messages go in; messages to send and new secrets come out.
+
+/// The signatures a server may prove itself with, and those only its certificates may have.
+pub const SCHEMES: [u16; 6] = [0x0403, 0x0503, 0x0807, 0x0804, 0x0805, 0x0806]
+pub const CERTIFICATE_SCHEMES: [u16; 9] = [0x0403, 0x0503, 0x0807, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601]
+
+/// What the client waits for.
+@derive(Copy, Eq, Show)
+pub enum State {
+    ServerHello
+    EncryptedExtensions
+    CertificateRequest
+    Certificate
+    CertificateVerify
+    Finished
+    Connected
+}
+
+priv struct Offered {
+    group: u16
+    private: quiqed.tls.messages.Private
+}
+
+pub struct Client {
+    trust: quiqed.tls.x509.Trust
+    name: quiqed.tls.x509.Name
+    now: u64
+    alpn: Vec<Vec<u8>>
+    choices: quiqed.tls.messages.Choices
+    /// The transport parameters to send.
+    params: Vec<u8>
+    pub state: State
+    /// The ClientHello as it was sent last.
+    hello: quiqed.tls.messages.ClientHello
+    /// The key pairs of the shares in it.
+    offered: Vec<Offered>
+    /// The suite of a HelloRetryRequest, once there was one.
+    retried: Option<quiqed.tls.schedule.Suite>
+    suite: quiqed.tls.schedule.Suite
+    schedule: quiqed.tls.schedule.Schedule
+    /// Of the Handshake level.
+    secrets: quiqed.tls.schedule.Secrets
+    transcript: quiqed.tls.messages.Transcript
+    certificate_asked: bool
+    server_key: Option<quiqed.tls.signature.PublicKey>
+    pub selected: Option<Vec<u8>>
+    pub peer_params: Option<Vec<u8>>
+}
+
+pub fn Client.new(
+    config: quiqed.tls.session.ClientConfig,
+    choices: quiqed.tls.messages.Choices,
+    move params: Vec<u8>,
+) -> Client {
+    let empty = quiqed.tls.schedule.digest_of(b"")
+    Client {
+        trust: config.trust.clone(),
+        name: config.name.clone(),
+        now: config.now,
+        alpn: config.alpn.clone(),
+        choices: choices.clone(),
+        params,
+        state: .ServerHello,
+        hello: quiqed.tls.messages.ClientHello {
+            version: quiqed.tls.messages.LEGACY_VERSION,
+            random: [0; 32],
+            session_id: [],
+            suites: [],
+            compression: [0],
+            extensions: [],
+        },
+        offered: [],
+        retried: .None,
+        suite: .Aes128GcmSha256,
+        schedule: quiqed.tls.schedule.Schedule.new(.Sha256),
+        secrets: quiqed.tls.schedule.Secrets { client: empty, server: empty },
+        transcript: quiqed.tls.messages.Transcript.new(),
+        certificate_asked: false,
+        server_key: .None,
+        selected: .None,
+        peer_params: .None,
+    }
+}
+
+/// The encryption level of the next message from the server.
+pub fn Client.level(c: Client) -> quiqed.engine.crypto.Level {
+    match c.state {
+        .ServerHello => .Initial,
+        .Connected => .OneRtt,
+        _ => .Handshake,
+    }
+}
+
+priv fn refuse(alert: u8) -> () fails { quiqed.engine.crypto.CryptoError } {
+    fail quiqed.tls.messages.alert(alert)
+}
+
+priv fn extension(kind: u16, move data: Vec<u8>) -> quiqed.tls.messages.Extension {
+    quiqed.tls.messages.Extension { kind, data }
+}
+
+// The host name to ask for: without a final dot, and none for an address (RFC 6066, 3).
+priv fn host_of(name: quiqed.tls.x509.Name) -> Option<Vec<u8>> {
+    let .Dns(host) = name else { return .None }
+    let len = host.len()
+    if len > 0 && host[len - 1] == '.' {
+        len -= 1
+    }
+    if len == 0 || len > 255 {
+        return .None
+    }
+    .Some(host[..len].to_vec())
+}
+
+// Whether what comes from outside fits the fields of a ClientHello.
+priv fn Client.fits(c: Client) -> bool {
+    let protocols: u64 = 0
+    for name in c.alpn {
+        if name.is_empty() || name.len() > 255 {
+            return false
+        }
+        protocols += 1 + name.len()
+    }
+    !c.alpn.is_empty() && protocols <= 0x4000 && c.params.len() <= 0x8000 && !c.choices.suites.is_empty()
+        && c.choices.suites.len() <= 3 && !c.choices.groups.is_empty() && c.choices.groups.len() <= 8
+}
+
+// The key pairs for these groups, and the extension that offers them.
+priv fn Client.share<R: quiqed.tls.signature.Random>(
+    mut c: Client,
+    groups: [u16],
+    mut random: R,
+) -> Vec<u8> fails { quiqed.engine.crypto.CryptoError } {
+    let shares: Vec<quiqed.tls.messages.KeyShare> = []
+    let offered: Vec<Offered> = []
+    for group in groups {
+        let .Some((private, key)) = quiqed.tls.messages.key_pair(group, mut random) else {
+            refuse(quiqed.tls.messages.INTERNAL_ERROR)?
+            break
+        }
+        offered.push(Offered { group, private })
+        shares.push(quiqed.tls.messages.KeyShare { group, key })
+    }
+    for old in move std.mem.replace(mut c.offered, move offered) {
+        let Offered { private, .. } = move old
+        private.wipe()
+    }
+    quiqed.tls.messages.encode_client_shares(shares)
+}
+
+// Writes `c.hello`, adds it to the transcript and sends it.
+priv fn Client.send_hello(mut c: Client, mut out: Vec<quiqed.tls.messages.Output>) {
+    let body = quiqed.tls.messages.encode_client_hello(c.hello)
+    let message = quiqed.tls.messages.frame(quiqed.tls.messages.CLIENT_HELLO, body)
+    c.transcript.add(message)
+    out.push(.Send(.Initial, message))
+}
+
+/// Sends the first ClientHello. Call once.
+pub fn Client.start<R: quiqed.tls.signature.Random>(
+    mut c: Client,
+    mut random: R,
+    mut out: Vec<quiqed.tls.messages.Output>,
+) -> () fails { quiqed.engine.crypto.CryptoError } {
+    if !c.fits() {
+        refuse(quiqed.tls.messages.INTERNAL_ERROR)?
+    }
+    let bytes = [0u8; 32]
+    random.fill(mut bytes)
+    c.hello.random = bytes
+    for suite in c.choices.suites {
+        c.hello.suites.push(suite.code())
+    }
+    // The shares that are worth sending before anyone asks: the two preferred kinds.
+    let first: Vec<u16> = []
+    for group in c.choices.groups {
+        if group == quiqed.tls.messages.X25519MLKEM768 || group == quiqed.tls.messages.X25519 {
+            first.push(group)
+        }
+    }
+    if first.is_empty() {
+        first.push(c.choices.groups[0])
+    }
+    let shares = c.share(first, mut random)?
+    let extensions: Vec<quiqed.tls.messages.Extension> = []
+    if host_of(c.name) is .Some(host) {
+        extensions.push(extension(quiqed.tls.messages.SERVER_NAME, quiqed.tls.messages.encode_server_name(host)))
+    }
+    let groups = quiqed.tls.messages.encode_u16_list(c.choices.groups)
+    extensions.push(extension(quiqed.tls.messages.SUPPORTED_GROUPS, groups))
+    let schemes = quiqed.tls.messages.encode_u16_list(SCHEMES)
+    extensions.push(extension(quiqed.tls.messages.SIGNATURE_ALGORITHMS, schemes))
+    let schemes = quiqed.tls.messages.encode_u16_list(CERTIFICATE_SCHEMES)
+    extensions.push(extension(quiqed.tls.messages.SIGNATURE_ALGORITHMS_CERT, schemes))
+    extensions.push(extension(quiqed.tls.messages.ALPN, quiqed.tls.messages.encode_protocols(c.alpn)))
+    let versions: [u16; 1] = [quiqed.tls.messages.TLS_1_3]
+    extensions.push(extension(quiqed.tls.messages.SUPPORTED_VERSIONS, quiqed.tls.messages.encode_versions(versions)))
+    extensions.push(extension(quiqed.tls.messages.KEY_SHARE, shares))
+    extensions.push(extension(quiqed.tls.messages.QUIC_TRANSPORT_PARAMETERS, c.params.clone()))
+    c.hello.extensions = extensions
+    c.send_hello(mut out)
+}
+
+/// Takes one whole message, with its header.
+pub fn Client.receive<R: quiqed.tls.signature.Random>(
+    mut c: Client,
+    message: [u8],
+    mut random: R,
+    mut out: Vec<quiqed.tls.messages.Output>,
+) -> () fails { quiqed.engine.crypto.CryptoError } {
+    let kind = message[0]
+    let body = message[4..]
+    match c.state {
+        .ServerHello if kind == quiqed.tls.messages.SERVER_HELLO => c.server_hello(message, mut random, mut out)?,
+        .EncryptedExtensions if kind == quiqed.tls.messages.ENCRYPTED_EXTENSIONS => {
+            c.encrypted_extensions(body)?
+            c.transcript.add(message)
+            c.state = .CertificateRequest
+        }
+        .CertificateRequest if kind == quiqed.tls.messages.CERTIFICATE_REQUEST => {
+            c.certificate_request(body)?
+            c.transcript.add(message)
+            c.state = .Certificate
+        }
+        .CertificateRequest | .Certificate if kind == quiqed.tls.messages.CERTIFICATE => {
+            c.certificate(body)?
+            c.transcript.add(message)
+            c.state = .CertificateVerify
+        }
+        .CertificateVerify if kind == quiqed.tls.messages.CERTIFICATE_VERIFY => {
+            c.certificate_verify(body)?
+            c.transcript.add(message)
+            c.state = .Finished
+        }
+        .Finished if kind == quiqed.tls.messages.FINISHED => c.finished(message, mut out)?,
+        .Connected if kind == quiqed.tls.messages.NEW_SESSION_TICKET => check_ticket(body)?,
+        // RFC 9001, 4.4: nothing may ask the client for a certificate after the handshake.
+        .Connected if kind == quiqed.tls.messages.CERTIFICATE_REQUEST => {
+            fail quiqed.engine.crypto.CryptoError { code: quiqed.tls.messages.PROTOCOL_VIOLATION }
+        }
+        _ => refuse(quiqed.tls.messages.UNEXPECTED_MESSAGE)?,
+    }
+}
+
+priv fn Client.server_hello<R: quiqed.tls.signature.Random>(
+    mut c: Client,
+    message: [u8],
+    mut random: R,
+    mut out: Vec<quiqed.tls.messages.Output>,
+) -> () fails { quiqed.engine.crypto.CryptoError } {
+    let h = quiqed.tls.messages.decode_server_hello(message[4..])?
+    let retry = h.is_retry()
+    if retry && c.retried.is_some() {
+        refuse(quiqed.tls.messages.UNEXPECTED_MESSAGE)?
+    }
+    let version = quiqed.tls.messages.find(h.extensions, quiqed.tls.messages.SUPPORTED_VERSIONS)
+    if version is .None {
+        // A server of an older TLS. One that could do 1.3 marks its random (RFC 8446, 4.1.3).
+        let tail = h.random[24..]
+        if tail == b"DOWNGRD\x01"[..] || tail == b"DOWNGRD\x00"[..] {
+            refuse(quiqed.tls.messages.ILLEGAL_PARAMETER)?
+        }
+    }
+    let .Some(version) = version else { fail quiqed.tls.messages.alert(quiqed.tls.messages.PROTOCOL_VERSION) }
+    let .Some(version) = quiqed.tls.messages.decode_u16(version) else { fail quiqed.tls.messages.alert(quiqed.tls.messages.DECODE_ERROR) }
+    let offered_suite = quiqed.tls.schedule.Suite.from_code(h.suite)
+    let .Some(suite) = offered_suite else { fail quiqed.tls.messages.alert(quiqed.tls.messages.ILLEGAL_PARAMETER) }
+    if version != quiqed.tls.messages.TLS_1_3 || h.version != quiqed.tls.messages.LEGACY_VERSION
+        || !h.session_id.is_empty() || !c.choices.suites.contains(suite) || h.compression != 0 {
+        refuse(quiqed.tls.messages.ILLEGAL_PARAMETER)?
+    }
+    // The table of RFC 8446, 4.2 has refused what may not stand here. A server answers only what
+    // was asked, and a cookie.
+    for e in h.extensions {
+        if e.kind != quiqed.tls.messages.SUPPORTED_VERSIONS && e.kind != quiqed.tls.messages.KEY_SHARE
+            && !(retry && e.kind == quiqed.tls.messages.COOKIE) {
+            refuse(quiqed.tls.messages.UNSUPPORTED_EXTENSION)?
+        }
+    }
+    let share = quiqed.tls.messages.find(h.extensions, quiqed.tls.messages.KEY_SHARE)
+    if retry {
+        let cookie = quiqed.tls.messages.find(h.extensions, quiqed.tls.messages.COOKIE)
+        c.hello_retry(message, suite, move share, move cookie, mut random, mut out)?
+        return
+    }
+    if c.retried is .Some(first) {
+        if first != suite {
+            refuse(quiqed.tls.messages.ILLEGAL_PARAMETER)?
+        }
+    }
+    let .Some(share) = share else { fail quiqed.tls.messages.alert(quiqed.tls.messages.MISSING_EXTENSION) }
+    let .Some(share) = quiqed.tls.messages.decode_server_share(share) else { fail quiqed.tls.messages.alert(quiqed.tls.messages.DECODE_ERROR) }
+    let shared: Option<Vec<u8>> = .None
+    let found = false
+    for offer in c.offered {
+        if offer.group == share.group {
+            found = true
+            shared = offer.private.agree(share.key)
+        }
+    }
+    let .Some(shared) = shared else { fail quiqed.tls.messages.alert(quiqed.tls.messages.ILLEGAL_PARAMETER) }
+    assert found
+    c.wipe_offered()
+    c.suite = suite
+    c.transcript.add(message)
+    c.schedule = quiqed.tls.schedule.Schedule.new(suite.hash())
+    c.secrets = c.schedule.handshake(shared, c.transcript.hash(suite.hash()))
+    std.mem.volatile_zero(mut shared)
+    c.state = .EncryptedExtensions
+    out.push(.Install(.Handshake, suite, c.secrets))
+}
+
+priv fn Client.hello_retry<R: quiqed.tls.signature.Random>(
+    mut c: Client,
+    message: [u8],
+    suite: quiqed.tls.schedule.Suite,
+    move share: Option<Vec<u8>>,
+    move cookie: Option<Vec<u8>>,
+    mut random: R,
+    mut out: Vec<quiqed.tls.messages.Output>,
+) -> () fails { quiqed.engine.crypto.CryptoError } {
+    // A retry that changes nothing would never end (RFC 8446, 4.1.4).
+    if share.is_none() && cookie.is_none() {
+        refuse(quiqed.tls.messages.ILLEGAL_PARAMETER)?
+    }
+    let group: Option<u16> = .None
+    if share is .Some(data) {
+        let .Some(wanted) = quiqed.tls.messages.decode_u16(data) else { fail quiqed.tls.messages.alert(quiqed.tls.messages.DECODE_ERROR) }
+        let sent = false
+        for offer in c.offered {
+            sent = sent || offer.group == wanted
+        }
+        if sent || !c.choices.groups.contains(wanted) {
+            refuse(quiqed.tls.messages.ILLEGAL_PARAMETER)?
+        }
+        group = .Some(wanted)
+    }
+    let echo: Option<Vec<u8>> = .None
+    if cookie is .Some(data) {
+        if quiqed.tls.messages.decode_cookie(data) is .None {
+            refuse(quiqed.tls.messages.DECODE_ERROR)?
+        }
+        // What the second ClientHello must still hold.
+        if data.len() > 0x4000 {
+            refuse(quiqed.tls.messages.ILLEGAL_PARAMETER)?
+        }
+        echo = .Some(data.clone())
+    }
+    c.retried = .Some(suite)
+    c.transcript.retry(suite.hash())
+    c.transcript.add(message)
+    if group is .Some(wanted) {
+        let one: [u16; 1] = [wanted]
+        let shares = c.share(one, mut random)?
+        for i in 0..c.hello.extensions.len() {
+            if c.hello.extensions[i].kind == quiqed.tls.messages.KEY_SHARE {
+                c.hello.extensions[i].data = shares.clone()
+            }
+        }
+    }
+    if echo is .Some(data) {
+        c.hello.extensions.push(extension(quiqed.tls.messages.COOKIE, data.clone()))
+    }
+    c.send_hello(mut out)
+}
+
+priv fn Client.encrypted_extensions(mut c: Client, body: [u8]) -> () fails { quiqed.engine.crypto.CryptoError } {
+    let extensions = quiqed.tls.messages.decode_encrypted_extensions(body)?
+    let selected: Option<Vec<u8>> = .None
+    let params: Option<Vec<u8>> = .None
+    for e in extensions {
+        if e.kind == quiqed.tls.messages.ALPN {
+            let .Some(names) = quiqed.tls.messages.decode_protocols(e.data) else { fail quiqed.tls.messages.alert(quiqed.tls.messages.DECODE_ERROR) }
+            if names.len() != 1 {
+                refuse(quiqed.tls.messages.ILLEGAL_PARAMETER)?
+            }
+            let known = false
+            for name in c.alpn {
+                known = known || name == names[0]
+            }
+            if !known {
+                refuse(quiqed.tls.messages.NO_APPLICATION_PROTOCOL)?
+            }
+            selected = .Some(names[0].clone())
+        } else if e.kind == quiqed.tls.messages.QUIC_TRANSPORT_PARAMETERS {
+            params = .Some(e.data.clone())
+        } else if e.kind == quiqed.tls.messages.SUPPORTED_GROUPS {
+            if quiqed.tls.messages.decode_u16_list(e.data) is .None {
+                refuse(quiqed.tls.messages.DECODE_ERROR)?
+            }
+        } else if e.kind == quiqed.tls.messages.SERVER_NAME && host_of(c.name).is_some() {
+            if !e.data.is_empty() {
+                refuse(quiqed.tls.messages.DECODE_ERROR)?
+            }
+        } else {
+            refuse(quiqed.tls.messages.UNSUPPORTED_EXTENSION)?
+        }
+    }
+    if selected.is_none() {
+        refuse(quiqed.tls.messages.NO_APPLICATION_PROTOCOL)?
+    }
+    if params.is_none() {
+        refuse(quiqed.tls.messages.MISSING_EXTENSION)?
+    }
+    c.selected = selected
+    c.peer_params = params
+}
+
+priv fn Client.certificate_request(mut c: Client, body: [u8]) -> () fails { quiqed.engine.crypto.CryptoError } {
+    let r = quiqed.tls.messages.decode_certificate_request(body)?
+    // Only a request after the handshake has a context (RFC 8446, 4.3.2).
+    if !r.context.is_empty() {
+        refuse(quiqed.tls.messages.ILLEGAL_PARAMETER)?
+    }
+    let asked = false
+    for e in r.extensions {
+        if e.kind == quiqed.tls.messages.SIGNATURE_ALGORITHMS || e.kind == quiqed.tls.messages.SIGNATURE_ALGORITHMS_CERT {
+            if quiqed.tls.messages.decode_u16_list(e.data) is .None {
+                refuse(quiqed.tls.messages.DECODE_ERROR)?
+            }
+            asked = asked || e.kind == quiqed.tls.messages.SIGNATURE_ALGORITHMS
+        }
+    }
+    if !asked {
+        refuse(quiqed.tls.messages.MISSING_EXTENSION)?
+    }
+    c.certificate_asked = true
+}
+
+priv fn Client.certificate(mut c: Client, body: [u8]) -> () fails { quiqed.engine.crypto.CryptoError } {
+    let message = quiqed.tls.messages.decode_certificate(body)?
+    if !message.context.is_empty() {
+        refuse(quiqed.tls.messages.ILLEGAL_PARAMETER)?
+    }
+    // RFC 8446, 4.4.2.4.
+    if message.entries.is_empty() {
+        refuse(quiqed.tls.messages.DECODE_ERROR)?
+    }
+    let chain: Vec<Vec<u8>> = Vec.with_capacity(message.entries.len())
+    for entry in message.entries {
+        // Nothing was asked of the certificates, so nothing may come with them.
+        if !entry.extensions.is_empty() {
+            refuse(quiqed.tls.messages.UNSUPPORTED_EXTENSION)?
+        }
+        chain.push(entry.certificate.clone())
+    }
+    match quiqed.tls.x509.verify_server(c.trust, c.name, c.now, chain) {
+        .Ok(key) => c.server_key = .Some(key),
+        .Err(alert) => refuse(alert)?,
+    }
+}
+
+priv fn Client.certificate_verify(mut c: Client, body: [u8]) -> () fails { quiqed.engine.crypto.CryptoError } {
+    let message = quiqed.tls.messages.decode_certificate_verify(body)?
+    let offered: Vec<u16> = SCHEMES[..].to_vec()
+    if !offered.contains(message.scheme) {
+        refuse(quiqed.tls.messages.ILLEGAL_PARAMETER)?
+    }
+    let hash = c.transcript.hash(c.suite.hash())
+    let content = quiqed.tls.messages.server_signed_content(hash.as_slice())
+    let .Some(key) = c.server_key else { fail quiqed.tls.messages.alert(quiqed.tls.messages.INTERNAL_ERROR) }
+    if !key.verify(message.scheme, content, message.signature) {
+        refuse(quiqed.tls.messages.DECRYPT_ERROR)?
+    }
+}
+
+// The server's Finished ends the handshake: the client answers with its own.
+priv fn Client.finished(
+    mut c: Client,
+    message: [u8],
+    mut out: Vec<quiqed.tls.messages.Output>,
+) -> () fails { quiqed.engine.crypto.CryptoError } {
+    let alg = c.suite.hash()
+    let data = message[4..]
+    if data.len() != alg.len() {
+        refuse(quiqed.tls.messages.DECODE_ERROR)?
+    }
+    let expected = quiqed.tls.schedule.finished(alg, c.secrets.server, c.transcript.hash(alg))
+    if !quiqed.crypto.constant_time.equal(data, expected.as_slice()) {
+        refuse(quiqed.tls.messages.DECRYPT_ERROR)?
+    }
+    c.transcript.add(message)
+    let application = c.schedule.application(c.transcript.hash(alg))
+    let flight: Vec<u8> = []
+    if c.certificate_asked {
+        // An empty Certificate with the empty context of the request: we have none.
+        let empty: [u8; 4] = [0, 0, 0, 0]
+        let certificate = quiqed.tls.messages.frame(quiqed.tls.messages.CERTIFICATE, empty)
+        c.transcript.add(certificate)
+        flight.push_bytes(certificate)
+    }
+    let mac = quiqed.tls.schedule.finished(alg, c.secrets.client, c.transcript.hash(alg))
+    flight.push_bytes(quiqed.tls.messages.frame(quiqed.tls.messages.FINISHED, mac.as_slice()))
+    c.wipe()
+    c.state = .Connected
+    out.push(.Send(.Handshake, flight))
+    out.push(.Install(.OneRtt, c.suite, application))
+    quiqed.tls.messages.wipe_secrets(mut application)
+}
+
+// A ticket is checked and thrown away: there is no resumption.
+priv fn check_ticket(body: [u8]) -> () fails { quiqed.engine.crypto.CryptoError } {
+    let ticket = quiqed.tls.messages.decode_new_session_ticket(body)?
+    if quiqed.tls.messages.find(ticket.extensions, quiqed.tls.messages.EARLY_DATA) is .Some(data) {
+        if data.len() != 4 {
+            refuse(quiqed.tls.messages.DECODE_ERROR)?
+        }
+        // RFC 9001, 4.6.1.
+        if data[..] != b"\xff\xff\xff\xff"[..] {
+            fail quiqed.engine.crypto.CryptoError { code: quiqed.tls.messages.PROTOCOL_VIOLATION }
+        }
+    }
+}
+
+priv fn Client.wipe_offered(mut c: Client) {
+    for offer in move std.mem.replace(mut c.offered, []) {
+        let Offered { private, .. } = move offer
+        private.wipe()
+    }
+}
+
+/// Overwrites the secrets that are still held.
+pub fn Client.wipe(mut c: Client) {
+    c.wipe_offered()
+    quiqed.tls.messages.wipe_secrets(mut c.secrets)
+    std.mem.volatile_zero(mut c.schedule.secret.bytes)
+}

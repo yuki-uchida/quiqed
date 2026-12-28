@@ -1,0 +1,682 @@
+namespace quiqed.tls.session
+
+// The handshake with itself: every suite, group, kind of key and way of trust, messages cut
+// anywhere, and whole connections of the engine over a simulated network with loss. The
+// certificates and keys here serve the tests of client, server and model as well.
+
+/// 2026-12-30T00:00:00Z, inside the validity of every certificate below.
+pub const NOW: u64 = 1798588800
+
+// Made with `openssl` 3.1 of Git for Windows:
+//   openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out ca.key   (also p256.key)
+//   openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out p384.key
+//   openssl genpkey -algorithm ED25519 -out ed.key
+//   openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa.key
+//   openssl req -x509 -new -key ca.key -sha256 -days 3650 -subj "/CN=Test CA" -addext
+//     "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" -outform DER -out ca.der
+// and for each of p256, p384, ed and rsa, with leaf.ext holding basicConstraints=critical,CA:FALSE,
+// keyUsage=critical,digitalSignature, extendedKeyUsage=serverAuth and
+// subjectAltName=DNS:server.test,IP:127.0.0.1:
+//   openssl req -new -key NAME.key -subj "/CN=server.test" -out NAME.csr
+//   openssl x509 -req -in NAME.csr -CA ca.pem -CAkey ca.key -sha256 -days 3650 -set_serial 1
+//     -extfile leaf.ext -outform DER -out NAME.der
+//   openssl pkcs8 -topk8 -nocrypt -in NAME.key -outform DER -out NAME.p8
+// The certificate for trust by fingerprint lasts 13 days and signs itself:
+//   openssl req -x509 -new -key p256.key -sha256 -days 13 -subj "/CN=server.test" -addext ... -outform DER -out pinned.der
+priv const CA: str = "3082018a3082012fa00302010202145dc32b60dc447a39f0d3ee232e02c19a6efb5a74300a06082a8648ce3d04030230123110300e06035504030c0754657374204341301e170d3236313232383139333135395a170d3336313232353139333135395a30123110300e06035504030c07546573742043413059301306072a8648ce3d020106082a8648ce3d030107034200042d5e5d3cd87b72fd313dc59e1e342d6ef0dd3c38824011d7555bf86f53ae38a5beeca3d33e106e6d976599b8d04c91a77496cfa54708ee3ad7ea06ce88948534a3633061301d0603551d0e04160414352f240d33ccb9c515400e2322334583d592a614301f0603551d23041830168014352f240d33ccb9c515400e2322334583d592a614300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020204300a06082a8648ce3d04030203490030460221008aab7e992b4d13ef459db2aeee584651c373d285cb649aa062d461bf76a91eb8022100c2526d011e8adf796376f1872c99fe8e238ab3336b35a955c23d81c5033e5294"
+priv const P256_CERT: str = "308201ab30820152a003020102020101300a06082a8648ce3d04030230123110300e06035504030c0754657374204341301e170d3236313232383139333230335a170d3336313232353139333230335a30163114301206035504030c0b7365727665722e746573743059301306072a8648ce3d020106082a8648ce3d030107034200042eb65600ed841f022b5145195897caf027208645a59ebf902af45408f07f33bc2fb6e4550bdb16a0b9ea3611e481401ed8b05ef86efada7068c07d9800320211a38194308191300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301301c0603551d1104153013820b7365727665722e7465737487047f000001301d0603551d0e04160414a6ae2a80f46907dca29e098d605ddc600e278199301f0603551d23041830168014352f240d33ccb9c515400e2322334583d592a614300a06082a8648ce3d040302034700304402203fc59424bd2d94be31a8d9310b0b7e2b40e83156ba3b60b3887d98ff5510317402206b6889568b6f9b807db5d4d83d3efbb4beddc539a170d0f0d3ead5850c133a15"
+priv const P256_KEY: str = "308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420714d4ad08b80f5f41356d4461ceb40335428e5d18e72384cf26bca03aef1ddffa144034200042eb65600ed841f022b5145195897caf027208645a59ebf902af45408f07f33bc2fb6e4550bdb16a0b9ea3611e481401ed8b05ef86efada7068c07d9800320211"
+priv const P384_CERT: str = "308201c93082016fa003020102020101300a06082a8648ce3d04030230123110300e06035504030c0754657374204341301e170d3236313232383139333230345a170d3336313232353139333230345a30163114301206035504030c0b7365727665722e746573743076301006072a8648ce3d020106052b81040022036200047320b95b68b140ca6766d230c383f0a5eea04a09590273adc4e516f385cf64f0bf4ddd5688602f0c7f66c9222b631b9e1268006bddbc112c19a702cd7549eef78f07d02dd61b34aa901e37637032ddb7610a70420323f3d7cbb1f8e662b677bfa38194308191300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301301c0603551d1104153013820b7365727665722e7465737487047f000001301d0603551d0e041604145cbe7c42ece063d857a0c5e0d7c994b48834ecdd301f0603551d23041830168014352f240d33ccb9c515400e2322334583d592a614300a06082a8648ce3d040302034800304502202a33b259bc782c185a2a3bb956ff36b40fa3b6ee14ca5e380583cf72d1745ca5022100c6a2b45e3142bba9d6af5b6a043aff8f10a61d0103a3a962665b6431f97782c9"
+priv const P384_KEY: str = "3081b6020100301006072a8648ce3d020106052b8104002204819e30819b0201010430ccace811dea27c70a79cb229d795a40619a76541b87d608f67183919777b014683fa652fd57f33ed13b635916d680a19a164036200047320b95b68b140ca6766d230c383f0a5eea04a09590273adc4e516f385cf64f0bf4ddd5688602f0c7f66c9222b631b9e1268006bddbc112c19a702cd7549eef78f07d02dd61b34aa901e37637032ddb7610a70420323f3d7cbb1f8e662b677bf"
+priv const ED_CERT: str = "3082017c30820123a003020102020101300a06082a8648ce3d04030230123110300e06035504030c0754657374204341301e170d3236313232383139333230345a170d3336313232353139333230345a30163114301206035504030c0b7365727665722e74657374302a300506032b6570032100c769c9161360d1e1100f263f100b9c66a655e3047c3c017f841cd01903e9b00ea38194308191300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301301c0603551d1104153013820b7365727665722e7465737487047f000001301d0603551d0e04160414682ff568e6cf17f4bc8021a8f7ccefe2cafb606c301f0603551d23041830168014352f240d33ccb9c515400e2322334583d592a614300a06082a8648ce3d040302034700304402201b7198662958df449abf397f7b0c5069a01bf7800e0641d04fdac5ed004d8277022066708162d2407ff88d76b444b242b84eb7c96b94c366ce89ba55ccebbcea8db0"
+priv const ED_KEY: str = "302e020100300506032b657004220420daf25a56df68912d916cda5896d6c0b65fe6504231abaa85e4fd9cd5ff10a0eb"
+priv const RSA_CERT: str = "308202763082021da003020102020101300a06082a8648ce3d04030230123110300e06035504030c0754657374204341301e170d3236313232383139333230355a170d3336313232353139333230355a30163114301206035504030c0b7365727665722e7465737430820122300d06092a864886f70d01010105000382010f003082010a0282010100a805285d097c575c63111ae4f661f06999a459cfac59f449b69ed03ec239ce061bec9c568a6ee584ce45eebc37801d201dd86a56339546fdfd53393324f2006a512ab1b95cf77d036e183f3b9ac92e5329441e76b7fe01c6bb8af9e3e59b32b03726256dc132f49b654eda920a3cdd7d640aea4791f5bc6a45baa0c93caafa9711e04cc849e2fdbb0ab13a05e6f6791ae775b3c9505c70be368d4394987c5247f7317b0d0f2ffb03e19fcf21f50f0abcd5c2efb8df370903592d9205cb02184e4f32c659b0ef2de89193565f6b765ea3c0ff9d53b0147d5259bb226a275a6b9a36732d889eb0f07b16619ef9469175aac9dea5b123c4ab42d1839f04081763830203010001a38194308191300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301301c0603551d1104153013820b7365727665722e7465737487047f000001301d0603551d0e04160414ace17c70c3b35e6d58c36f07c98058f3c3df1b06301f0603551d23041830168014352f240d33ccb9c515400e2322334583d592a614300a06082a8648ce3d04030203470030440220336046b528cbb1ca91fad47746ac6ef2855d39ef9606b7d5be4d3323a90ae310022051f2ffff4a268b4806a876d083d79341021eb0be72da90c87026a8d60c307efc"
+priv const RSA_KEY: str = "308204bd020100300d06092a864886f70d0101010500048204a7308204a30201000282010100a805285d097c575c63111ae4f661f06999a459cfac59f449b69ed03ec239ce061bec9c568a6ee584ce45eebc37801d201dd86a56339546fdfd53393324f2006a512ab1b95cf77d036e183f3b9ac92e5329441e76b7fe01c6bb8af9e3e59b32b03726256dc132f49b654eda920a3cdd7d640aea4791f5bc6a45baa0c93caafa9711e04cc849e2fdbb0ab13a05e6f6791ae775b3c9505c70be368d4394987c5247f7317b0d0f2ffb03e19fcf21f50f0abcd5c2efb8df370903592d9205cb02184e4f32c659b0ef2de89193565f6b765ea3c0ff9d53b0147d5259bb226a275a6b9a36732d889eb0f07b16619ef9469175aac9dea5b123c4ab42d1839f04081763830203010001028201001649b4dc7e95216b8e72a6ec2768bf80ea921c1dc9c196ffae3b6be95f4f56ae85c6c1c8530db9e17f91544560615cbbb569cf5546fb6ed2e3674647ac077419a651b108a335eb3de8bd4baa06f2d7f3cd1e0da276eeb96298df2b1dd987d855fac2d325378320627ab2569917c59225ff7ed92c0c471a2ac8bc2476fd56baedd6ea6472bdae574359707a5e86ede4509df02bdf3b5afc75f28decd313ecff04d599d29cdf085283cc299bdf5cc06db72f542e471ec57c7720c9b8fa35cd9aa9542b486cc09a8fb55ac10d86fe4078075fd54793fe37291a9c4d1ad69a91b66b3681b5541aed448496d2aa36b083f375381a96fea68e3b506f8129eae02f0cb902818100e69df86188d7d547d358fd2c7841e6cc5477c9fae929c5c4a3bed91d4c4eb9fb252b6dd5b01a18189c203c028301971515029f9f3934e3390bfb944df28f49e4751b11f3ef5a366627d453e4f88be8c21fa0584e355ed07ee8a0f7aeaa9bbe409a1ac77719b9fe8b60ea319a63c2f87a72d1659d1bae139474cdfa71325b6b8902818100ba836986a0807e0c37e5005988b973dbb15f7a4e949966703390145caf4056f9ec3a2338f14ce0b8bfdac59c6e4dde62363c31ca41d35951d3422a206b5645de4e6430f55ea8c2cd1f37bfffecdbb2f9714b7f958318fdcc49f5de78f4303db028935b66378d2c0a42a11bd9a15754d388fc3a142217faf8f157808ef1e357ab028180633f20a178eec9cebb59d4baca9631e94580b7dfcf7036b8456fe0a8072aea46f6dc15cc9c98de3dd912d6408e78a4b861ee5b1b7ed70fe28111a7e553b9eea6eeeed36f1356d38a6b21a96924bdb151b9a29bde2c81bd60a06485b319a124e3506eade0c7a58fb213e735a9a7bd448a0dd7a7cf51163d3eea75aa8e0489eb6102818046e687a9debf99aae9608b367dec09a7dd106f7d09ae1aabd25e15ef79cb5a84dd10e8accfc5aab3707328a5a3a4c441cf5e288b3b64ad52969d534849a55d1ff9eaca55ac2b390a22b0ddb2db06554dcf8ca4ae604c92c622e36d33cb97bf0b851127307f3392274056e03065cdbdf83fdda9f25757885733df5086865b26cb02818100957b36fc3692bf00ff85d93ceec3166bd5247cfe4db949b41abd538d3837880f5ba14b79a1ac0b625c08e98752b05f98fd3759dfb2deaabe5d7baffb3c6f0f7eb19c517bcc421bb80f4332ebd0c9d33f5b267ed826df9e05d67ff2571e4fc5ab7d4277bfdb1a286ac0ad901d90d56d0937bc579287bd90f42cb65d93f5aaada1"
+priv const PINNED_CERT: str = "308201bc30820163a003020102021443de20bcb7041baf98af079c1d2c077526642a87300a06082a8648ce3d04030230163114301206035504030c0b7365727665722e74657374301e170d3236313232383139333230365a170d3237303131303139333230365a30163114301206035504030c0b7365727665722e746573743059301306072a8648ce3d020106082a8648ce3d030107034200042eb65600ed841f022b5145195897caf027208645a59ebf902af45408f07f33bc2fb6e4550bdb16a0b9ea3611e481401ed8b05ef86efada7068c07d9800320211a3818e30818b301d0603551d0e04160414a6ae2a80f46907dca29e098d605ddc600e278199301f0603551d23041830168014a6ae2a80f46907dca29e098d605ddc600e278199300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b0601050507030130160603551d11040f300d820b7365727665722e74657374300a06082a8648ce3d0403020347003044022028a4ab61a0c9274e41608a23036b8b50050eadd9ee7d51c0f44a962a4a6586c5022058b75280e9c8edba622eeff35712ba24903536e96f91baf512a243fa374f2103"
+
+/// Bytes that a seed decides, so that a run repeats (splitmix64).
+pub struct Dice {
+    state: u64
+}
+
+pub fn Dice.new(seed: u64) -> Dice {
+    Dice { state: seed }
+}
+
+impl quiqed.tls.signature.Random for Dice {
+    @overflow(wrap)
+    fn fill(mut s: Dice, mut out: [u8]) {
+        for i in 0..out.len() {
+            s.state += 0x9e3779b97f4a7c15
+            let z = s.state
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+            z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+            out[i] = (z >> 56).to_u8()
+        }
+    }
+}
+
+pub fn hex(text: str) -> Vec<u8> {
+    quiqed.answer.hex(text)
+}
+
+/// The kinds of server keys: P-256, P-384, Ed25519 and RSA.
+pub const KEYS: u64 = 4
+
+pub fn certificate_of(kind: u64) -> Vec<u8> {
+    hex(if kind == 0 { P256_CERT } else if kind == 1 { P384_CERT } else if kind == 2 { ED_CERT } else { RSA_CERT })
+}
+
+pub fn key_of(kind: u64) -> quiqed.tls.signature.SigningKey {
+    let der = hex(if kind == 0 { P256_KEY } else if kind == 1 { P384_KEY } else if kind == 2 { ED_KEY } else { RSA_KEY })
+    let .Some(key) = quiqed.tls.signature.SigningKey.from_pkcs8(der) else { assert false }
+    key
+}
+
+pub fn client_config() -> ClientConfig {
+    ClientConfig {
+        trust: .Roots([hex(CA)]),
+        name: .Dns(std.bytes.of_str("server.test")),
+        alpn: [std.bytes.of_str("echo"), std.bytes.of_str("chat-1")],
+        now: NOW,
+    }
+}
+
+pub fn server_config(kind: u64) -> ServerConfig {
+    ServerConfig { chain: [certificate_of(kind)], key: key_of(kind), alpn: [std.bytes.of_str("chat-1")] }
+}
+
+// A client that trusts the fingerprint of the certificate made for that.
+priv fn pinning() -> ClientConfig {
+    let digest = quiqed.crypto.hash.digest(.Sha256, hex(PINNED_CERT))
+    let hash = [0u8; 32]
+    for i in 0..32 {
+        hash[i] = digest.bytes[i]
+    }
+    let config = client_config()
+    config.trust = .Fingerprints([hash])
+    config
+}
+
+priv fn pinned_server() -> ServerConfig {
+    let config = server_config(0)
+    config.chain = [hex(PINNED_CERT)]
+    config
+}
+
+priv fn pair(client: ClientConfig, server: ServerConfig, ours: quiqed.tls.messages.Choices, theirs: quiqed.tls.messages.Choices, seed: u64) -> (Tls<Dice>, Tls<Dice>) {
+    let dcid = std.bytes.of_str("original")
+    (
+        Tls.client_with(client, ours, std.bytes.of_str("client params"), dcid, Dice.new(seed)),
+        Tls.server_with(server, theirs, std.bytes.of_str("server params"), dcid, Dice.new(seed + 1000)),
+    )
+}
+
+priv struct Flow {
+    /// Messages that each side handed to the connection at the Initial level.
+    client_hellos: u64
+    server_hellos: u64
+    error: u64
+}
+
+// Carries the handshake bytes from one side to the other until neither has more. `cut` says
+// how many of the `left` bytes go in the next read.
+priv fn pump(mut client: Tls<Dice>, mut server: Tls<Dice>, cut: u64 -> u64) -> Flow {
+    let flow = Flow { client_hellos: 0, server_hellos: 0, error: 0 }
+    let moved = true
+    while moved {
+        moved = false
+        while client.write() is .Some((level, bytes)) {
+            if level == .Initial {
+                flow.client_hellos += 1
+            }
+            moved = true
+            if flow.error == 0 {
+                flow.error = deliver(mut server, level, bytes, cut)
+            }
+        }
+        while server.write() is .Some((level, bytes)) {
+            if level == .Initial {
+                flow.server_hellos += 1
+            }
+            moved = true
+            if flow.error == 0 {
+                flow.error = deliver(mut client, level, bytes, cut)
+            }
+        }
+    }
+    flow
+}
+
+priv fn deliver(mut to: Tls<Dice>, level: quiqed.engine.crypto.Level, bytes: [u8], cut: u64 -> u64) -> u64 {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = std.num.clamp(cut(bytes.len() - at), 1, bytes.len() - at)
+        try {
+            to.read(level, bytes[at..at + n])?
+        } catch {
+            e => return e.code
+        }
+        at += n
+    }
+    0
+}
+
+priv fn whole(left: u64) -> u64 {
+    left
+}
+
+// A packet of one level that one side seals and the other opens.
+priv fn carries(mut from: Tls<Dice>, mut to: Tls<Dice>, level: quiqed.engine.crypto.Level) -> bool {
+    numbered(mut from, mut to, level, 9)
+}
+
+priv fn numbered(mut from: Tls<Dice>, mut to: Tls<Dice>, level: quiqed.engine.crypto.Level, pn: u8) -> bool {
+    let first: u8 = if level == .OneRtt { 0x41 } else { 0xe1 }
+    let packet: Vec<u8> = [first, 1, 2, 3, 4, 5, 6, 7, 8, 0, pn]
+    for i in 0..24u8 {
+        packet.push(i)
+    }
+    let plain = packet.clone()
+    if !from.seal(level, .None, pn.to_u64(), 9, mut packet) || packet == plain {
+        return false
+    }
+    let opened = to.open(level, .None, .None, 9, mut packet)
+    opened is .Some(o) && o.pn == pn.to_u64() && packet[o.start..o.end] == plain[o.start..o.end]
+}
+
+// Whether both sides finished and agree on everything.
+priv fn agreed(mut client: Tls<Dice>, mut server: Tls<Dice>) -> bool {
+    !client.handshaking() && !server.handshaking()
+        && client.alpn() == .Some(std.bytes.of_str("chat-1")) && server.alpn() == client.alpn()
+        && client.peer_params() == .Some(std.bytes.of_str("server params"))
+        && server.peer_params() == .Some(std.bytes.of_str("client params"))
+        && server.server_name() == .Some(std.bytes.of_str("server.test"))
+        && carries(mut client, mut server, .Handshake) && carries(mut server, mut client, .Handshake)
+        && carries(mut client, mut server, .OneRtt) && carries(mut server, mut client, .OneRtt)
+}
+
+priv fn one_suite(suite: quiqed.tls.schedule.Suite) -> quiqed.tls.messages.Choices {
+    let choices = quiqed.tls.messages.Choices.all()
+    choices.suites = [suite]
+    choices
+}
+
+priv fn only(group: u16) -> quiqed.tls.messages.Choices {
+    let choices = quiqed.tls.messages.Choices.all()
+    choices.groups = [group]
+    choices
+}
+
+priv fn groups() -> Vec<u16> {
+    [
+        quiqed.tls.messages.X25519MLKEM768,
+        quiqed.tls.messages.X25519,
+        quiqed.tls.messages.SECP256R1,
+        quiqed.tls.messages.SECP384R1,
+    ]
+}
+
+priv fn completes(client: ClientConfig, server: ServerConfig, ours: quiqed.tls.messages.Choices, theirs: quiqed.tls.messages.Choices) -> Option<Flow> {
+    let (c, s) = pair(client, server, ours, theirs, 1)
+    let flow = pump(mut c, mut s, whole)
+    if flow.error != 0 || !agreed(mut c, mut s) {
+        return .None
+    }
+    .Some(flow)
+}
+
+test "every suite with every group" {
+    let suites: [quiqed.tls.schedule.Suite; 3] = [.Aes128GcmSha256, .Aes256GcmSha384, .ChaCha20Poly1305Sha256]
+    for suite in suites {
+        for group in groups() {
+            let ours = one_suite(suite)
+            ours.groups = [group]
+            let flow = completes(client_config(), server_config(0), ours, one_suite(suite))
+            assert flow is .Some(f) && f.client_hellos == 1
+        }
+    }
+}
+
+test "every kind of key, under an authority" {
+    for kind in 0..KEYS {
+        for suite in [quiqed.tls.schedule.Suite.Aes128GcmSha256, quiqed.tls.schedule.Suite.Aes256GcmSha384] {
+            assert completes(client_config(), server_config(kind), one_suite(suite), one_suite(suite)).is_some()
+        }
+    }
+}
+
+test "trust by the fingerprint of a certificate, and by the address" {
+    let all = quiqed.tls.messages.Choices.all()
+    assert completes(pinning(), pinned_server(), all, all).is_some()
+    // Another certificate than the pinned one.
+    let (c, s) = pair(pinning(), server_config(0), all, all, 3)
+    assert pump(mut c, mut s, whole).error == 0x100 + 42
+    // By address no server_name is sent.
+    let config = client_config()
+    config.name = .Ip([127, 0, 0, 1])
+    let (c, s) = pair(config, server_config(0), all, all, 4)
+    assert pump(mut c, mut s, whole).error == 0
+    assert !c.handshaking() && !s.handshaking() && s.server_name().is_none()
+}
+
+test "a HelloRetryRequest for every group but the two that are sent at once" {
+    let all = quiqed.tls.messages.Choices.all()
+    for group in [quiqed.tls.messages.SECP256R1, quiqed.tls.messages.SECP384R1] {
+        for suite in [quiqed.tls.schedule.Suite.Aes128GcmSha256, quiqed.tls.schedule.Suite.Aes256GcmSha384] {
+            let theirs = only(group)
+            theirs.suites = [suite]
+            let flow = completes(client_config(), server_config(0), all, theirs)
+            assert flow is .Some(f) && f.client_hellos == 2 && f.server_hellos == 2
+        }
+    }
+}
+
+// The error of a handshake that must not finish.
+priv fn failing(client: ClientConfig, server: ServerConfig, ours: quiqed.tls.messages.Choices, theirs: quiqed.tls.messages.Choices) -> u64 {
+    let (c, s) = pair(client, server, ours, theirs, 9)
+    let flow = pump(mut c, mut s, whole)
+    if !c.handshaking() || !s.handshaking() {
+        return 0
+    }
+    flow.error
+}
+
+test "what cannot be agreed ends with the alert for it" {
+    let all = quiqed.tls.messages.Choices.all()
+    assert failing(client_config(), server_config(0), one_suite(.Aes128GcmSha256), one_suite(.Aes256GcmSha384)) == 0x100 + 40
+    assert failing(client_config(), server_config(0), only(quiqed.tls.messages.SECP256R1), only(quiqed.tls.messages.SECP384R1)) == 0x100 + 40
+    let other = server_config(0)
+    other.alpn = [std.bytes.of_str("h3")]
+    assert failing(client_config(), other, all, all) == 0x100 + 120
+    let elsewhere = client_config()
+    elsewhere.name = .Dns(std.bytes.of_str("other.test"))
+    assert failing(elsewhere, server_config(0), all, all) == 0x100 + 42
+    let stranger = client_config()
+    stranger.trust = .Roots([certificate_of(1)])
+    assert failing(stranger, server_config(0), all, all) == 0x100 + 48
+    let late = client_config()
+    late.now = NOW + 20 * 365 * 86400
+    assert failing(late, server_config(0), all, all) == 0x100 + 45
+    // A key that is not that of the certificate.
+    let mixed = server_config(0)
+    mixed.key = key_of(1)
+    assert failing(client_config(), mixed, all, all) == 0x100 + 51
+}
+
+test "a configuration that cannot be sent stops the client before it sends" {
+    let config = client_config()
+    config.alpn = []
+    let (c, _) = pair(config, server_config(0), quiqed.tls.messages.Choices.all(), quiqed.tls.messages.Choices.all(), 1)
+    assert c.write().is_none() && c.handshaking()
+    assert deliver(mut c, .Initial, b"\x02\x00\x00\x00", whole) == 0x100 + 80
+}
+
+test "messages cut anywhere give the same handshake" {
+    let clients = client_config()
+    let servers = server_config(2)
+    verify.property(seed: 7, trials: 40) { mut t =>
+        let all = quiqed.tls.messages.Choices.all()
+        // A retry now and then, so that two ClientHellos are cut, too.
+        let theirs = if t.pick(3) == 0 { only(quiqed.tls.messages.SECP256R1) } else { quiqed.tls.messages.Choices.all() }
+        let (c, s) = pair(clients, servers, all, theirs, 11)
+        // Mostly small pieces, down to single bytes, sometimes the rest at once.
+        let sizes: Vec<u64> = []
+        for _ in 0..64 {
+            sizes.push(if t.pick(4) == 0 { 100000 } else { 1 + t.pick(40) })
+        }
+        let next: u64 = 0
+        let flow = pump(mut c, mut s) { left =>
+            next += 1
+            std.num.min(left, sizes[next % sizes.len()])
+        }
+        flow.error == 0 && agreed(mut c, mut s)
+    }
+}
+
+test "bytes of the wrong level and bytes left when the keys change" {
+    let all = quiqed.tls.messages.Choices.all()
+    // A later level has nothing to say yet.
+    let (c, s) = pair(client_config(), server_config(0), all, all, 1)
+    assert deliver(mut s, .Handshake, b"\x14\x00\x00\x00", whole) == 0x100 + 10
+    assert deliver(mut c, .OneRtt, b"\x04\x00\x00\x00", whole) == 0x100 + 10
+    // After a failure everything is refused, and nothing is sent.
+    assert deliver(mut c, .Initial, b"\x02\x00\x00\x00", whole) == 0x100 + 10
+    assert c.write().is_none() && c.handshaking() && c.peer_params().is_none()
+
+    // An earlier level gives no new bytes once its keys have been left.
+    let (c, s) = pair(client_config(), server_config(0), all, all, 1)
+    let .Some((_, hello)) = c.write() else { assert false }
+    assert deliver(mut s, .Initial, hello, whole) == 0
+    assert deliver(mut s, .Initial, b"\x01", whole) == 0x0a
+
+    // The first byte of another message stands where the keys change.
+    let (c, s) = pair(client_config(), server_config(0), all, all, 1)
+    let .Some((_, hello)) = c.write() else { assert false }
+    let longer = hello.clone()
+    longer.push(1)
+    assert deliver(mut s, .Initial, longer, whole) == 0x0a
+    assert s.write().is_none()
+
+    // The same after the server's Finished, where the client goes on to its 1-RTT keys.
+    let (c, s) = pair(client_config(), server_config(0), all, all, 1)
+    let .Some((_, hello)) = c.write() else { assert false }
+    assert deliver(mut s, .Initial, hello, whole) == 0
+    let .Some((_, answer)) = s.write() else { assert false }
+    let .Some((_, flight)) = s.write() else { assert false }
+    assert deliver(mut c, .Initial, answer, whole) == 0
+    let longer = flight.clone()
+    longer.push(0)
+    assert deliver(mut c, .Handshake, longer, whole) == 0x0a
+    assert c.handshaking() && c.write().is_none()
+
+    // A message over the limit is refused by its header alone.
+    let (_, s) = pair(client_config(), server_config(0), all, all, 1)
+    assert deliver(mut s, .Initial, b"\x01\x01\x00\x01", whole) == 0x100 + 50
+    let (_, s) = pair(client_config(), server_config(0), all, all, 1)
+    assert deliver(mut s, .Initial, b"\x01\x01\x00\x00", whole) == 0
+}
+
+test "a server takes no 1-RTT packet before the client's Finished" {
+    let all = quiqed.tls.messages.Choices.all()
+    let (c, s) = pair(client_config(), server_config(0), all, all, 1)
+    let .Some((_, hello)) = c.write() else { assert false }
+    assert deliver(mut s, .Initial, hello, whole) == 0
+    let .Some((_, answer)) = s.write() else { assert false }
+    let .Some((_, flight)) = s.write() else { assert false }
+    assert deliver(mut c, .Initial, answer, whole) == 0
+    assert deliver(mut c, .Handshake, flight, whole) == 0
+    assert s.ready(.OneRtt) && !carries(mut c, mut s, .OneRtt)
+    let .Some((level, finished)) = c.write() else { assert false }
+    assert deliver(mut s, level, finished, whole) == 0
+    assert numbered(mut c, mut s, .OneRtt, 10)
+}
+
+test "random bytes are refused or waited for, never trapped on" {
+    let clients = client_config()
+    let servers = server_config(0)
+    verify.property(seed: 12, trials: 150) { mut t =>
+        let all = quiqed.tls.messages.Choices.all()
+        let (c, s) = pair(clients, servers, all, all, 5)
+        let .Some((_, hello)) = c.write() else { assert false }
+        let damaged = hello.clone()
+        for _ in 0..1 + t.pick(6) {
+            let at = t.pick(damaged.len())
+            damaged[at] = t.pick(256).to_u8()
+        }
+        if t.pick(3) == 0 {
+            damaged.truncate(t.pick(damaged.len()))
+        }
+        let code = deliver(mut s, .Initial, damaged, whole)
+        code == 0 || code == 0x0a || (code >= 0x100 && code <= 0x1ff)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Whole connections of the engine over a simulated network with delay, jitter and loss
+// ---------------------------------------------------------------------------
+
+priv struct Link {
+    client: quiqed.net.udp.Driver<Tls<Dice>>
+    server: quiqed.net.udp.Driver<Tls<Dice>>
+    connection: quiqed.net.endpoint.Handle
+    accepted: Option<quiqed.net.endpoint.Handle>
+    /// The server takes P-384 only, so that there is a HelloRetryRequest.
+    retry: bool
+    seed: u64
+    size: u64
+    asked: Option<u64>
+    answering: Option<u64>
+    written: u64
+    received: u64
+    connected: bool
+    finished: bool
+    wrong: bool
+}
+
+priv fn settings(paths: u32) -> quiqed.engine.connection.Config {
+    let config = quiqed.engine.connection.Config.new()
+    config.max_paths = paths
+    config.initial_rtt = 20_000
+    config.key_update_after = 40
+    config
+}
+
+priv fn pattern(at: u64) -> u8 {
+    (at % 251).to_u8()
+}
+
+priv fn Link.start(seed: u64, size: u64, paths: u32, retry: bool) -> Link needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let end: quiqed.net.endpoint.Endpoint<Tls<Dice>> = quiqed.net.endpoint.Endpoint.new(.Some(settings(paths)))
+    let server = quiqed.net.udp.Driver.new(move end)?
+    errdefer quiqed.net.udp.Driver.close(move server)
+    let _ = server.bind("127.0.0.1:0")?
+    let end: quiqed.net.endpoint.Endpoint<Tls<Dice>> = quiqed.net.endpoint.Endpoint.new(.None)
+    let client = quiqed.net.udp.Driver.new(move end)?
+    errdefer quiqed.net.udp.Driver.close(move client)
+    for _ in 0..paths {
+        let _ = client.bind("127.0.0.1:0")?
+    }
+    let to = server.local_address(0)?
+    let config = settings(paths)
+    let start = quiqed.net.endpoint.Endpoint.prepare(config, Vec.filled(8, 1u8), Vec.filled(8, 2u8))
+    let tls = Tls.client(client_config(), start.params.clone(), start.original, Dice.new(seed))
+    let now = client.now()
+    let connection = client.endpoint.connect(move config, move start, move tls, 0, to, now)
+    Link {
+        client, server, connection, accepted: .None, retry, seed, size, asked: .None, answering: .None,
+        written: 0, received: 0, connected: false, finished: false, wrong: false,
+    }
+}
+
+priv fn Link.close(move t: Link) needs { std.sys.Net, std.sys.Poll } {
+    let Link { client, server, .. } = move t
+    quiqed.net.udp.Driver.close(move client)
+    quiqed.net.udp.Driver.close(move server)
+}
+
+// The server accepts, the client asks, the server answers with `size` bytes.
+priv fn Link.apps(mut t: Link) needs { std.sys.Clock } {
+    if t.server.endpoint.incoming(Vec.filled(8, 3u8)) is .Some(attempt) {
+        let params = attempt.params.clone()
+        let choices = if t.retry { only(quiqed.tls.messages.SECP384R1) } else { quiqed.tls.messages.Choices.all() }
+        let tls = Tls.server_with(server_config(0), choices, params, attempt.original, Dice.new(t.seed + 1))
+        let now = t.server.now()
+        t.accepted = .Some(t.server.endpoint.accept(move attempt, move tls, now))
+    }
+    while t.server.endpoint.event() is .Some(_) {}
+    while t.client.endpoint.event() is .Some((_, event)) {
+        if event is .Connected {
+            t.connected = true
+        }
+    }
+    if t.connected && t.asked.is_none() {
+        t.asked = t.client.endpoint.connection(t.connection) { (mut c: quiqed.engine.connection.Connection<Tls<Dice>>) -> Option<u64> =>
+            let id = c.streams.open(.Bi)
+            if id is .Some(stream) {
+                try {
+                    let _ = c.streams.write(stream, b"get")?
+                    c.streams.finish(stream)?
+                } catch {
+                    _ => {}
+                }
+            }
+            id
+        } ?? .None
+    }
+    if t.accepted is .Some(handle) {
+        let size = t.size
+        let written = t.written
+        let answering = t.answering
+        let next = t.server.endpoint.connection(handle) { (mut c: quiqed.engine.connection.Connection<Tls<Dice>>) -> (Option<u64>, u64) =>
+            let id = match answering {
+                .Some(v) => Option.Some(v),
+                .None => c.streams.accept(.Bi),
+            }
+            let at = written
+            if id is .Some(stream) {
+                let chunk: Vec<u8> = Vec.filled(4096, 0u8)
+                while at < size {
+                    let n = std.num.min(size - at, 4096)
+                    for i in 0..n {
+                        chunk[i] = pattern(at + i)
+                    }
+                    let took = try { c.streams.write(stream, chunk[..n])? } catch { _ => 0u64 }
+                    at += took
+                    if took < n {
+                        break
+                    }
+                }
+                if at == size && written < size {
+                    try { c.streams.finish(stream)? } catch { _ => {} }
+                }
+            }
+            (id, at)
+        }
+        if next is .Some((id, at)) {
+            t.answering = id
+            t.written = at
+        }
+    }
+    if t.asked is .Some(stream) {
+        if !t.finished {
+            let at = t.received
+            let got = t.client.endpoint.connection(t.connection) { (mut c: quiqed.engine.connection.Connection<Tls<Dice>>) -> (u64, bool, bool) =>
+                let buf: Vec<u8> = Vec.filled(4096, 0u8)
+                let finished = false
+                let wrong = false
+                while !finished {
+                    let read = try { c.streams.read(stream, mut buf)? } catch { _ => break }
+                    match read {
+                        .Data(n) => {
+                            for i in 0..n {
+                                wrong = wrong || buf[i] != pattern(at + i)
+                            }
+                            at += n
+                        }
+                        .Blocked => break,
+                        .Finished => finished = true,
+                    }
+                }
+                (at, finished, wrong)
+            }
+            if got is .Some((at, finished, wrong)) {
+                t.received = at
+                t.finished = finished
+                t.wrong = t.wrong || wrong
+            }
+        }
+    }
+}
+
+priv fn Link.turn(mut t: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.ClockCtrl } fails { std.sys.IoError } {
+    t.apps()
+    let now = t.client.now()
+    t.client.step(now)?
+    let now = t.server.now()
+    t.server.step(now)?
+    // On to the next arrival or deadline.
+    let now = std.sim.ClockCtrl.peek_ns()
+    let next = now + 100_000_000
+    if std.sim.NetCtrl.next_delivery_ns() is .Some(at) {
+        next = std.num.min(next, at)
+    }
+    if t.client.endpoint.timeout() is .Some(at) {
+        next = std.num.min(next, at.saturating_mul(1000))
+    }
+    if t.server.endpoint.timeout() is .Some(at) {
+        next = std.num.min(next, at.saturating_mul(1000))
+    }
+    std.sim.Env.advance_ns(std.num.max(next, now + 1000) - now)
+}
+
+priv struct Outcome {
+    ok: bool
+    key_updates: u64
+    /// What had arrived on the client's first path when it was cut, and on the last path at the end.
+    before_cut: u64
+    last_path: u64
+}
+
+priv fn Link.path_bytes(mut t: Link) -> Vec<u64> {
+    t.client.endpoint.connection(t.connection) { (mut c: quiqed.engine.connection.Connection<Tls<Dice>>) -> Vec<u64> =>
+        let out: Vec<u64> = Vec.new()
+        for p in c.paths() {
+            out.push(p.bytes_received)
+        }
+        out
+    } ?? Vec.new()
+}
+
+priv fn download(seed: u64, size: u64, paths: u32, retry: bool, drop_one_in: u64) -> Outcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.ClockCtrl, std.sim.TapeCtrl } fails { std.sys.IoError, std.Malformed } {
+    std.sim.Env.seed(seed)
+    std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 5_000_000, max_jitter_ns: 3_000_000, drop_one_in })
+    let t = Link.start(seed, size, paths, retry)?
+    errdefer Link.close(move t)
+    let opened = false
+    let parted = false
+    let before_cut: u64 = 0
+    while !t.finished && t.client.now() < 120_000_000 {
+        t.turn()?
+        if paths == 2 && t.connected && !opened {
+            let now = t.client.now()
+            let to = t.server.local_address(0)?
+            opened = try { let _ = t.client.endpoint.open_path(now, t.connection, 1, to)?; true } catch { _ => false }
+        }
+        if opened && !parted && t.received > size / 4 {
+            before_cut = t.path_bytes()[0]
+            let near = std.sim.Endpoint.loopback(t.client.local_address(0)?.port)
+            let far = std.sim.Endpoint.loopback(t.server.local_address(0)?.port)
+            std.sim.Env.partition_both(near, far)
+            parted = true
+        }
+    }
+    let after = t.path_bytes()
+    let updates = t.client.endpoint.connection(t.connection) { (mut c: quiqed.engine.connection.Connection<Tls<Dice>>) -> u64 => c.stats.key_updates } ?? 0
+    let out = Outcome {
+        ok: t.finished && !t.wrong && t.received == size && parted == (paths == 2),
+        key_updates: updates,
+        before_cut,
+        last_path: if after.is_empty() { 0 } else { after[after.len() - 1] },
+    }
+    t.close()
+    out
+}
+
+test "connections with real TLS over a lossy link, with key updates" {
+    provide {
+        std.sim.SimNetStore()
+        std.sim.SimClockStore()
+        std.sim.SimTapeStore()
+        std.sim.SimNet
+        std.sim.SimPoll
+        std.sim.SimClock
+    } {
+        for seed in 1u64..7 {
+            // Every second seed goes through a HelloRetryRequest, and one packet in 8 to 80 is lost.
+            let drop = if seed % 3 == 0 { 8u64 } else { 80 }
+            let out = download(seed, 150_000, 1, seed % 2 == 0, drop)?
+            assert out.ok
+            assert out.key_updates > 0
+        }
+    }
+}
+
+test "a connection with real TLS goes on over the second path when the first is cut" {
+    provide {
+        std.sim.SimNetStore()
+        std.sim.SimClockStore()
+        std.sim.SimTapeStore()
+        std.sim.SimNet
+        std.sim.SimPoll
+        std.sim.SimClock
+    } {
+        for seed in 1u64..4 {
+            let out = download(seed, 400_000, 2, false, 80)?
+            assert out.ok
+            assert out.key_updates > 0
+            assert out.before_cut > 0
+            assert out.last_path > 100_000
+        }
+    }
+}

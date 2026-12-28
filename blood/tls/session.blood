@@ -1,0 +1,282 @@
+namespace quiqed.tls.session
+
+// TLS 1.3 as the connection engine sees it: the handshake and packet protection behind the trait
+// Crypto. Nothing here reads a clock or the network; random bytes come from the caller.
+
+pub struct ClientConfig {
+    pub trust: quiqed.tls.x509.Trust
+    /// The name the server's certificate must have.
+    pub name: quiqed.tls.x509.Name
+    /// Application protocols, the preferred first. At least one.
+    pub alpn: Vec<Vec<u8>>
+    /// Seconds since 1970.
+    pub now: u64
+}
+
+pub struct ServerConfig {
+    /// The server's certificate and those above it, in DER.
+    pub chain: Vec<Vec<u8>>
+    /// The key of the first certificate.
+    pub key: quiqed.tls.signature.SigningKey
+    /// Application protocols, the preferred first.
+    pub alpn: Vec<Vec<u8>>
+}
+
+pub struct Tls<R> {
+    /// One of the two holds the handshake, the other nothing: what a pattern binds cannot be
+    /// changed in place, an element of a Vec can.
+    client: Vec<quiqed.tls.client.Client>
+    server: Vec<quiqed.tls.server.Server>
+    protection: quiqed.tls.protection.Protection
+    source: R
+    /// Bytes of the level being read that do not make a message yet.
+    incoming: Vec<u8>
+    outgoing: std.VecDeque<(quiqed.engine.crypto.Level, Vec<u8>)>
+    connected: bool
+    failure: Option<quiqed.engine.crypto.CryptoError>
+}
+
+pub fn Tls.client<R: quiqed.tls.signature.Random>(
+    config: ClientConfig,
+    move params: Vec<u8>,
+    dcid: [u8],
+    move random: R,
+) -> Tls<R> {
+    Tls.client_with(config, quiqed.tls.messages.Choices.all(), move params, dcid, move random)
+}
+
+/// A client that offers only these cipher suites and groups.
+pub fn Tls.client_with<R: quiqed.tls.signature.Random>(
+    config: ClientConfig,
+    choices: quiqed.tls.messages.Choices,
+    move params: Vec<u8>,
+    dcid: [u8],
+    move random: R,
+) -> Tls<R> {
+    let protection = quiqed.tls.protection.Protection.new(.Client, dcid)
+    let client = quiqed.tls.client.Client.new(config, choices, move params)
+    let tls = empty([move client], [], move protection, move random)
+    let out: Vec<quiqed.tls.messages.Output> = []
+    let failure = tls.start(mut out)
+    tls.apply(move out)
+    if failure is .Some(e) {
+        tls.stop(e)
+    }
+    tls
+}
+
+pub fn Tls.server<R: quiqed.tls.signature.Random>(
+    config: ServerConfig,
+    move params: Vec<u8>,
+    dcid: [u8],
+    move random: R,
+) -> Tls<R> {
+    Tls.server_with(config, quiqed.tls.messages.Choices.all(), move params, dcid, move random)
+}
+
+/// A server that accepts only these cipher suites and groups.
+pub fn Tls.server_with<R: quiqed.tls.signature.Random>(
+    config: ServerConfig,
+    choices: quiqed.tls.messages.Choices,
+    move params: Vec<u8>,
+    dcid: [u8],
+    move random: R,
+) -> Tls<R> {
+    let server = quiqed.tls.server.Server.new(config, choices, move params)
+    empty([], [move server], quiqed.tls.protection.Protection.new(.Server, dcid), move random)
+}
+
+priv fn empty<R: quiqed.tls.signature.Random>(
+    move client: Vec<quiqed.tls.client.Client>,
+    move server: Vec<quiqed.tls.server.Server>,
+    move protection: quiqed.tls.protection.Protection,
+    move source: R,
+) -> Tls<R> {
+    Tls {
+        client,
+        server,
+        protection,
+        source,
+        incoming: [],
+        outgoing: std.VecDeque.new(),
+        connected: false,
+        failure: .None,
+    }
+}
+
+priv fn Tls.start<R: quiqed.tls.signature.Random>(
+    mut s: Tls<R>,
+    mut out: Vec<quiqed.tls.messages.Output>,
+) -> Option<quiqed.engine.crypto.CryptoError> {
+    try {
+        s.client[0].start(mut s.source, mut out)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+/// The application protocol, once the server has chosen it.
+pub fn Tls.alpn<R: quiqed.tls.signature.Random>(s: Tls<R>) -> Option<Vec<u8>> {
+    if s.client.is_empty() { s.server[0].selected.clone() } else { s.client[0].selected.clone() }
+}
+
+/// On a server, the name the client asked for.
+pub fn Tls.server_name<R: quiqed.tls.signature.Random>(s: Tls<R>) -> Option<Vec<u8>> {
+    if s.server.is_empty() { .None } else { s.server[0].server_name.clone() }
+}
+
+priv fn Tls.level<R: quiqed.tls.signature.Random>(s: Tls<R>) -> quiqed.engine.crypto.Level {
+    if s.client.is_empty() { s.server[0].level() } else { s.client[0].level() }
+}
+
+// Ends the handshake for good. The packet keys stay, to send CONNECTION_CLOSE with.
+priv fn Tls.stop<R: quiqed.tls.signature.Random>(mut s: Tls<R>, error: quiqed.engine.crypto.CryptoError) {
+    s.failure = .Some(error)
+    s.outgoing = std.VecDeque.new()
+    s.incoming = []
+    for i in 0..s.client.len() {
+        s.client[i].wipe()
+    }
+    for i in 0..s.server.len() {
+        s.server[i].wipe()
+    }
+}
+
+priv fn Tls.apply<R: quiqed.tls.signature.Random>(mut s: Tls<R>, move out: Vec<quiqed.tls.messages.Output>) {
+    for output in move out {
+        match move output {
+            .Send(level, bytes) => s.outgoing.push_back((level, bytes)),
+            .Install(level, suite, secrets) => {
+                let secrets = secrets
+                s.protection.install(level, suite, secrets)
+                quiqed.tls.messages.wipe_secrets(mut secrets)
+            }
+        }
+    }
+}
+
+// One whole message to the handshake, and what follows from it.
+priv fn Tls.take<R: quiqed.tls.signature.Random>(mut s: Tls<R>, message: [u8]) -> () fails { quiqed.engine.crypto.CryptoError } {
+    let out: Vec<quiqed.tls.messages.Output> = []
+    if s.client.is_empty() {
+        s.server[0].receive(message, mut s.source, mut out)?
+    } else {
+        s.client[0].receive(message, mut s.source, mut out)?
+    }
+    s.apply(move out)
+}
+
+// Takes the whole messages at the front of `bytes` and returns how many bytes they were. When the
+// keys for reading change, nothing may be left (RFC 9001, 4.1.3).
+priv fn Tls.messages<R: quiqed.tls.signature.Random>(mut s: Tls<R>, bytes: [u8]) -> u64 fails { quiqed.engine.crypto.CryptoError } {
+    let level = s.level()
+    let at: u64 = 0
+    while bytes.len() - at >= 4 {
+        let length = (bytes[at + 1].to_u64() << 16) | (bytes[at + 2].to_u64() << 8) | bytes[at + 3].to_u64()
+        if length > quiqed.tls.messages.MAX_MESSAGE {
+            fail quiqed.tls.messages.alert(quiqed.tls.messages.DECODE_ERROR)
+        }
+        if bytes.len() - at < 4 + length {
+            break
+        }
+        s.take(bytes[at..at + 4 + length])?
+        at += 4 + length
+        if s.level() != level {
+            if at < bytes.len() {
+                fail quiqed.engine.crypto.CryptoError { code: quiqed.tls.messages.PROTOCOL_VIOLATION }
+            }
+            break
+        }
+    }
+    at
+}
+
+priv fn Tls.feed<R: quiqed.tls.signature.Random>(
+    mut s: Tls<R>,
+    level: quiqed.engine.crypto.Level,
+    data: [u8],
+) -> () fails { quiqed.engine.crypto.CryptoError } {
+    if data.is_empty() {
+        return
+    }
+    let current = s.level()
+    if level != current {
+        // New bytes of an earlier level break RFC 9001, 4.1.3; a later one has nothing to say yet.
+        if level < current {
+            fail quiqed.engine.crypto.CryptoError { code: quiqed.tls.messages.PROTOCOL_VIOLATION }
+        }
+        fail quiqed.tls.messages.alert(quiqed.tls.messages.UNEXPECTED_MESSAGE)
+    }
+    let bytes = std.mem.take(mut s.incoming)
+    bytes.push_bytes(data)
+    let used = s.messages(bytes)?
+    if used < bytes.len() {
+        s.incoming = if used == 0 { bytes } else { bytes[used..].to_vec() }
+    }
+}
+
+priv fn Tls.complete<R: quiqed.tls.signature.Random>(s: Tls<R>) -> bool {
+    if s.client.is_empty() { s.server[0].state == .Connected } else { s.client[0].state == .Connected }
+}
+
+impl<R: quiqed.tls.signature.Random> quiqed.engine.crypto.Crypto for Tls<R> {
+    fn read(mut s: Tls<R>, level: quiqed.engine.crypto.Level, data: [u8]) -> () fails { quiqed.engine.crypto.CryptoError } {
+        if s.failure is .Some(e) {
+            fail e
+        }
+        try {
+            s.feed(level, data)?
+        } catch {
+            e => {
+                s.stop(e)
+                fail e
+            }
+        }
+        s.connected = s.complete()
+    }
+
+    fn write(mut s: Tls<R>) -> Option<(quiqed.engine.crypto.Level, Vec<u8>)> {
+        s.outgoing.pop_front()
+    }
+
+    fn handshaking(s: Tls<R>) -> bool {
+        !s.connected
+    }
+
+    fn peer_params(s: Tls<R>) -> Option<Vec<u8>> {
+        if s.client.is_empty() { s.server[0].peer_params.clone() } else { s.client[0].peer_params.clone() }
+    }
+
+    fn ready(s: Tls<R>, level: quiqed.engine.crypto.Level) -> bool {
+        s.protection.ready(level)
+    }
+
+    fn discard(mut s: Tls<R>, level: quiqed.engine.crypto.Level) {
+        s.protection.discard(level)
+    }
+
+    fn key_phase(s: Tls<R>) -> bool {
+        s.protection.key_phase()
+    }
+
+    fn update_keys(mut s: Tls<R>) {
+        s.protection.update_keys()
+    }
+
+    fn seal(mut s: Tls<R>, level: quiqed.engine.crypto.Level, path: Option<u32>, pn: u64, pn_offset: u64, mut packet: Vec<u8>) -> bool {
+        s.protection.seal(level, path, pn, pn_offset, mut packet)
+    }
+
+    fn open(mut s: Tls<R>, level: quiqed.engine.crypto.Level, path: Option<u32>, largest: Option<u64>, pn_offset: u64, mut packet: [u8]) -> Option<quiqed.engine.crypto.Opened> {
+        // RFC 9001, 5.7: a server takes no 1-RTT packet before the handshake is complete.
+        if level == .OneRtt && !s.connected {
+            return .None
+        }
+        s.protection.open(level, path, largest, pn_offset, mut packet)
+    }
+
+    fn random(mut s: Tls<R>, mut out: [u8]) {
+        s.source.fill(mut out)
+    }
+}
