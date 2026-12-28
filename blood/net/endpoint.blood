@@ -231,21 +231,29 @@ pub fn Endpoint.refuse<C: quiqed.engine.crypto.Crypto>(
         let data = move d.data
         conn.receive(now, 0, mut data.slice_mut(0, data.len()))
     }
-    if conn.stats().received_packets == 0 {
-        return
+    if conn.stats().received_packets > 0 {
+        match conn.state {
+            .Handshaking | .Connected => conn.begin_close(now, quiqed.engine.connection.Close {
+                application: false,
+                code: CONNECTION_REFUSED,
+                frame_type: .Some(0),
+                reason: Vec.new(),
+            }),
+            _ => {}
+        }
+        let out: Vec<u8> = Vec.new()
+        if conn.transmit(now, mut out) is .Some(_) {
+            e.reply(Received { socket: attempt.socket, peer: attempt.peer, data: out })
+        }
     }
-    match conn.state {
-        .Handshaking | .Connected => conn.begin_close(now, quiqed.engine.connection.Close {
-            application: false,
-            code: CONNECTION_REFUSED,
-            frame_type: .Some(0),
-            reason: Vec.new(),
-        }),
-        _ => {}
-    }
-    let out: Vec<u8> = Vec.new()
-    if conn.transmit(now, mut out) is .Some(_) {
-        e.reply(Received { socket: attempt.socket, peer: attempt.peer, data: out })
+    conn.tls.wipe()
+}
+
+// Overwrites the keys of every connection, for a program that ends without closing them first.
+// None of them can send or receive anything afterwards.
+pub fn Endpoint.wipe<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>) {
+    while e.slots.len() > 0 {
+        e.remove(0)
     }
 }
 
@@ -669,6 +677,8 @@ priv fn Endpoint.remove<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, at: 
         e.addresses.remove(address_key(route.socket, route.peer, handle))
         i += 1
     }
+    // Its keys are overwritten already, unless it was abandoned.
+    e.slots[at].conn.tls.wipe()
     let _ = e.index.remove(handle)
     let _ = e.slots.swap_remove(at) catch { _ => return }
     if at < e.slots.len() {
