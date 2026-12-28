@@ -1,0 +1,77 @@
+namespace quiqed.crypto.aes
+
+/// The product in GF(2^8), written from FIPS 197, section 4.2: the S-box by its definition.
+priv fn times(a: u32, b: u32) -> u32 {
+    let out: u32 = 0
+    let power = a
+    for bit in 0..8 {
+        if (b >> bit.to_u32()) & 1 == 1 {
+            out ^= power
+        }
+        power = (power << 1) ^ (0x11b * (power >> 7))
+    }
+    out
+}
+
+priv fn defined(x: u32) -> u32 {
+    let inverse: u32 = 0
+    for y in 0..256 {
+        if times(x, y.to_u32()) == 1 {
+            inverse = y.to_u32()
+        }
+    }
+    let out: u32 = 0x63
+    for shift in 0..5 {
+        out ^= ((inverse << shift.to_u32()) | (inverse >> (8 - shift).to_u32())) & 0xff
+    }
+    out
+}
+
+test "the S-box circuit is the S-box of FIPS 197" {
+    for x in 0..256 {
+        let byte = x.to_u32()
+        assert sub_word(byte * 0x01010101) == defined(byte) * 0x01010101
+    }
+}
+
+priv fn block_of(bytes: [u8]) -> [u8; 16] {
+    let out = [0u8; 16]
+    for i in 0..16 {
+        out[i] = bytes[i]
+    }
+    out
+}
+
+test "the examples of FIPS 197, C.1 and C.3" {
+    let plain = block_of(quiqed.answer.hex("00112233445566778899aabbccddeeff"))
+    let .Some(short) = Aes.new(quiqed.answer.hex("000102030405060708090a0b0c0d0e0f")) else { assert false; return }
+    assert short.encrypt(plain).to_vec() == quiqed.answer.hex("69c4e0d86a7b0430d8cdb78070b4c55a")
+    let .Some(long) = Aes.new(quiqed.answer.hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")) else { assert false; return }
+    assert long.encrypt(plain).to_vec() == quiqed.answer.hex("8ea2b7ca516745bfeafc49904b496089")
+}
+
+test "keys of another size are refused" {
+    for len in [0u64, 15, 17, 24, 31, 33] {
+        assert Aes.new(Vec.filled(len, 0u8)).is_none()
+    }
+}
+
+test "the 16 counter blocks are the encryptions of the 16 blocks, also where the counter wraps" {
+    let .Some(aes) = Aes.new(Vec.filled(16, 0x42u8)) else { assert false; return }
+    let nonce: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    for first in [1u32, 250, 0xfffffff8] {
+        let out = [0u32; 64]
+        aes.counter_blocks(nonce, first, mut out)
+        for i in 0..16 {
+            let block = [0u8; 16]
+            for k in 0..12 {
+                block[k] = nonce[k]
+            }
+            std.bytes.store_u32_be_slice(mut block, 12, first.wrapping_add(i.to_u32()))
+            let one = aes.encrypt(block)
+            for w in 0..4 {
+                assert out[4 * i + w] == std.bytes.load_u32_le(one, 4 * w)
+            }
+        }
+    }
+}

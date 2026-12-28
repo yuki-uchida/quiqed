@@ -1,0 +1,130 @@
+namespace quiqed.crypto.gcm
+
+priv fn fill(mut t: std.Tape, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for _ in 0..len {
+        out.push(t.pick(256).to_u8())
+    }
+    out
+}
+
+priv fn nonce_of(bytes: [u8]) -> [u8; 12] {
+    let out = [0u8; 12]
+    for i in 0..12 {
+        out[i] = bytes[i]
+    }
+    out
+}
+
+priv fn standard(key: [u8], nonce: [u8], aad: [u8], data: [u8]) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(key, nonce, aad, data, mut out) catch { _ => return .None }
+    .Some(out.into_vec())
+}
+
+priv fn sealed(key: [u8], nonce: [u8], aad: [u8], data: [u8]) -> Option<Vec<u8>> {
+    let .Some(g) = AesGcm.new(key) else { return .None }
+    let out = data.to_vec()
+    let tag = g.seal(nonce_of(nonce), aad, mut out)
+    for byte in tag {
+        out.push(byte)
+    }
+    .Some(out)
+}
+
+/// The plaintext, if the tag is right; a wrong tag must leave nothing but zeros.
+priv fn opened(key: [u8], nonce: [u8], aad: [u8], full: [u8]) -> Option<Vec<u8>> {
+    let .Some(g) = AesGcm.new(key) else { return .None }
+    let size = full.len() - 16
+    let out = full[0..size].to_vec()
+    if g.open(nonce_of(nonce), aad, mut out, full[size..full.len()]) {
+        .Some(out)
+    } else {
+        assert out == Vec.filled(size, 0u8)
+        .None
+    }
+}
+
+test "seal is what std.crypto gives, for every length up to some batches" {
+    for key_len in [16u64, 32] {
+        let key: Vec<u8> = Vec.filled(key_len, 7u8)
+        let nonce: Vec<u8> = Vec.filled(12, 3u8)
+        let data: Vec<u8> = Vec.filled(600, 0x5au8)
+        for len in 0..601 {
+            assert sealed(key, nonce, data[0..len % 40], data[0..len]) == standard(key, nonce, data[0..len % 40], data[0..len])
+        }
+    }
+}
+
+test "seal is what std.crypto gives, and open undoes it" {
+    verify.property(seed: 8, trials: 200) { mut t =>
+        let key = fill(mut t, [16u64, 32][t.pick(2)])
+        let nonce = fill(mut t, 12)
+        let aad = t.bytes(64)
+        let data = t.bytes(1500)
+        match sealed(key, nonce, aad, data) {
+            .Some(full) => standard(key, nonce, aad, data) == .Some(full.clone())
+                && opened(key, nonce, aad, full) == .Some(data.clone()),
+            .None => false,
+        }
+    }
+}
+
+test "one flipped bit anywhere makes open refuse" {
+    let key: Vec<u8> = Vec.filled(16, 0x11u8)
+    let nonce: Vec<u8> = Vec.filled(12, 0x22u8)
+    let aad: Vec<u8> = Vec.filled(13, 0x33u8)
+    let .Some(full) = sealed(key, nonce, aad, Vec.filled(281, 0x44u8)) else { assert false; return }
+    let parts = [key.clone(), nonce.clone(), aad.clone(), full.clone()]
+    for part in 0..4 {
+        for bit in 0..8 * parts[part].len() {
+            let changed = [key.clone(), nonce.clone(), aad.clone(), full.clone()]
+            changed[part][bit / 8] ^= 1u8 << (bit % 8).to_u8()
+            assert opened(changed[0], changed[1], changed[2], changed[3]) == .None
+        }
+    }
+}
+
+test "a short tag is refused" {
+    let .Some(g) = AesGcm.new(Vec.filled(16, 0u8)) else { assert false; return }
+    let data: Vec<u8> = Vec.filled(20, 1u8)
+    let tag = g.seal([0; 12], [], mut data)
+    assert !g.open([0; 12], [], mut data, tag[0..15])
+}
+
+/// Algorithm 1 of SP 800-38D, one bit at a time: the product of two blocks.
+priv fn defined(x_high: u64, x_low: u64, y_high: u64, y_low: u64) -> (u64, u64) {
+    let z_high: u64 = 0
+    let z_low: u64 = 0
+    let v_high = y_high
+    let v_low = y_low
+    for i in 0..128 {
+        let bit = if i < 64 { x_high >> (63 - i) } else { x_low >> (127 - i) }
+        if bit & 1 == 1 {
+            z_high ^= v_high
+            z_low ^= v_low
+        }
+        let carry = v_low & 1
+        v_low = (v_low >> 1) | (v_high << 63)
+        v_high >>= 1
+        if carry == 1 {
+            v_high ^= 0xe100000000000000
+        }
+    }
+    (z_high, z_low)
+}
+
+test "GHASH multiplies as SP 800-38D says" {
+    verify.property(seed: 9, trials: 1000) { mut t =>
+        let words = [0u64; 4]
+        for i in 0..4 {
+            words[i] = [t.draw<u64>(), std.u64.MAX, 1, 1u64 << 63][t.pick(4)]
+        }
+        let g = Ghash { h_high: words[0], h_low: words[1], high: 0, low: 0 }
+        let block = [0u8; 16]
+        std.bytes.store_u64_be_slice(mut block, 0, words[2])
+        std.bytes.store_u64_be_slice(mut block, 8, words[3])
+        g.update(block)
+        (g.high, g.low) == defined(words[2], words[3], words[0], words[1])
+    }
+}
