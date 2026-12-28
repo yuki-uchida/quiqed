@@ -59,7 +59,13 @@ pub struct Header<'a> {
 impl<'a> Header<'a> {
     // Apply an already-unmasked first byte (the caller performs header protection removal).
     // This checks reserved bits, re-reads the packet number length, and moves payload_offset.
-    pub fn with_unmasked_first(&self, first: u8) -> Result<Header<'a>, PacketError> {
+    #[total]
+    pub fn with_unmasked_first(&self, first: u8) -> Result<Header<'a>, PacketError>
+        ensures {
+            (h : _) → result ≡ Ok h → specs.Unmasked self.now.pn_offset self.now.packet_end
+            h.pn_offset h.pn_len h.payload_offset h.packet_end
+        }
+    {
         match self.kind {
             PacketType::Initial | PacketType::ZeroRtt | PacketType::Handshake => {
                 if first & 0xf0 != self.first & 0xf0 {
@@ -110,17 +116,26 @@ pub struct HeaderParams<'a> {
     pub key_phase: bool,
 }
 
-fn read_u32(datagram: &[u8], at: usize) -> u32 {
+#[total]
+fn read_u32(datagram: &[u8], at: usize) -> u32
+    requires inside { at + 4 ≤ length datagram.now }
+{
     ((datagram[at] as u32) << 24)
         | ((datagram[at + 1] as u32) << 16)
         | ((datagram[at + 2] as u32) << 8)
         | datagram[at + 3] as u32
 }
 
+#[total]
 fn read_cids<'a>(
     datagram: &'a [u8],
     at: &mut usize,
-) -> Result<(&'a [u8], &'a [u8]), PacketError> {
+) -> Result<(&'a [u8], &'a [u8]), PacketError>
+    ensures read {
+        (d s : _) → result ≡ Ok (d, s) → (length d.now ≤ 20) × (length s.now ≤ 20)
+        × (at.new ≡ at.old + 2 + length d.now + length s.now) × (at.new ≤ length datagram.now)
+    }
+{
     if *at >= datagram.len() {
         return Err(PacketError::Truncated);
     }
@@ -150,11 +165,22 @@ fn read_cids<'a>(
     Ok((dcid, scid))
 }
 
+#[total]
 fn parse_version_negotiation<'a>(
     datagram: &'a [u8],
     offset: usize,
     first: u8,
-) -> Result<Header<'a>, PacketError> {
+) -> Result<Header<'a>, PacketError>
+    requires inside { offset + 5 ≤ length datagram.now }
+    ensures offsets {
+        (h : _) → result ≡ Ok h → specs.Offsets offset (length datagram.now)
+        h.pn_offset h.pn_len h.payload_offset h.packet_end (length h.dcid.now) (length h.scid.now)
+    }
+    ensures negotiation {
+        (h : _) → result ≡ Ok h → h.kind ≡ Rattle.proved.types.VersionNegotiation
+        → offset + 7 + length h.dcid.now + length h.scid.now ≤ length datagram.now
+    }
+{
     let mut at = offset + 5;
     let (dcid, scid) = read_cids(datagram, &mut at)?;
     if (datagram.len() - at) % 4 != 0 {
@@ -177,11 +203,22 @@ fn parse_version_negotiation<'a>(
     })
 }
 
+#[total]
 fn parse_long<'a>(
     datagram: &'a [u8],
     offset: usize,
     first: u8,
-) -> Result<Header<'a>, PacketError> {
+) -> Result<Header<'a>, PacketError>
+    requires inside { offset < length datagram.now }
+    ensures offsets {
+        (h : _) → result ≡ Ok h → specs.Offsets offset (length datagram.now)
+        h.pn_offset h.pn_len h.payload_offset h.packet_end (length h.dcid.now) (length h.scid.now)
+    }
+    ensures negotiation {
+        (h : _) → result ≡ Ok h → h.kind ≡ Rattle.proved.types.VersionNegotiation
+        → offset + 7 + length h.dcid.now + length h.scid.now ≤ length datagram.now
+    }
+{
     if datagram.len() - offset < 5 {
         return Err(PacketError::Truncated);
     }
@@ -263,12 +300,23 @@ fn parse_long<'a>(
     })
 }
 
+#[total]
 fn parse_short<'a>(
     datagram: &'a [u8],
     offset: usize,
     first: u8,
     local_cid_len: usize,
-) -> Result<Header<'a>, PacketError> {
+) -> Result<Header<'a>, PacketError>
+    requires inside { offset < length datagram.now }
+    ensures offsets {
+        (h : _) → result ≡ Ok h → specs.Offsets offset (length datagram.now)
+        h.pn_offset h.pn_len h.payload_offset h.packet_end (length h.dcid.now) (length h.scid.now)
+    }
+    ensures negotiation {
+        (h : _) → result ≡ Ok h → h.kind ≡ Rattle.proved.types.VersionNegotiation
+        → offset + 7 + length h.dcid.now + length h.scid.now ≤ length datagram.now
+    }
+{
     // Header protection for short headers leaves the header form, fixed bit and spin bit intact.
     if first & 0x40 == 0 {
         return Err(PacketError::FixedBit);
@@ -304,12 +352,23 @@ fn parse_short<'a>(
 // Parse one packet from a UDP datagram at `offset`.  `local_cid_len` is only used for a
 // short header, whose destination connection ID length is not on the wire.
 // The first byte is treated as still protected: low reserved/packet-number-length bits are
-// returned raw and are never validated here.  pn_offset and packet_end do not depend on them.
+// returned raw and are never validated here.  pn_offset and packet_end do not depend on them,
+// so payload_offset can lie past packet_end until with_unmasked_first has checked it.
+#[total]
 pub fn parse(
     datagram: &[u8],
     offset: usize,
     local_cid_len: usize,
-) -> Result<Header<'_>, PacketError> {
+) -> Result<Header<'_>, PacketError>
+    ensures offsets {
+        (h : _) → result ≡ Ok h → specs.Offsets offset (length datagram.now)
+        h.pn_offset h.pn_len h.payload_offset h.packet_end (length h.dcid.now) (length h.scid.now)
+    }
+    ensures negotiation {
+        (h : _) → result ≡ Ok h → h.kind ≡ Rattle.proved.types.VersionNegotiation
+        → offset + 7 + length h.dcid.now + length h.scid.now ≤ length datagram.now
+    }
+{
     if offset >= datagram.len() {
         return Err(PacketError::Truncated);
     }
@@ -321,7 +380,10 @@ pub fn parse(
     }
 }
 
-pub fn pn_len_from_first(first: u8) -> usize {
+#[total]
+pub fn pn_len_from_first(first: u8) -> usize
+    ensures { result ≡ first % 4 + 1 }
+{
     (first & 3) as usize + 1
 }
 
