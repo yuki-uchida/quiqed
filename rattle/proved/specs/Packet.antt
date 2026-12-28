@@ -1,0 +1,59 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List, ◌++◌
+from native.List use drop, length
+from Rattle.proved.specs.Number use low_bytes, number
+from std.Option use Option, some, none
+from std.Path use refl, ◌≡◌
+
+-- RFC 9000, section 17.1 and appendix A. A packet number is below 2^62 and is sent as its
+-- lowest 1 to 4 bytes.
+
+-- The number that is next: one more than `largest`, or 0 when there is none yet.
+abbrev pub expected_pn : (largest : Option ℕ) → ℕ
+expected_pn none = 0
+expected_pn (some largest) = largest + 1
+
+-- Appendix A.2: the shortest length of which half the range covers every number from the
+-- first unacknowledged one up to `pn`. None if `pn` is acknowledged or 4 bytes are too few.
+abbrev pub pn_length : (pn : ℕ) → (largest_acked : Option ℕ) → Option ℕ
+pn_length pn largest_acked =
+  let first = expected_pn largest_acked in
+  cond (ltb pn 4611686018427387904 && leb first pn && ltb pn (first + 2147483648))
+    (some (cond (ltb pn (first + 128)) 1
+      (cond (ltb pn (first + 32768)) 2 (cond (ltb pn (first + 8388608)) 3 4))))
+    none
+
+-- Appendix A.3: `pn` can be rebuilt from `pn_len` bytes if it is above the expected number
+-- minus half the range of those bytes, and at most the expected number plus that half.
+abbrev pub InWindow : (largest : Option ℕ) → (pn_len pn : ℕ) → Type 0
+InWindow largest pn_len pn =
+  (1 ≤ pn_len) × (pn_len ≤ 4) × (pn < 4611686018427387904)
+    × (expected_pn largest ≤ 4611686018427387904)
+    × (expected_pn largest < pn + 2 ^ (8 * pn_len - 1))
+    × (pn ≤ expected_pn largest + 2 ^ (8 * pn_len - 1))
+
+-- The examples of appendix A.2: 16 bits for one number, 24 for a later one.
+sixteen_bits : pn_length 11295746 (some 11266227) ≡ some 2
+sixteen_bits = refl
+twenty_four_bits : pn_length 11331838 (some 11266227) ≡ some 3
+twenty_four_bits = refl
+
+-- A packet number of `pn_len` bytes can be written into `room` bytes.
+abbrev pub pn_fits : (pn pn_len room : ℕ) → Bool
+pn_fits pn pn_len room =
+  ltb pn 4611686018427387904 && leb 1 pn_len && leb pn_len 4 && leb pn_len room
+
+abbrev pub encoded_pn_length : (pn pn_len room : ℕ) → Option ℕ
+encoded_pn_length pn pn_len room = cond (pn_fits pn pn_len room) (some pn_len) none
+
+-- Its lowest `pn_len` bytes over the start of the buffer, or the buffer as it was.
+abbrev pub encoded_pn : (pn pn_len : ℕ) → (old : List ℕ) → List ℕ
+encoded_pn pn pn_len old =
+  cond (pn_fits pn pn_len (length old)) (low_bytes pn_len pn ++ drop pn_len old) old
+
+-- The number that 1 to 4 bytes hold in network order.
+abbrev pub truncated_pn : (bytes : List ℕ) → Option ℕ
+truncated_pn bytes =
+  cond (leb 1 (length bytes) && leb (length bytes) 4) (some (number 0 bytes)) none
