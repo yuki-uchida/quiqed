@@ -1,0 +1,396 @@
+#![dialect(Rust)]
+// Two drivers in two threads over UDP on 127.0.0.1.
+
+// The list of rattle/engine.rt, with the stand-in for TLS that the library does not have.
+mod engine {
+    pub mod acks;
+    pub mod buffers;
+    pub mod cids;
+    pub mod connection;
+    pub mod connection_net;
+    mod connection_receive;
+    mod connection_send;
+    pub mod core;
+    pub mod crypto;
+    pub mod encode;
+    pub mod fake_crypto;
+    pub mod frames;
+    pub mod packet;
+    pub mod params;
+    pub mod path_frames;
+    pub mod ranges;
+    pub mod recovery;
+    pub mod stream;
+    pub mod streams;
+}
+mod net;
+
+use crate::engine::connection::{Config, Event};
+use crate::engine::connection_net::{pattern, Rng};
+use crate::engine::crypto::Side;
+use crate::engine::fake_crypto::FakeCrypto;
+use crate::engine::streams::{Dir, Read, StreamEvent};
+use crate::net::endpoint::{Address, Endpoint, Handle};
+use crate::net::udp::Driver;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+const SIZE: usize = 20_000_000;
+const SECOND: u64 = 1_000_000;
+
+fn config() -> Config {
+    let mut c = Config::new();
+    c.max_paths = 2;
+    c.params.max_idle_timeout = 30_000;
+    c
+}
+
+fn random_cid(rng: &mut Rng) -> Vec<u8> {
+    (0..8).map(|_| rng.next() as u8).collect()
+}
+
+fn loopback(port: u16) -> Address {
+    let mut ip = [0u8; 16];
+    ip[10] = 0xff;
+    ip[11] = 0xff;
+    ip[12] = 127;
+    ip[15] = 1;
+    Address { ip, port }
+}
+
+// Sends `data` on every stream that a client opens.
+fn serve(listening: Sender<Address>, stop: Arc<AtomicBool>, data: Arc<Vec<u8>>) {
+    let mut driver: Driver<FakeCrypto> = Driver::new(Endpoint::new(Some(config())));
+    let socket = driver.bind("127.0.0.1:0").unwrap();
+    listening
+        .send(driver.local_address(socket).unwrap())
+        .unwrap();
+    let mut rng = Rng::new(99);
+    let mut seed = 500;
+    // Handle, stream and how much of the data it has taken.
+    let mut sending: Vec<(Handle, u64, usize)> = Vec::new();
+    while !stop.load(Ordering::SeqCst) {
+        let until = driver.now() + SECOND / 10;
+        driver.step(until).unwrap();
+        let now = driver.now();
+        let endpoint = driver.endpoint();
+        while let Some(attempt) = endpoint.incoming(random_cid(&mut rng)) {
+            seed += 1;
+            let crypto = FakeCrypto::new(
+                Side::Server,
+                attempt.params.clone(),
+                &attempt.original,
+                seed,
+            );
+            endpoint.accept(attempt, crypto, now);
+        }
+        while let Some((handle, event)) = endpoint.event() {
+            if let Event::Stream(StreamEvent::Opened(dir)) = event {
+                let conn = endpoint.connection(handle).unwrap();
+                while let Some(id) = conn.streams().accept(dir) {
+                    sending.push((handle, id, 0));
+                }
+            }
+        }
+        for (handle, id, sent) in &mut sending {
+            if let Some(conn) = endpoint.connection(*handle) {
+                while *sent < data.len() {
+                    match conn.streams().write(*id, &data[*sent..]) {
+                        Ok(written) if written > 0 => *sent += written,
+                        _ => break,
+                    }
+                }
+                if *sent == data.len() && conn.streams().finish(*id).is_ok() {
+                    *sent += 1;
+                }
+            }
+        }
+    }
+}
+
+// A link between a client and the server that can be cut.
+const PASSING: u8 = 0;
+const SILENT: u8 = 1;
+const CLOSED: u8 = 2;
+
+struct Relay {
+    front: Address,
+    state: Arc<AtomicU8>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Relay {
+    fn new(server: SocketAddr) -> Relay {
+        let front = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let back = UdpSocket::bind("127.0.0.1:0").unwrap();
+        front
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        back.set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let address = loopback(front.local_addr().unwrap().port());
+        let state = Arc::new(AtomicU8::new(PASSING));
+        let client: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+        let mut threads = Vec::new();
+        for upwards in [true, false] {
+            let from = if upwards {
+                front.try_clone()
+            } else {
+                back.try_clone()
+            }
+            .unwrap();
+            let to = if upwards {
+                back.try_clone()
+            } else {
+                front.try_clone()
+            }
+            .unwrap();
+            let state = state.clone();
+            let client = client.clone();
+            threads.push(thread::spawn(move || {
+                let mut buffer = vec![0u8; 2048];
+                while state.load(Ordering::SeqCst) != CLOSED {
+                    let (n, source) = match from.recv_from(&mut buffer) {
+                        Ok(received) => received,
+                        Err(_) => continue,
+                    };
+                    let target = if upwards {
+                        *client.lock().unwrap() = Some(source);
+                        Some(server)
+                    } else {
+                        *client.lock().unwrap()
+                    };
+                    if let (Some(target), true) = (target, state.load(Ordering::SeqCst) == PASSING)
+                    {
+                        let _ = to.send_to(&buffer[..n], target);
+                    }
+                }
+            }));
+        }
+        Relay {
+            front: address,
+            state,
+            threads,
+        }
+    }
+
+    fn set(&mut self, state: u8) {
+        self.state.store(state, Ordering::SeqCst);
+        if state == CLOSED {
+            for thread in self.threads.drain(..) {
+                thread.join().unwrap();
+            }
+        }
+    }
+}
+
+struct Client {
+    driver: Driver<FakeCrypto>,
+    handle: Handle,
+    stream: Option<u64>,
+    received: usize,
+    done: bool,
+}
+
+impl Client {
+    // One socket per address of the server; the second one opens a second path.
+    fn connect(servers: &[Address], seed: u64) -> Client {
+        let mut driver: Driver<FakeCrypto> = Driver::new(Endpoint::new(None));
+        for _ in servers {
+            driver.bind("127.0.0.1:0").unwrap();
+        }
+        let mut rng = Rng::new(seed);
+        let start =
+            Endpoint::<FakeCrypto>::prepare(&config(), random_cid(&mut rng), random_cid(&mut rng));
+        let crypto = FakeCrypto::new(Side::Client, start.params.clone(), &start.original, seed);
+        let now = driver.now();
+        let handle = driver
+            .endpoint()
+            .connect(config(), start, crypto, 0, servers[0], now);
+        Client {
+            driver,
+            handle,
+            stream: None,
+            received: 0,
+            done: false,
+        }
+    }
+
+    // One step, and what the application does about it.
+    fn step(&mut self, servers: &[Address], data: &[u8], until: u64) {
+        self.driver.step(until).unwrap();
+        let now = self.driver.now();
+        let handle = self.handle;
+        let endpoint = self.driver.endpoint();
+        let mut ready = false;
+        while let Some((_, event)) = endpoint.event() {
+            match event {
+                Event::Connected => ready = servers.len() == 1,
+                Event::PathAvailable if servers.len() == 2 => {
+                    endpoint.open_path(now, handle, 1, servers[1]).unwrap();
+                }
+                Event::PathOpened(_) => ready = true,
+                Event::Closed(reason) => panic!("closed: {:?}", reason),
+                _ => {}
+            }
+        }
+        let conn = endpoint.connection(handle).unwrap();
+        if ready && self.stream.is_none() {
+            let id = conn.streams().open(Dir::Bi).unwrap();
+            assert!(conn.streams().write(id, b"?") == Ok(1));
+            conn.streams().finish(id).unwrap();
+            self.stream = Some(id);
+        }
+        if let Some(id) = self.stream {
+            let mut buffer = vec![0u8; 65536];
+            while !self.done {
+                match conn.streams().read(id, &mut buffer) {
+                    Ok(Read::Data(n)) => {
+                        assert!(
+                            buffer[..n] == data[self.received..self.received + n],
+                            "wrong bytes"
+                        );
+                        self.received += n;
+                    }
+                    Ok(Read::Finished) => self.done = true,
+                    _ => break,
+                }
+            }
+        }
+    }
+
+    fn path_bytes(&mut self) -> Vec<u64> {
+        let conn = self.driver.endpoint().connection(self.handle).unwrap();
+        conn.paths().iter().map(|p| p.bytes_received).collect()
+    }
+}
+
+// Receives everything; with relays, the one that carries more is cut after a quarter.
+fn fetch(
+    client: &mut Client,
+    servers: &[Address],
+    data: &[u8],
+    mut cut: Option<(&mut [Relay; 2], u8)>,
+) -> f64 {
+    let start = client.driver.now();
+    while !client.done {
+        client.step(servers, data, start + 60 * SECOND);
+        assert!(
+            client.driver.now() < start + 60 * SECOND,
+            "{} bytes in a minute",
+            client.received
+        );
+        if client.received > SIZE / 4 {
+            if let Some((relays, state)) = cut.take() {
+                let bytes = client.path_bytes();
+                let busier = if bytes[0] >= bytes[1] { 0 } else { 1 };
+                assert!(bytes[busier] > 1_000_000, "{:?}", bytes);
+                println!(
+                    "cutting path {} of {:?} at {} bytes",
+                    busier, bytes, client.received
+                );
+                relays[busier].set(state);
+            }
+        }
+    }
+    assert!(client.received == SIZE);
+    (client.driver.now() - start) as f64 / SECOND as f64
+}
+
+fn close(client: &mut Client) {
+    let now = client.driver.now();
+    let handle = client.handle;
+    client
+        .driver
+        .endpoint()
+        .connection(handle)
+        .unwrap()
+        .close(now, 0, b"");
+    client.driver.step(now).unwrap();
+}
+
+// Processor time that this process has used, in milliseconds.
+fn processor_time() -> f64 {
+    let script = format!(
+        "(Get-Process -Id {}).TotalProcessorTime.TotalMilliseconds",
+        std::process::id()
+    );
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .output()
+        .expect("powershell");
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .replace(",", ".")
+        .parse()
+        .expect("a number")
+}
+
+// An open connection with nothing to do costs no processor time.
+fn idle(client: &mut Client, servers: &[Address], data: &[u8]) {
+    let settled = client.driver.now() + SECOND / 2;
+    while client.driver.now() < settled {
+        client.step(servers, data, settled);
+    }
+    let used = processor_time();
+    let start = client.driver.now();
+    let mut steps = 0;
+    while client.driver.now() < start + SECOND {
+        client.step(servers, data, start + SECOND);
+        steps += 1;
+    }
+    let took = client.driver.now() - start;
+    let used = processor_time() - used;
+    println!(
+        "idle for {} ms: {} steps, {} ms of processor time",
+        took / 1000,
+        steps,
+        used
+    );
+    assert!(took < SECOND * 3 / 2 && steps <= 10 && used < 200.0);
+}
+
+fn main() {
+    let data = Arc::new(pattern(7, SIZE));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (listening, listens) = channel();
+    let server = {
+        let stop = stop.clone();
+        let data = data.clone();
+        thread::spawn(move || serve(listening, stop, data))
+    };
+    let address = listens.recv().unwrap();
+
+    let direct = [address];
+    let mut client = Client::connect(&direct, 1);
+    let took = fetch(&mut client, &direct, &data, None);
+    println!("one path: {:.1} MB/s", SIZE as f64 / 1e6 / took);
+    idle(&mut client, &direct, &data);
+    close(&mut client);
+    drop(client);
+
+    let target: SocketAddr = format!("127.0.0.1:{}", address.port).parse().unwrap();
+    for (name, state, seed) in [("silenced", SILENT, 2), ("closed", CLOSED, 3)] {
+        let mut relays = [Relay::new(target), Relay::new(target)];
+        let servers = [relays[0].front, relays[1].front];
+        let mut client = Client::connect(&servers, seed);
+        let took = fetch(&mut client, &servers, &data, Some((&mut relays, state)));
+        println!(
+            "two paths, one {}: {:.1} MB/s",
+            name,
+            SIZE as f64 / 1e6 / took
+        );
+        close(&mut client);
+        for relay in &mut relays {
+            relay.set(CLOSED);
+        }
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    println!("net_udp ok");
+}

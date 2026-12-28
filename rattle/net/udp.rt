@@ -1,0 +1,204 @@
+// Sockets and the clock for an endpoint. One thread per socket only waits for datagrams and
+// hands them over; all connections run in the thread that calls `step`. See docs/endpoint.md.
+use std::io;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use super::endpoint::{Address, Endpoint};
+use crate::engine::crypto::Crypto;
+
+// Datagrams under way between the reading threads and `step`.
+const QUEUE: usize = 1024;
+// Most datagrams that one step takes, and sends, so that neither direction holds up the other.
+const BATCH: usize = 256;
+// How long a reading thread takes at most to notice that its driver is gone.
+const NOTICE: Duration = Duration::from_millis(100);
+
+type Arrival = io::Result<(u32, SocketAddr, Vec<u8>)>;
+
+struct Socket {
+    udp: UdpSocket,
+    ipv4: bool,
+    reader: Option<JoinHandle<()>>,
+}
+
+pub struct Driver<C: Crypto> {
+    endpoint: Endpoint<C>,
+    sockets: Vec<Socket>,
+    deliver: SyncSender<Arrival>,
+    arrivals: Receiver<Arrival>,
+    stop: Arc<AtomicBool>,
+    start: Instant,
+    out: Vec<u8>,
+}
+
+fn address(from: SocketAddr) -> Address {
+    let ip = match from.ip() {
+        IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+        IpAddr::V6(ip) => ip,
+    };
+    Address {
+        ip: ip.octets(),
+        port: from.port(),
+    }
+}
+
+// An IPv4 socket takes the plain form only.
+fn socket_address(to: Address, ipv4: bool) -> SocketAddr {
+    let ip = Ipv6Addr::from(to.ip);
+    match ip.to_ipv4_mapped() {
+        Some(mapped) if ipv4 => SocketAddr::new(IpAddr::V4(mapped), to.port),
+        _ => SocketAddr::new(IpAddr::V6(ip), to.port),
+    }
+}
+
+fn read(udp: UdpSocket, socket: u32, deliver: SyncSender<Arrival>, stop: Arc<AtomicBool>) {
+    let mut buffer = vec![0u8; 65536];
+    while !stop.load(Ordering::SeqCst) {
+        let arrival = match udp.recv_from(&mut buffer) {
+            Ok((n, from)) => Ok((socket, from, buffer[..n].to_vec())),
+            // Nothing yet, or Windows telling what became of an earlier datagram: a closed port
+            // (WSAECONNRESET) or an expired TTL (WSAENETRESET).
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::Interrupted
+                ) || e.raw_os_error() == Some(10052) =>
+            {
+                continue
+            }
+            Err(e) => {
+                // An error that stays must not keep the processor busy.
+                thread::sleep(NOTICE);
+                Err(e)
+            }
+        };
+        if deliver.send(arrival).is_err() {
+            break;
+        }
+    }
+}
+
+impl<C: Crypto> Driver<C> {
+    pub fn new(endpoint: Endpoint<C>) -> Driver<C> {
+        let (deliver, arrivals) = sync_channel(QUEUE);
+        Driver {
+            endpoint,
+            sockets: Vec::new(),
+            deliver,
+            arrivals,
+            stop: Arc::new(AtomicBool::new(false)),
+            start: Instant::now(),
+            out: Vec::new(),
+        }
+    }
+
+    pub fn bind(&mut self, address: &str) -> io::Result<u32> {
+        let udp = UdpSocket::bind(address)?;
+        let ipv4 = udp.local_addr()?.is_ipv4();
+        udp.set_read_timeout(Some(NOTICE))?;
+        let reading = udp.try_clone()?;
+        let number = self.sockets.len() as u32;
+        let deliver = self.deliver.clone();
+        let stop = self.stop.clone();
+        let reader = thread::spawn(move || read(reading, number, deliver, stop));
+        self.sockets.push(Socket {
+            udp,
+            ipv4,
+            reader: Some(reader),
+        });
+        Ok(number)
+    }
+
+    pub fn local_address(&self, socket: u32) -> io::Result<Address> {
+        let socket = self
+            .sockets
+            .get(socket as usize)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        Ok(address(socket.udp.local_addr()?))
+    }
+
+    // Microseconds since the driver was made.
+    pub fn now(&self) -> u64 {
+        self.start.elapsed().as_micros() as u64
+    }
+
+    pub fn endpoint(&mut self) -> &mut Endpoint<C> {
+        &mut self.endpoint
+    }
+
+    // Waits until a datagram arrives, a timer is due or `until` comes, then handles what
+    // arrived and sends what there is to send.
+    pub fn step(&mut self, until: u64) -> io::Result<()> {
+        let seen = self.endpoint.waiting_events();
+        self.send();
+        let deadline = self.endpoint.timeout().map_or(until, |at| at.min(until));
+        let wait = deadline.saturating_sub(self.now());
+        // What the application has not heard of yet does not wait either.
+        let mut next = if wait == 0 || self.endpoint.waiting_events() > seen {
+            self.arrivals.try_recv().ok()
+        } else {
+            self.arrivals
+                .recv_timeout(Duration::from_micros(wait.min(3_600_000_000)))
+                .ok()
+        };
+        let mut taken = 0;
+        let mut failed = Ok(());
+        while let Some(arrival) = next {
+            match arrival {
+                Ok((socket, from, mut datagram)) => {
+                    let now = self.now();
+                    self.endpoint
+                        .receive(now, socket, address(from), &mut datagram);
+                }
+                Err(e) => failed = Err(e),
+            }
+            taken += 1;
+            next = if taken < BATCH {
+                self.arrivals.try_recv().ok()
+            } else {
+                None
+            };
+        }
+        let now = self.now();
+        self.endpoint.on_timeout(now);
+        self.send();
+        failed
+    }
+
+    fn send(&mut self) {
+        for _ in 0..BATCH {
+            let now = self.now();
+            let (socket, to) = match self.endpoint.transmit(now, &mut self.out) {
+                Some(next) => next,
+                None => return,
+            };
+            if let Some(socket) = self.sockets.get(socket as usize) {
+                // A datagram that cannot be sent is a lost one.
+                let _ = socket
+                    .udp
+                    .send_to(&self.out, socket_address(to, socket.ipv4));
+            }
+        }
+    }
+}
+
+impl<C: Crypto> Drop for Driver<C> {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Frees a reading thread that waits for room in the queue.
+        self.arrivals = sync_channel(1).1;
+        for socket in &mut self.sockets {
+            if let Some(reader) = socket.reader.take() {
+                let _ = reader.join();
+            }
+        }
+    }
+}
