@@ -21,6 +21,8 @@ PACKAGE = HERE / "proved"
 # A source of the package -> the file below rattle/ that is made from it.
 DERIVED = {"src/core.rt": "engine/core.rt", "src/packet.rt": "engine/packet.rt",
            "src/ranges.rt": "engine/ranges.rt",
+           "src/frames.rt": "engine/frames.rt", "src/path_frames.rt": "engine/path_frames.rt",
+           "src/stream.rt": "engine/stream.rt",
            "src/field25519.rt": "crypto/field25519.rt"}
 DISTRIBUTION = "quiqed"
 RATTLE = "/opt/rattle/rattle-x86_64-linux"
@@ -45,6 +47,13 @@ MUTATIONS = [
     ("src/packet.rt", "if dcid_len > MAX_CID_LEN {", "if dcid_len > MAX_CID_LEN + 1 {"),
     ("src/packet.rt", "pn_len > self.packet_end - self.pn_offset {", "pn_len > self.packet_end - self.pn_offset + 1 {"),
     ("src/packet.rt", "if rest.len() < RETRY_TAG_LEN {", "if rest.len() + 1 < RETRY_TAG_LEN {"),
+    ("src/frames.rt", "if first_range > largest {", "if first_range > largest + 1 {"),
+    ("src/frames.rt", "if cid_len < 1 || cid_len > 20 {", "if cid_len < 1 || cid_len > 21 {"),
+    ("src/frames.rt", "take_slice(input, &mut at, 16)?;", "take_slice(input, &mut at, 8)?;"),
+    ("src/frames.rt", "if len > (input.len() - *at) as u64 {", "if len > input.len() as u64 {"),
+    ("src/frames.rt", "Ok((Frame::Datagram(data), input.len()))", "Ok((Frame::Datagram(data), input.len() + 1))"),
+    ("src/path_frames.rt", "if *at >= input.len() {", "if *at > input.len() {"),
+    ("src/stream.rt", "if len > (input.len() - at) as u64 {", "if len > input.len() as u64 {"),
     ("src/ranges.rt", "if self.ranges[mid].1 < n {", "if self.ranges[mid].1 <= n {"),
     ("src/ranges.rt", "if n < end => start <= n,", "if n <= end => start <= n,"),
     ("src/ranges.rt", "self.ranges[drop - 1].1;", "self.ranges[drop - 1].0;"),
