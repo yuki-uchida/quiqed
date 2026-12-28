@@ -746,6 +746,8 @@ def ecdsa_numbers(w):
                     "a third number", "trailing byte inside", "r of 49 bytes"])
 
     def edit(made):
+        if cert.signer.kind[0] != "p":
+            return made  # Another change has given it a signer of another kind since.
         first, second = (int.from_bytes(value, "big", signed=True) for _, value in parse(parse(made)[0][1]))
         one, two = integer(first), integer(second)
         if how == "s negated":
@@ -856,15 +858,6 @@ def time_of_question(w):
     return f"asked at a limit of {cert.label} {offset:+}"
 
 
-def synthetic(spki, kind):
-    """A key that is only ever read, never used to sign."""
-    class Given:
-        pass
-    given = Given()
-    given.spki, given.kind = spki, kind
-    return given
-
-
 def odd_key(w):
     r = w.r
     modulus = lambda size: (1 << size - 1) | int.from_bytes(hashlib.shake_256(f"{size}".encode()).digest(size // 8 + 1), "big") % (1 << size - 1) | 1
@@ -909,9 +902,7 @@ def odd_key(w):
 def public_key(w):
     cert = w.pick()
     spki, text = odd_key(w)
-    kind = cert.key.kind
     cert.fields["spki"] = spki
-    cert.key = synthetic(spki, kind) if cert is w.leaf else cert.key
     return f"{cert.label}: {text}"
 
 
@@ -1417,11 +1408,12 @@ def tree(data, wrapped=False):
     nodes = []
     for tag, value in parse(data):
         inner = value
-        if tag & 0x20:
-            inner = tree(value)
-        elif tag == 4 and value[:1] in (b"\x30", b"\x03", b"\x04"):
+        if tag & 0x20 or tag == 4 and value[:1] in (b"\x30", b"\x03", b"\x04"):
+            # What another change has broken stays bytes.
             try:
-                inner = tree(value) if flat(tree(value)) == value else value
+                inside = tree(value)
+                if flat(inside) == value:
+                    inner = inside
             except IndexError:
                 pass
         nodes.append([tag, inner])
