@@ -1,0 +1,468 @@
+namespace quiqed.net.udp
+
+// Two drivers with a download between them: on the network of std.sim, where a seed repeats
+// the run, and over 127.0.0.1.
+
+const SECOND: u64 = 1_000_000
+
+priv struct Transfer {
+    client: Driver<quiqed.engine.fake_crypto.FakeCrypto>
+    server: Driver<quiqed.engine.fake_crypto.FakeCrypto>
+    connection: quiqed.net.endpoint.Handle
+    // Bytes that the server sends.
+    size: u64
+    accepted: Option<quiqed.net.endpoint.Handle>
+    // The stream, as soon as each side knows it.
+    asked: Option<u64>
+    answering: Option<u64>
+    written: u64
+    received: u64
+    connected: bool
+    finished: bool
+    wrong: bool
+}
+
+priv fn config(paths: u32) -> quiqed.engine.connection.Config {
+    let c = quiqed.engine.connection.Config.new()
+    c.max_paths = paths
+    c.initial_rtt = 20_000
+    c
+}
+
+priv fn pattern(at: u64) -> u8 {
+    (at % 251).to_u8()
+}
+
+// Both drivers bound, and a client that connects to `peer`, or to the server if there is none.
+priv fn Transfer.start(
+    size: u64,
+    paths: u32,
+    peer: Option<quiqed.net.endpoint.Address>,
+) -> Transfer needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let server_end: quiqed.net.endpoint.Endpoint<quiqed.engine.fake_crypto.FakeCrypto> = quiqed.net.endpoint.Endpoint.new(.Some(config(paths)))
+    let server = Driver.new(move server_end)?
+    errdefer Driver.close(move server)
+    let _ = server.bind("127.0.0.1:0")?
+    let client_end: quiqed.net.endpoint.Endpoint<quiqed.engine.fake_crypto.FakeCrypto> = quiqed.net.endpoint.Endpoint.new(.None)
+    let client = Driver.new(move client_end)?
+    errdefer Driver.close(move client)
+    for _ in 0..paths {
+        let _ = client.bind("127.0.0.1:0")?
+    }
+    let to = match peer {
+        .Some(a) => a,
+        .None => server.local_address(0)?,
+    }
+    let settings = config(paths)
+    let local: Vec<u8> = Vec.filled(8, 1u8)
+    let original: Vec<u8> = Vec.filled(8, 2u8)
+    let start = quiqed.net.endpoint.Endpoint.prepare(settings, move local, move original)
+    let crypto = quiqed.engine.fake_crypto.FakeCrypto.new(.Client, start.params.clone(), start.original.view_of(), 1)
+    let now = client.now()
+    let connection = client.endpoint.connect(move settings, move start, move crypto, 0, to, now)
+    Transfer {
+        client,
+        server,
+        connection,
+        size,
+        accepted: .None,
+        asked: .None,
+        answering: .None,
+        written: 0,
+        received: 0,
+        connected: false,
+        finished: false,
+        wrong: false,
+    }
+}
+
+priv fn Transfer.apps(mut t: Transfer) needs { std.sys.Clock } {
+    if t.server.endpoint.incoming(Vec.filled(8, 3u8)) is .Some(attempt) {
+        let crypto = quiqed.engine.fake_crypto.FakeCrypto.new(.Server, attempt.params.clone(), attempt.original.view_of(), 2)
+        let now = t.server.now()
+        t.accepted = .Some(t.server.endpoint.accept(move attempt, move crypto, now))
+    }
+    while t.server.endpoint.event() is .Some(_) {}
+    while t.client.endpoint.event() is .Some((_, event)) {
+        if event is .Connected {
+            t.connected = true
+        }
+    }
+    if t.connected && t.asked.is_none() {
+        t.asked = t.client.endpoint.connection(t.connection) { (mut c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> Option<u64> =>
+            let id = c.streams.open(.Bi)
+            if id is .Some(stream) {
+                try {
+                    let _ = c.streams.write(stream, b"get")?
+                    c.streams.finish(stream)?
+                } catch {
+                    _ => {}
+                }
+            }
+            id
+        } ?? .None
+    }
+    if t.accepted is .Some(handle) {
+        let size = t.size
+        let written = t.written
+        let answering = t.answering
+        let chunk: Vec<u8> = Vec.filled(65536, 0u8)
+        let next = t.server.endpoint.connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> (Option<u64>, u64) =>
+            let id = match answering {
+                .Some(v) => Option.Some(v),
+                .None => c.streams.accept(.Bi),
+            }
+            let at = written
+            if id is .Some(stream) {
+                while at < size {
+                    let n = std.num.min(size - at, 65536)
+                    for i in 0..n {
+                        chunk[i] = pattern(at + i)
+                    }
+                    let wrote = try { c.streams.write(stream, chunk.view_of()[..n])? } catch { _ => 0 }
+                    at += wrote
+                    if wrote < n {
+                        break
+                    }
+                }
+                if at == size && written < size {
+                    try {
+                        c.streams.finish(stream)?
+                    } catch {
+                        _ => {}
+                    }
+                }
+            }
+            (id, at)
+        }
+        if next is .Some((id, at)) {
+            t.answering = id
+            t.written = at
+        }
+    }
+    if t.asked is .Some(stream) {
+        if !t.finished {
+            let received = t.received
+            let buf: Vec<u8> = Vec.filled(65536, 0u8)
+            let got = t.client.endpoint.connection(t.connection) { (mut c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> (u64, bool, bool) =>
+                let at = received
+                let wrong = false
+                let finished = false
+                while !finished {
+                    let read = try { c.streams.read(stream, mut buf.slice_mut(0, 65536))? } catch { _ => break }
+                    match read {
+                        .Data(n) => {
+                            for i in 0..n {
+                                wrong = wrong || buf[i] != pattern(at + i)
+                            }
+                            at += n
+                        }
+                        .Blocked => break,
+                        .Finished => finished = true,
+                    }
+                }
+                (at, finished, wrong)
+            }
+            if got is .Some((at, finished, wrong)) {
+                t.received = at
+                t.finished = finished
+                t.wrong = t.wrong || wrong
+            }
+        }
+    }
+}
+
+// One turn of both sides without waiting.
+priv fn Transfer.turn(mut t: Transfer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    t.apps()
+    let now = t.client.now()
+    t.client.step(now)?
+    let now = t.server.now()
+    t.server.step(now)?
+}
+
+// Opens the second path from the second socket, once the server has sent the IDs for it.
+priv fn Transfer.second_path(mut t: Transfer) -> bool needs { std.sys.Clock } fails { std.sys.IoError } {
+    let now = t.client.now()
+    let to = t.server.local_address(0)?
+    try {
+        let _ = t.client.endpoint.open_path(now, t.connection, 1, to)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn Transfer.path_bytes(mut t: Transfer) -> Vec<u64> {
+    t.client.endpoint.connection(t.connection) { (mut c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> Vec<u64> =>
+        let out: Vec<u64> = Vec.new()
+        for p in c.paths() {
+            out.push(p.bytes_received)
+        }
+        out
+    } ?? Vec.new()
+}
+
+priv fn Transfer.close(move t: Transfer) needs { std.sys.Net, std.sys.Poll } {
+    let Transfer { client, server, .. } = move t
+    client.close()
+    server.close()
+}
+
+// ---------------------------------------------------------------------------
+// The simulated network
+// ---------------------------------------------------------------------------
+
+// Moves virtual time to the next arrival or deadline.
+priv fn Transfer.advance(t: Transfer) needs { std.sim.NetCtrl, std.sim.ClockCtrl } {
+    let now = std.sim.ClockCtrl.peek_ns()
+    let next = now + 100_000_000
+    if std.sim.NetCtrl.next_delivery_ns() is .Some(at) {
+        next = std.num.min(next, at)
+    }
+    if t.client.endpoint.timeout() is .Some(at) {
+        next = std.num.min(next, at.saturating_mul(1000))
+    }
+    if t.server.endpoint.timeout() is .Some(at) {
+        next = std.num.min(next, at.saturating_mul(1000))
+    }
+    std.sim.Env.advance_ns(std.num.max(next, now + 1000) - now)
+}
+
+priv struct Outcome {
+    received: u64
+    ok: bool
+    // Virtual time taken, in microseconds.
+    time: u64
+    before_cut: Vec<u64>
+    after: Vec<u64>
+}
+
+// A download over a network with delay, jitter and loss. With `cut`, over two paths, the first
+// of which is partitioned in the middle.
+priv fn simulate(seed: u64, size: u64, cut: bool) -> Outcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.ClockCtrl, std.sim.TapeCtrl } fails { std.sys.IoError, std.Malformed } {
+    std.sim.Env.seed(seed)
+    std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 5_000_000, max_jitter_ns: 3_000_000, drop_one_in: 80 })
+    let t = Transfer.start(size, if cut { 2 } else { 1 }, .None)?
+    errdefer Transfer.close(move t)
+    let opened = false
+    let parted = false
+    let before_cut: Vec<u64> = Vec.new()
+    while !t.finished && t.client.now() < 120 * SECOND {
+        t.turn()?
+        if cut && t.connected && !opened {
+            opened = t.second_path()?
+        }
+        if cut && opened && !parted && t.received > size / 4 {
+            before_cut = t.path_bytes()
+            let client = std.sim.Endpoint.loopback(t.client.local_address(0)?.port)
+            let server = std.sim.Endpoint.loopback(t.server.local_address(0)?.port)
+            std.sim.Env.partition_both(client, server)
+            parted = true
+        }
+        t.advance()
+    }
+    let out = Outcome {
+        received: t.received,
+        ok: t.finished && !t.wrong && t.received == size && parted == cut,
+        time: t.client.now(),
+        before_cut,
+        after: t.path_bytes(),
+    }
+    t.close()
+    out
+}
+
+test "a download on a simulated network is the same for the same seed" {
+    provide {
+        std.sim.SimNetStore()
+        std.sim.SimClockStore()
+        std.sim.SimTapeStore()
+        std.sim.SimNet
+        std.sim.SimPoll
+        std.sim.SimClock
+    } {
+        for seed in 1u64..5 {
+            let first = simulate(seed, 200_000, false)?
+            let again = simulate(seed, 200_000, false)?
+            assert first.ok
+            assert first.time == again.time
+        }
+    }
+}
+
+test "a download goes on over the second path when the first is partitioned" {
+    provide {
+        std.sim.SimNetStore()
+        std.sim.SimClockStore()
+        std.sim.SimTapeStore()
+        std.sim.SimNet
+        std.sim.SimPoll
+        std.sim.SimClock
+    } {
+        for seed in 1u64..9 {
+            let out = simulate(seed, 600_000, true)?
+            assert out.ok
+            // The first path carried data before it was cut, and the second carried the rest.
+            assert out.before_cut[0] > 0
+            assert out.after[out.after.len() - 1] > 100_000
+        }
+    }
+}
+
+test "an idle driver sleeps until the time it is given" {
+    provide {
+        std.sim.SimNetStore()
+        std.sim.SimClockStore()
+        std.sim.SimTapeStore()
+        std.sim.SimNet
+        std.sim.SimPoll
+        std.sim.SimClock
+    } {
+        std.sim.Env.seed(1)
+        let t = Transfer.start(1000, 1, .None)?
+        errdefer Transfer.close(move t)
+        while !t.finished {
+            t.turn()?
+            t.advance()
+        }
+        // What is left to acknowledge takes a few turns; after that one step covers the rest.
+        let until = t.client.now() + 5 * SECOND
+        let steps: u64 = 0
+        while t.client.now() < until {
+            t.client.step(until)?
+            steps += 1
+        }
+        assert steps <= 4
+        assert t.client.now() == until
+        t.close()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 127.0.0.1
+// ---------------------------------------------------------------------------
+
+test "20 megabytes over 127.0.0.1" {
+    provide { std.sys.Host } {
+        let t = Transfer.start(20 * 1024 * 1024, 1, .None)?
+        errdefer Transfer.close(move t)
+        let began = std.sys.Clock.now()
+        while !t.finished && t.client.now() < 60 * SECOND {
+            t.turn()?
+        }
+        let ms = (std.sys.Clock.now() - began) / 1_000_000
+        std.sys.Stdio.eprintln("20 MiB, both ends on one thread: $ms ms")
+        assert t.finished && !t.wrong && t.received == t.size
+        t.close()
+    }
+}
+
+test "an idle driver waits in the operating system" {
+    provide { std.sys.Host } {
+        let t = Transfer.start(1000, 1, .None)?
+        errdefer Transfer.close(move t)
+        while !t.finished {
+            t.turn()?
+        }
+        let began = std.sys.Clock.now()
+        let until = t.client.now() + SECOND / 2
+        let steps: u64 = 0
+        while t.client.now() < until {
+            t.client.step(until)?
+            steps += 1
+        }
+        assert std.sys.Clock.now() - began >= 400_000_000
+        assert steps <= 20
+        t.close()
+    }
+}
+
+// Passes datagrams between the client's first socket and the server, as a line that can be cut.
+priv fn relay(
+    socket: std.os.Fd,
+    client: std.sys.SocketAddr,
+    server: std.sys.SocketAddr,
+    mut buf: std.bytes.Bytes,
+    pass: bool,
+) needs { std.sys.Net } {
+    loop {
+        buf.clear()
+        try {
+            let info = std.sys.Net.recv_from(socket, mut buf, 65536)?
+            if pass {
+                let to = if info.addr == server { client } else { server }
+                let _ = std.sys.Net.send_to(socket, to, buf.view_of())?
+            }
+        } catch {
+            e => {
+                if e.kind == .WouldBlock {
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn shut(move socket: Option<std.os.Fd>) needs { std.sys.Net } {
+    if move socket is .Some(fd) {
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn loopback(port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port }
+}
+
+// The first path goes through a relay, which is silenced or closed in the middle; a closed one
+// makes Windows report the port as unreachable.
+priv fn lose_the_relay(close: bool) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let socket: Option<std.os.Fd> = .Some(std.sys.bind_udp(loopback(0))?)
+    errdefer shut(move socket)
+    let port: u16 = 0
+    if socket is .Some(fd) {
+        std.sys.Net.set_nonblocking(fd, true)?
+        port = std.sys.Net.local_port(fd)?
+    }
+    let via = from_socket(loopback(port))
+    let t = Transfer.start(8 * 1024 * 1024, 2, .Some(via))?
+    errdefer Transfer.close(move t)
+    let client = loopback(t.client.local_address(0)?.port)
+    let server = loopback(t.server.local_address(0)?.port)
+    let buf = std.bytes.Bytes.new()
+    let opened = false
+    let cut = false
+    let carried: u64 = 0
+    while !t.finished && t.client.now() < 60 * SECOND {
+        t.turn()?
+        if socket is .Some(fd) {
+            relay(fd, client, server, mut buf, !cut)
+        }
+        if t.connected && !opened {
+            opened = t.second_path()?
+        }
+        if opened && !cut && t.received > t.size / 4 {
+            carried = t.path_bytes()[0]
+            cut = true
+            if close {
+                shut(std.mem.replace(mut socket, .None))
+            }
+        }
+    }
+    assert cut && carried > 0
+    assert t.finished && !t.wrong && t.received == t.size
+    t.close()
+    shut(move socket)
+}
+
+test "a download goes on when one of two sockets is silenced" {
+    provide { std.sys.Host } {
+        lose_the_relay(false)?
+    }
+}
+
+test "a download goes on when one of two sockets is closed" {
+    provide { std.sys.Host } {
+        lose_the_relay(true)?
+    }
+}

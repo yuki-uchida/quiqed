@@ -1,0 +1,242 @@
+namespace quiqed.net.udp
+
+// Connects an endpoint to UDP sockets and a clock; one thread serves every connection
+// (docs/endpoint.md). Only std services are used, so std.sim can stand in for the network.
+
+// How much one step sends or takes from a socket before it turns to the other direction.
+const BURST: u64 = 64
+const DATAGRAM_MAX: u64 = 65536
+// Winsock codes for an earlier datagram that reached nobody.
+const WSAENETRESET: i32 = 10052
+const WSAECONNRESET: i32 = 10054
+
+priv struct Bound {
+    // An IPv4 socket reaches only mapped addresses.
+    v4: bool
+    address: quiqed.net.endpoint.Address
+}
+
+pub struct Driver<C> {
+    pub endpoint: quiqed.net.endpoint.Endpoint<C>
+    sockets: Vec<std.os.Fd>
+    // By socket number, as are `sockets`.
+    bound: Vec<Bound>
+    poller: std.sys.Poller
+    ready: Vec<std.sys.PollEvent>
+    incoming: std.bytes.Bytes
+    outgoing: Vec<u8>
+    // The clock reading at creation, in nanoseconds.
+    start: u64
+}
+
+pub fn Driver.new<C: quiqed.engine.crypto.Crypto>(
+    move endpoint: quiqed.net.endpoint.Endpoint<C>,
+) -> Driver<C> needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    Driver {
+        endpoint,
+        sockets: Vec.new_linear(),
+        bound: Vec.new(),
+        poller,
+        ready: Vec.new(),
+        incoming: std.bytes.Bytes.new(),
+        outgoing: Vec.new(),
+        start: std.sys.Clock.now(),
+    }
+}
+
+// The number of the new socket. Port 0 takes a free one.
+pub fn Driver.bind<C: quiqed.engine.crypto.Crypto>(
+    mut d: Driver<C>,
+    address: str,
+) -> u32 needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
+    let addr = std.sys.SocketAddr.parse(address)?
+    let fd = std.sys.bind_udp(addr)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let local = from_socket(addr)
+    local.port = std.sys.Net.local_port(fd)?
+    let number = d.sockets.len()
+    std.sys.Poll.register(
+        mut d.poller,
+        fd.borrow().raw_fd(),
+        std.sys.Token { raw: number },
+        std.sys.Interest.of(.Readable),
+    )?
+    d.sockets.push_linear(move fd)
+    d.bound.push(Bound { v4: addr is .V4 { .. }, address: local })
+    number.to_u32()
+}
+
+pub fn Driver.local_address<C: quiqed.engine.crypto.Crypto>(
+    d: Driver<C>,
+    socket: u32,
+) -> quiqed.net.endpoint.Address fails { std.sys.IoError } {
+    let .Some(bound) = d.bound.get_view(socket.to_u64()) else { fail std.sys.io_of(std.os.EBADF, "") }
+    bound.address
+}
+
+// Microseconds since the driver was made: the time of its endpoint.
+pub fn Driver.now<C: quiqed.engine.crypto.Crypto>(d: Driver<C>) -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - d.start) / 1000
+}
+
+// Waits until something arrives, a deadline of the endpoint passes or `until` comes, then
+// deals with what arrived and what is to be sent. It does not wait while there is work.
+pub fn Driver.step<C: quiqed.engine.crypto.Crypto>(
+    mut d: Driver<C>,
+    until: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let events = d.endpoint.events.len()
+    let now = d.now()
+    let more = d.flush(now)
+    let wake = match d.endpoint.timeout() {
+        .Some(t) => std.num.min(t, until),
+        .None => until,
+    }
+    // What the flush told the application must not wait for the network.
+    let wait: Option<u64> = if more || d.endpoint.events.len() > events || wake <= now {
+        .Some(0)
+    } else if wake == std.u64.MAX {
+        .None
+    } else {
+        .Some((wake - now).saturating_mul(1000))
+    }
+    // Which socket woke it does not matter: every socket is read, and an empty one says so.
+    let _ = std.sys.Poll.wait(mut d.poller, mut d.ready, wait)?
+    d.drain()?
+    let after = d.now()
+    if d.endpoint.timeout() is .Some(t) {
+        if t <= after {
+            d.endpoint.on_timeout(after)
+        }
+    }
+    let _ = d.flush(after)
+}
+
+pub fn Driver.close<C: quiqed.engine.crypto.Crypto>(move d: Driver<C>) needs { std.sys.Net, std.sys.Poll } {
+    let Driver { sockets, poller, .. } = move d
+    try { std.sys.Poll.close(mut poller)? } catch {
+        // Nothing is left to do with a queue that does not close.
+        _ => {}
+    }
+    Vec.drain_with(move sockets) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+// Sends up to a burst; true when there may be more.
+priv fn Driver.flush<C: quiqed.engine.crypto.Crypto>(mut d: Driver<C>, now: u64) -> bool needs { std.sys.Net } {
+    let sent: u64 = 0
+    while sent < BURST {
+        let .Some((socket, peer)) = d.endpoint.transmit(now, mut d.outgoing) else { return false }
+        d.send(socket, peer)
+        sent += 1
+    }
+    true
+}
+
+// A datagram that cannot be sent counts as lost.
+priv fn Driver.send<C: quiqed.engine.crypto.Crypto>(
+    mut d: Driver<C>,
+    socket: u32,
+    peer: quiqed.net.endpoint.Address,
+) needs { std.sys.Net } {
+    let at = socket.to_u64()
+    let .Some(bound) = d.bound.get_view(at) else { return }
+    let .Some(to) = to_socket(peer, bound.v4) else { return }
+    // A linear Vec is walked: the compiler cannot lower a borrow of one of its elements by index.
+    let number: u64 = 0
+    for fd in d.sockets {
+        if number == at {
+            try {
+                let _ = std.sys.Net.send_to(fd, to, d.outgoing.view_of())?
+            } catch {
+                _ => {}
+            }
+        }
+        number += 1
+    }
+}
+
+// Hands the endpoint up to a burst of datagrams from each socket.
+priv fn Driver.drain<C: quiqed.engine.crypto.Crypto>(
+    mut d: Driver<C>,
+) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let number: u32 = 0
+    for fd in d.sockets {
+        let taken: u64 = 0
+        while taken < BURST {
+            taken += 1
+            d.incoming.clear()
+            let got = try std.sys.Net.recv_from(fd, mut d.incoming, DATAGRAM_MAX)
+            match got {
+                .Ok(info) => {
+                    let now = d.now()
+                    d.endpoint.receive(now, number, from_socket(info.addr), mut d.incoming.slice_mut(0, info.len))
+                }
+                .Err(error) => {
+                    if error.kind == .WouldBlock {
+                        break
+                    }
+                    if !unreachable_report(error.kind) {
+                        fail error
+                    }
+                }
+            }
+        }
+        number += 1
+    }
+}
+
+// Windows reports on a later read that a datagram of ours reached nobody.
+priv fn unreachable_report(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Other { code } => code == std.os.ECONNRESET || code == WSAECONNRESET || code == WSAENETRESET,
+        _ => false,
+    }
+}
+
+// None when a socket of that family cannot reach the address.
+priv fn to_socket(a: quiqed.net.endpoint.Address, v4: bool) -> Option<std.sys.SocketAddr> {
+    if !v4 {
+        return .Some(std.sys.SocketAddr.V6 {
+            ip: std.sys.Ipv6Addr { hi: word(a.ip, 0), lo: word(a.ip, 8) },
+            port: a.port,
+        })
+    }
+    if word(a.ip, 0) != 0 || word(a.ip, 8) >> 32 != 0xffff {
+        return .None
+    }
+    .Some(std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: (word(a.ip, 8) & 0xffff_ffff).to_u32() },
+        port: a.port,
+    })
+}
+
+priv fn from_socket(a: std.sys.SocketAddr) -> quiqed.net.endpoint.Address {
+    match a {
+        .V4 { ip, port } => address(0, (0xffff << 32) | ip.addr.to_u64(), port),
+        .V6 { ip, port, .. } => address(ip.hi, ip.lo, port),
+    }
+}
+
+priv fn address(hi: u64, lo: u64, port: u16) -> quiqed.net.endpoint.Address {
+    let ip = [0u8; 16]
+    let i: u64 = 0
+    while i < 8 {
+        ip[i] = (hi >> (56 - 8 * i)).to_u8()
+        ip[8 + i] = (lo >> (56 - 8 * i)).to_u8()
+        i += 1
+    }
+    quiqed.net.endpoint.Address { ip, port }
+}
+
+// Eight bytes of an address in network order.
+priv fn word(ip: [u8; 16], from: u64) -> u64 {
+    let out: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        out = (out << 8) | ip[from + i].to_u64()
+        i += 1
+    }
+    out
+}
