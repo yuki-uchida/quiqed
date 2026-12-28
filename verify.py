@@ -26,6 +26,7 @@ CHECKS = {
     "contracts of the Rattle code": lambda: run(sys.executable, "rattle/prove.py", skipped=3),
     "Rattle answers of the specifications": lambda: run(sys.executable, "spec/check.py", "rattle", "--only", "hash,aead,curve,rsa,mlkem,tls,x509,handshake"),
     "Blood answers of the specifications": lambda: run(sys.executable, "spec/check.py", "blood", "--only", "hash,aead,curve,rsa,mlkem,tls,x509,handshake"),
+    "ML-KEM of the handshake questions": lambda: run(sys.executable, "spec/fips203.py"),
     "Rattle and Blood answer changed handshakes alike": lambda: run(
         sys.executable, "spec/check.py", "rattle", "blood", "--random-handshake", "8000"),
     "Rattle and Blood give the same answers": lambda: run(sys.executable, "spec/check.py", "rattle", "blood", "--random", "4000"),
