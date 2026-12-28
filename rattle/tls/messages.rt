@@ -1,0 +1,555 @@
+//! Handshake messages (RFC 8446, section 4), read strictly and written back.
+//!
+//! What a message alone decides is checked here: that the lengths fit exactly, that no extension
+//! comes twice, and that the known ones are in a message that may have them. What depends on the
+//! other messages is checked by `client` and `server`.
+use crate::crypto::hash::{digest, Alg};
+
+// Errors are QUIC error codes: 0x100 and the alert, or PROTOCOL_VIOLATION where RFC 9001 names it.
+pub const PROTOCOL_VIOLATION: u64 = 0x0a;
+pub const UNEXPECTED_MESSAGE: u64 = 0x100 + 10;
+pub const HANDSHAKE_FAILURE: u64 = 0x100 + 40;
+pub const ILLEGAL_PARAMETER: u64 = 0x100 + 47;
+pub const DECODE_ERROR: u64 = 0x100 + 50;
+pub const DECRYPT_ERROR: u64 = 0x100 + 51;
+pub const PROTOCOL_VERSION: u64 = 0x100 + 70;
+pub const INTERNAL_ERROR: u64 = 0x100 + 80;
+pub const MISSING_EXTENSION: u64 = 0x100 + 109;
+pub const UNSUPPORTED_EXTENSION: u64 = 0x100 + 110;
+pub const NO_APPLICATION_PROTOCOL: u64 = 0x100 + 120;
+
+pub const CLIENT_HELLO: u8 = 1;
+pub const SERVER_HELLO: u8 = 2;
+pub const NEW_SESSION_TICKET: u8 = 4;
+pub const END_OF_EARLY_DATA: u8 = 5;
+pub const ENCRYPTED_EXTENSIONS: u8 = 8;
+pub const CERTIFICATE: u8 = 11;
+pub const CERTIFICATE_REQUEST: u8 = 13;
+pub const CERTIFICATE_VERIFY: u8 = 15;
+pub const FINISHED: u8 = 20;
+pub const KEY_UPDATE: u8 = 24;
+const MESSAGE_HASH: u8 = 254;
+
+/// The longest content of a message. A certificate chain of the web takes under 16 KiB and a
+/// hello under 2 KiB; more is refused from its header, so a peer cannot make us collect 16 MiB.
+pub const MAX_MESSAGE: usize = 1 << 16;
+
+/// The random of a ServerHello that is a HelloRetryRequest (RFC 8446, 4.1.3).
+pub const RETRY_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91, 0xc2, 0xa2, 0x11,
+    0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+];
+
+pub const SERVER_NAME: u16 = 0;
+pub const SUPPORTED_GROUPS: u16 = 10;
+pub const SIGNATURE_ALGORITHMS: u16 = 13;
+pub const ALPN: u16 = 16;
+pub const PADDING: u16 = 21;
+pub const PRE_SHARED_KEY: u16 = 41;
+pub const EARLY_DATA: u16 = 42;
+pub const SUPPORTED_VERSIONS: u16 = 43;
+pub const COOKIE: u16 = 44;
+pub const SIGNATURE_ALGORITHMS_CERT: u16 = 50;
+pub const KEY_SHARE: u16 = 51;
+pub const TRANSPORT_PARAMETERS: u16 = 0x39;
+
+/// The messages that carry extensions, as bits.
+const IN_CLIENT_HELLO: u8 = 1;
+const IN_SERVER_HELLO: u8 = 2;
+const IN_RETRY: u8 = 4;
+const IN_ENCRYPTED: u8 = 8;
+const IN_CERTIFICATE: u8 = 16;
+const IN_REQUEST: u8 = 32;
+const IN_TICKET: u8 = 64;
+
+/// The messages a known extension may be in (RFC 8446, 4.2). None for one that is not known.
+fn places(kind: u16) -> Option<u8> {
+    let hello = IN_CLIENT_HELLO;
+    Some(match kind {
+        0 | 1 | 10 | 14 | 15 | 16 | 19 | 20 | 57 => hello | IN_ENCRYPTED,
+        5 | 18 => hello | IN_REQUEST | IN_CERTIFICATE,
+        13 | 47 | 50 => hello | IN_REQUEST,
+        21 | 45 | 49 => hello,
+        41 => hello | IN_SERVER_HELLO,
+        42 => hello | IN_ENCRYPTED | IN_TICKET,
+        43 | 51 => hello | IN_SERVER_HELLO | IN_RETRY,
+        44 => hello | IN_RETRY,
+        48 => IN_REQUEST,
+        _ => return None,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Share {
+    pub group: u16,
+    pub key: Vec<u8>,
+}
+
+/// An extension in the form that its message gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Extension {
+    ServerName(Vec<u8>),
+    /// The empty answer of a server to `server_name`.
+    ServerNameAck,
+    SupportedGroups(Vec<u16>),
+    SignatureAlgorithms(Vec<u16>),
+    SignatureAlgorithmsCert(Vec<u16>),
+    Alpn(Vec<Vec<u8>>),
+    /// Of a ClientHello.
+    SupportedVersions(Vec<u16>),
+    /// Of a ServerHello and a HelloRetryRequest.
+    SelectedVersion(u16),
+    /// Of a ClientHello.
+    KeyShares(Vec<Share>),
+    /// Of a ServerHello.
+    KeyShare(Share),
+    /// The group a HelloRetryRequest asks for.
+    RetryGroup(u16),
+    Cookie(Vec<u8>),
+    TransportParameters(Vec<u8>),
+    Other(u16, Vec<u8>),
+}
+
+impl Extension {
+    pub fn kind(&self) -> u16 {
+        match self {
+            Extension::ServerName(_) | Extension::ServerNameAck => SERVER_NAME,
+            Extension::SupportedGroups(_) => SUPPORTED_GROUPS,
+            Extension::SignatureAlgorithms(_) => SIGNATURE_ALGORITHMS,
+            Extension::SignatureAlgorithmsCert(_) => SIGNATURE_ALGORITHMS_CERT,
+            Extension::Alpn(_) => ALPN,
+            Extension::SupportedVersions(_) | Extension::SelectedVersion(_) => SUPPORTED_VERSIONS,
+            Extension::KeyShares(_) | Extension::KeyShare(_) | Extension::RetryGroup(_) => KEY_SHARE,
+            Extension::Cookie(_) => COOKIE,
+            Extension::TransportParameters(_) => TRANSPORT_PARAMETERS,
+            Extension::Other(kind, _) => *kind,
+        }
+    }
+}
+
+/// A ServerHello is a HelloRetryRequest when its random is `RETRY_RANDOM`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hello {
+    pub version: u16,
+    pub random: [u8; 32],
+    pub session_id: Vec<u8>,
+    /// What a ClientHello offers, or the one of a ServerHello.
+    pub suites: Vec<u16>,
+    pub compression: Vec<u8>,
+    pub extensions: Vec<Extension>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertificateEntry {
+    pub data: Vec<u8>,
+    pub extensions: Vec<Extension>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ticket {
+    pub lifetime: u32,
+    pub age_add: u32,
+    pub nonce: Vec<u8>,
+    pub ticket: Vec<u8>,
+    pub extensions: Vec<Extension>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    ClientHello(Hello),
+    ServerHello(Hello),
+    EncryptedExtensions(Vec<Extension>),
+    CertificateRequest(Vec<u8>, Vec<Extension>),
+    /// The request context and the certificates.
+    Certificate(Vec<u8>, Vec<CertificateEntry>),
+    /// The scheme and the signature.
+    CertificateVerify(u16, Vec<u8>),
+    Finished(Vec<u8>),
+    NewSessionTicket(Ticket),
+    KeyUpdate(u8),
+    EndOfEarlyData,
+}
+
+struct Reader<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, len: usize) -> Result<&'a [u8], u64> {
+        if len > self.rest.len() {
+            return Err(DECODE_ERROR);
+        }
+        let data = self.rest;
+        self.rest = &data[len..];
+        Ok(&data[..len])
+    }
+
+    /// A number of `width` bytes.
+    fn number(&mut self, width: usize) -> Result<u32, u64> {
+        let mut out = 0;
+        for byte in self.take(width)? {
+            out = out << 8 | *byte as u32;
+        }
+        Ok(out)
+    }
+
+    fn u8(&mut self) -> Result<u8, u64> {
+        Ok(self.number(1)? as u8)
+    }
+
+    fn u16(&mut self) -> Result<u16, u64> {
+        Ok(self.number(2)? as u16)
+    }
+
+    /// A vector behind its length of `width` bytes, at least `min` bytes long.
+    fn vector(&mut self, width: usize, min: usize) -> Result<&'a [u8], u64> {
+        let len = self.number(width)? as usize;
+        if len < min {
+            return Err(DECODE_ERROR);
+        }
+        self.take(len)
+    }
+
+    /// A vector of 16-bit numbers, not empty.
+    fn numbers(&mut self, width: usize) -> Result<Vec<u16>, u64> {
+        let bytes = self.vector(width, 2)?;
+        if bytes.len() % 2 != 0 {
+            return Err(DECODE_ERROR);
+        }
+        Ok(bytes.chunks(2).map(|pair| (pair[0] as u16) << 8 | pair[1] as u16).collect())
+    }
+
+    fn share(&mut self) -> Result<Share, u64> {
+        Ok(Share { group: self.u16()?, key: self.vector(2, 1)?.to_vec() })
+    }
+
+    fn end(&self) -> Result<(), u64> {
+        if self.rest.is_empty() {
+            Ok(())
+        } else {
+            Err(DECODE_ERROR)
+        }
+    }
+}
+
+fn server_name(data: &mut Reader) -> Result<Extension, u64> {
+    let mut list = Reader { rest: data.vector(2, 1)? };
+    // host_name is the only kind there is, and no kind may come twice (RFC 6066, section 3).
+    if list.u8()? != 0 {
+        return Err(ILLEGAL_PARAMETER);
+    }
+    let name = list.vector(2, 1)?;
+    list.end()?;
+    if !name.iter().all(|byte| byte.is_ascii_graphic()) {
+        return Err(ILLEGAL_PARAMETER);
+    }
+    Ok(Extension::ServerName(name.to_vec()))
+}
+
+fn extension(kind: u16, data: &[u8], place: u8) -> Result<Extension, u64> {
+    let mut reader = Reader { rest: data };
+    let out = match (kind, place) {
+        (SERVER_NAME, IN_CLIENT_HELLO) => server_name(&mut reader)?,
+        (SERVER_NAME, _) => Extension::ServerNameAck,
+        (SUPPORTED_GROUPS, _) => Extension::SupportedGroups(reader.numbers(2)?),
+        (SIGNATURE_ALGORITHMS, _) => Extension::SignatureAlgorithms(reader.numbers(2)?),
+        (SIGNATURE_ALGORITHMS_CERT, _) => Extension::SignatureAlgorithmsCert(reader.numbers(2)?),
+        (ALPN, _) => {
+            let mut list = Reader { rest: reader.vector(2, 2)? };
+            let mut names = Vec::new();
+            while !list.rest.is_empty() {
+                names.push(list.vector(1, 1)?.to_vec());
+            }
+            Extension::Alpn(names)
+        }
+        (SUPPORTED_VERSIONS, IN_CLIENT_HELLO) => Extension::SupportedVersions(reader.numbers(1)?),
+        (SUPPORTED_VERSIONS, _) => Extension::SelectedVersion(reader.u16()?),
+        (KEY_SHARE, IN_CLIENT_HELLO) => {
+            let mut list = Reader { rest: reader.vector(2, 0)? };
+            let mut shares = Vec::new();
+            while !list.rest.is_empty() {
+                shares.push(list.share()?);
+            }
+            Extension::KeyShares(shares)
+        }
+        (KEY_SHARE, IN_SERVER_HELLO) => Extension::KeyShare(reader.share()?),
+        (KEY_SHARE, _) => Extension::RetryGroup(reader.u16()?),
+        (COOKIE, _) => Extension::Cookie(reader.vector(2, 1)?.to_vec()),
+        (TRANSPORT_PARAMETERS, _) => Extension::TransportParameters(reader.take(data.len())?.to_vec()),
+        _ => {
+            // early_data is empty but in a ticket, where it is a size (RFC 8446, 4.2.10).
+            if kind == EARLY_DATA && data.len() != if place == IN_TICKET { 4 } else { 0 } {
+                return Err(DECODE_ERROR);
+            }
+            Extension::Other(kind, reader.take(data.len())?.to_vec())
+        }
+    };
+    reader.end()?;
+    Ok(out)
+}
+
+/// The extensions behind their 16-bit length. `seen` has a bit for every kind and is left clear.
+fn extensions(reader: &mut Reader, place: u8, seen: &mut [u64]) -> Result<Vec<Extension>, u64> {
+    let mut block = Reader { rest: reader.vector(2, 0)? };
+    let mut out: Vec<Extension> = Vec::new();
+    while !block.rest.is_empty() {
+        let kind = block.u16()?;
+        let data = block.vector(2, 0)?;
+        let (word, bit) = (kind as usize / 64, 1u64 << (kind % 64));
+        if seen[word] & bit != 0 {
+            return Err(ILLEGAL_PARAMETER);
+        }
+        seen[word] |= bit;
+        match places(kind) {
+            Some(allowed) if allowed & place == 0 => return Err(ILLEGAL_PARAMETER),
+            Some(_) => out.push(extension(kind, data, place)?),
+            None => out.push(Extension::Other(kind, data.to_vec())),
+        }
+    }
+    for found in &out {
+        seen[found.kind() as usize / 64] = 0;
+    }
+    Ok(out)
+}
+
+fn hello(reader: &mut Reader, client: bool, seen: &mut [u64]) -> Result<Hello, u64> {
+    let version = reader.u16()?;
+    let mut random = [0; 32];
+    random.copy_from_slice(reader.take(32)?);
+    let session_id = reader.vector(1, 0)?;
+    if session_id.len() > 32 {
+        return Err(DECODE_ERROR);
+    }
+    let (suites, compression) = if client {
+        (reader.numbers(2)?, reader.vector(1, 1)?.to_vec())
+    } else {
+        (vec![reader.u16()?], vec![reader.u8()?])
+    };
+    let place = if client {
+        IN_CLIENT_HELLO
+    } else if random == RETRY_RANDOM {
+        IN_RETRY
+    } else {
+        IN_SERVER_HELLO
+    };
+    // A hello of TLS 1.2 may end here; it is refused for its version later.
+    let found = if reader.rest.is_empty() { Vec::new() } else { extensions(reader, place, seen)? };
+    // RFC 8446, 4.2.11.
+    if client && found.iter().rev().skip(1).any(|extension| extension.kind() == PRE_SHARED_KEY) {
+        return Err(ILLEGAL_PARAMETER);
+    }
+    Ok(Hello { version, random, session_id: session_id.to_vec(), suites, compression, extensions: found })
+}
+
+/// One message with its header, and nothing after it.
+pub fn decode(data: &[u8]) -> Result<Message, u64> {
+    let mut outer = Reader { rest: data };
+    let kind = outer.u8()?;
+    let body = outer.vector(3, 0)?;
+    outer.end()?;
+    let mut reader = Reader { rest: body };
+    let mut seen = vec![0u64; 1024];
+    let message = match kind {
+        CLIENT_HELLO => Message::ClientHello(hello(&mut reader, true, &mut seen)?),
+        SERVER_HELLO => Message::ServerHello(hello(&mut reader, false, &mut seen)?),
+        ENCRYPTED_EXTENSIONS => Message::EncryptedExtensions(extensions(&mut reader, IN_ENCRYPTED, &mut seen)?),
+        CERTIFICATE_REQUEST => {
+            let context = reader.vector(1, 0)?.to_vec();
+            Message::CertificateRequest(context, extensions(&mut reader, IN_REQUEST, &mut seen)?)
+        }
+        CERTIFICATE => {
+            let context = reader.vector(1, 0)?.to_vec();
+            let mut list = Reader { rest: reader.vector(3, 0)? };
+            let mut entries = Vec::new();
+            while !list.rest.is_empty() {
+                let data = list.vector(3, 1)?.to_vec();
+                entries.push(CertificateEntry { data, extensions: extensions(&mut list, IN_CERTIFICATE, &mut seen)? });
+            }
+            Message::Certificate(context, entries)
+        }
+        CERTIFICATE_VERIFY => {
+            let scheme = reader.u16()?;
+            Message::CertificateVerify(scheme, reader.vector(2, 0)?.to_vec())
+        }
+        FINISHED => Message::Finished(reader.take(body.len())?.to_vec()),
+        NEW_SESSION_TICKET => {
+            let lifetime = reader.number(4)?;
+            let age_add = reader.number(4)?;
+            let nonce = reader.vector(1, 0)?.to_vec();
+            let ticket = reader.vector(2, 1)?.to_vec();
+            let found = extensions(&mut reader, IN_TICKET, &mut seen)?;
+            Message::NewSessionTicket(Ticket { lifetime, age_add, nonce, ticket, extensions: found })
+        }
+        KEY_UPDATE => {
+            let request = reader.u8()?;
+            if request > 1 {
+                return Err(ILLEGAL_PARAMETER);
+            }
+            Message::KeyUpdate(request)
+        }
+        END_OF_EARLY_DATA => Message::EndOfEarlyData,
+        _ => return Err(UNEXPECTED_MESSAGE),
+    };
+    reader.end()?;
+    Ok(message)
+}
+
+fn put(out: &mut Vec<u8>, width: usize, number: usize) {
+    for i in (0..width).rev() {
+        out.push((number >> (8 * i)) as u8);
+    }
+}
+
+/// What `body` writes, behind its length of `width` bytes.
+fn block<F: FnOnce(&mut Vec<u8>)>(out: &mut Vec<u8>, width: usize, body: F) {
+    let at = out.len();
+    put(out, width, 0);
+    body(out);
+    let len = out.len() - at - width;
+    for i in 0..width {
+        out[at + i] = (len >> (8 * (width - 1 - i))) as u8;
+    }
+}
+
+fn vector(out: &mut Vec<u8>, width: usize, bytes: &[u8]) {
+    put(out, width, bytes.len());
+    out.extend_from_slice(bytes);
+}
+
+fn numbers(out: &mut Vec<u8>, width: usize, list: &[u16]) {
+    put(out, width, 2 * list.len());
+    for number in list {
+        put(out, 2, *number as usize);
+    }
+}
+
+fn share(out: &mut Vec<u8>, share: &Share) {
+    put(out, 2, share.group as usize);
+    vector(out, 2, &share.key);
+}
+
+fn put_extension(out: &mut Vec<u8>, extension: &Extension) {
+    put(out, 2, extension.kind() as usize);
+    block(out, 2, |out| match extension {
+        Extension::ServerName(name) => block(out, 2, |out| {
+            out.push(0);
+            vector(out, 2, name);
+        }),
+        Extension::ServerNameAck => {}
+        Extension::SupportedGroups(list)
+        | Extension::SignatureAlgorithms(list)
+        | Extension::SignatureAlgorithmsCert(list) => numbers(out, 2, list),
+        Extension::Alpn(names) => block(out, 2, |out| {
+            for name in names {
+                vector(out, 1, name);
+            }
+        }),
+        Extension::SupportedVersions(list) => numbers(out, 1, list),
+        Extension::SelectedVersion(number) | Extension::RetryGroup(number) => put(out, 2, *number as usize),
+        Extension::KeyShares(shares) => block(out, 2, |out| {
+            for entry in shares {
+                share(out, entry);
+            }
+        }),
+        Extension::KeyShare(entry) => share(out, entry),
+        Extension::Cookie(cookie) => vector(out, 2, cookie),
+        Extension::TransportParameters(data) | Extension::Other(_, data) => out.extend_from_slice(data),
+    });
+}
+
+fn put_extensions(out: &mut Vec<u8>, list: &[Extension]) {
+    block(out, 2, |out| {
+        for extension in list {
+            put_extension(out, extension);
+        }
+    });
+}
+
+fn put_hello(out: &mut Vec<u8>, hello: &Hello, client: bool) {
+    put(out, 2, hello.version as usize);
+    out.extend_from_slice(&hello.random);
+    vector(out, 1, &hello.session_id);
+    if client {
+        numbers(out, 2, &hello.suites);
+        vector(out, 1, &hello.compression);
+    } else {
+        for suite in &hello.suites {
+            put(out, 2, *suite as usize);
+        }
+        out.extend_from_slice(&hello.compression);
+    }
+    put_extensions(out, &hello.extensions);
+}
+
+/// The message with its header. The parts must fit their length fields.
+pub fn encode(message: &Message) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(match message {
+        Message::ClientHello(_) => CLIENT_HELLO,
+        Message::ServerHello(_) => SERVER_HELLO,
+        Message::EncryptedExtensions(_) => ENCRYPTED_EXTENSIONS,
+        Message::CertificateRequest(..) => CERTIFICATE_REQUEST,
+        Message::Certificate(..) => CERTIFICATE,
+        Message::CertificateVerify(..) => CERTIFICATE_VERIFY,
+        Message::Finished(_) => FINISHED,
+        Message::NewSessionTicket(_) => NEW_SESSION_TICKET,
+        Message::KeyUpdate(_) => KEY_UPDATE,
+        Message::EndOfEarlyData => END_OF_EARLY_DATA,
+    });
+    block(&mut out, 3, |out| match message {
+        Message::ClientHello(hello) => put_hello(out, hello, true),
+        Message::ServerHello(hello) => put_hello(out, hello, false),
+        Message::EncryptedExtensions(list) => put_extensions(out, list),
+        Message::CertificateRequest(context, list) => {
+            vector(out, 1, context);
+            put_extensions(out, list);
+        }
+        Message::Certificate(context, entries) => {
+            vector(out, 1, context);
+            block(out, 3, |out| {
+                for entry in entries {
+                    vector(out, 3, &entry.data);
+                    put_extensions(out, &entry.extensions);
+                }
+            });
+        }
+        Message::CertificateVerify(scheme, signature) => {
+            put(out, 2, *scheme as usize);
+            vector(out, 2, signature);
+        }
+        Message::Finished(data) => out.extend_from_slice(data),
+        Message::NewSessionTicket(ticket) => {
+            put(out, 4, ticket.lifetime as usize);
+            put(out, 4, ticket.age_add as usize);
+            vector(out, 1, &ticket.nonce);
+            vector(out, 2, &ticket.ticket);
+            put_extensions(out, &ticket.extensions);
+        }
+        Message::KeyUpdate(request) => out.push(*request),
+        Message::EndOfEarlyData => {}
+    });
+    out
+}
+
+/// What stands for the first ClientHello in the transcript once it was asked to be sent again
+/// (RFC 8446, 4.4.1).
+pub fn message_hash(alg: Alg, first_hello: &[u8]) -> Vec<u8> {
+    let hash = digest(alg, first_hello);
+    let mut out = vec![MESSAGE_HASH, 0, 0, alg.len() as u8];
+    out.extend_from_slice(hash.as_slice());
+    out
+}
+
+/// What CertificateVerify signs (RFC 8446, 4.4.3).
+pub fn signed_content(server: bool, transcript: &[u8]) -> Vec<u8> {
+    let context: &[u8] = if server {
+        b"TLS 1.3, server CertificateVerify"
+    } else {
+        b"TLS 1.3, client CertificateVerify"
+    };
+    let mut out = vec![0x20; 64];
+    out.extend_from_slice(context);
+    out.push(0);
+    out.extend_from_slice(transcript);
+    out
+}
