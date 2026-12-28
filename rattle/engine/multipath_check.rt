@@ -932,9 +932,12 @@ fn random_schedule(from: u64, to: u64) {
             "seed {} client content",
             seed
         );
+        // A closed path may still be on its way out beside the paths in use.
+        let live = p.client.paths.values().filter(|p| p.abandon_code.is_none()).count();
         assert!(
-            p.client.paths().len() <= max_paths as usize
-                && p.server.paths().len() <= max_paths as usize,
+            live <= max_paths as usize
+                && p.client.paths().len() <= max_paths as usize + 1
+                && p.server.paths().len() <= max_paths as usize + 1,
             "seed {}: paths bounded {} {}",
             seed,
             p.client.paths().len(),
@@ -954,8 +957,8 @@ fn random_schedule(from: u64, to: u64) {
         }
         check_ids(&p.client, &app.inner.client_log);
         check_ids(&p.server, &app.inner.server_log);
-        assert!(p.client.pending.len() + client.len() == max_paths as usize);
-        assert!(p.server.pending.len() + server.len() == max_paths as usize);
+        assert!(p.client.pending.len() + client.len() == max_paths as usize + 1);
+        assert!(p.server.pending.len() + server.len() == max_paths as usize + 1);
         p.server.close(now, 5, b"");
         wake(&mut net, true, now);
         rest_with(&mut p, &mut net, &mut now, &mut app, 200_000);
@@ -1011,12 +1014,58 @@ fn failed_attempts_free_their_path() {
         assert!(client.paths_closed == vec![(attempt, PATH_UNSTABLE_OR_POOR)]);
         assert!(server.paths_closed.is_empty() && server.paths_opened.is_empty());
         assert!(p.client.paths().len() == 1 && p.server.paths().len() == 1);
-        assert!(p.client.pending.len() == 1 && p.server.pending.len() == 1);
+        assert!(p.client.pending.len() == 2 && p.server.pending.len() == 2);
     }
     net.links.get_mut(&1).unwrap().on(true);
     assert!(p.client.open_path(now, 1) == Ok(5));
     settle(&mut p, &mut net, &mut now, 1_000_000);
     assert!(p.server.paths().len() == 2);
+}
+
+// One path ID stays spare: a path can be opened right after a close, even when no frame of the
+// close gets through.
+fn a_spare_path_id() {
+    let mut p = pair_with(mp_config(2), mp_config(2), 301);
+    let mut net = links2(5_000, 1_000_000, 5_000, 1_000_000);
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    assert!(p.client.open_path(now, 1) == Ok(1));
+    settle(&mut p, &mut net, &mut now, 500_000);
+    logs(&mut p);
+    // Two paths are in use, though a third ID is there.
+    assert!(p.client.open_path(now, 0) == Err(PathError::Unavailable));
+    net.links.get_mut(&1).unwrap().on(false);
+    assert!(p.client.abandon_path(now, 0, 0) == Ok(()));
+    let (client, _) = logs(&mut p);
+    assert!(client.path_available == 1, "told of the free place");
+    assert!(p.client.open_path(now, 0) == Ok(2));
+    settle(&mut p, &mut net, &mut now, 2_000_000);
+    assert!(stat(&p.client, 2).validated, "the new path is not validated");
+}
+
+// The client counts what the server allows too, so that it never takes the server's spare ID.
+fn the_spare_of_the_peer_stays() {
+    let mut p = pair_with(mp_config(4), mp_config(2), 311);
+    let mut net = links2(5_000, 1_000_000, 5_000, 1_000_000);
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    assert!(p.client.open_path(now, 1) == Ok(1));
+    settle(&mut p, &mut net, &mut now, 500_000);
+    assert!(p.client.open_path(now, 0) == Err(PathError::Unavailable));
+}
+
+// A peer of another implementation may use the spare ID as one more path.
+fn the_server_takes_one_path_more() {
+    let mut p = pair_with(mp_config(2), mp_config(2), 321);
+    let mut net = links2(5_000, 1_000_000, 5_000, 1_000_000);
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    assert!(p.client.open_path(now, 1) == Ok(1));
+    settle(&mut p, &mut net, &mut now, 500_000);
+    assert!(p.client.start_path(now, 0, 2));
+    settle(&mut p, &mut net, &mut now, 500_000);
+    assert!(p.server.paths().len() == 3 && stat(&p.server, 2).validated);
+    assert!(p.client.pending.is_empty() && p.server.pending.is_empty());
 }
 
 // The close has to leave on a path that works.
@@ -1479,11 +1528,11 @@ fn life_without_path_zero() {
 // draft-21 section 4.7
 fn blocked_frames_respect_the_limit() {
     for (frame, valid) in [
-        (vec![0x3e7bu64, 1], true),
-        (vec![0x3e7b, 2], false),
+        (vec![0x3e7bu64, 2], true),
+        (vec![0x3e7b, 3], false),
         (vec![0x3e7c, 1, 2], true),
         (vec![0x3e7c, 1, 3], false),
-        (vec![0x3e7c, 2, 0], false),
+        (vec![0x3e7c, 3, 0], false),
     ] {
         let mut p = pair_with(mp_config(2), mp_config(2), 191);
         let mut net = links2(5_000, 1_000_000, 5_000, 1_000_000);
@@ -1698,6 +1747,9 @@ fn main() {
     random_schedule(20, 30);
     paths_open_out_of_order();
     failed_attempts_free_their_path();
+    a_spare_path_id();
+    the_spare_of_the_peer_stays();
+    the_server_takes_one_path_more();
     close_with_dead_primary(true, true);
     close_with_dead_primary(false, true);
     peer_abandons_the_only_path();

@@ -13,7 +13,7 @@ PROVED: the five theorems in proof/src/Nonce.antt, for every start and every
 finite event list, against the model. NOT PROVED: the Rattle code is only
 tested against the model; it is not proved equal to the model or to the AnTT
 definitions. The model starts once multipath is negotiated: the negotiated
-limits max_paths - 1 are its initial localMax and peerMax, and path 0 is open
+limits, each the sender's max_paths, are its initial localMax and peerMax, and path 0 is open
 with number 0. The driver wraps FakeCrypto to record every successful seal
 (level, path, packet number, key phase and the cumulative key-update count);
 only 1-RTT seals of the client end are compared. The model adds the condition
@@ -73,8 +73,8 @@ MODULES = (
 
 RUNS = 280
 OPS = 80
-INITIAL_LIMIT = 3          # client max_paths = 4
-PEER_INITIAL_LIMIT = 1     # server max_paths = 2
+INITIAL_LIMIT = 4          # client max_paths = 4
+PEER_INITIAL_LIMIT = 2     # server max_paths = 2
 MAX_VARINT = (1 << 62) - 1
 SEED = 0x2026_1230
 MUL = 6364136223846793005

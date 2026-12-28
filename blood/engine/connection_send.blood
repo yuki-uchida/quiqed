@@ -1905,12 +1905,30 @@ pub fn Connection.notify_available<C: quiqed.engine.crypto.Crypto>(mut c: Connec
     }
 }
 
+// How many paths the client uses at once. Each side allows one path ID more, which stays spare,
+// so that a path can be opened while a closed one is still being put away. A peer of another
+// implementation that allows two IDs has both used.
+priv fn Connection.path_limit<C: quiqed.engine.crypto.Crypto>(c: Connection<C>) -> u64 {
+    let allowed = if c.peer_initial_max_path_id > 2 { c.peer_initial_max_path_id } else { 2 }
+    lo(c.config.max_paths.to_u64(), allowed.to_u64())
+}
+
+priv fn Connection.live_paths<C: quiqed.engine.crypto.Crypto>(c: Connection<C>) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < c.paths.len() {
+        if c.paths[i].abandon_code.is_none() { n += 1 }
+        i += 1
+    }
+    n
+}
+
 pub fn Connection.open_path<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, now: u64, route: u32) -> u32 fails { PathError } {
     let connected = match c.state {
         .Connected => c.handshake_complete && c.tls.ready(.OneRtt),
         _ => false,
     }
-    if c.side != .Client || !connected {
+    if c.side != .Client || !connected || c.live_paths() >= c.path_limit() {
         fail .Unavailable
     }
     let path = c.pending_first_notified()
@@ -2020,6 +2038,7 @@ pub fn Connection.paths<C: quiqed.engine.crypto.Crypto>(c: Connection<C>) -> Vec
 // some time after the peer has closed it too.
 pub fn Connection.start_abandon<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, now: u64, path: u32, code: u64, by_peer: bool) {
     let limit = c.local_params.active_connection_id_limit
+    let full = c.side == .Client && c.live_paths() >= c.path_limit()
     match c.path_index(path) {
         .Some(pi) => {
             if c.paths[pi].abandon_code.is_none() {
@@ -2042,6 +2061,10 @@ pub fn Connection.start_abandon<C: quiqed.engine.crypto.Crypto>(mut c: Connectio
     while i < c.paths.len() {
         c.paths[i].space.pto_count = 0
         i += 1
+    }
+    // An application that open_path refused for the number of paths can try again now.
+    if full && c.live_paths() < c.path_limit() && c.pending_first_notified() is .Some(_) {
+        c.events.push_back(Event.PathAvailable)
     }
     if by_peer {
         c.expire_path(now, path)

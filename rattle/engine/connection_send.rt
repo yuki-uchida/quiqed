@@ -1401,12 +1401,23 @@ impl<C: Crypto> Connection<C> {
         }
     }
 
+    // How many paths the client uses at once. Each side allows one path ID more, which stays
+    // spare, so that a path can be opened while a closed one is still being put away. A peer of
+    // another implementation that allows two IDs has both used.
+    fn path_limit(&self) -> usize {
+        self.config.max_paths.min(self.peer_initial_max_path_id.max(2)) as usize
+    }
+
+    fn live_paths(&self) -> usize {
+        self.paths.values().filter(|p| p.abandon_code.is_none()).count()
+    }
+
     pub fn open_path(&mut self, now: u64, route: u32) -> Result<u32, PathError> {
         let connected = match &self.state {
             State::Connected => self.handshake_complete && self.tls.ready(Level::OneRtt),
             _ => false,
         };
-        if self.side != Side::Client || !connected {
+        if self.side != Side::Client || !connected || self.live_paths() >= self.path_limit() {
             return Err(PathError::Unavailable);
         }
         let path = self
@@ -1506,6 +1517,7 @@ impl<C: Crypto> Connection<C> {
     // some time after the peer has closed it too.
     pub fn start_abandon(&mut self, now: u64, path: u32, code: u64, by_peer: bool) {
         let limit = self.local_params.active_connection_id_limit;
+        let full = self.side == Side::Client && self.live_paths() >= self.path_limit();
         if let Some(p) = self.paths.get_mut(&path) {
             if p.abandon_code.is_none() {
                 p.abandon_code = Some(code);
@@ -1523,6 +1535,10 @@ impl<C: Crypto> Connection<C> {
         // Silent paths may have to carry the data now, and do not wait out their backoff.
         for p in self.paths.values_mut() {
             p.space.pto_count = 0;
+        }
+        // An application that open_path refused for the number of paths can try again now.
+        if full && self.live_paths() < self.path_limit() && self.pending.values().any(|u| u.notified) {
+            self.events.push_back(Event::PathAvailable);
         }
         if by_peer {
             self.expire_path(now, path);
