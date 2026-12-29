@@ -307,7 +307,6 @@ def cases(server, client_):
 def pretend(folder):
     """What the runner believes of programs that only pretend."""
     global START, REFUSAL
-    START, REFUSAL = 3, 2
     certificates(folder)
     both = {**CASES, **MULTIPATH}
     # What a lie is, the cases that find it out, and why they have to.
@@ -315,9 +314,11 @@ def pretend(folder):
             ("handshake", [name for name in CASES if name != "empty"], "but the server sent"),
             ("one-line", ["three paths"], "not all lines were used"),
             ("one-line", ["a path cut"], "but the server sent"),
-            ("crash", ["wrong name", "wrong root"], "instead of refusing"),
-            ("late", ["wrong name", "wrong root"], "is not done after"),
-            ("silent", ["empty"], "the server does not start")]
+            ("crash", ["wrong name", "wrong root"], "instead of refusing")]
+    # These are found out by a limit. Only for them it is short: on a busy computer, the others may need
+    # longer to start.
+    waits = [("late", ["wrong name", "wrong root"], "is not done after"),
+             ("silent", ["empty"], "the server does not start")]
 
     def told(lie, name, reason):
         program = [sys.executable, str(ROOT / "interop/pretender.py"), lie]
@@ -327,12 +328,14 @@ def pretend(folder):
         except RuntimeError as error:
             return reason in str(error), str(error).strip()
 
-    jobs = [(lie, name, reason) for lie, names, reason in lies for name in names]
     believed = False
     with ThreadPoolExecutor(4) as pool:
-        for (lie, name, _), (noticed, why) in zip(jobs, pool.map(lambda job: told(*job), jobs)):
-            believed |= not noticed
-            print(f"{'noticed' if noticed else 'NOT NOTICED'}  {lie}: {name:12} {why}")
+        for limits, group in ((START, REFUSAL), lies), ((3, 2), waits):
+            START, REFUSAL = limits
+            jobs = [(lie, name, reason) for lie, names, reason in group for name in names]
+            for (lie, name, _), (noticed, why) in zip(jobs, pool.map(lambda job: told(*job), jobs)):
+                believed |= not noticed
+                print(f"{'noticed' if noticed else 'NOT NOTICED'}  {lie}: {name:12} {why}")
     return believed
 
 
