@@ -47,6 +47,8 @@ CONNECTION_EVENT_KINDS = (
     "PathAvailable",
     "PathOpened",
     "PathClosed",
+    "Early",
+    "EarlyRefused",
 )
 
 

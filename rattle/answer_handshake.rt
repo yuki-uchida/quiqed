@@ -1,9 +1,9 @@
 #![dialect(Rust)]
 // The group `handshake` of spec/README.md.
 use crate::crypto::hash::{digest, Alg, Digest};
-use crate::engine::crypto::{Crypto, Level};
+use crate::engine::crypto::{Crypto, Early, Level};
 use crate::tls::client::Choices;
-use crate::tls::resumption::{Session, Tickets};
+use crate::tls::resumption::{EarlySession, Session, Tickets};
 use crate::tls::schedule::{Secret, Suite};
 use crate::tls::session::{ClientConfig, ServerConfig, Tls};
 use crate::tls::signature::{Random, SigningKey};
@@ -74,8 +74,9 @@ fn written(tls: &mut Tls<Seeded>, line: &mut String) {
     }
 }
 
-/// `suite:PSK:ticket:age_add:lifetime:chain`, in the numbers and lists of a question.
-fn push_session(line: &mut String, session: &Session) {
+/// `suite:PSK:ticket:age_add:lifetime:chain`, in the numbers and lists of a question, and with early data
+/// `:ALPN:parameters`.
+fn push_session(line: &mut String, session: &Session, early: bool) {
     line.push_str(&format!(" {:04x}:", session.suite.code()));
     push(line, session.secret.as_slice());
     line.push(':');
@@ -87,17 +88,65 @@ fn push_session(line: &mut String, session: &Session) {
         }
         push(line, one);
     }
+    if early {
+        let early = session.early.as_ref();
+        line.push(':');
+        push(line, early.map_or(&[], |early| &early.alpn));
+        line.push(':');
+        push(line, early.map_or(&[], |early| &early.params));
+    }
 }
 
-/// `coming_back`: whether the answer also says if this was a resumption, and what sessions came.
-fn run(mut tls: Tls<Seeded>, arriving: &[&str], coming_back: bool) -> Option<Answer> {
+/// A packet to protect: this header, the packet number 0x01020304 and 16 bytes.
+fn first_packet(header: &[u8]) -> Vec<u8> {
+    let mut packet = header.to_vec();
+    packet.extend_from_slice(&[1, 2, 3, 4]);
+    packet.extend(0..16);
+    packet
+}
+
+/// Protects a packet of early data, if there is none here, or opens this one. Nothing if that fails.
+fn early_packet(tls: &mut Tls<Seeded>, mut packet: Vec<u8>) -> Vec<u8> {
+    let mut header = vec![0xd3, 0, 0, 0, 1, 8];
+    header.extend_from_slice(&[7; 8]);
+    header.push(8);
+    header.extend_from_slice(&[9; 8]);
+    header.extend_from_slice(&[0x40, 0x24]);
+    if packet.is_empty() {
+        packet = first_packet(&header);
+        let sealed = tls.seal(Level::ZeroRtt, None, 0x0102_0304, header.len(), &mut packet);
+        return if sealed { packet } else { Vec::new() };
+    }
+    let opened = tls.open(Level::ZeroRtt, None, None, header.len(), &mut packet);
+    opened.map_or(Vec::new(), |opened| packet[..opened.end].to_vec())
+}
+
+/// `coming_back`: whether the answer also says if this was a resumption, and what sessions came. `early`: whether
+/// it says as well what became of early data.
+fn run(mut tls: Tls<Seeded>, arriving: &[&str], coming_back: bool, early: bool) -> Option<Answer> {
     let mut line = String::new();
     written(&mut tls, &mut line);
     let mut refused = None;
+    let mut asked = false;
     for one in arriving {
         let (at, data) = one.split_once(':')?;
-        refused = tls.read(level(at)?, &hex(data)?).err();
+        let data = hex(data)?;
         line.push_str("/ ");
+        match at {
+            "e" => {
+                line.push_str("e:");
+                push(&mut line, &early_packet(&mut tls, data));
+                line.push(' ');
+            }
+            "a" => refused = tls.decide_early(data == [1]).err(),
+            _ => refused = tls.read(level(at)?, &data).err(),
+        }
+        if let (false, Early::Asked(id)) = (asked, tls.early()) {
+            asked = true;
+            line.push_str("a:");
+            push(&mut line, &id);
+            line.push(' ');
+        }
         written(&mut tls, &mut line);
         if refused.is_some() {
             break;
@@ -116,10 +165,7 @@ fn run(mut tls: Tls<Seeded>, arriving: &[&str], coming_back: bool) -> Option<Ans
     }
     line.push(' ');
     if refused.is_none() && !tls.handshaking() {
-        let mut packet = vec![0x43];
-        packet.extend_from_slice(&[7; 8]);
-        packet.extend_from_slice(&[1, 2, 3, 4]);
-        packet.extend(0..16);
+        let mut packet = first_packet(&[0x43, 7, 7, 7, 7, 7, 7, 7, 7]);
         tls.seal(Level::OneRtt, None, 0x0102_0304, 9, &mut packet);
         push(&mut line, &packet);
     } else {
@@ -127,8 +173,17 @@ fn run(mut tls: Tls<Seeded>, arriving: &[&str], coming_back: bool) -> Option<Ans
     }
     if coming_back {
         line.push_str(if tls.resumed() { " yes" } else { " no" });
+        if early {
+            line.push_str(match tls.early() {
+                Early::None => " none",
+                Early::Offered => " offered",
+                Early::Asked(_) => " asked",
+                Early::Accepted => " accepted",
+                Early::Refused => " refused",
+            });
+        }
         while let Some(session) = tls.session() {
-            push_session(&mut line, &session);
+            push_session(&mut line, &session, early);
         }
     }
     Some(Answer::Text(line))
@@ -138,22 +193,23 @@ pub fn answer(words: &[&str]) -> Option<Answer> {
     let word = |i: usize| words.get(i).copied();
     let seeded = Seeded { seed: word(1)?.parse().ok()?, counter: 0 };
     let dcid = b"original";
-    let coming_back = words[0].starts_with("resume-");
+    let early = words[0].starts_with("early-");
+    let coming_back = early || words[0].starts_with("resume-");
     match words[0] {
-        "handshake-client" | "resume-client" => {
+        "handshake-client" | "resume-client" | "early-client" => {
             let mut config = ClientConfig {
                 trust: Trust::Roots(list(word(2)?)?),
                 name: Name::Dns(hex(word(3)?)?),
                 now: word(4)?.parse().ok()?,
                 alpn: list(word(5)?)?,
                 session: None,
-                early: false,
+                early,
             };
             let params = hex(word(6)?)?;
             let choices = choices(word(7)?, word(8)?)?;
             let mut arriving = 9;
             if coming_back {
-                let session = Session {
+                let mut session = Session {
                     suite: Suite::from_code(u16::from_str_radix(word(9)?, 16).ok()?)?,
                     secret: Box::new(Secret::new(Digest::from_slice(&hex(word(10)?)?)?)),
                     ticket: hex(word(11)?)?,
@@ -162,12 +218,19 @@ pub fn answer(words: &[&str]) -> Option<Answer> {
                     chain: list(word(14)?)?,
                     early: None,
                 };
-                config.session = Some((session, word(15)?.parse().ok()?));
-                arriving = 16;
+                arriving = 15;
+                if early {
+                    let alpn = hex(word(15)?)?;
+                    let params = hex(word(16)?)?;
+                    session.early = if alpn.is_empty() { None } else { Some(EarlySession { alpn, params }) };
+                    arriving = 17;
+                }
+                config.session = Some((session, word(arriving)?.parse().ok()?));
+                arriving += 1;
             }
-            run(Tls::client_with(&config, &choices, params, dcid, seeded), &words[arriving..], coming_back)
+            run(Tls::client_with(&config, &choices, params, dcid, seeded), &words[arriving..], coming_back, early)
         }
-        "handshake-server" | "resume-server" => {
+        "handshake-server" | "resume-server" | "early-server" => {
             let mut config = ServerConfig {
                 chain: list(word(2)?)?,
                 key: SigningKey::from_pkcs8(&hex(word(3)?)?)?,
@@ -178,10 +241,18 @@ pub fn answer(words: &[&str]) -> Option<Answer> {
             let choices = choices(word(6)?, word(7)?)?;
             let mut arriving = 8;
             if coming_back {
-                config.tickets = Some(Tickets { key: hex(word(8)?)?.try_into().ok()?, now: word(9)?.parse().ok()?, early: None });
                 arriving = 10;
+                let mut since = None;
+                if early {
+                    since = match word(10)? {
+                        "-" => None,
+                        time => Some(time.parse().ok()?),
+                    };
+                    arriving = 11;
+                }
+                config.tickets = Some(Tickets { key: hex(word(8)?)?.try_into().ok()?, now: word(9)?.parse().ok()?, early: since });
             }
-            run(Tls::server_with(&config, &choices, params, dcid, seeded), &words[arriving..], coming_back)
+            run(Tls::server_with(&config, &choices, params, dcid, seeded), &words[arriving..], coming_back, early)
         }
         _ => None,
     }

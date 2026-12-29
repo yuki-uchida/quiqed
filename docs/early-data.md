@@ -37,6 +37,8 @@ RFC 9000 7.4.1、RFC 9221 3、RFC 10069 2.1が決めている。サーバーの�
 
 `original_destination_connection_id`、`stateless_reset_token`、`ack_delay_exponent`（既定値）、`max_ack_delay`（既定値）、`initial_source_connection_id`、`retry_source_connection_id`、`preferred_address`、`initial_max_path_id`。
 
+読めないパラメーターからは何も作らない。サーバーは、自分のパラメーターが読めなければ0-RTTを許さない。クライアントは、相手のパラメーターが読めなければ`Session::early`を`None`にする。
+
 知らないパラメーターは`params::decode`が捨てる。複数経路は覚えないので、0-RTTのパケットは必ず経路0で、nonceに経路の番号を混ぜない。
 
 ## TLS
@@ -67,7 +69,7 @@ RFC 9000 7.4.1、RFC 9221 3、RFC 10069 2.1が決めている。サーバーの�
 
 - 受けてよいのは、次をすべて満たすときだけ。欠ければ、`EncryptedExtensions`に`early_data`を入れず、再開だけをする。
   - `Tickets::early`があり、チケットを作った時刻がそれ以後。
-  - `ClientHello`に`early_data`があり、`HelloRetryRequest`を返していない。
+  - `ClientHello`に`early_data`があり、`HelloRetryRequest`を返していない（返したら、2番目の`ClientHello`が来ても`None`のまま）。
   - 再開したのが1番目のチケットで、binderが合い、チケットのスイートと選んだスイートが同じ。
   - チケットの前提が、いまのALPNとパラメーターから作った前提と同じ。上限を下げたときだけでなく、上げたときも断る。1回だけ普通の再開になる代わりに、比べ方が1つで済む。
   - 相手の言うチケットの年齢（`obfuscated_ticket_age - age_add`、2^32で折り返す）と、こちらで測った年齢の差が10秒以内（RFC 8446 8.3）。
