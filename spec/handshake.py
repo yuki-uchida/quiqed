@@ -248,12 +248,36 @@ def application_secrets(shared, transcript, hash_=hashlib.sha256):
     return expand(secret, b"c ap traffic", transcript, hash_), expand(secret, b"s ap traffic", transcript, hash_)
 
 
+def expand_label(secret, label, out_len, hash_=hashlib.sha256):
+    """HKDF-Expand-Label for a length other than the hash's, for the QUIC key, IV and header key
+    (one block is enough, each being no longer than the hash)."""
+    info = u16(out_len) + v8(b"tls13 " + label) + v8(b"") + b"\1"
+    return mac(secret, info, hash_)[:out_len]
+
+
 def first_packet(suite, secret):
-    """The packet that a finished handshake shows its keys with. `quic-seal`, which RFC 9001 and
-    Wycheproof have answers for, does the protection."""
-    cipher = {0x1301: "aes128gcm", 0x1302: "aes256gcm", 0x1303: "chacha20poly1305"}[suite]
-    packet = b"\x43" + b"\7" * 8 + bytes(4) + bytes(range(16))
-    return asked_once(ASK, ("quic-seal", cipher, HASHES[suite]().name, secret.hex(), "-", 0, 9, packet.hex()))
+    """The packet that a finished handshake shows its keys with, built here from the traffic secret
+    so it does not borrow another program's answer. The QUIC key, IV and header key come from the
+    secret (RFC 9001, 5.1), and `seal` and `mask`, which Wycheproof, FIPS 197 and RFC 9001 have
+    answers for, do the payload and the header protection (5.3 and 5.4)."""
+    hash_ = HASHES[suite]
+    aead, hp_cipher, key_len = {
+        0x1301: ("aes128gcm", "aes128", 16),
+        0x1302: ("aes256gcm", "aes256", 32),
+        0x1303: ("chacha20poly1305", "chacha20", 32),
+    }[suite]
+    key = expand_label(secret, b"quic key", key_len, hash_)
+    iv = expand_label(secret, b"quic iv", 12, hash_)
+    hp = expand_label(secret, b"quic hp", key_len, hash_)
+    first, dcid, number, payload = 0x43, b"\7" * 8, bytes(4), bytes(range(16))
+    header = bytes([first]) + dcid + number
+    nonce = bytes(a ^ b for a, b in zip(iv, bytes(12 - len(number)) + number))
+    sealed = bytes.fromhex(asked_once(ASK, ("seal", aead, key.hex(), nonce.hex(), header.hex(), payload.hex())))
+    # The sample starts four bytes into the packet number field, here the start of the payload (5.4.2).
+    mask = bytes.fromhex(asked_once(ASK, ("mask", hp_cipher, hp.hex(), sealed[:16].hex())))
+    first ^= mask[0] & 0x1f
+    number = bytes(b ^ m for b, m in zip(number, mask[1 : 1 + len(number)]))
+    return (bytes([first]) + dcid + number + sealed).hex()
 
 
 def finished(secret, transcript, hash_=hashlib.sha256):
