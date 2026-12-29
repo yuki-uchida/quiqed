@@ -8,7 +8,7 @@ Keep one thing in mind when comparing. TLS and cryptography were written separat
 
 ## Build time
 
-The time from an edit to a finished executable, in ms (median of 5, `interop/bench_engines.py`). Both have about 17,000 lines.
+The time from an edit to a finished executable, in ms (median of 5, `interop/bench_engines.py`). The program is the connection engine with its comparison trace, not the whole library. It had about 17,000 lines in each language when this was measured.
 
 | | Rattle | Blood |
 |---|---:|---:|

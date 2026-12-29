@@ -31,11 +31,11 @@ The connection engine in Blood is a port of the one in Rattle, so the two can sh
 
 | | Rattle | Blood |
 |---|---|---|
-| Connections: multiple paths, streams, datagrams, loss recovery, MTU discovery | yes | yes |
+| Connections: multiple paths, streams, datagrams, loss recovery, congestion control (NewReno), MTU discovery | yes | yes |
 | TLS 1.3 with session resumption and 0-RTT | yes | yes |
 | Cryptography: AES-GCM, ChaCha20-Poly1305, X25519, P-256, P-384, X25519MLKEM768, Ed25519, ECDSA, RSA | yes | yes |
 | Endpoint with Retry, UDP driver | yes | yes |
-| ECN | no | no |
+| ECN, client certificates, sending stateless resets and `NEW_TOKEN` | no | no |
 
 Both libraries exchange data with each other and with [Quinn](https://github.com/quinn-rs/quinn) and [noq](https://github.com/n0-computer/noq) in all 16 combinations of client and server. That includes 3% packet loss and, where both ends support multiple paths, cutting the busiest network in the middle of a transfer.
 
@@ -64,7 +64,7 @@ Changes made for speed are measured in the same rounds as Quinn, noq and s2n-qui
 Measured on 2026-12-29, Intel Core i7-10700F. In three quarters of the samples other programs used 9% of the CPU or less.
 <!-- /bench -->
 
-These numbers come from one Windows computer talking to itself, not from a real network. The libraries also choose different ciphers: Rattle and Blood use ChaCha20-Poly1305, the others AES-GCM with instructions of the CPU.
+These numbers come from one Windows computer talking to itself, not from a real network. The libraries also choose different ciphers: Rattle and Blood use ChaCha20-Poly1305, the others AES-GCM with instructions of the CPU. In "Small requests" all streams are on one connection. Rattle and Blood handle them in one thread, while the programs for the other three start a Tokio task for each stream, as is usual there. The numbers contain this difference in use too.
 
 ![The speed of Rattle and Blood beside Quinn over time, with a list of the changes](bench/log-history.svg)
 

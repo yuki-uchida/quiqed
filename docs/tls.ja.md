@@ -25,6 +25,7 @@ QUICの上のTLS 1.3だけを扱う。レコード層、TLS 1.2、クライア�
 | `resumption` | チケットの封と、`pre_shared_key`の読み書き |
 | `messages` | ハンドシェイクのメッセージの読み書き |
 | `protection` | パケットとヘッダーの保護、鍵の更新、経路ごとのnonce |
+| `retry` | Retryパケットの完全性タグと、トークンのHMAC |
 | `schedule` | 秘密の導出 |
 | `x509` | 証明書を読み、信頼できるか決める |
 | `signature` | 公開鍵と秘密鍵、署名と検証 |

@@ -25,6 +25,7 @@ The lower a module stands, the less it depends on others. None of them has I/O, 
 | `resumption` | Sealing tickets, and reading and writing `pre_shared_key` |
 | `messages` | Reading and writing handshake messages |
 | `protection` | Protection of packets and headers, key updates, the nonce for each path |
+| `retry` | The integrity tag of Retry packets and the HMAC of their tokens |
 | `schedule` | Derivation of the secrets |
 | `x509` | Reads certificates and decides whether to trust them |
 | `signature` | Public and private keys, signing and verifying |

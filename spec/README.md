@@ -23,7 +23,7 @@ The bytes that our side writes are also worked out in Python from the question a
 Each language has one answering program (`rattle/answer.rt`, `blood/answer/`). One line of its standard input is one question, and it answers with one line of standard output. A third language can be checked with the same questions once it has such a program.
 
 - A line is words with spaces between them. The first word is the kind of question, the others are its arguments.
-- Bytes are lower-case hex. No bytes are `-`. Numbers are decimal.
+- Bytes are lower-case hex, and an empty sequence is written `-`. Numbers are decimal.
 - The answer is the value (bytes), `ok` for success without a value, `no` for a refusal, or `?` for an unknown question. If an argument with a fixed length has another length, the answer is `no`.
 
 | Kind | Arguments | Answer |
@@ -43,7 +43,7 @@ Each language has one answering program (`rattle/answer.rt`, `blood/answer/`). O
 | `ed25519-verify` | public key, message, signature | `ok` or `no` |
 | `ecdh-public` | `p256` or `p384`, private key | the uncompressed public key |
 | `ecdh` | curve, private key, public key of the peer | the shared secret. `no` for compressed keys and points that are not on the curve |
-| `ecdsa-sign` | curve, hash, private key, message, random bytes for the signature | r and s one after the other |
+| `ecdsa-sign` | curve, hash, private key, message, the nonce `k` | r and s one after the other, or `no` if `k` is out of range |
 | `ecdsa-verify` | curve, hash, public key, message, r and s one after the other | `ok` or `no` |
 | **rsa** | | |
 | `rsa-pkcs1-verify` | hash, n, e, message, signature | `ok` or `no` |
@@ -93,7 +93,7 @@ Each language has one answering program (`rattle/answer.rt`, `blood/answer/`). O
   - `a:01` to a server calls `decide_early(true)`, and `a:00` calls `decide_early(false)`.
 - A server that gets to `Early::Asked` answers `a:ID` once, before what it writes.
 - The first packet of early data is `d3 00000001 08 0707070707070707 08 0909090909090909 4024 01020304 000102…0f` (long header of type 1, number 0x01020304, 16 bytes of content), protected.
-- The first packet is given only if the state is `done`. It is `43 0707070707070707 00000000 000102…0f` (short header, connection ID of 8 bytes, number 0, 16 bytes of content), protected with the 1-RTT keys.
+- The first packet is given only if the state is `done`. It is `43 0707070707070707 01020304 000102…0f` (short header, connection ID of 8 bytes, number 0x01020304, 16 bytes of content), protected with the 1-RTT keys.
 
 Random bytes come from the seed as follows. Block n (from 0) is 32 bytes: SHA-256(the 8 bytes of the seed ‖ the 8 bytes of n), both big-endian. Each time random bytes are asked for, they start with the next block. What goes beyond 32 bytes comes from the blocks that follow, and what is left over is thrown away. To write the same bytes, both languages have to ask in the same order for the same lengths.
 
