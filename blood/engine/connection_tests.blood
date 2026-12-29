@@ -207,6 +207,41 @@ test "what concerns the whole connection does not wait with the data" {
     assert client.streams.waiting() == 1_000
 }
 
+// A packet of path 0 with the given payload: a short header with a packet number of 4 bytes.
+fn crafted(mut from: Connection<quiqed.engine.fake_crypto.FakeCrypto>, payload: [u8]) -> Vec<u8> {
+    let packet: Vec<u8> = Vec.new()
+    let .Some(pn) = from.paths[0].space.sent.next_pn() else { assert false; return packet }
+    from.paths[0].space.sent.skip()
+    let .Some(dcid) = from.paths[0].remote_ids.current() else { assert false; return packet }
+    packet.push(if from.tls.key_phase() { 0x47u8 } else { 0x43u8 })
+    packet.push_bytes(dcid.view_of())
+    let pn_offset = packet.len()
+    for shift: u64 in [24u64, 16, 8, 0] { packet.push((pn >> shift).to_u8()) }
+    packet.push_bytes(payload)
+    let path: Option<u32> = if from.multipath { .Some(0) } else { .None }
+    assert from.tls.seal(.OneRtt, path, pn, pn_offset, mut packet)
+    packet
+}
+
+// An ID that was given back is replaced at once, with random bytes and an entry in the table of the
+// endpoint. The peer cannot give the new one back before it was sent (RFC 9000 section 19.16).
+test "an ID that was never sent is not given back" {
+    let (client, server) = pair(Config.new(), Config.new(), 0)
+    let now: u64 = 0
+    exchange(mut client, mut server, mut now, 200_000, 5_000, 5_000, 0)
+    let next = server.paths[0].local_ids.next_sequence()
+    let one = crafted(mut client, [0x19u8, next.to_u8() - 1, 0])
+    server.receive(now, 0, mut one)
+    assert server.state is .Connected && server.paths[0].local_ids.next_sequence() == next + 1
+    let two = crafted(mut client, [0x19u8, next.to_u8(), 0])
+    server.receive(now, 0, mut two)
+    match server.state {
+        .Closing { close, .. } => assert close.code == 0x0a,
+        _ => assert false,
+    }
+    assert server.paths[0].local_ids.next_sequence() == next + 1
+}
+
 // A peer may ask for the IDs of a path that was never opened (RFC 9000 section 5.1.2). One that
 // renews them now and then would in the end be refused for the retirements that pile up.
 test "IDs of a path that was never opened are retired when the peer asks" {
@@ -224,17 +259,7 @@ test "IDs of a path that was never opened are retired when the peer asks" {
     let payload: Vec<u8> = Vec.new()
     assert quiqed.engine.encode.new_connection_id(mut payload, 100, .Some(1), 2, 1, third.view_of(), [9u8; 16])
 
-    // A short header with a packet number of 4 bytes, on path 0.
-    let .Some(pn) = server.paths[0].space.sent.next_pn() else { assert false }
-    server.paths[0].space.sent.skip()
-    let .Some(dcid) = server.paths[0].remote_ids.current() else { assert false }
-    let packet: Vec<u8> = Vec.new()
-    packet.push(if server.tls.key_phase() { 0x47u8 } else { 0x43u8 })
-    packet.push_bytes(dcid.view_of())
-    let pn_offset = packet.len()
-    for shift: u64 in [24u64, 16, 8, 0] { packet.push((pn >> shift).to_u8()) }
-    packet.push_bytes(payload.view_of())
-    assert server.tls.seal(.OneRtt, .Some(0), pn, pn_offset, mut packet)
+    let packet = crafted(mut server, payload.view_of())
     client.receive(now, 0, mut packet)
 
     exchange(mut client, mut server, mut now, 300_000, 5_000, 5_000, 0)
