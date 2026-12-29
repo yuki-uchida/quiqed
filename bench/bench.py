@@ -1,0 +1,227 @@
+"""Measures the two libraries beside other QUIC libraries, and keeps the results with what was changed.
+
+python bench/bench.py measure [--before REVISION]    the working tree, and REVISION in the same rounds
+python bench/bench.py measure --revision REVISION    an older version instead of the working tree
+python bench/bench.py log LIBRARY CHANGE [--reverted]    adds the last measurement to the log and draws it
+python bench/bench.py draw     draws the charts and writes the tables of README.md and bench/README.md
+python bench/bench.py check    ends with 1 if what is drawn does not belong to the log
+
+Every program is the `peer` of docs/endpoint.md: both ends are of the same library, talk over UDP on this
+computer, and the client compares every byte. How to use this for tuning is in .agents/skills/tune-performance.
+"""
+import argparse
+import ctypes
+import io
+import json
+import subprocess
+import sys
+import tarfile
+import tempfile
+import winreg
+from datetime import datetime, timezone
+from pathlib import Path
+from statistics import median
+
+BENCH = Path(__file__).resolve().parent
+sys.path[:0] = [str(BENCH.parent), str(BENCH.parent / "interop")]
+import chart
+from run import Server, certificates
+from toolchain import RATTLE, ROOT, WORK, build_blood
+
+LAST = WORK / "bench/last.json"
+OWN = ["rattle", "blood"]
+OTHERS = {"quinn": "quinn", "noq": "noq", "s2n-quic": "s2n"}
+# What a sample is about to take, in seconds, and the least and the first amount of each kind of work.
+SAMPLE = 0.6
+KINDS = {"bulk": 16 << 20, "requests": 1000, "connections": 20}
+SMALL = 1000
+TIMEOUT = 60
+
+
+def arguments(kind, amount):
+    """The client's STREAMS and SIZE and options for so many bytes, requests or connections."""
+    return {"bulk": [1, amount], "requests": [amount, SMALL], "connections": [1, SMALL, "--times", amount]}[kind]
+
+
+def done(command, cwd=ROOT):
+    result = subprocess.run([str(c) for c in command], cwd=cwd, capture_output=True, encoding="utf-8", errors="replace")
+    if result.returncode:
+        sys.exit(f"{' '.join(map(str, command))}\n{result.stdout[-3000:]}{result.stderr[-3000:]}")
+    return result.stdout.strip()
+
+
+def build_own(folder, names, revision=None):
+    """The programs of the libraries in this repository, from the working tree or from an older revision."""
+    root = ROOT
+    if revision:
+        root = folder / "source"
+        archive = subprocess.run(["git", "archive", revision, "rattle", "blood"], cwd=ROOT, capture_output=True, check=True)
+        tarfile.open(fileobj=io.BytesIO(archive.stdout)).extractall(root)
+    programs = {}
+    for name in names:
+        exe = folder / f"{name}.exe"
+        if name == "blood":
+            built = build_blood("quiqed.peer.main", exe, root)
+            if built.returncode:
+                sys.exit(f"blood does not build\n{built.stdout[-3000:]}{built.stderr[-3000:]}")
+        else:
+            done([RATTLE / "build.cmd", root / "rattle/peer.rt", exe, "-O3"])
+        programs[name] = exe
+    return programs
+
+
+def build_others(names):
+    for name in names:
+        done(["cargo", "build", "--release", "--locked"], ROOT / "interop" / OTHERS[name])
+    return {name: ROOT / f"interop/{OTHERS[name]}/target/release/quiqed-peer-{OTHERS[name]}.exe" for name in names}
+
+
+def processor():
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+        name = winreg.QueryValueEx(key, "ProcessorNameString")[0]
+    return name.replace("(R)", "").replace("(TM)", "").split(" CPU")[0].strip()
+
+
+def seconds(*times):
+    return sum(t.dwHighDateTime << 32 | t.dwLowDateTime for t in times) / 1e7
+
+
+def process_time(process):
+    """Seconds of processor time that a process has used on all its threads."""
+    from ctypes import wintypes
+    times = [wintypes.FILETIME() for _ in range(4)]
+    if not ctypes.windll.kernel32.GetProcessTimes(wintypes.HANDLE(int(process._handle)), *map(ctypes.byref, times)):
+        raise ctypes.WinError()
+    return seconds(*times[2:])
+
+
+def system_time():
+    """Seconds that the processors of this computer were busy, and had in all."""
+    from ctypes import wintypes
+    idle, kernel, user = times = [wintypes.FILETIME() for _ in range(3)]
+    ctypes.windll.kernel32.GetSystemTimes(*map(ctypes.byref, times))
+    return seconds(kernel, user) - seconds(idle), seconds(kernel, user)
+
+
+def sample(program, kind, amount, folder):
+    """Seconds for the work, seconds of processor time of the server and of the client, and the share of the
+    computer that other programs used meanwhile."""
+    server = Server([str(program)], folder / "p256.der", folder / "p256.key.der")
+    try:
+        before, (busy, total) = process_time(server.process), system_time()
+        command = [program, "client", server.address, "localhost", folder / "root.der", *arguments(kind, amount)]
+        client = subprocess.Popen([str(c) for c in command], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            out, errors = client.communicate(timeout=TIMEOUT)
+        except subprocess.TimeoutExpired:
+            client.kill()
+            raise RuntimeError(f"not done after {TIMEOUT} s")
+        size = amount if kind == "bulk" else amount * SMALL
+        if client.returncode or out.split()[:2] != ["ok", str(size)]:
+            raise RuntimeError(f"{out} {errors}".strip())
+        used = process_time(server.process) - before, process_time(client)
+        busy, total = (after - at for after, at in zip(system_time(), (busy, total)))
+        return int(out.split()[2]) / 1000, *used, max(0.0, busy - sum(used)) / total
+    finally:
+        server.close()
+
+
+def measure(options):
+    names = options.only.split(",") if options.only else [*OTHERS, *OWN]
+    own = [name for name in names if name in OWN]
+    (WORK / "bench").mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=WORK / "bench") as folder:
+        folder = Path(folder)
+        certificates(folder)
+        programs = build_others([name for name in names if name in OTHERS])
+        (folder / "now").mkdir()
+        programs.update(build_own(folder / "now", own, options.revision))
+        if options.before:
+            (folder / "before").mkdir()
+            programs.update({f"{name} before": exe for name, exe in build_own(folder / "before", own, options.before).items()})
+        samples, others = {}, []
+        for kind, least in KINDS.items():
+            taken = samples[kind] = {}
+            for name, program in programs.items():
+                # Not counted: it warms up, and tells how much work takes about as long as a sample should.
+                try:
+                    first = sample(program, kind, least, folder)[0]
+                except RuntimeError as error:
+                    # Older versions of the program know fewer options.
+                    if "wrong arguments" not in str(error):
+                        raise
+                    continue
+                taken[name] = [max(least, round(least * SAMPLE / max(first, 0.001)))]
+            # Each round starts with another program, so that none has a better place.
+            order = list(taken)
+            amounts = {name: taken[name].pop() for name in order}
+            for round_ in range(options.rounds):
+                at = round_ % max(1, len(order))
+                for name in order[at:] + order[:at]:
+                    *result, share = sample(programs[name], kind, amounts[name], folder)
+                    taken[name].append([amounts[name], *(round(value, 4) for value in result)])
+                    others.append(share)
+    entry = {
+        "measured": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ"),
+        "machine": options.machine or processor(),
+        "others_load": round(median(others), 2),
+        "revision": done(["git", "rev-parse", "--short=7", options.revision or "HEAD"]),
+        "changed": not options.revision and bool(done(["git", "status", "--porcelain", "rattle", "blood"])),
+        "before": options.before and done(["git", "rev-parse", "--short=7", options.before]),
+        "samples": samples,
+    }
+    LAST.write_text(json.dumps(entry), encoding="utf-8")
+    report(entry)
+
+
+def report(entry):
+    print(f"{entry['machine']}, others used {entry['others_load']:.0%} of the computer")
+    for kind, taken in entry["samples"].items():
+        print(f"\n{chart.KINDS[kind].title} ({chart.KINDS[kind].unit})")
+        for name, runs in taken.items():
+            speeds = sorted(chart.KINDS[kind].speed(run) for run in runs)
+            line = f"  {name:14} {median(speeds):10,.1f}  ({speeds[0]:,.1f} - {speeds[-1]:,.1f})"
+            line += f"  processor per {chart.KINDS[kind].each}: server {chart.cost(kind, runs, 2):7.3f} ms, client {chart.cost(kind, runs, 3):7.3f} ms"
+            if f"{name} before" in taken:
+                old = median(chart.KINDS[kind].speed(run) for run in taken[f"{name} before"])
+                line += f"  {median(speeds) / old - 1:+.1%}"
+            print(line)
+
+
+def log(options):
+    entry = json.loads(LAST.read_text(encoding="utf-8"))
+    with open(options.log, "a", encoding="utf-8", newline="\n") as file:
+        file.write(json.dumps({"change": options.change, "library": options.library, "kept": not options.reverted, **entry},
+                              ensure_ascii=False) + "\n")
+    LAST.unlink()
+    chart.draw(options.log)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    one = commands.add_parser("measure")
+    one.add_argument("--before", metavar="REVISION")
+    one.add_argument("--revision")
+    one.add_argument("--only", metavar="NAME,...", help=f"of {', '.join([*OTHERS, *OWN])}")
+    one.add_argument("--rounds", type=int, default=5)
+    one.add_argument("--machine", help="its name in the log")
+    one = commands.add_parser("log")
+    one.add_argument("library", choices=[*OWN, "both"])
+    one.add_argument("change")
+    one.add_argument("--reverted", action="store_true")
+    for command in one, commands.add_parser("draw"), commands.add_parser("check"):
+        command.add_argument("--log", type=Path, default=BENCH / "log.jsonl")
+    options = parser.parse_args()
+    if options.command == "measure":
+        measure(options)
+    elif options.command == "log":
+        log(options)
+    elif options.command == "draw":
+        chart.draw(options.log)
+    elif chart.outdated(options.log):
+        sys.exit("run `python bench/bench.py draw`: outdated " + ", ".join(chart.outdated(options.log)))
+
+
+if __name__ == "__main__":
+    main()

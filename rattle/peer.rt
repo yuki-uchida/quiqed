@@ -2,7 +2,7 @@
 // The program of docs/endpoint.md that the interoperability runner starts: the whole library over UDP.
 //
 //   peer server 127.0.0.1:0 CERTIFICATE.der[,ISSUER.der...] KEY.der [--paths N]
-//   peer client 127.0.0.1:PORT NAME ROOT.der STREAMS SIZE [--local ADDRESS]...
+//   peer client 127.0.0.1:PORT NAME ROOT.der STREAMS SIZE [--local ADDRESS]... [--times N]
 
 mod crypto;
 mod engine;
@@ -207,6 +207,7 @@ struct Request<'a> {
     streams: usize,
     size: usize,
     locals: Vec<&'a str>,
+    times: usize,
 }
 
 fn client(wanted: &Request<'_>) -> Result<(), String> {
@@ -224,8 +225,6 @@ fn client(wanted: &Request<'_>) -> Result<(), String> {
         alpn: vec![ALPN.to_vec()],
         now: now.as_secs(),
     };
-    let mut config = Config::new();
-    config.max_paths = 1 + wanted.locals.len() as u32;
     let mut driver: Driver<Tls<OsRandom>> = Driver::new(Endpoint::new(None));
     // Socket 0 carries the first path, socket `i` the path from the i-th --local.
     bind(&mut driver, "127.0.0.1:0")?;
@@ -234,11 +233,22 @@ fn client(wanted: &Request<'_>) -> Result<(), String> {
     }
 
     let block = pattern();
+    let start = Instant::now();
+    for _ in 0..wanted.times {
+        fetch(wanted, &tls, &block, &mut driver)?;
+    }
+    println!("ok {} {}", wanted.times * wanted.streams * wanted.size, start.elapsed().as_millis());
+    step(&mut driver)
+}
+
+// Gets everything over one new connection and closes it. What says so goes out with the next step.
+fn fetch(wanted: &Request<'_>, tls: &ClientConfig, block: &[u8], driver: &mut Driver<Tls<OsRandom>>) -> Result<(), String> {
+    let mut config = Config::new();
+    config.max_paths = 1 + wanted.locals.len() as u32;
     let request = format!("GET /{}\r\n", wanted.size);
     let server = endpoint_address(wanted.server);
-    let start = Instant::now();
     let prepared = Endpoint::<Tls<OsRandom>>::prepare(&config, connection_id(), connection_id());
-    let session = Tls::client(&tls, prepared.params.clone(), &prepared.original, OsRandom);
+    let session = Tls::client(tls, prepared.params.clone(), &prepared.original, OsRandom);
     let now = driver.now();
     let handle = driver.endpoint().connect(config, prepared, session, 0, server, now);
 
@@ -249,11 +259,12 @@ fn client(wanted: &Request<'_>) -> Result<(), String> {
     let mut downloads: Vec<Download> = Vec::new();
     let mut buffer = vec![0u8; READ];
     while finished < wanted.streams {
-        step(&mut driver)?;
+        step(driver)?;
         let now = driver.now();
         let endpoint = driver.endpoint();
-        while let Some((_, event)) = endpoint.event() {
+        while let Some((from, event)) = endpoint.event() {
             match event {
+                _ if from != handle => {}
                 Event::Connected => connected = true,
                 // As many as the server allows: what it does not, the other paths carry.
                 Event::PathAvailable if asked < wanted.locals.len() => {
@@ -265,7 +276,7 @@ fn client(wanted: &Request<'_>) -> Result<(), String> {
                 }
                 Event::Closed(reason) => {
                     // What says why it ends goes out before this program does.
-                    step(&mut driver)?;
+                    step(driver)?;
                     return Err(format!("the connection closed: {reason:?}"));
                 }
                 _ => {}
@@ -318,12 +329,11 @@ fn client(wanted: &Request<'_>) -> Result<(), String> {
             finished += 1;
         }
     }
-    println!("ok {} {}", wanted.streams * wanted.size, start.elapsed().as_millis());
     let now = driver.now();
     if let Some(conn) = driver.endpoint().connection(handle) {
         conn.close(now, 0, b"");
     }
-    step(&mut driver)
+    Ok(())
 }
 
 fn run(args: &[&str]) -> Result<(), String> {
@@ -339,9 +349,11 @@ fn run(args: &[&str]) -> Result<(), String> {
         }
         ["client", address, name, root, streams, size, options @ ..] => {
             let mut locals = Vec::new();
+            let mut times = 1;
             for option in options.chunks(2) {
                 match option {
                     ["--local", local] => locals.push(*local),
+                    ["--times", n] => times = number(n)?,
                     _ => return Err(usage()),
                 }
             }
@@ -352,6 +364,7 @@ fn run(args: &[&str]) -> Result<(), String> {
                 streams: number(streams)?,
                 size: number(size)?,
                 locals,
+                times,
             })
         }
         _ => Err(usage()),

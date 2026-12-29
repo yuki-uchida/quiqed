@@ -58,6 +58,7 @@ CHECKS = {
         sys.executable, "interop/run.py", "--servers", "blood", "--clients", "blood,rattle,quinn"),
     "the Blood client with the Rattle and Quinn servers": lambda: run(
         sys.executable, "interop/run.py", "--servers", "rattle,quinn", "--clients", "blood"),
+    "performance charts belong to the log": lambda: run(sys.executable, "bench/bench.py", "check"),
 }
 
 

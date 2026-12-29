@@ -38,8 +38,8 @@ def alone(name):
             msvcrt.locking(file.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def build_blood(entry, exe):
+def build_blood(entry, exe, root=ROOT):
     """Builds a program of the Blood library, optimized. Of two builds at the same time Blood gives up the older one."""
     with alone("blood-build"):
-        return subprocess.run([str(TOOLS / "bin/blood.exe"), "build", entry, "--release", "-o", str(exe)], cwd=ROOT / "blood",
+        return subprocess.run([str(TOOLS / "bin/blood.exe"), "build", entry, "--release", "-o", str(exe)], cwd=root / "blood",
                               capture_output=True, encoding="utf-8", errors="replace")

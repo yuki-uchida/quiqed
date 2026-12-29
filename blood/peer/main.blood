@@ -242,32 +242,40 @@ priv struct Fetch {
     done: bool
 }
 
+priv struct Fetches {
+    open: Vec<Fetch>
+    // How many streams have been opened so far.
+    asked: u64
+}
+
 @derive(Copy)
 priv struct Request {
     streams: u64
     size: u64
+    // The whole of it over so many connections, one after the other.
+    times: u64
 }
 
 // Opens the streams that the server allows and reads what has arrived; true once all is there.
 priv fn fetch(
     mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Stock>>,
     request: Request,
-    mut fetches: Vec<Fetch>,
+    mut fetches: Fetches,
     data: [u8],
     mut buf: Vec<u8>,
 ) -> bool fails { Failure } {
     try {
-        while fetches.len() < request.streams {
+        while fetches.asked < request.streams {
             let .Some(stream) = c.streams.open(.Bi) else { break }
             let line = std.bytes.of_str("GET /${request.size}\r\n")
             if c.streams.write(stream, line.view_of())? != line.len() {
                 fail Failure { reason: "the stream does not take the request" }
             }
             c.streams.finish(stream)?
-            fetches.push(Fetch { stream, got: 0, done: false })
+            fetches.open.push(Fetch { stream, got: 0, done: false })
+            fetches.asked += 1
         }
-        let all = fetches.len() == request.streams
-        for f in mut fetches {
+        for f in mut fetches.open {
             while !f.done {
                 match c.streams.read(f.stream, mut buf.slice_mut(0, buf.len()))? {
                     .Data(n) => {
@@ -286,9 +294,9 @@ priv fn fetch(
                     }
                 }
             }
-            all = all && f.done
         }
-        all
+        fetches.open.retain { f => !f.done }
+        fetches.open.is_empty() && fetches.asked == request.streams
     } catch {
         quiqed.engine.streams.WriteError.Closed
         | quiqed.engine.streams.WriteError.Stopped(_)
@@ -343,7 +351,6 @@ priv fn client(address: str, name: str, root: str, request: Request, locals: [st
         now: (std.time.wall_ns() / 1_000_000_000).to_u64(),
     }
     let peer = quiqed.net.udp.from_socket(std.sys.SocketAddr.parse(address)?)
-    let settings = config(1 + locals.len())
     let endpoint: quiqed.net.endpoint.Endpoint<quiqed.tls.session.Tls<Stock>> =
         quiqed.net.endpoint.Endpoint.new(.None)
     let driver = quiqed.net.udp.Driver.new(move endpoint)?
@@ -354,34 +361,65 @@ priv fn client(address: str, name: str, root: str, request: Request, locals: [st
         let _ = driver.bind(local)?
     }
 
+    let data = pattern()
+    let buf: Vec<u8> = Vec.filled(CHUNK, 0u8)
     let began = std.sys.Clock.now()
+    let last: Option<quiqed.net.endpoint.Handle> = .None
+    for _ in 0..request.times {
+        last = .Some(download(mut driver, tls, peer, request, locals, data.view_of(), mut buf)?)
+    }
+    let ms = (std.sys.Clock.now() - began) / 1_000_000
+    let bytes = request.times * request.streams * request.size
+    std.sys.Stdio.write_out(std.bytes.of_str("ok $bytes $ms\n").view_of())?
+    // The server has to hear that the last connection is closed.
+    while last.is_some() {
+        driver.step(std.u64.MAX)?
+        while driver.endpoint.event() is .Some((handle, event)) {
+            if event is .Drained && last is .Some(h) && h == handle {
+                last = .None
+            }
+        }
+    }
+}
+
+// Gets everything over one new connection and closes it.
+priv fn download(
+    mut driver: quiqed.net.udp.Driver<quiqed.tls.session.Tls<Stock>>,
+    tls: quiqed.tls.session.ClientConfig,
+    peer: quiqed.net.endpoint.Address,
+    request: Request,
+    locals: [str],
+    data: [u8],
+    mut buf: Vec<u8>,
+) -> quiqed.net.endpoint.Handle needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Failure, std.sys.IoError } {
+    let settings = config(1 + locals.len())
     let start = quiqed.net.endpoint.Endpoint.prepare(settings, random_bytes(CID_LEN)?, random_bytes(CID_LEN)?)
     let random = Stock { bytes: random_bytes(STOCK)? }
     let session = quiqed.tls.session.Tls.client(tls, start.params.clone(), start.original.view_of(), move random)
     let now = driver.now()
     let handle = driver.endpoint.connect(move settings, move start, move session, 0, peer, now)
 
-    let data = pattern()
-    let buf: Vec<u8> = Vec.filled(CHUNK, 0u8)
-    let fetches: Vec<Fetch> = Vec.new()
+    let fetches = Fetches { open: Vec.new(), asked: 0 }
     let connected = false
-    let complete = false
     let paths: u64 = 1
     loop {
         driver.step(std.u64.MAX)?
-        while driver.endpoint.event() is .Some((_, event)) {
+        while driver.endpoint.event() is .Some((from, event)) {
+            if from != handle {
+                continue
+            }
             match event {
                 .Connected => connected = true,
-                .Closed(reason) => {
-                    if !complete {
-                        fail Failure { reason: why(reason) }
-                    }
-                }
-                .Drained => return,
+                .Closed(reason) => fail Failure { reason: why(reason) },
                 _ => {}
             }
         }
-        if !connected || complete {
+        if !connected {
             continue
         }
         // Refused until the server has sent connection IDs for one more path. A path that it never
@@ -397,20 +435,15 @@ priv fn client(address: str, name: str, root: str, request: Request, locals: [st
         let fetched = driver.endpoint.connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Stock>>) -> Result<bool, Failure> =>
             try {
                 restock(mut c)?
-                fetch(mut c, request, mut fetches, data.view_of(), mut buf)?
+                fetch(mut c, request, mut fetches, data, mut buf)?
             }
         }
-        if fetched is .Some(result) {
-            complete = result?
-        }
-        if complete {
-            let ms = (std.sys.Clock.now() - began) / 1_000_000
-            let bytes = request.streams * request.size
-            std.sys.Stdio.write_out(std.bytes.of_str("ok $bytes $ms\n").view_of())?
+        if fetched is .Some(result) && result? {
             let now = driver.now()
             let _ = driver.endpoint.connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Stock>>) -> () =>
                 c.close(now, 0, b"")
             }
+            return handle
         }
     }
 }
@@ -433,15 +466,19 @@ priv fn run(args: [str]) needs {
         server(args[1], args[2], args[3], paths)?
     } else if args.len() >= 6 && args[0] == "client" && args.len() % 2 == 0 {
         let locals: Vec<str> = Vec.new()
+        let times: u64 = 1
         let i: u64 = 6
         while i < args.len() {
-            if args[i] != "--local" {
+            if args[i] == "--local" {
+                locals.push(args[i + 1].clone())
+            } else if args[i] == "--times" {
+                times = number(args[i + 1])?
+            } else {
                 fail Failure { reason: "wrong arguments, see docs/endpoint.md" }
             }
-            locals.push(args[i + 1].clone())
             i += 2
         }
-        let request = Request { streams: number(args[4])?, size: number(args[5])? }
+        let request = Request { streams: number(args[4])?, size: number(args[5])?, times }
         client(args[1], args[2], args[3], request, locals.view_of())?
     } else {
         fail Failure { reason: "wrong arguments, see docs/endpoint.md" }

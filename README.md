@@ -23,6 +23,7 @@ blood/       純Blood版。同じフォルダーに加えて、model/ モデル�
 spec/        仕様書と公開データから作った問題。両方に同じものを出す
 proof/       AnTTの証明と、実行コードとの照合
 interop/     2つの版とQuinnを互いに通信させる試験と、2つの版の動きを比べる試験
+bench/       ほかのQUICライブラリとの速さの比較と、その記録とグラフ
 docs/        計画と設計
 ```
 
@@ -89,6 +90,19 @@ Blood版の接続の処理は、`rattle/engine/`を移植したもの。同じ�
 | 接続の処理を1か所編集 | 234 | 1,100 |
 | 全体が使うモジュールを1か所編集 | 252 | 1,135 |
 
+## 速さ
+
+![5つのライブラリの速さの棒グラフ。値は下の表と同じ](bench/log-latest.svg)
+
+変更するたびに、変更前と変更後を交互に測り、良くならなかったものも含めて[記録](bench/log.jsonl)に残す。次のグラフは、同じ回に測ったQuinnを100%としている。
+
+![Quinnにくらべた速さの移り変わりと、行った変更の一覧。同じ内容の表がbench/README.mdにある](bench/log-history.svg)
+
+<!-- bench: python bench/bench.py draw -->
+<!-- /bench -->
+
+測り方と変更ごとの数字は[bench/](bench/README.md)、改善の進め方は[スキル](.agents/skills/tune-performance/SKILL.md)にある。
+
 ## 開発
 
 Windows x86-64、Python 3.10以上、Rust（MSVC）を使う。
@@ -100,4 +114,5 @@ python rattle/check.py connection                 # Rattleの1モジュールだ
 python rattle/prove.py                            # Rattleの契約の証明
 python rattle/path_times.py                       # 経路が複数のときの転送時間とフレームの遅れ
 python spec/check.py rattle                       # 仕様の問題
+python bench/bench.py measure                     # ほかのQUICライブラリとの速さの比較。約2分
 ```
