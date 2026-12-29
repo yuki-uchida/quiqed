@@ -702,3 +702,181 @@ test "a short idle timeout still keeps a connection for three PTOs" {
     client.on_timeout(base + pto.saturating_mul(3))
     assert !(client.state is .Connected) && client.tls.wiped
 }
+
+// Early data. A client that offers it, relying on the server of `known`, and a server with
+// `config` that takes it if `takes` and the connection is asked to.
+fn early_pair(config: Config, known: Config, takes: bool) -> (Connection<quiqed.engine.fake_crypto.FakeCrypto>, Connection<quiqed.engine.fake_crypto.FakeCrypto>) {
+    let client_ids = Ids { local: id(1), original: id(2), retry: .None, peer: .None }
+    let server_ids = Ids { local: id(3), original: id(2), retry: .None, peer: .Some(id(1)) }
+    let cp = quiqed.engine.params.encode(config.params_for(.Client, client_ids))
+    let sp = quiqed.engine.params.encode(config.params_for(.Server, server_ids))
+    let theirs = quiqed.engine.params.encode(known.params_for(.Server, server_ids))
+    let cc = quiqed.engine.fake_crypto.FakeCrypto.new(.Client, move cp, client_ids.original.view_of(), 7)
+    cc.offer_early(quiqed.engine.early.remembered(theirs.view_of()) ?? Vec.new())
+    let sc = quiqed.engine.fake_crypto.FakeCrypto.new(.Server, move sp, server_ids.original.view_of(), 7)
+    sc.takes_early = takes
+    (
+        Connection.client(config.clone(), move cc, move client_ids, 0, 0),
+        Connection.server(config.clone(), move sc, move server_ids, 0, 0),
+    )
+}
+
+fn request(mut c: Connection<quiqed.engine.fake_crypto.FakeCrypto>, dir: quiqed.engine.streams.Dir) -> u64 {
+    let .Some(stream) = c.streams.open(dir) else { assert false }
+    try {
+        assert c.streams.write(stream, b"request")? == 7
+        c.streams.finish(stream)?
+    } catch {
+        _ => assert false
+    }
+    stream
+}
+
+// Delivers to a server, at `at`, all that a client sends before it has heard anything, and
+// answers its question with `first`.
+fn hear_first(mut client: Connection<quiqed.engine.fake_crypto.FakeCrypto>, mut server: Connection<quiqed.engine.fake_crypto.FakeCrypto>, at: u64, first: bool) {
+    let out: Vec<u8> = Vec.new()
+    while client.transmit(0, mut out) is .Some(_) {
+        server.receive(at, 0, mut out)
+        server.answer_early(at, first)
+    }
+}
+
+fn closed_with(mut c: Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> Option<u64> {
+    while c.event() is .Some(event) {
+        if event is .Closed(.Local(close)) {
+            return .Some(close.code)
+        }
+    }
+    .None
+}
+
+// How often the client is told that its early data was refused, and that nothing ends it.
+fn refusals(mut c: Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> u64 {
+    let count: u64 = 0
+    while c.event() is .Some(event) {
+        if event is .EarlyRefused {
+            count += 1
+        }
+        assert !(event is .Closed(_))
+    }
+    count
+}
+
+test "early data is taken up to 5 seconds after the connection was made, and not a microsecond later" {
+    for (at, taken) in [(5_000_000u64, true), (5_000_001u64, false)] {
+        let (client, server) = early_pair(Config.new(), Config.new(), true)
+        assert request(mut client, .Bi) == 0
+        hear_first(mut client, mut server, at, true)
+        assert server.tls.early() == (if taken { quiqed.engine.crypto.Early.Accepted } else { quiqed.engine.crypto.Early.Refused })
+        let now = at
+        exchange(mut client, mut server, mut now, 1_000_000, 5_000, 5_000, 0)
+        assert client.handshake_complete && server.handshake_complete
+        assert refusals(mut client) == (if taken { 0u64 } else { 1 })
+        assert (server.streams.accept(.Bi) == .Some(0)) == taken
+        assert !client.tls.ready(.ZeroRtt) && !server.tls.ready(.ZeroRtt)
+        // After a refusal the streams start over.
+        assert client.streams.open(.Bi) == .Some(if taken { 4u64 } else { 0 })
+    }
+}
+
+// A packet of early data with these frames, sealed as the client would.
+fn early_packet(mut client: Connection<quiqed.engine.fake_crypto.FakeCrypto>, frames: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0xd3, 0, 0, 0, 1, 8]
+    out.push_bytes(id(2).view_of())
+    out.push(8)
+    out.push_bytes(id(1).view_of())
+    // Four bytes of the number, 40 of frames and padding, and the tag.
+    out.push_bytes([0x40u8, 60])
+    let pn_offset = out.len()
+    out.push_bytes([0u8, 0, 0, 100])
+    out.push_bytes(frames)
+    for _ in frames.len()..40 {
+        out.push(0)
+    }
+    assert client.tls.seal(.ZeroRtt, .None, 100, pn_offset, mut out)
+    out
+}
+
+test "a frame that early data may not carry ends the connection" {
+    let cases: [(Vec<u8>, bool); 7] = [
+        ([0x01], true),
+        ([0x02, 0, 0, 0, 0], false),
+        ([0x06, 0, 0], false),
+        ([0x07, 1, 0], false),
+        ([0x19, 0], false),
+        ([0x1b, 0, 0, 0, 0, 0, 0, 0, 0], false),
+        ([0x1e], false),
+    ]
+    for (frames, fine) in cases {
+        let (client, server) = early_pair(Config.new(), Config.new(), true)
+        let _ = request(mut client, .Bi)
+        hear_first(mut client, mut server, 0, true)
+        let packet = early_packet(mut client, frames.view_of())
+        let heard = server.stats().received_packets
+        server.receive(0, 0, mut packet)
+        assert !fine || server.stats().received_packets == heard + 1
+        assert closed_with(mut server) == (if fine { Option<u64>.None } else { .Some(0xa) })
+    }
+}
+
+test "the streams that early data opened are the ones that may be a copy" {
+    let (client, server) = early_pair(Config.new(), Config.new(), true)
+    let both = request(mut client, .Bi)
+    let one = request(mut client, .Uni)
+    hear_first(mut client, mut server, 0, true)
+    let now: u64 = 0
+    exchange(mut client, mut server, mut now, 1_000_000, 5_000, 5_000, 0)
+    let later = request(mut client, .Bi)
+    let other = request(mut client, .Uni)
+    exchange(mut client, mut server, mut now, 1_000_000, 5_000, 5_000, 0)
+    assert server.replayable(both) && server.replayable(one)
+    assert !server.replayable(later) && !server.replayable(other) && !client.replayable(both)
+}
+
+test "until the handshake is over a client goes by what it remembers" {
+    let known = Config.new()
+    known.params.initial_max_stream_data_bidi_remote = 5
+    known.params.initial_max_streams_bidi = 1
+    known.params.initial_max_streams_uni = 0
+    let (client, _) = early_pair(Config.new(), known, true)
+    let .Some(stream) = client.streams.open(.Bi) else { assert false }
+    assert client.streams.open(.Bi).is_none() && client.streams.open(.Uni).is_none()
+    try {
+        assert client.streams.write(stream, b"request")? == 5
+    } catch {
+        _ => assert false
+    }
+}
+
+test "a server that took early data may not lower what it was sent by" {
+    let known = Config.new()
+    known.params.initial_max_data = Config.new().params.initial_max_data + 1
+    let (client, server) = early_pair(Config.new(), known, true)
+    let _ = request(mut client, .Bi)
+    hear_first(mut client, mut server, 0, true)
+    let out: Vec<u8> = Vec.new()
+    while server.transmit(0, mut out) is .Some(_) {
+        client.receive(0, 0, mut out)
+    }
+    assert closed_with(mut client) == .Some(0xa)
+}
+
+test "after a refusal an acknowledgement of early data is not believed" {
+    let (client, server) = early_pair(Config.new(), Config.new(), false)
+    let _ = request(mut client, .Bi)
+    hear_first(mut client, mut server, 0, true)
+    let now: u64 = 0
+    exchange(mut client, mut server, mut now, 1_000_000, 5_000, 5_000, 0)
+    assert refusals(mut client) == 1 && client.handshake_complete
+    // ACK of number 0, which went as early data.
+    let packet: Vec<u8> = [0x43]
+    packet.push_bytes(id(1).view_of())
+    packet.push_bytes([0u8, 0, 3, 0xe8, 0x02, 0, 0, 0, 0])
+    for _ in 0..20 {
+        packet.push(0)
+    }
+    assert server.tls.seal(.OneRtt, .None, 1000, 9, mut packet)
+    client.receive(now, 0, mut packet)
+    assert closed_with(mut client) == .Some(0xa)
+}
