@@ -39,6 +39,8 @@ enum Mistake {
     AnyAddress
     // The server takes tokens for ever.
     NoTimeLimit
+    // The server takes an old token when a younger one went to the same address.
+    YoungerWillDo
     // The token does not depend on the connection ID of its Retry packet.
     UnboundId
     // The client does not compare the first connection ID that the server names in the handshake.
@@ -71,6 +73,8 @@ struct Initial {
 struct Served {
     address: u8
     validated: bool
+    // The one that validated the address.
+    token: u8
     original: u8
     retry: u8
     hello: bool
@@ -138,7 +142,11 @@ priv fn Link.proof(link: Link, s: State, packet: Initial) -> Proof {
     if token.address != packet.from && link.mistake != .AnyAddress {
         return .Stale
     }
-    if s.now - token.made > LIFE && link.mistake != .NoTimeLimit {
+    let made = token.made
+    if link.mistake == .YoungerWillDo && s.second.address == packet.from && s.second.made > made {
+        made = s.second.made
+    }
+    if s.now - made > LIFE && link.mistake != .NoTimeLimit {
         return .Stale
     }
     .Good(token.original)
@@ -260,11 +268,12 @@ impl verify.Model<State, Act> for Link {
             }
             .Accept { packet } => {
                 let served = Served {
-                    address: packet.from, validated: false, original: packet.to, retry: NO_ID,
+                    address: packet.from, validated: false, token: NO_TOKEN, original: packet.to, retry: NO_ID,
                     hello: packet.hello, since: s.now,
                 }
                 if link.proof(s, packet) is .Good { original } {
                     served.validated = true
+                    served.token = packet.token
                     served.original = original
                     served.retry = packet.to
                 }
@@ -288,13 +297,9 @@ impl verify.Model<State, Act> for Link {
 
     fn check(link: Self, s: State, mut broken: Vec<verify.FailureId>) {
         if s.served is .Some(served) && served.validated {
-            let sent = false
-            for token in [s.first, s.second] {
-                let before = token.id != NO_ID && token.made <= served.since
-                if before && token.address == served.address && served.since - token.made <= LIFE { sent = true }
-            }
-            if !sent {
-                broken.push(verify.FailureId.invariant("an address counts as proved to which no token went lately", .Custom("address")))
+            let used = s.token_of(served.token)
+            if used.address != served.address || served.since - used.made > LIFE {
+                broken.push(verify.FailureId.invariant("a token proves an address to which it did not go lately", .Custom("address")))
             }
             // Whoever does not read what goes to the client cannot prove the client's address.
             if link.attacker == .OffPath && served.address == HOME && !served.hello {
@@ -358,6 +363,7 @@ test "no attacker proves an address that it does not read, or changes the Retry 
 test "every planted mistake breaks a property" {
     assert explored(.AnyAddress, .OffPath) is .Violated { .. }
     assert explored(.NoTimeLimit, .OffPath) is .Violated { .. }
+    assert explored(.YoungerWillDo, .OffPath) is .Violated { .. }
     assert explored(.UnboundId, .OnPath) is .Violated { .. }
     assert explored(.NoOriginalCheck, .OnPath) is .Violated { .. }
     assert explored(.NoRetryIdCheck, .OnPath) is .Violated { .. }
