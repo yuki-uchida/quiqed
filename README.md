@@ -1,140 +1,114 @@
 # quiqed
 
-[Rattle](https://github.com/rattle-foundation/rattle)だけで書いたものと、[Blood](https://github.com/anomalyco/blood)だけで書いたもの、2つのQUICライブラリ。名前はQUIC + Q.E.D.。複数の回線を1本の接続で同時に使える（[RFC 10069](https://www.rfc-editor.org/rfc/rfc10069.html)、Multipath QUIC）。通信中に回線が1本切れても、残りの回線で続く。
+**QUIC, written once in Rattle and once in Blood, so that each implementation checks the other.**
 
-2つを同じ機能で保守するのは、互いに見つけられない誤りを見つけるため。Rattleは、コードや手順がどんな場合でも正しいことの証明に使う。Bloodは、起こりうる順番をしらみつぶしに調べることと、壊れた通信路を再現できる形で動かすことに使う。答え合わせには仕様書から作った同じ問題を使う。役割の分担と残りの作業は[計画](docs/plan.md)にある。
+[日本語](README.ja.md)
 
-開発中で、まだ本番には使えない。暗号は専門家の監査を受けていない。
+quiqed (QUIC + Q.E.D.) is a pair of QUIC libraries with the same features, one in pure [Rattle](https://github.com/rattle-foundation/rattle) and one in pure [Blood](https://github.com/anomalyco/blood). Both come with Multipath QUIC and with TLS 1.3 and cryptography of their own.
+
+> [!WARNING]
+> This is a research project. Do not use it in production. The cryptography has not been audited, and everything has been tested on Windows x86-64 only.
+
+## Highlights
+
+- **Multipath QUIC** ([RFC 10069](https://www.rfc-editor.org/rfc/rfc10069.html)): one connection uses several networks at once and goes on when one of them fails.
+- **Pure implementations, no dependencies**: each library uses only the standard library of its language. To reach Windows directly, Rattle needs three small files and Blood one. Other QUIC libraries are used only to test and measure against.
+- **Sans-I/O**: the connection, TLS and cryptography own no socket, no clock and no source of random numbers. The caller passes these in. A small UDP driver is included.
+- **Proofs in Rattle**: contracts on running code are proved by the compiler, and models of the protocol are proved in AnTT.
+- **Model checking in Blood**: small models are searched through every order of events, and both ends run in a deterministic simulation that replays any failure from its number.
+- **One set of questions for every language**: [`spec/`](spec/README.md) asks both libraries the same questions, with answers taken from the specifications. A third language needs one program to join.
+
+## Why two?
+
+A proof, a model checker and a second implementation each find mistakes that the others miss. Some that this project found:
+
+- Both libraries judged more than 200,000 random certificate chains. Comparing the answers exposed 22 differences, all fixed. Two mistakes that both libraries shared came to light only by reading the RFC.
+- The model checker found that a connection could die if a network failed right after another path had been closed. The design was changed in both languages.
+
+The connection engine in Blood is a port of the one in Rattle, so the two can share mistakes there. TLS and cryptography were written separately from the same design. [docs/languages.md](docs/languages.md) (Japanese) compares the two languages, from build times to the mistakes each one exposed.
+
+## Status
 
 | | Rattle | Blood |
 |---|---|---|
-| 接続の処理（複数経路、ストリーム、損失からの回復） | ある | ある |
-| 暗号 | ある | ある |
-| TLS 1.3（セッションの再開と0-RTTを含む） | ある | ある |
-| UDPとエンドポイント | ある | ある |
+| Connections: multiple paths, streams, datagrams, loss recovery, MTU discovery | yes | yes |
+| TLS 1.3 with session resumption and 0-RTT | yes | yes |
+| Cryptography: AES-GCM, ChaCha20-Poly1305, X25519, P-256, P-384, X25519MLKEM768, Ed25519, ECDSA, RSA | yes | yes |
+| Endpoint with Retry, UDP driver | yes | yes |
+| ECN | no | no |
 
-どちらにもまだないもの: ECN。確かめた環境はWindows x86-64だけ。
+Both libraries exchange data with each other and with [Quinn](https://github.com/quinn-rs/quinn) and [noq](https://github.com/n0-computer/noq) in all 16 combinations of client and server. That includes 3% packet loss and, where both ends support multiple paths, cutting the busiest network in the middle of a transfer.
 
-## 構成
+What the proofs cover, and what they do not:
 
-```text
-rattle/      純Rattle版。engine/ 接続の処理（I/Oも時計も持たない）、crypto/ 暗号、tls/ TLS 1.3、net/ UDP、proved/ 契約の証明つきのソース
-blood/       純Blood版。同じフォルダーに加えて、model/ モデル検査、simulation/ 両端のシミュレーション
-spec/        仕様書と公開データから作った問題。両方に同じものを出す
-proof/       AnTTの証明と、実行コードとの照合
-interop/     2つの版とQuinn、noqを互いに通信させる試験と、2つの版の動きを比べる試験
-bench/       ほかのQUICライブラリとの速さの比較と、その記録とグラフ
-docs/        計画と設計
-```
+- Proved on the running Rattle code: reading and writing integers, packet numbers, range sets, headers, frames, TLS messages and DER; the search for the datagram size; the memory that stops replayed 0-RTT; field arithmetic of Curve25519.
+- Proved on models in AnTT, which are then compared with the code on the same inputs: receiving, sending, flow control, congestion accounting, and that no nonce is used twice.
+- **Not proved**: the connection as a whole, timers, the TLS handshake and most of the cryptography. Tests, simulation and model checking cover these.
 
-判断の理由は[設計](docs/design.md)、開発中の判断の記録は[decisions.tsv](decisions.tsv)にある。
+[docs/verification.md](docs/verification.md) (Japanese) lists every property and its limits.
 
-## 証明
+## Performance
 
-AnTTで書いたモデルについて、どの順番で何が起きても成り立つことを証明した。
+Every change that is about speed is measured in the same rounds as Quinn, noq and s2n-quic, and kept in a [log](bench/log.jsonl), including changes that did not help.
 
-| モデル | 証明したこと |
-|---|---|
-| [Receive](proof/src/Receive.antt) | 経路ごとの受信番号は互いに影響しない。同じパケットは2回目から必ず重複と分かる |
-| [Window](proof/src/Window.antt) | 覚えておく番号を減らしても、同じパケットを2回処理しない。範囲内の新しいパケットは断らない |
-| [Send](proof/src/Send.antt) | 3つの経路で送信、損失、経路の廃止、遅れたACKがどう重なっても、未確認のデータは必ず「送る必要がある」か「送信中」のどちらかにある。届いていないものを確認済みにしない。アプリには1回だけ渡る |
-| [Credit](proof/src/Credit.antt) | 上限の通知が失われても、入れ替わっても、送信側は受信側の上限を超えない。古い通知は上限を下げない |
-| [Flight](proof/src/Flight.antt) | 送信中のバイト数は記録中のパケットの合計と常に等しい。どのパケットも1回だけ精算される。輻輳ウィンドウは下限を割らず、送信が止まったままにならない |
-| [Nonce](proof/src/Nonce.antt) | 経路の開始、廃止、鍵の更新、相手からの通知がどの順番で起きても、同じ鍵と経路と番号の組で2回暗号化しない。閉じた経路の番号は二度と使わず、同時に持つ経路は上限を超えない |
-
-この表の証明の対象はモデルで、Rattleのコードそのものではない。`proof/check_*.py`は、モデルの規則を手でPythonに写したものと、Rattleのコードのその部分に同じ入力を与え、結果が同じことを確かめる。写し間違いと、比べていない部分の違いは見つからない。わざと誤りを入れたコードを見分けることは、その都度確かめている。パケットの読み書き、タイマー、TLSは、この表の証明の対象ではない。
-
-### コードの契約
-
-次のモジュールでは、動いているコードそのものに契約を書き、Rattleのコンパイラで証明した。どんな入力でも、途中で止まらずに終わることも含む。契約つきのソースは[rattle/proved/](rattle/proved/)にあり、`rattle/engine/`と`rattle/crypto/`のファイルは、そこから契約だけを取り除いて作る。パケットの中のフレームを順に読む部分と、証明書の中身を順に読む部分は、証明していない。
-
-| モジュール | 証明したこと |
-|---|---|
-| 可変長整数 | RFC 9000 16のとおりに読み書きする。書いたものは同じ値に読める。どの長さの書き方も読める |
-| パケット番号 | 短くした番号から、RFC 9000 A.3の範囲内なら必ず元の番号に戻る |
-| 範囲の集合 | 足すことと引くことが、集合の和と差になる。新しく入った数と、取り除いた数を正しく返す。ある範囲がすべて入っているかを、入っているときだけ、必ず答える。区間は常に並び、重ならず、隣り合わない |
-| パケットのヘッダー | 示す位置は順に並び、データグラムの外を指さない。接続IDは20バイトまで |
-| フレーム、トランスポートパラメーター、TLSのメッセージ、証明書のDERの読み取り | どんなバイト列でも異常終了しない。フレームは必ず1バイト以上進み、入力の中だけを返す。受け入れたパラメーターはRFC 9000の範囲に収まる。DERは1つ読むたびに残りが減る |
-| データグラムの大きさの探索 | 使う大きさは、いつも最小と最大の間にある。大きくなるのは、尋ねた大きさのパケットに答えが来たときだけ。小さくなるときは最小まで戻る。次に尋ねる大きさは今より大きく、最大を超えず、最大でなければ残りの範囲の真ん中になる |
-| 0-RTTの控え | サーバーが0-RTTのデータを受けた接続要求は、間にほかの要求がいくつ来ても、26秒の間は必ず断る。0-RTTを受けるのは、要求が送られてから10秒以内に接続を作り、そこから5秒以内に要求がそろったときだけなので、同じ要求のデータを2度は受けない（時計が戻らず、この2つの検査がそのとおりに動くことが前提で、検査のほうはテストで確かめている）。はじめての要求を断るのは、控えの1組が、まだ覚えておくべきもので埋まっているときだけ。1組は512個を超えない |
-| 25519の体の計算 | 足し算、引き算、掛け算が2^255 - 19を法として正しく、途中であふれない |
-
-証明の検査はLinuxでしか動かないので、WSL 1の中で行う（`setup_prover.ps1`）。
-
-## モデル検査とシミュレーション
-
-Bloodでは、手順を小さい規模のモデルに書き、起こりうる順番をすべて調べる。そのうち短い順番などの一部は実際のコードにも通し、モデルと同じ結果になることを確かめる。`blood/`の中で`blood test --release`を実行すると、ほかの試験と一緒に走る。`--release`を付けなくても結果は同じで、数倍かかる。
-
-| 調べたもの | 確かめたこと |
-|---|---|
-| [経路](blood/model/paths_tests.blood) | 開く、閉じる、開き直す、失われる、がどの順番で起きても、閉じた番号を使い直さず、上限を超えず、最後の1本を閉じない。回線が1本でも生きていれば、両端の認識はいずれ一致する。例外は2つで、2本を続けて閉じた直後に残りの回線も切れたときと、サーバーが生きている回線の経路を閉じ、その知らせが届く前にほかの回線が切れたとき。どちらも通信を続けられなくなることがある。経路IDは4つまで、送信中のフレームは1つの規模で調べた。安全性だけは、2つの規模でも手動で調べた |
-| [ハンドシェイク](blood/model/handshake_tests.blood) | 途中に攻撃者がいても、両端が違うものに合意したまま終わらない。じゃまがなければ必ず終わる |
-| [Retry](blood/model/retry_tests.blood) | 攻撃者は、自分が読めないアドレスを確かめたことにできない。古いトークンも通らない。途中の攻撃者がRetryをすり替えても、両端が食い違ったままハンドシェイクを終えることはない。Retryは2回、同時の接続は1つまで調べた。サーバーがトークンを通すかどうかの判断は、[実際のコードの試験](blood/net/endpoint_tests.blood)で場合ごとに確かめる |
-| [鍵の更新](blood/model/keys_tests.blood) | 2本の経路で、どの順番で届き、失われ、更新しても、届いたパケットは正しい鍵で開き、同じ鍵とnonceを2度使わず、早すぎる更新をしない。例外は、送ったあとに相手が2回更新したパケットで、開けずに捨てる |
-| [接続ID](blood/model/cids_tests.blood) | 発行、使用、取り下げがどの順番で起きても、取り下げたIDには送らず、使ってよいIDはどれも接続に届き、上限を超えて発行しない。取り下げを求められたら必ず応じる |
-| [データグラムの大きさ](blood/model/mtu_tests.blood) | 質問、答え、損失、経路の変化がどの順番で起きても、探索はそこから必ず経路の運べる大きさに落ち着く。届いたことのない大きさは使わず、2回までの損失では、運べる大きさを見落とさない。大きいものが届いている間は、小さくしない。モデルを書かず、実際のコードをそのまま動かして調べる |
-| [両端のシミュレーション](blood/simulation/) | 遅延、損失、入れ替わり、回線の切断、運べる大きさの変化がある通信路で、データが欠けず、重複せず、最後まで届く。Blood版のTLSを使うものと、1つのサーバーに2〜3のクライアントが出入りするものもある。失敗は番号で再現できる |
-| [読み書きの性質](blood/engine/frames_tests.blood) | 書いたものを読むと元に戻る。でたらめな入力や壊れた入力でも異常終了せず、入力より長く読んだことにしない。受信番号、バッファ、ACK、損失からの回復は、それぞれ別に書いた単純なモデルと一致する |
-
-## 相互接続
-
-Rattle版だけのプログラム（[peer.rt](rattle/peer.rt)）、Blood版だけのプログラム（[peer/](blood/peer/main.blood)）、別の人が書いたQuinnとnoqのプログラム（どちらもTLSはrustls）を、本物のUDPで通信させる（`python interop/run.py`）。16通りの組み合わせすべてで、大きなデータ、300本のストリーム、3%の損失、証明書の種類、名前や発行元の違う証明書の拒否を確かめる。暗号スイートと鍵交換は、Quinnが相手のときに1つずつ試す。複数経路を使えるRattle、Blood、noqの9通りでは、3本の経路を同時に使い、転送中にいちばん使われている回線を切っても、欠落も重複もなく最後まで届くことも確かめる。
-
-## 2つの版の比較
-
-Blood版の接続の処理は、`rattle/engine/`を移植したもの。同じ接続を両方に通し、送受信、タイマー、イベントの記録が1行も違わないことを`interop/compare_engines.py`が確かめる。相手が正しい接続が74通り、相手が規則を破る接続が600通りあり、破ってはいけない規則ごとに、仕様書の決めたエラーで閉じることも見る。
-
-編集してから実行ファイルができるまでの時間（ms、5回の中央値、`interop/bench_engines.py`）は次のとおり。どちらも約17,000行ある。
-
-| | Rattle | Blood |
-|---|---:|---:|
-| 最初のビルド（1回だけ計測） | 466 | 8,455 |
-| 変更なし | 227 | 674 |
-| 末端のモジュールを1か所編集 | 209 | 764 |
-| 接続の処理を1か所編集 | 234 | 1,100 |
-| 全体が使うモジュールを1か所編集 | 252 | 1,135 |
-
-## 速さ
-
-![5つのライブラリの速さの棒グラフ。値は下の表と同じ](bench/log-latest.svg)
-
-変更するたびに、変更前と変更後を交互に測り、良くならなかったものも含めて[記録](bench/log.jsonl)に残す。次のグラフは、同じ回に測ったQuinnを100%としている。
-
-![Quinnにくらべた速さの移り変わりと、行った変更の一覧。同じ内容の表がbench/README.mdにある](bench/log-history.svg)
+![Bar charts of the speed of five libraries, with the values of the table below](bench/log-latest.svg)
 
 <!-- bench: python bench/bench.py draw -->
-| 中央値と範囲 | Rattle | Blood | Quinn | noq | s2n-quic |
+| Median and range | Rattle | Blood | Quinn | noq | s2n-quic |
 |---|---:|---:|---:|---:|---:|
-| 大きな転送の速さ（MiB/秒） | 285<br>271〜288 | 254<br>247〜257 | 202<br>201〜207 | 196<br>194〜201 | 148<br>147〜149 |
-| 大きな転送の軽さ（CPU 1秒あたりのMiB） | 173<br>170〜176 | 149<br>129〜149 | 93.4<br>86.0〜115 | 93.1<br>80.3〜105 | 64.0<br>52.6〜71.1 |
-| 小さな要求の速さ（件/秒、1件1,000バイト） | 158,144<br>142,857〜163,576 | 105,485<br>103,306〜108,225 | 19,994<br>18,834〜21,713 | 19,110<br>18,314〜20,603 | 44,620<br>44,353〜45,442 |
-| 新しい接続の速さ（本/秒、1本ずつ順に） | 630<br>627〜647 | 417<br>414〜422 | 407<br>390〜409 | 391<br>357〜393 | 426<br>390〜430 |
+| Large transfer (MiB/s) | 285<br>271–288 | 254<br>247–257 | 202<br>201–207 | 196<br>194–201 | 148<br>147–149 |
+| Large transfer, efficiency (MiB per CPU second) | 173<br>170–176 | 149<br>129–149 | 93.4<br>86.0–115 | 93.1<br>80.3–105 | 64.0<br>52.6–71.1 |
+| Small requests (per second, 1,000 bytes each) | 158,144<br>142,857–163,576 | 105,485<br>103,306–108,225 | 19,994<br>18,834–21,713 | 19,110<br>18,314–20,603 | 44,620<br>44,353–45,442 |
+| New connections (per second, one after another) | 630<br>627–647 | 417<br>414–422 | 407<br>390–409 | 391<br>357–393 | 426<br>390–430 |
 
-測った日 2026-12-29、Intel Core i7-10700F。ほかのプログラムが使ったCPUは、測った回の4分の3で9%以下だった。
+Measured on 2026-12-29, Intel Core i7-10700F. In three quarters of the samples other programs used 9% of the CPU or less.
 <!-- /bench -->
 
-### ほかのライブラリの、版ごとの速さ
+These numbers come from one Windows computer talking to itself, not from a real network. The libraries also choose different ciphers: Rattle and Blood use ChaCha20-Poly1305, the others AES-GCM with instructions of the CPU.
 
-ほかの3つは、版が上がって速くなっているかも測っている。同じプログラムを版だけ変えてビルドし、交互に測った。
+![The speed of Rattle and Blood beside Quinn over time, with a list of the changes](bench/log-history.svg)
 
-![Quinn、noq、s2n-quicの、版ごとの速さの棒グラフ。同じ内容の表がbench/README.mdにある](bench/releases.svg)
+### Other libraries, release by release
 
-ライセンスや複数経路への対応の違いと、数字の読み方は[bench/](bench/README.md)にある。
+quiqed is not for production, so the same measurements also follow the releases of the libraries that are. They are meant as one input for choosing among them. [bench/README.md](bench/README.md) (Japanese) has the method, the licenses and the differences in features.
 
-### 測り方
+![Bar charts of the speed of Quinn, noq and s2n-quic by release](bench/releases.svg)
 
-測り方と変更ごとの数字は[bench/](bench/README.md)、改善の進め方は[スキル](.agents/skills/tune-performance/SKILL.md)にある。
+## Try it
 
-## 開発
-
-Windows x86-64、Python 3.10以上、Rust（MSVC）を使う。
+You need Windows x86-64, Python 3.10 or newer, and Rust (MSVC) for the tests against other libraries.
 
 ```powershell
-.\setup.ps1                                       # Rattle、AnTT、Bloodを.toolsに置く。PATHは変えない
-.\setup_prover.ps1                                # 契約の証明に使うLinux。なくてもほかの検査は動く
-python rattle/check.py connection                 # Rattleの1モジュールだけ
-python rattle/prove.py                            # Rattleの契約の証明
-python rattle/path_times.py                       # 経路が複数のときの転送時間とフレームの遅れ
-python spec/check.py rattle                       # 仕様の問題
-python bench/bench.py measure                     # ほかのQUICライブラリとの速さの比較。約2分
+.\setup.ps1                                                  # puts Rattle, AnTT and Blood into .tools, changes no PATH
+python interop/run.py --servers rattle --clients blood       # the Blood client talks to the Rattle server
+python spec/check.py rattle blood                            # the questions from the specifications
+python verify.py                                             # every check, about 5 minutes
 ```
+
+`rattle/prove.py` proves the contracts. It needs Linux, which `setup_prover.ps1` sets up in WSL. `verify.py` skips the proofs without it.
+
+[`rattle/peer.rt`](rattle/peer.rt) and [`blood/peer/`](blood/peer/main.blood) are complete clients and servers and show how to use the libraries.
+
+## Layout
+
+```text
+rattle/    the Rattle library: engine/ connections, tls/, crypto/, net/ UDP, proved/ sources with contracts
+blood/     the Blood library: the same folders, plus model/ model checking and simulation/ both ends
+spec/      questions made from the specifications, asked of both
+proof/     proofs in AnTT, and their comparison with the running code
+interop/   the libraries against each other, Quinn and noq, and the two engines line by line
+bench/     speed beside other QUIC libraries, with its log and charts
+docs/      plan and design (Japanese)
+```
+
+[decisions.tsv](decisions.tsv) (Japanese) is the log of the decisions made on the way.
+
+## How it was made
+
+AI models (Claude, GPT, Gemini and DeepSeek) wrote almost all of the code. The maintainer set the goals and design rules and decided what to accept. The checks above exist because nobody, human or AI, should have to be trusted without them.
+
+## License
+
+quiqed is offered under the [MIT license](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), as you choose. The maintainer licenses all rights they hold. In some countries, parts written by AI may not be protected by copyright.
+
+A few parts come from others, such as the S-box circuit of AES and some test data. They are listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). quiqed is not affiliated with the other projects named here.

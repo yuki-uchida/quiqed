@@ -1,5 +1,6 @@
-"""Draws the logs of bench.py: the charts, and the tables between the marks in README.md and bench/README.md.
+"""Draws the logs of bench.py: the charts, and the tables between the marks in README.md, README.ja.md and bench/README.md.
 
+Every chart is drawn in English (log-latest.svg) and in Japanese (log-latest.ja.svg), as the pages that show them are named.
 Computers differ, so the history shows each library beside Quinn, measured in the same rounds.
 """
 import json
@@ -20,8 +21,6 @@ MARKS = {"log": ("<!-- bench: python bench/bench.py draw -->", "<!-- /bench -->"
 
 @dataclass
 class Kind:
-    title: str
-    unit: str
     # What the processor time is given for, and how much of the amount that is.
     each: str
     share: float
@@ -33,9 +32,9 @@ class Kind:
 
 
 KINDS = {
-    "bulk": Kind("大きな転送", "MiB/秒", "GiB", 1 << 30, 1 << 20),
-    "requests": Kind("小さな要求", "件/秒", "要求", 1, 1),
-    "connections": Kind("新しい接続", "本/秒", "接続", 1, 1),
+    "bulk": Kind("GiB", 1 << 30, 1 << 20),
+    "requests": Kind("request", 1, 1),
+    "connections": Kind("connection", 1, 1),
 }
 
 
@@ -49,13 +48,67 @@ def lightness(run):
     return run[0] / (1 << 20) / max(run[2] + run[3], 0.001)
 
 
-# What a panel shows: its title, its unit, the kind of work and the value of one run. More is always better.
+# What a panel shows: the kind of work and the value of one run. More is always better.
 PANELS = [
-    ("大きな転送の速さ", "MiB/秒", "bulk", KINDS["bulk"].speed),
-    ("大きな転送の軽さ", "CPU 1秒あたりのMiB", "bulk", lightness),
-    ("小さな要求の速さ", "件/秒、1件1,000バイト", "requests", KINDS["requests"].speed),
-    ("新しい接続の速さ", "本/秒、1本ずつ順に", "connections", KINDS["connections"].speed),
+    ("bulk", KINDS["bulk"].speed),
+    ("bulk", lightness),
+    ("requests", KINDS["requests"].speed),
+    ("connections", KINDS["connections"].speed),
 ]
+
+
+@dataclass
+class Words:
+    """What the charts and tables say in one language."""
+    # Between the name of a file and its ending.
+    mark: str
+    # The key of a log entry that says what was changed.
+    change: str
+    # For each panel its title, its title in the list of effects, and its unit.
+    panels: list
+    span: str
+    about: str
+    both: str
+    reverted: str
+    taken_back: str
+    unmeasured: str
+    between: str
+    latest: str
+    history: str
+    history_head: str
+    changes: str
+    newest: str
+    releases: str
+    median: str
+    where: str
+
+
+ENGLISH = Words(
+    mark="", change="change_en",
+    panels=[("Large transfer", "Large transfer", "MiB/s"),
+            ("Large transfer, efficiency", "Large transfer efficiency", "MiB per CPU second"),
+            ("Small requests", "Small requests", "per second, 1,000 bytes each"),
+            ("New connections", "New connections", "per second, one after another")],
+    span="{}–{}", about=" ({})", both="both", reverted="Taken back. ", taken_back="taken back", unmeasured="No measurable difference", between="; ",
+    latest="Speed of Rattle, Blood and other QUIC libraries",
+    history="Speed of Rattle and Blood beside Quinn over time, and the changes made",
+    history_head="Speed over time, with Quinn as 100%",
+    changes="Changes (numbers as on the horizontal axis)", newest="Changes (numbers as on the horizontal axis, the newest {})",
+    releases="Speed of other QUIC libraries by release", median="Median and range",
+    where="Measured on {date}, {machine}. In three quarters of the samples other programs used {load:.0%} of the CPU or less.")
+JAPANESE = Words(
+    mark=".ja", change="change",
+    panels=[("大きな転送の速さ", "大きな転送", "MiB/秒"),
+            ("大きな転送の軽さ", "大きな転送の軽さ", "CPU 1秒あたりのMiB"),
+            ("小さな要求の速さ", "小さな要求", "件/秒、1件1,000バイト"),
+            ("新しい接続の速さ", "新しい接続", "本/秒、1本ずつ順に")],
+    span="{}〜{}", about="（{}）", both="両方", reverted="やめた。", taken_back="やめた変更", unmeasured="差は測れない", between="、",
+    latest="RattleとBloodと、ほかのQUICライブラリの速さ",
+    history="QuinnにくらべたRattleとBloodの速さの移り変わりと、行った変更",
+    history_head="Quinnを100%としたときの速さの移り変わり",
+    changes="変更（番号は横軸）", newest="変更（番号は横軸、新しい{}件）",
+    releases="ほかのQUICライブラリの、版ごとの速さ", median="中央値と範囲",
+    where="測った日 {date}、{machine}。ほかのプログラムが使ったCPUは、測った回の4分の3で{load:.0%}以下だった。")
 
 STYLE = """
 .back { fill: #ffffff } text { font-family: system-ui, 'Segoe UI', 'Yu Gothic UI', 'Hiragino Sans', sans-serif; fill: #191919; font-size: 13px }
@@ -84,6 +137,11 @@ def svg(height, title, parts):
                       f'<rect class="back" width="{WIDTH}" height="{height}"/>', *parts, "</svg>", ""])
 
 
+def long_as(value):
+    """About how many pixels the text takes."""
+    return sum(13 if ord(letter) > 0x2000 else 7.2 for letter in value)
+
+
 def shown(value):
     return f"{value:,.0f}" if value >= 100 else f"{value:.1f}"
 
@@ -105,21 +163,21 @@ def moved(old, new):
     return ""
 
 
-def latest_chart(entry):
+def latest_chart(entry, words):
     parts = []
-    for at, (title, unit, kind, value) in enumerate(PANELS):
+    for at, ((kind, value), (title, _, unit)) in enumerate(zip(PANELS, words.panels)):
         left, top = 10 + at % 2 * (PANEL + GAP - 20), 28 + at // 2 * 180
-        parts += [text(left, top, title, "head"), text(left + 13 * len(title) + 12, top, unit, "soft")]
+        parts += [text(left, top, title, "head"), text(left + long_as(title) + 12, top, unit, "soft")]
         middles = {name: median(values(entry, kind, value, name)) for name in NAMES if values(entry, kind, value, name)}
         for row, (name, middle) in enumerate(middles.items()):
             y, long = top + 14 + row * 26, middle / max(middles.values()) * (PANEL - 150)
             style = name if name in OWN else "other"
-            low, high = min(values(entry, kind, value, name)), max(values(entry, kind, value, name))
+            span = words.span.format(*(shown(end(values(entry, kind, value, name))) for end in (min, max)))
             parts += [text(left + 64, y + 13, NAMES[name], "", "end"),
-                      bar(left + 72, y, long, style, f"{NAMES[name]} {shown(middle)}（{shown(low)}〜{shown(high)}）{unit}"),
+                      bar(left + 72, y, long, style, f"{NAMES[name]} {shown(middle)}{words.about.format(span)} {unit}"),
                       text(left + 72 + long + 8, y + 13, shown(middle), "soft")]
         parts.append(f'<line class="axis" x1="{left + 72}" x2="{left + 72}" y1="{top + 10}" y2="{top + 14 + len(middles) * 26 - 6}"/>')
-    return svg(366, "RattleとBloodと、ほかのQUICライブラリの速さ", parts)
+    return svg(366, words.latest, parts)
 
 
 def beside_quinn(entry, kind, value, name):
@@ -127,11 +185,11 @@ def beside_quinn(entry, kind, value, name):
     return median(ours) / median(quinn) * 100 if ours and quinn else None
 
 
-def effects(entry):
+def effects(entry, words):
     """What the change did to the libraries it is about, where the runs before and after do not overlap."""
     names = OWN if entry["library"] == "both" else [entry["library"]]
     found, seen = [], {}
-    for title, _, kind, value in PANELS:
+    for (kind, value), (_, title, _) in zip(PANELS, words.panels):
         changes = []
         for name in names:
             change = moved(values(entry, kind, value, f"{name} before"), values(entry, kind, value, name))
@@ -140,13 +198,13 @@ def effects(entry):
                 changes.append(f"{NAMES[name]} {change}" if len(names) > 1 else change)
                 seen[kind, name] = change[0]
         if changes:
-            found.append(f"{title.replace('の速さ', '')} {' '.join(changes)}")
+            found.append(f"{title} {' '.join(changes)}")
     compared = any(name.endswith("before") for name in entry["samples"]["bulk"])
-    return "、".join(found) or ("差は測れない" if compared else "")
+    return ("" if entry["kept"] else words.reverted) + (words.between.join(found) or (words.unmeasured if compared else ""))
 
 
-def whose(entry):
-    return "両方" if entry["library"] == "both" else NAMES[entry["library"]]
+def whose(entry, words):
+    return words.both if entry["library"] == "both" else NAMES[entry["library"]]
 
 
 def nice(top):
@@ -178,13 +236,13 @@ def folded(value, width):
     return lines
 
 
-def history_chart(entries):
-    parts = [text(10, 24, "Quinnを100%としたときの速さの移り変わり", "head")]
+def history_chart(entries, words):
+    parts = [text(10, 24, words.history_head, "head")]
     for x, name in (570, "rattle"), (650, "blood"):
         parts += [f'<circle class="{name}" cx="{x}" cy="20" r="5"/>', text(x + 10, 24, NAMES[name])]
-    parts += ['<circle class="open" cx="730" cy="20" r="4"/>', text(740, 24, "やめた変更", "soft")]
+    parts += ['<circle class="open" cx="730" cy="20" r="4"/>', text(740, 24, words.taken_back, "soft")]
     height, wide = 130, PANEL - 90
-    for at, (title, _, kind, value) in enumerate(PANELS):
+    for at, ((kind, value), (title, *_)) in enumerate(zip(PANELS, words.panels)):
         left, top = 50 + at % 2 * (PANEL + GAP - 30), 74 + at // 2 * 205
         points = {name: [(i, beside_quinn(entry, kind, value, name), entry) for i, entry in enumerate(entries)] for name in OWN}
         points = {name: [point for point in found if point[1] is not None] for name, found in points.items()}
@@ -213,7 +271,7 @@ def history_chart(entries):
             for i, ratio, entry in found:
                 if not entry["kept"] and entry["library"] not in (name, "both"):
                     continue
-                note = f"<title>{i + 1}. {escape(entry['change'])}: {NAMES[name]} {ratio:.0f}%</title>"
+                note = f"<title>{i + 1}. {escape(entry[words.change])}: {NAMES[name]} {ratio:.0f}%</title>"
                 style = f'class="{name} ring" r="5"' if entry["kept"] else f'class="open {name}" r="4"'
                 parts.append(f'<circle {style} cx="{x(i):.1f}" cy="{y(ratio):.1f}">{note}</circle>')
             if kept:
@@ -229,15 +287,14 @@ def history_chart(entries):
             parts += [f'<circle class="{name}" cx="{left + wide + 10}" cy="{at_y - 4:.1f}" r="4"/>', text(left + wide + 18, at_y, label)]
     top = 74 + 2 * 205 - 12
     first = max(0, len(entries) - LISTED)
-    parts.append(text(10, top, "変更（番号は横軸）" if not first else f"変更（番号は横軸、新しい{LISTED}件）", "head"))
+    parts.append(text(10, top, words.newest.format(LISTED) if first else words.changes, "head"))
     y_ = top + 24
     for number, entry in enumerate(entries[first:], first + 1):
-        effect = effects(entry) if entry["kept"] else f"やめた。{effects(entry)}"
-        parts += [text(28, y_, str(number), "soft", "end"), text(40, y_, whose(entry), "soft")]
-        columns = [(90, "", folded(entry["change"], 425)), (530, "soft", folded(effect, 320))]
+        parts += [text(28, y_, str(number), "soft", "end"), text(40, y_, whose(entry, words), "soft")]
+        columns = [(90, "", folded(entry[words.change], 425)), (530, "soft", folded(effects(entry, words), 320))]
         parts += [text(x, y_ + at * 17, line, style) for x, style, lines in columns for at, line in enumerate(lines)]
         y_ += 22 + 17 * (max(1, *(len(lines) for _, _, lines in columns)) - 1)
-    return svg(y_, "QuinnにくらべたRattleとBloodの速さの移り変わりと、行った変更", parts)
+    return svg(y_, words.history, parts)
 
 
 def in_order(entry):
@@ -249,14 +306,14 @@ def in_order(entry):
     return out
 
 
-def releases_chart(entry):
+def releases_chart(entry, words):
     known = in_order(entry)
     libraries = list(dict.fromkeys(library for library, *_ in known))
     high = 60 + len(known) * 22 + len(libraries) * 28
     parts = []
-    for at, (title, unit, kind, value) in enumerate(PANELS):
+    for at, ((kind, value), (title, _, unit)) in enumerate(zip(PANELS, words.panels)):
         left, top = 10 + at % 2 * (PANEL + GAP - 20), 28 + at // 2 * high
-        parts += [text(left, top, title, "head"), text(left + 13 * len(title) + 12, top, unit, "soft")]
+        parts += [text(left, top, title, "head"), text(left + long_as(title) + 12, top, unit, "soft")]
         most = max(median(values(entry, kind, value, f"{library} {version}")) for library, version, _ in known)
         y = top + 8
         for row, (library, version, older) in enumerate(known):
@@ -268,11 +325,12 @@ def releases_chart(entry):
             middle, change = median(found), moved(values(entry, kind, value, f"{library} {older}"), found)
             newest = row + 1 == len(known) or known[row + 1][0] != library
             long = middle / most * (PANEL - 210)
-            note = f"{NAMES[library]} {version}（{entry['dates'][f'{library} {version}']}）{shown(middle)}（{shown(min(found))}〜{shown(max(found))}）{unit}"
+            note = f"{NAMES[library]} {version}{words.about.format(entry['dates'][f'{library} {version}'])} "
+            note += f"{shown(middle)}{words.about.format(words.span.format(shown(min(found)), shown(max(found))))} {unit}"
             parts += [text(left + 64, y + 13, version, "soft", "end"), bar(left + 72, y, long, "newest" if newest else "other", note),
-                      text(left + 80 + long, y + 13, shown(middle) + (f"（{change}）" if change else ""), "soft")]
+                      text(left + 80 + long, y + 13, shown(middle) + (words.about.format(change) if change else ""), "soft")]
             y += 22
-    return svg(2 * high, "ほかのQUICライブラリの、版ごとの速さ", parts)
+    return svg(2 * high, words.releases, parts)
 
 
 def table(head, rows, numbers):
@@ -280,46 +338,47 @@ def table(head, rows, numbers):
     return "\n".join(["| " + " | ".join(head) + " |", line, *("| " + " | ".join(row) + " |" for row in rows)])
 
 
-def latest_table(entry):
+def latest_table(entry, words):
     rows = []
-    for title, unit, kind, value in PANELS:
-        row = [f"{title}（{unit}）"]
+    for (kind, value), (title, _, unit) in zip(PANELS, words.panels):
+        row = [title + words.about.format(unit)]
         for name in NAMES:
             found = values(entry, kind, value, name)
-            row.append(f"{shown(median(found))}<br>{shown(min(found))}〜{shown(max(found))}" if found else "")
+            row.append(f"{shown(median(found))}<br>{words.span.format(shown(min(found)), shown(max(found)))}" if found else "")
         rows.append(row)
-    return table(["中央値と範囲", *NAMES.values()], rows, range(1, 1 + len(NAMES)))
+    return table([words.median, *NAMES.values()], rows, range(1, 1 + len(NAMES)))
 
 
 def history_table(entries):
+    """For bench/README.md, which is in Japanese, as is `releases_table`."""
     rows = []
     for at, entry in enumerate(entries):
         ratios = [" / ".join("" if ratio is None else f"{ratio:.0f}%" for ratio in (beside_quinn(entry, kind, value, name) for name in OWN))
-                  for _, _, kind, value in PANELS]
+                  for kind, value in PANELS]
         revision = entry["revision"] + ("から変更" if entry["changed"] else "")
-        rows.append([str(at + 1), entry["measured"][:10], revision, whose(entry), entry["change"].replace("|", "\\|"),
-                     effects(entry) if entry["kept"] else f"やめた。{effects(entry)}", *ratios])
-    return table(["番号", "測った日", "版", "対象", "変更", "前との差", *(title for title, *_ in PANELS)], rows, [0, 6, 7, 8, 9])
+        rows.append([str(at + 1), entry["measured"][:10], revision, whose(entry, JAPANESE), entry["change"].replace("|", "\\|"),
+                     effects(entry, JAPANESE), *ratios])
+    return table(["番号", "測った日", "版", "対象", "変更", "前との差", *(title for title, *_ in JAPANESE.panels)], rows, [0, 6, 7, 8, 9])
 
 
 def releases_table(entry):
     rows = []
     for library, version, older in in_order(entry):
         row = [NAMES[library], version, entry["dates"][f"{library} {version}"]]
-        for _, _, kind, value in PANELS:
+        for kind, value in PANELS:
             found = values(entry, kind, value, f"{library} {version}")
             change = moved(values(entry, kind, value, f"{library} {older}"), found)
             row.append(f"{shown(median(found))}{f'（{change}）' if change else ''}<br>{shown(min(found))}〜{shown(max(found))}")
         rows.append(row)
-    return table(["ライブラリ", "版", "公開日", *(f"{title}（{unit}）" for title, unit, *_ in PANELS)], rows, range(3, 3 + len(PANELS)))
+    return table(["ライブラリ", "版", "公開日", *(f"{title}（{unit}）" for title, _, unit in JAPANESE.panels)], rows, range(3, 3 + len(PANELS)))
 
 
 def lines(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
 
 
-def where(entry):
-    return f"測った日 {entry['measured'][:10]}、{entry['machine']}。ほかのプログラムが使ったCPUは、測った回の4分の3で{entry['others_load']:.0%}以下だった。"
+def where(entry, words):
+    return words.where.format(date=entry["measured"][:10], machine=entry["machine"], load=entry["others_load"])
 
 
 def files(log):
@@ -327,16 +386,18 @@ def files(log):
     entries, out, tables = lines(log), {}, {}
     kept = [entry for entry in entries if entry["kept"]]
     if kept:
-        out[log.with_name(f"{log.stem}-latest.svg")] = latest_chart(kept[-1])
-        out[log.with_name(f"{log.stem}-history.svg")] = history_chart(entries)
-        tables[BENCH.parent / "README.md", "log"] = f"{latest_table(kept[-1])}\n\n{where(kept[-1])}"
+        for words in ENGLISH, JAPANESE:
+            out[log.with_name(f"{log.stem}-latest{words.mark}.svg")] = latest_chart(kept[-1], words)
+            out[log.with_name(f"{log.stem}-history{words.mark}.svg")] = history_chart(entries, words)
+            tables[BENCH.parent / f"README{words.mark}.md", "log"] = f"{latest_table(kept[-1], words)}\n\n{where(kept[-1], words)}"
         tables[BENCH / "README.md", "log"] = history_table(entries)
     # Only what the computer measured on which the libraries are developed belongs into the text.
     if log != BENCH / "log.jsonl":
         return out
     for entry in lines(BENCH / "releases.jsonl")[-1:]:
-        out[BENCH / "releases.svg"] = releases_chart(entry)
-        tables[BENCH / "README.md", "releases"] = f"{releases_table(entry)}\n\n{where(entry)}"
+        for words in ENGLISH, JAPANESE:
+            out[BENCH / f"releases{words.mark}.svg"] = releases_chart(entry, words)
+        tables[BENCH / "README.md", "releases"] = f"{releases_table(entry)}\n\n{where(entry, JAPANESE)}"
     for (path, name), made in tables.items():
         start, end = MARKS[name]
         page = out.get(path) or path.read_text(encoding="utf-8")
@@ -352,7 +413,7 @@ def draw(log):
 
 def missing():
     """The pictures that a README shows and that are not there."""
-    shown_in = {page: re.findall(r"\]\(([^)]+\.svg)\)", page.read_text(encoding="utf-8")) for page in (BENCH.parent / "README.md", BENCH / "README.md")}
+    shown_in = {page: re.findall(r"\]\(([^)]+\.svg)\)", page.read_text(encoding="utf-8")) for page in (BENCH.parent / "README.md", BENCH.parent / "README.ja.md", BENCH / "README.md")}
     return sorted({name for page, names in shown_in.items() for name in names if not (page.parent / name).exists()})
 
 

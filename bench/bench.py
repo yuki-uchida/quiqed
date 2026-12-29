@@ -2,9 +2,9 @@
 
 python bench/bench.py measure [--before REVISION]    the working tree, and REVISION in the same rounds
 python bench/bench.py measure --revision REVISION    an older version instead of the working tree
-python bench/bench.py log LIBRARY CHANGE [--reverted]    adds the last measurement to the log and draws it
+python bench/bench.py log LIBRARY CHANGE IN_ENGLISH [--reverted]    adds the last measurement to the log and draws it
 python bench/bench.py releases [--keep]    the other libraries alone: the releases of bench/releases.json, side by side
-python bench/bench.py draw     draws the charts and writes the tables of README.md and bench/README.md
+python bench/bench.py draw     draws the charts and writes the tables of README.md, README.ja.md and bench/README.md
 python bench/bench.py check    ends with 1 if what is drawn does not belong to the log
 
 Every program is the `peer` of docs/endpoint.md: both ends are of the same library, talk over UDP on this
@@ -259,7 +259,7 @@ def refuse_busy(entry, options):
 def report(entry):
     print(f"{entry['machine']}, others used up to {entry['others_load']:.0%} of the computer in three quarters of the samples")
     for kind, taken in entry["samples"].items():
-        print(f"\n{chart.KINDS[kind].title} ({chart.KINDS[kind].unit})")
+        print(f"\n{kind} ({'MiB' if kind == 'bulk' else kind} per second)")
         for name, runs in taken.items():
             speeds = sorted(chart.KINDS[kind].speed(run) for run in runs)
             line = f"  {name:16} {median(speeds):10,.1f}  ({speeds[0]:,.1f} - {speeds[-1]:,.1f})"
@@ -276,7 +276,7 @@ def log(options):
     if left_out := {*OTHERS, *OWN} - set(entry["samples"]["bulk"]):
         sys.exit(f"not kept: measured without {', '.join(sorted(left_out))}, and the charts show all of them")
     with open(options.log, "a", encoding="utf-8", newline="\n") as file:
-        file.write(json.dumps({"change": options.change, "library": options.library, "kept": not options.reverted, **entry},
+        file.write(json.dumps({"change": options.change, "change_en": options.change_en, "library": options.library, "kept": not options.reverted, **entry},
                               ensure_ascii=False) + "\n")
     LAST.unlink()
     chart.draw(options.log)
@@ -296,7 +296,8 @@ def main():
         command.add_argument("--machine", help="its name in the log")
     one = commands.add_parser("log")
     one.add_argument("library", choices=[*OWN, "both", *OTHERS])
-    one.add_argument("change")
+    one.add_argument("change", help="what was changed, in Japanese")
+    one.add_argument("change_en", help="the same in English")
     one.add_argument("--reverted", action="store_true")
     for command in one, other:
         command.add_argument("--busy", action="store_true", help=f"keep it although others used more than {BUSY:.0%} of the computer")

@@ -16,7 +16,7 @@ description: quiqedのRattle版とBlood版の速さを、Quinnなどほかのラ
 5. **残すか、やめるかを決める。**
    - 残す: 目標の種類で変更前と範囲が重ならずに良くなり、ほかの種類が悪くなっていない。または、速さは同じでコードが短くなった。
    - やめる: それ以外。変更を全部戻す。「効くはず」では残さない。
-6. **どちらでも記録に足す。** `python bench/bench.py log {rattle|blood|both} "変更の説明" [--reverted]`。説明は30字ほどで、何をどう変えたかを書く（「高速化」ではなく「ChaCha20を8ブロックずつSIMDで計算する」）。
+6. **どちらでも記録に足す。** `python bench/bench.py log {rattle|blood|both} "変更の説明" "The change in English" [--reverted]`。説明は、日本語は30字ほど、英語も同じ中身で、何をどう変えたかを書く（「高速化」ではなく「ChaCha20を8ブロックずつSIMDで計算する」）。
 7. **下の検査を通し、変更、`bench/log.jsonl`、描き直されたグラフと表を同じコミットに入れる。**
 8. **もう片方の言語にも同じ手が効くか調べる。** 同じ機能で保守する2つなので、片方だけの改善で終わりにしない。言語の都合でできなければ、その理由を`docs/design.md`に書く。
 
@@ -51,7 +51,7 @@ description: quiqedのRattle版とBlood版の速さを、Quinnなどほかのラ
 1. `bench/releases.json`に版と公開日を足す。Quinnとnoqは、速さのほとんどを決める`-proto`と`-udp`の版も`with`に書く（その版の公開日より前で最新のもの）。書き忘れるとビルドで止まる。それぞれ、約2年前、約1年前、いまの版を残し、間の版は消してよい。消した版の数字は`releases.jsonl`に残る。
 2. `interop/<名前>/`の版も上げ、`python interop/run.py`で通信できることを確かめる。
 3. `python bench/bench.py releases --keep`で、全部の版を同じ回に測り、グラフと表を描き直す。
-4. `python bench/bench.py measure`と`python bench/bench.py log quinn "Quinnを0.11.13に上げる"`で、変更の記録にも足す。Quinnは100%の基準なので、上げるとRattleとBloodの割合も動く。その理由が記録に残るようにする。
+4. `python bench/bench.py measure`と`python bench/bench.py log quinn "Quinnを0.11.13に上げる" "Update Quinn to 0.11.13"`で、変更の記録にも足す。Quinnは100%の基準なので、上げるとRattleとBloodの割合も動く。その理由が記録に残るようにする。
 5. `bench/README.md`の、ライセンス、複数経路への対応、必要なRustの表を、新しい版のソースで確かめて直す。
 
 「速くなった」「遅くなった」と書けるのは、同じ回に測って範囲が重ならないときだけ。選ぶ相談を受けたら、速さだけで答えず、この表と、測ったのがWindowsの1台の中だけであることも伝える。

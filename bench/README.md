@@ -4,8 +4,8 @@
 
 ```powershell
 python bench/bench.py measure --before HEAD    # 作業中の版とHEADの版を、ほかの3つと交互に測る
-python bench/bench.py log rattle "変更の説明"    # いまの結果を記録に足し、グラフと表を描き直す
-python bench/bench.py log rattle "変更の説明" --reverted    # 良くならず、やめた変更も残す
+python bench/bench.py log rattle "変更の説明" "The change in English"    # いまの結果を記録に足し、グラフと表を描き直す
+python bench/bench.py log rattle "変更の説明" "The change in English" --reverted    # 良くならず、やめた変更も残す
 python bench/bench.py releases --keep          # ほかの3つだけを、版ごとに並べて測り、記録に足す
 python bench/bench.py check                    # グラフと表が記録と合っているか（verify.pyでも確かめる）
 ```
@@ -36,7 +36,7 @@ python bench/bench.py check                    # グラフと表が記録と合�
 
 どの版も同じ`peer`のプログラムを同じ設定でビルドし、同じ回に交互に測る。括弧の中は1つ前の行の版との差で、5回ずつの範囲が重ならないときだけ書く。Quinnとnoqの速さを決めるのは`-proto`と`-udp`の付くパッケージなので、その版も当時のものにそろえる。暗号（aws-lc-rs）などほかのパッケージは、古い版が受け付けるかぎり今の版を使う。だから差は、ライブラリ自身の変更によるものになる。
 
-![Quinn、noq、s2n-quicの、版ごとの速さの棒グラフ。値は下の表と同じ](releases.svg)
+![Quinn、noq、s2n-quicの、版ごとの速さの棒グラフ。値は下の表と同じ](releases.ja.svg)
 
 <!-- releases: python bench/bench.py releases --keep -->
 | ライブラリ | 版 | 公開日 | 大きな転送の速さ（MiB/秒） | 大きな転送の軽さ（CPU 1秒あたりのMiB） | 小さな要求の速さ（件/秒、1件1,000バイト） | 新しい接続の速さ（本/秒、1本ずつ順に） |
