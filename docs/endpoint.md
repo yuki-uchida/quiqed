@@ -109,12 +109,13 @@ impl<C: Crypto> Driver<C> {
 
 ```text
 peer server 127.0.0.1:0 CERTIFICATE.der[,ISSUER.der...] KEY.der [--paths N] [--retry]
-    最初に`listening 127.0.0.1:PORT`と1行書く。標準入力が閉じたら終わる
+    最初に`listening 127.0.0.1:PORT`と1行書く。標準入力が閉じたら終わる。再開のためのチケットを配る
     Nは`Config::max_paths`。なければ1。--retryがあれば、Retryのトークンを持って戻った相手だけを受ける
-peer client 127.0.0.1:PORT NAME ROOT.der STREAMS SIZE [--local ADDRESS]... [--times N]
+peer client 127.0.0.1:PORT NAME ROOT.der STREAMS SIZE [--local ADDRESS]... [--times N] [--resume]
     STREAMS本で、それぞれSIZEバイトを受け取る。中身がすべて正しければ`ok 全バイト数 ミリ秒`と書き、0で終わる
     --localを足すたびに、そのアドレスのソケットからも経路を開く。max_pathsは1 + --localの数
     --timesがあれば、同じやり取りを、新しい接続で続けてN回行う。バイト数とミリ秒は全部の合計
+    --resumeもあれば、2回目からは前の接続のチケットで再開する。サーバーが再開しなければ失敗とする
 ```
 
 失敗したら、理由を1行で標準エラー出力に書き、1で終わる。ほかの終わり方は、断ったのではなく壊れたものと見なす。

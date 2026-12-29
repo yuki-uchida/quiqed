@@ -291,6 +291,15 @@ def asked_back(program, line, folder):
     return remark
 
 
+def comes_back(program, line, folder):
+    """Three connections, the second and the third with the ticket of the one before."""
+    done = subprocess.run([*program, "client", line.address, "localhost", folder / "root.der", "1", str(SMALL), "--times", "3", "--resume"],
+                          capture_output=True, text=True, timeout=TIMEOUT)
+    if done.returncode == 0 and done.stdout.split()[:2] != ["ok", str(3 * SMALL)]:
+        raise RuntimeError(f"the client printed {done.stdout!r}")
+    return works(done)
+
+
 def three_lines(program, line, folder):
     remark = works(client(program, line, "--local", "127.0.0.2:0", "--local", "127.0.0.3:0", size=6_000_000, folder=folder))
     if len(line.bytes) < 3 or min(line.bytes.values()) < 50_000:
@@ -309,6 +318,7 @@ CASES = {
     # Quinn looks again only a minute after a line has become narrower.
     "narrower": plain(narrow(False), relay=dict(delay=0.002, mtu=1300, mtu_after=3_000_000)),
     "Retry": plain(asked_back, server_args=["--retry"]),
+    "Resumption": plain(comes_back),
     "Retry and losses": plain(asked_back, relay=dict(loss=0.03, delay=0.005, jitter=0.005), server_args=["--retry"]),
     "P-384": plain(transfer(1, SMALL), "p384"),
     "Ed25519": plain(transfer(1, SMALL), "ed25519"),
