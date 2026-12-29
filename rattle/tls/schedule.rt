@@ -161,7 +161,7 @@ pub fn material(suite: Suite, alg: Alg, secret: &[u8]) -> Material {
     out
 }
 
-/// The secrets of a handshake without a PSK, from one stage to the next.
+/// The secrets of a handshake, from one stage to the next.
 pub struct Schedule {
     alg: Alg,
     /// The Early, the Handshake or the Master Secret.
@@ -170,8 +170,25 @@ pub struct Schedule {
 
 impl Schedule {
     pub fn new(alg: Alg) -> Schedule {
-        let zeros = [0u8; 64];
-        Schedule { alg, secret: Secret::new(hkdf::extract(alg, &zeros[..alg.len()], &zeros[..alg.len()])) }
+        Schedule::resuming(alg, &[0u8; 64][..alg.len()])
+    }
+
+    /// With the PSK of an earlier connection.
+    pub fn resuming(alg: Alg, psk: &[u8]) -> Schedule {
+        Schedule { alg, secret: Secret::new(hkdf::extract(alg, &[0u8; 64][..alg.len()], psk)) }
+    }
+
+    /// The binder of an offer to resume, right after `resuming`. `transcript` is the hash up to the list of
+    /// binders.
+    pub fn binder(&self, transcript: &Digest) -> Digest {
+        self.binder_hashed(transcript.as_slice())
+    }
+
+    /// `binder` for a hash that comes as bytes.
+    pub fn binder_hashed(&self, transcript: &[u8]) -> Digest {
+        let empty = digest(self.alg, &[]);
+        let key = Secret::new(derive(self.alg, self.secret.as_slice(), b"res binder", empty.as_slice()));
+        verify_data(self.alg, key.as_slice(), transcript)
     }
 
     fn advance(&mut self, input: &[u8]) {
@@ -202,6 +219,22 @@ impl Schedule {
         self.advance(&zeros[..self.alg.len()]);
         pair(self.alg, self.secret.as_slice(), b"c ap traffic", b"s ap traffic", transcript)
     }
+
+    /// What the PSKs of the tickets come from, after `application`. `transcript` is the hash up to the
+    /// client's Finished.
+    pub fn resumption(&self, transcript: &Digest) -> Secret {
+        self.resumption_hashed(transcript.as_slice())
+    }
+
+    /// `resumption` for a hash that comes as bytes.
+    pub fn resumption_hashed(&self, transcript: &[u8]) -> Secret {
+        Secret::new(derive(self.alg, self.secret.as_slice(), b"res master", transcript))
+    }
+}
+
+/// The PSK of the ticket with this nonce (RFC 8446, section 4.6.1).
+pub fn ticket_secret(alg: Alg, resumption: &Secret, nonce: &[u8]) -> Secret {
+    Secret::new(derive(alg, resumption.as_slice(), b"resumption", nonce))
 }
 
 /// The verify_data of Finished, from the handshake secret of the sender.

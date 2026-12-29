@@ -117,7 +117,7 @@ impl<R: Random> Tls<R> {                                        // Cryptoを実�
 - `HelloRetryRequest`が選んだスイートのハッシュが違えば、2つ目の`ClientHello`から`pre_shared_key`を外す。同じなら残し、時間は変えず、binderだけ計算し直す（4.1.2）。頼まれたcookieは`pre_shared_key`の前に置く。
 - `ServerHello`の`pre_shared_key`は、差し出していなければ`unsupported_extension`、2バイトでなければ`decode_error`、番号が0でないか、スイートのハッシュが`suite`と違えば`illegal_parameter`。`key_share`はこのときも要る（なければ`missing_extension`）。
 - 再開したら、`EncryptedExtensions`の次は`Finished`だけ。`CertificateRequest`も`Certificate`も`unexpected_message`（4.3.2）。
-- チケットが届くたびに`Session`を作る。`chain`はこの接続で確かめたもの、再開した接続なら差し出したものを引き継ぐ。`lifetime`が0なら作らない。読まれないまま4つを超えたら、古いものから捨てる。
+- チケットが届くたびに`Session`を作る。`chain`はこの接続で確かめたもの、再開した接続なら差し出したものを引き継ぐ。`lifetime`が0か、チケットが16 KiBを超えるなら作らない（長さの欄は16ビットで、`ClientHello`は64 KiBまでのため）。読まれないまま4つを超えたら、古いものから捨てる。
 - 同じ`Session`は1度しか使わないほうがよい。見ている人に、同じ相手だと分かるため（C.4）。守るのは利用者。
 
 **サーバー**

@@ -2,6 +2,7 @@
 use super::client::{sendable, Choices, Client, Output};
 use super::messages::*;
 use super::protection::Protection;
+use super::resumption::{Session, Tickets};
 use super::retry;
 use super::server::Server;
 use super::signature::{Random, SigningKey};
@@ -16,6 +17,8 @@ pub struct ClientConfig {
     pub alpn: Vec<Vec<u8>>,
     /// Seconds since 1970.
     pub now: u64,
+    /// One of an earlier connection to this server, and the milliseconds since it came.
+    pub session: Option<(Session, u64)>,
 }
 
 pub struct ServerConfig {
@@ -24,6 +27,8 @@ pub struct ServerConfig {
     pub key: SigningKey,
     /// The protocols to take, the preferred first.
     pub alpn: Vec<Vec<u8>>,
+    /// Without them no client can resume.
+    pub tickets: Option<Tickets>,
 }
 
 enum Handshake {
@@ -115,6 +120,23 @@ impl<R: Random> Tls<R> {
         match &self.handshake {
             Handshake::Server(server) if self.failed.is_none() => server.server_name.as_deref(),
             _ => None,
+        }
+    }
+
+    /// Whether the secret of an earlier connection stood in for the certificate.
+    pub fn resumed(&self) -> bool {
+        self.failed.is_none()
+            && match &self.handshake {
+                Handshake::Client(client) => client.resumed && client.connected(),
+                Handshake::Server(server) => server.resumed && server.connected(),
+            }
+    }
+
+    /// On a client, the next session that the server gave a ticket for.
+    pub fn session(&mut self) -> Option<Session> {
+        match &mut self.handshake {
+            Handshake::Client(client) => client.sessions.pop_front(),
+            Handshake::Server(_) => None,
         }
     }
 

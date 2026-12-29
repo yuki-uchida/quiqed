@@ -18,6 +18,7 @@ use crate::engine::streams::{Dir, Read};
 use crate::tls::client::*;
 use crate::tls::der::{single, Reader, OCTET_STRING, SEQUENCE};
 use crate::tls::messages::*;
+use crate::tls::resumption::{self, Offer, Session, Tickets, LIFETIME, LONGEST, MAX_TICKET};
 use crate::tls::schedule::{self, Schedule, Secret, Secrets, Suite};
 use crate::tls::server::Server;
 use crate::tls::session::{ClientConfig, ServerConfig, Tls};
@@ -237,7 +238,12 @@ fn key_of(kind: Kind) -> SigningKey {
 }
 
 fn server_config(kind: Kind) -> ServerConfig {
-    ServerConfig { chain: vec![certificate_of(kind)], key: key_of(kind), alpn: vec![b"h3".to_vec(), b"hq".to_vec()] }
+    ServerConfig {
+        chain: vec![certificate_of(kind)],
+        key: key_of(kind),
+        alpn: vec![b"h3".to_vec(), b"hq".to_vec()],
+        tickets: None,
+    }
 }
 
 fn client_config(kind: Kind) -> ClientConfig {
@@ -249,7 +255,8 @@ fn client_config(kind: Kind) -> ClientConfig {
     } else {
         (Trust::Roots(vec![hex(CA)]), NOW)
     };
-    ClientConfig { trust, name: Name::Dns(b"example.com".to_vec()), alpn: vec![b"hq".to_vec(), b"h3".to_vec()], now }
+    let alpn = vec![b"hq".to_vec(), b"h3".to_vec()];
+    ClientConfig { trust, name: Name::Dns(b"example.com".to_vec()), alpn, now, session: None }
 }
 
 fn only(suite: Suite, group: u16) -> Choices {
@@ -291,9 +298,13 @@ struct Run {
 
 impl Run {
     fn new(kind: Kind, client: &Choices, server: &Choices) -> Run {
+        Run::with(&client_config(kind), &server_config(kind), client, server)
+    }
+
+    fn with(client: &ClientConfig, server: &ServerConfig, of_client: &Choices, of_server: &Choices) -> Run {
         let mut run = Run {
-            client: Tls::client_with(&client_config(kind), client, CLIENT_PARAMS.to_vec(), &DCID, Rng::new(1)),
-            server: Tls::server_with(&server_config(kind), server, SERVER_PARAMS.to_vec(), &DCID, Rng::new(2)),
+            client: Tls::client_with(client, of_client, CLIENT_PARAMS.to_vec(), &DCID, Rng::new(1)),
+            server: Tls::server_with(server, of_server, SERVER_PARAMS.to_vec(), &DCID, Rng::new(2)),
             queue: VecDeque::new(),
             log: Vec::new(),
             error: None,
@@ -374,7 +385,8 @@ fn agree(run: &mut Run) {
 // -- the traces
 
 fn trace_config() -> ClientConfig {
-    ClientConfig { trust: Trust::Roots(Vec::new()), name: Name::Dns(b"server".to_vec()), alpn: Vec::new(), now: NOW }
+    let (trust, name) = (Trust::Roots(Vec::new()), Name::Dns(b"server".to_vec()));
+    ClientConfig { trust, name, alpn: Vec::new(), now: NOW, session: None }
 }
 
 fn sent(step: &Output) -> Vec<u8> {
@@ -771,12 +783,7 @@ fn refusal<F: Fn(&mut ClientConfig, &mut ServerConfig)>(kind: Kind, change: F) -
     let mut client = client_config(kind);
     let mut server = server_config(kind);
     change(&mut client, &mut server);
-    let mut run = Run::new(kind, &Choices::all(), &Choices::all());
-    run.client = Tls::client(&client, CLIENT_PARAMS.to_vec(), &DCID, Rng::new(1));
-    run.server = Tls::server(&server, SERVER_PARAMS.to_vec(), &DCID, Rng::new(2));
-    run.queue.clear();
-    run.log.clear();
-    run.collect();
+    let mut run = Run::with(&client, &server, &Choices::all(), &Choices::all());
     let mut refused = None;
     while refused.is_none() {
         let sent = run.queue.pop_front().expect("a refusal before the end");
@@ -1231,14 +1238,17 @@ fn server_rules() {
     assert!(serve(|h| h.version = 0x0304) == Ok(()));
     assert!(serve(|h| h.version = 0x0301) == Ok(()));
     assert!(serve(|h| h.version = 0x0300) == Err(PROTOCOL_VERSION));
-    let modes = Extension::Other(PSK_KEY_EXCHANGE_MODES, vec![1, 1]);
     let psk = Extension::Other(PRE_SHARED_KEY, PSK_OFFER.to_vec());
-    assert!(serve(|h| h.extensions.push(modes.clone())) == Ok(()));
-    assert!(serve(|h| h.extensions.push(psk.clone())) == Err(MISSING_EXTENSION));
-    assert!(serve(|h| h.extensions.extend([modes.clone(), psk.clone()])) == Ok(()));
+    assert!(serve(|h| remove(h, PSK_KEY_EXCHANGE_MODES)) == Ok(()));
+    let without_modes = serve(|h| {
+        remove(h, PSK_KEY_EXCHANGE_MODES);
+        h.extensions.push(psk.clone());
+    });
+    assert!(without_modes == Err(MISSING_EXTENSION));
+    assert!(serve(|h| h.extensions.push(psk.clone())) == Ok(()));
     let shaped = |modes: &[u8], offer: &[u8]| {
         serve(|h| {
-            h.extensions.push(Extension::Other(PSK_KEY_EXCHANGE_MODES, modes.to_vec()));
+            set(h, Extension::Other(PSK_KEY_EXCHANGE_MODES, modes.to_vec()));
             h.extensions.push(Extension::Other(PRE_SHARED_KEY, offer.to_vec()));
         })
     };
@@ -1347,9 +1357,8 @@ fn server_rules_of_the_second_hello() {
     let unknown = Extension::Other(0xfafa, Vec::new());
     assert!(second_after(unknown.clone(), |_| {}) == Ok(()));
     assert!(second_after(unknown, |h| remove(h, 0xfafa)) == Err(ILLEGAL_PARAMETER));
-    let modes = Extension::Other(PSK_KEY_EXCHANGE_MODES, vec![1, 1]);
-    assert!(second_after(modes.clone(), |_| {}) == Ok(()));
-    assert!(second_after(modes, |h| set(h, Extension::Other(PSK_KEY_EXCHANGE_MODES, vec![1, 0]))) == Err(ILLEGAL_PARAMETER));
+    let other_modes = Extension::Other(PSK_KEY_EXCHANGE_MODES, vec![1, 0]);
+    assert!(second(|h, _| set(h, other_modes.clone())) == Err(ILLEGAL_PARAMETER));
     let changes: [fn(&mut Hello, &Hello); 14] = [
         // Each of these would do in a first hello.
         |h, _| set(h, Extension::SupportedGroups(vec![SECP256R1])),
@@ -1727,6 +1736,247 @@ trait NotClone<A> {
 impl<T> NotClone<()> for T {}
 impl<T: Clone> NotClone<u8> for T {}
 
+// -- coming back
+
+const TICKET_KEY: [u8; 32] = [9; 32];
+
+fn giving(kind: Kind, now: u64) -> ServerConfig {
+    let mut config = server_config(kind);
+    config.tickets = Some(Tickets { key: TICKET_KEY, now });
+    config
+}
+
+/// A whole handshake that ends with a ticket, and the session that the client makes of it.
+fn visit(client: &ClientConfig, server: &ServerConfig, of_client: &Choices, of_server: &Choices) -> (Run, Session) {
+    let mut run = Run::with(client, server, of_client, of_server);
+    run.finish();
+    agree(&mut run);
+    let session = run.client.session().expect("a ticket");
+    assert!(run.client.session().is_none() && run.server.session().is_none());
+    (run, session)
+}
+
+fn back_with(session: Session, age: u64) -> ClientConfig {
+    let mut config = client_config(Kind::P256);
+    config.session = Some((session, age));
+    config
+}
+
+/// Whether the server's flight had a certificate.
+fn shown(run: &Run) -> bool {
+    run.log.iter().any(|sent| sent.bytes[0] == 11)
+}
+
+/// Whether the client offered its session.
+fn offered(run: &Run) -> bool {
+    hello_of(&run.log[0].bytes).extensions.iter().any(|extension| extension.kind() == PRE_SHARED_KEY)
+}
+
+fn coming_back() {
+    let all = Choices::all();
+    for suite in [Suite::Aes128GcmSha256, Suite::Aes256GcmSha384, Suite::ChaCha20Poly1305Sha256] {
+        for (group, retried) in [(X25519MLKEM768, false), (SECP256R1, true)] {
+            let of_server = only(suite, group);
+            let (first, mut session) = visit(&client_config(Kind::P256), &giving(Kind::P256, 1_000), &all, &of_server);
+            assert!(!first.client.resumed() && !first.server.resumed() && shown(&first));
+            assert!(session.suite == suite && session.lifetime == LIFETIME && session.chain == [certificate_of(Kind::P256)]);
+            // The ticket of a connection that was resumed is as good as the first.
+            for visits in 0..2 {
+                let last = session.clone();
+                let (run, next) = visit(&back_with(session, 500), &giving(Kind::P256, 1_500 + visits), &all, &of_server);
+                assert!(run.client.resumed() && run.server.resumed() && !shown(&run));
+                assert!(run.log.iter().filter(|sent| sent.from_client && sent.level == Level::Initial).count() == 1 + retried as usize);
+                assert!(next.chain == last.chain && next.ticket != last.ticket);
+                assert!(next.secret.as_slice() != last.secret.as_slice());
+                session = next;
+            }
+        }
+    }
+    // Another suite of the same hash will do, one of another hash will not, whoever finds out.
+    let (_, session) = visit(&client_config(Kind::P256), &giving(Kind::P256, 0), &all, &only(Suite::Aes128GcmSha256, X25519));
+    for (suite, group, resumed) in [
+        (Suite::ChaCha20Poly1305Sha256, X25519, true),
+        (Suite::Aes256GcmSha384, X25519, false),
+        (Suite::ChaCha20Poly1305Sha256, SECP256R1, true),
+        (Suite::Aes256GcmSha384, SECP256R1, false),
+    ] {
+        let (run, _) = visit(&back_with(session.clone(), 0), &giving(Kind::P256, 0), &all, &only(suite, group));
+        assert!(run.client.resumed() == resumed && run.server.resumed() == resumed && offered(&run) && shown(&run) != resumed);
+    }
+}
+
+/// What makes a client keep its session to itself, and what makes a server overlook one.
+fn unusable_sessions() {
+    let all = Choices::all();
+    let (_, session) = visit(&client_config(Kind::P256), &giving(Kind::P256, 0), &all, &all);
+    let day = LIFETIME as u64 * 1000;
+    let tried = |config: ClientConfig, server: &ServerConfig, choices: &Choices| {
+        let mut run = Run::with(&config, server, choices, &all);
+        run.finish();
+        agree(&mut run);
+        assert!(run.client.resumed() == run.server.resumed());
+        (offered(&run), run.client.resumed())
+    };
+    let server = giving(Kind::P256, day);
+    assert!(tried(back_with(session.clone(), day), &server, &all) == (true, true));
+    assert!(tried(back_with(session.clone(), day + 1), &server, &all) == (false, false));
+    let mut longer = session.clone();
+    longer.lifetime = u32::MAX;
+    assert!(tried(back_with(longer.clone(), LONGEST as u64 * 1000), &server, &all) == (true, true));
+    assert!(tried(back_with(longer, LONGEST as u64 * 1000 + 1), &server, &all) == (false, false));
+    let of_384 = Choices { suites: vec![Suite::Aes256GcmSha384], groups: all.groups.clone() };
+    assert!(tried(back_with(session.clone(), 0), &server, &of_384) == (false, false));
+    for (len, offers) in [(MAX_TICKET, true), (MAX_TICKET + 1, false)] {
+        let mut large = session.clone();
+        large.ticket = vec![7; len];
+        assert!(tried(back_with(large, 0), &server, &all) == (offers, false));
+    }
+    // The certificates are judged again: here for a name they do not have.
+    let mut elsewhere = session.clone();
+    elsewhere.chain = vec![certificate_of(Kind::Pinned)];
+    assert!(tried(back_with(elsewhere, 0), &server, &all) == (false, false));
+
+    // The server's clock and key. A clock that was set back makes no ticket too old.
+    assert!(tried(back_with(session.clone(), 0), &giving(Kind::P256, day + 1), &all) == (true, false));
+    let (_, later) = visit(&client_config(Kind::P256), &giving(Kind::P256, 5_000), &all, &all);
+    assert!(tried(back_with(later, 0), &giving(Kind::P256, 0), &all) == (true, true));
+    let mut other = giving(Kind::P256, 0);
+    other.tickets = Some(Tickets { key: [8; 32], now: 0 });
+    assert!(tried(back_with(session.clone(), 0), &other, &all) == (true, false));
+    assert!(tried(back_with(session, 0), &server_config(Kind::P256), &all) == (true, false));
+}
+
+/// An offer of these identities and binders.
+fn offer_of(identities: &[&[u8]], binders: &[&[u8]]) -> Vec<u8> {
+    let (mut names, mut proofs) = (Vec::new(), Vec::new());
+    for identity in identities {
+        names.extend_from_slice(&(identity.len() as u16).to_be_bytes());
+        names.extend_from_slice(identity);
+        names.extend_from_slice(&[0; 4]);
+    }
+    for binder in binders {
+        proofs.push(binder.len() as u8);
+        proofs.extend_from_slice(binder);
+    }
+    let mut out = (names.len() as u16).to_be_bytes().to_vec();
+    out.extend_from_slice(&names);
+    out.extend_from_slice(&(proofs.len() as u16).to_be_bytes());
+    out.extend_from_slice(&proofs);
+    out
+}
+
+/// What a server makes of `before` unknown tickets in front of the good one, whose binder is changed by `damage`.
+fn offering_behind(session: &Session, before: usize, damage: u8) -> Result<Option<Vec<u8>>, u64> {
+    let (_, mut random, bytes) = offering();
+    let mut hello = hello_of(&bytes);
+    let unknown = [7; 100];
+    let mut identities = vec![&unknown[..]; before];
+    identities.push(&session.ticket);
+    // Nothing has to be signed.
+    remove(&mut hello, SIGNATURE_ALGORITHMS);
+    let zeros = [0; 32];
+    hello.extensions.push(Extension::Other(PRE_SHARED_KEY, offer_of(&identities, &vec![&zeros[..]; before + 1])));
+    let mut bytes = encode(&Message::ClientHello(hello));
+    let list = before * 33 + 33 + 2;
+    let up_to = digest(Alg::Sha256, &bytes[..bytes.len() - list]);
+    let binder = Schedule::resuming(Alg::Sha256, session.secret.as_slice()).binder(&up_to);
+    let at = bytes.len() - 32;
+    bytes[at..].copy_from_slice(binder.as_slice());
+    bytes[at] ^= damage;
+    let mut server = Server::new(&giving(Kind::P256, 0), &Choices::all(), SERVER_PARAMS.to_vec());
+    let mut out = Vec::new();
+    server.handle(&bytes, &mut random, &mut out)?;
+    let answer = hello_of(&sent(&out[0]));
+    Ok(answer.extensions.iter().find_map(|extension| match extension {
+        Extension::Other(PRE_SHARED_KEY, number) => Some(number.clone()),
+        _ => None,
+    }))
+}
+
+fn server_rules_of_the_offer() {
+    let of_256 = only(Suite::Aes128GcmSha256, X25519);
+    let (_, session) = visit(&client_config(Kind::P256), &giving(Kind::P256, 0), &Choices::all(), &of_256);
+    for before in 0..4 {
+        assert!(offering_behind(&session, before, 0) == Ok(Some(vec![0, before as u8])));
+        assert!(offering_behind(&session, before, 1) == Err(DECRYPT_ERROR));
+    }
+    // It looks no further, so that it needs a signature again and has no scheme for it.
+    assert!(offering_behind(&session, 4, 0) == Err(MISSING_EXTENSION));
+    let counts = |identities: usize, binders: usize| {
+        let offer = offer_of(&vec![&[7][..]; identities], &vec![&[0; 32][..]; binders]);
+        serve(|h| h.extensions.push(Extension::Other(PRE_SHARED_KEY, offer.clone())))
+    };
+    assert!(counts(2, 2) == Ok(()));
+    assert!(counts(2, 1) == Err(ILLEGAL_PARAMETER) && counts(1, 2) == Err(ILLEGAL_PARAMETER));
+
+    let offer = offer_of(&[b"one", b"two"], &[&[1; 32], &[2; 48]]);
+    let read = Offer::read(&offer);
+    assert!(read.identities == [&b"one"[..], b"two"] && read.binders == [&[1; 32][..], &[2; 48]] && read.tail == 2 + 33 + 49);
+
+    // Only what this key has sealed is a ticket.
+    assert!(resumption::open(&TICKET_KEY, &session.ticket).is_some());
+    for at in 0..session.ticket.len() {
+        let mut changed = session.ticket.clone();
+        changed[at] ^= 1;
+        assert!(resumption::open(&TICKET_KEY, &changed).is_none());
+        assert!(resumption::open(&TICKET_KEY, &session.ticket[..at]).is_none());
+    }
+}
+
+/// A server that answers an offer in ways it may not.
+fn client_rules_of_the_answer() {
+    let all = Choices::all();
+    let (_, session) = visit(&client_config(Kind::P256), &giving(Kind::P256, 0), &all, &only(Suite::Aes128GcmSha256, X25519));
+    let answer = |change: &dyn Fn(&mut Hello)| {
+        let (config, mut random, mut out) = (back_with(session.clone(), 0), Rng::new(3), Vec::new());
+        let mut client = Client::new(&config, &all, CLIENT_PARAMS.to_vec(), &mut random, &mut out);
+        let mut server = Server::new(&giving(Kind::P256, 0), &all, SERVER_PARAMS.to_vec());
+        let mut answers = Vec::new();
+        server.handle(&sent(&out[0]), &mut random, &mut answers).expect("an honest offer");
+        let mut hello = hello_of(&sent(&answers[0]));
+        assert!(hello.extensions.last() == Some(&Extension::Other(PRE_SHARED_KEY, vec![0, 0])));
+        change(&mut hello);
+        client.handle(&encode(&Message::ServerHello(hello)), &mut random, &mut Vec::new())
+    };
+    assert!(answer(&|_| {}) == Ok(()));
+    assert!(answer(&|h| remove(h, PRE_SHARED_KEY)) == Ok(()));
+    assert!(answer(&|h| h.suites = vec![0x1303]) == Ok(()));
+    assert!(answer(&|h| h.suites = vec![0x1302]) == Err(ILLEGAL_PARAMETER));
+    assert!(answer(&|h| set(h, Extension::Other(PRE_SHARED_KEY, vec![0, 1]))) == Err(ILLEGAL_PARAMETER));
+    assert!(answer(&|h| set(h, Extension::Other(PRE_SHARED_KEY, vec![0]))) == Err(DECODE_ERROR));
+    assert!(answer(&|h| remove(h, KEY_SHARE)) == Err(MISSING_EXTENSION));
+}
+
+fn sessions_that_wait() {
+    let from = |lifetime: u32, ticket: Vec<u8>, nonce: u8| {
+        encode(&Message::NewSessionTicket(Ticket { lifetime, age_add: 1, nonce: vec![nonce], ticket, extensions: Vec::new() }))
+    };
+    let mut run = fresh();
+    run.finish();
+    agree(&mut run);
+    assert!(run.client.session().is_none(), "this server gives no tickets");
+    for dropped in [from(0, vec![1], 0), from(1, vec![1; MAX_TICKET + 1], 0)] {
+        run.give(false, Level::OneRtt, &dropped).expect("a ticket");
+        assert!(run.client.session().is_none());
+    }
+    run.give(false, Level::OneRtt, &from(1, vec![1; MAX_TICKET], 0)).expect("a ticket");
+    assert!(run.client.session().is_some());
+    // The oldest go, and each has a secret of its own.
+    for nonce in 0..6 {
+        run.give(false, Level::OneRtt, &from(1, vec![nonce], nonce)).expect("a ticket");
+    }
+    let mut kept: Vec<Session> = Vec::new();
+    while let Some(session) = run.client.session() {
+        assert!(kept.iter().all(|other| other.secret.as_slice() != session.secret.as_slice()));
+        kept.push(session);
+    }
+    assert!(kept.iter().map(|session| session.ticket[0]).collect::<Vec<u8>>() == [2, 3, 4, 5]);
+    // They go with a connection that fails.
+    run.give(false, Level::OneRtt, &from(1, vec![1], 0)).expect("a ticket");
+    assert!(run.give(false, Level::OneRtt, &encode(&Message::KeyUpdate(0))).is_err());
+    assert!(run.client.session().is_none() && !run.client.resumed());
+}
+
 /// A handshake that has ended lets go of what it needed to go on.
 fn let_go() {
     let (mut client, mut random, hello) = offering();
@@ -1753,6 +2003,7 @@ fn let_go() {
     let _ = <Schedule as NotClone<_>>::holds;
     let _ = <Tls<Rng> as NotClone<_>>::holds;
     let _ = <KeyShare as NotClone<_>>::holds;
+    assert!(std::mem::needs_drop::<Tickets>());
     assert!(std::mem::needs_drop::<KeyShare>() && std::mem::needs_drop::<SigningKey>());
     assert!(std::mem::needs_drop::<Secret>());
     let mut secret = Secret::new(digest(Alg::Sha384, b"secret"));
@@ -1782,6 +2033,11 @@ fn main() {
     whole_chain();
     server_rules();
     server_rules_of_the_second_hello();
+    coming_back();
+    unusable_sessions();
+    server_rules_of_the_offer();
+    client_rules_of_the_answer();
+    sessions_that_wait();
     connections();
     adversary();
     println!("tls_handshake ok");

@@ -1,7 +1,8 @@
 //! The handshake of a client (RFC 8446, sections 2 and 4), and what both sides share of one: the
 //! key exchange, what a side offers and what a step gives out.
 use super::messages::*;
-use super::schedule::{self, Schedule, Secrets, Suite};
+use super::resumption::{self, Session, LONGEST, MAX_TICKET};
+use super::schedule::{self, Schedule, Secret, Secrets, Suite};
 use super::session::ClientConfig;
 use super::signature::{self, PublicKey, Random};
 use super::x509::{self, Name, Trust};
@@ -11,6 +12,7 @@ use crate::crypto::hash::{Alg, Hasher};
 use crate::crypto::mlkem::{encaps, DecapsKey, Size};
 use crate::crypto::nist_curves::{ecdh, public, Curve};
 use crate::engine::crypto::Level;
+use std::collections::VecDeque;
 
 pub const X25519MLKEM768: u16 = 0x11ec;
 pub const X25519: u16 = 0x001d;
@@ -186,6 +188,9 @@ pub fn respond<R: Random>(group: u16, peer: &[u8], random: &mut R) -> Result<(Ve
     out
 }
 
+/// Sessions that wait for the application; the oldest go first when there are more.
+const SESSIONS: usize = 4;
+
 /// What the client waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -219,6 +224,14 @@ pub struct Client {
     server_key: Option<PublicKey>,
     /// Whether the server asked for a certificate.
     requested: bool,
+    /// What the ClientHello offers to resume, until the server has answered.
+    session: Option<Session>,
+    pub resumed: bool,
+    /// The server's certificates, in this connection or in the one that it resumes.
+    chain: Vec<Vec<u8>>,
+    /// What the secrets of the tickets come from.
+    resumption: Option<Box<Secret>>,
+    pub sessions: VecDeque<Session>,
     pub alpn: Option<Vec<u8>>,
     pub peer_params: Option<Vec<u8>>,
 }
@@ -264,12 +277,25 @@ fn client_hello<R: Random>(
     }
     extensions.push(Extension::KeyShares(entries));
     extensions.push(Extension::TransportParameters(params));
+    // psk_dhe_ke, also without a session: only who says this gets tickets.
+    extensions.push(Extension::Other(PSK_KEY_EXCHANGE_MODES, vec![1, 1]));
     let mut suites = Vec::new();
     for suite in &choices.suites {
         suites.push(suite.code());
     }
     // No session ID: QUIC has no use for the compatibility mode (RFC 9001, 8.4).
     Hello { version: 0x0303, random: random_32(random), session_id: Vec::new(), suites, compression: vec![0], extensions }
+}
+
+/// The session of the configuration and the offer of it, if it can be used now. The certificates have to pass
+/// again, as they may have expired and the application may trust others now.
+fn resumable(config: &ClientConfig, choices: &Choices) -> Option<(Session, Extension)> {
+    let (session, age) = config.session.as_ref()?;
+    let good = *age <= session.lifetime.min(LONGEST) as u64 * 1000
+        && session.ticket.len() <= MAX_TICKET
+        && choices.suites.iter().any(|suite| suite.hash() == session.suite.hash())
+        && x509::verify_server(&config.trust, &config.name, config.now, &session.chain).is_ok();
+    good.then(|| (session.clone(), Extension::Other(PRE_SHARED_KEY, resumption::offer(session, *age))))
 }
 
 impl Client {
@@ -288,20 +314,33 @@ impl Client {
                 shares.push(share);
             }
         }
-        let hello = client_hello(config, choices, params, &shares, random);
-        let bytes = encode(&Message::ClientHello(hello.clone()));
-        Client::start(config, hello, bytes, shares, out)
+        let mut hello = client_hello(config, choices, params, &shares, random);
+        let Some((session, offer)) = resumable(config, choices) else {
+            let bytes = encode(&Message::ClientHello(hello.clone()));
+            return Client::start(config, hello, bytes, shares, None, out);
+        };
+        hello.extensions.push(offer);
+        let mut bytes = encode(&Message::ClientHello(hello.clone()));
+        resumption::bind(&session, &Hasher::new(session.suite.hash()), &mut bytes);
+        Client::start(config, hello, bytes, shares, Some(session), out)
     }
 
     /// With a ClientHello that was made elsewhere, as those of the traces of RFC 8448.
     pub fn with_hello(config: &ClientConfig, bytes: Vec<u8>, shares: Vec<KeyShare>, out: &mut Vec<Output>) -> Option<Client> {
         match decode(&bytes) {
-            Ok(Message::ClientHello(hello)) => Some(Client::start(config, hello, bytes, shares, out)),
+            Ok(Message::ClientHello(hello)) => Some(Client::start(config, hello, bytes, shares, None, out)),
             _ => None,
         }
     }
 
-    fn start(config: &ClientConfig, hello: Hello, bytes: Vec<u8>, shares: Vec<KeyShare>, out: &mut Vec<Output>) -> Client {
+    fn start(
+        config: &ClientConfig,
+        hello: Hello,
+        bytes: Vec<u8>,
+        shares: Vec<KeyShare>,
+        session: Option<Session>,
+        out: &mut Vec<Output>,
+    ) -> Client {
         out.push(Output::Send(Level::Initial, bytes.clone()));
         let trust = match &config.trust {
             Trust::Roots(roots) => Trust::Roots(roots.clone()),
@@ -327,6 +366,11 @@ impl Client {
             secrets: None,
             server_key: None,
             requested: false,
+            session,
+            resumed: false,
+            chain: Vec::new(),
+            resumption: None,
+            sessions: VecDeque::new(),
             alpn: None,
             peer_params: None,
         }
@@ -376,17 +420,7 @@ impl Client {
             Message::Certificate(context, entries) => self.certificate(&context, entries, bytes),
             Message::CertificateVerify(scheme, signature) => self.verify(scheme, &signature, bytes),
             Message::Finished(data) => self.finished(&data, bytes, out),
-            Message::NewSessionTicket(ticket) => {
-                for extension in &ticket.extensions {
-                    if let Extension::Other(EARLY_DATA, size) = extension {
-                        // RFC 9001, 4.6.1.
-                        if size.iter().any(|byte| *byte != 0xff) {
-                            return Err(PROTOCOL_VIOLATION);
-                        }
-                    }
-                }
-                Ok(())
-            }
+            Message::NewSessionTicket(ticket) => self.ticket(ticket),
             _ => Err(UNEXPECTED_MESSAGE),
         }
     }
@@ -433,6 +467,7 @@ impl Client {
         for extension in &hello.extensions {
             let answered = match extension {
                 Extension::Cookie(_) => retry,
+                Extension::Other(PRE_SHARED_KEY, _) => self.offered(PRE_SHARED_KEY),
                 Extension::Other(..) => false,
                 _ => self.offered(extension.kind()),
             };
@@ -448,10 +483,25 @@ impl Client {
             return Err(ILLEGAL_PARAMETER);
         }
         let mut entry = None;
+        let mut chosen = None;
         for extension in &hello.extensions {
-            if let Extension::KeyShare(share) = extension {
-                entry = Some(share);
+            match extension {
+                Extension::KeyShare(share) => entry = Some(share),
+                Extension::Other(PRE_SHARED_KEY, number) => chosen = Some(number),
+                _ => {}
             }
+        }
+        let session = self.session.take();
+        if let Some(number) = chosen {
+            if number.len() != 2 {
+                return Err(DECODE_ERROR);
+            }
+            // There was one offer, and its hash has to be that of the suite (RFC 8446, 4.2.11).
+            let fits = session.as_ref().map_or(false, |session| session.suite.hash() == suite.hash());
+            if !fits || number != &[0, 0] {
+                return Err(ILLEGAL_PARAMETER);
+            }
+            self.resumed = true;
         }
         let entry = entry.ok_or(MISSING_EXTENSION)?;
         // After a HelloRetryRequest the only share is the one it asked for.
@@ -464,7 +514,13 @@ impl Client {
             self.transcript.update(&self.hello_bytes);
         }
         self.transcript.update(bytes);
-        let mut schedule = Schedule::new(self.alg);
+        let mut schedule = match session {
+            Some(session) if self.resumed => {
+                self.chain = session.chain;
+                Schedule::resuming(self.alg, session.secret.as_slice())
+            }
+            _ => Schedule::new(self.alg),
+        };
         let secrets = schedule.handshake(&shared, &self.transcript.clone().finish());
         wipe(&mut shared);
         out.push(Output::Keys(Level::Handshake, suite, secrets.clone()));
@@ -498,6 +554,12 @@ impl Client {
             return Err(ILLEGAL_PARAMETER);
         }
         let mut next = self.hello.clone();
+        // Stays the last one, or goes with a suite whose hash is another (RFC 8446, 4.1.4).
+        let mut offer = next.extensions.pop_if(|last| last.kind() == PRE_SHARED_KEY);
+        if self.session.as_ref().map_or(false, |session| session.suite.hash() != suite.hash()) {
+            offer = None;
+            self.session = None;
+        }
         if let Some(group) = group {
             // Only a group that was offered and has no share yet (4.2.8).
             let offered = next.extensions.iter().any(|extension| match extension {
@@ -518,6 +580,7 @@ impl Client {
         if let Some(cookie) = cookie {
             next.extensions.push(Extension::Cookie(cookie));
         }
+        next.extensions.extend(offer);
         self.transcript = Hasher::new(suite.hash());
         self.transcript.update(&message_hash(suite.hash(), &self.hello_bytes));
         self.transcript.update(bytes);
@@ -526,6 +589,9 @@ impl Client {
         // A cookie that leaves no room for the rest cannot be returned.
         if self.hello_bytes.len() - 4 > MAX_MESSAGE {
             return Err(ILLEGAL_PARAMETER);
+        }
+        if let Some(session) = &self.session {
+            resumption::bind(session, &self.transcript, &mut self.hello_bytes);
         }
         self.transcript.update(&self.hello_bytes);
         out.push(Output::Send(Level::Initial, self.hello_bytes.clone()));
@@ -565,7 +631,8 @@ impl Client {
             return Err(MISSING_EXTENSION);
         }
         self.transcript.update(bytes);
-        self.state = State::Request;
+        // A server that resumes has nothing more to show (RFC 8446, 2.2 and 4.3.2).
+        self.state = if self.resumed { State::Finished } else { State::Request };
         Ok(())
     }
 
@@ -600,6 +667,7 @@ impl Client {
         }
         let key = x509::verify_server(&self.trust, &self.name, self.now, &chain).map_err(|alert| 0x100 + alert as u64)?;
         self.server_key = Some(key);
+        self.chain = chain;
         self.transcript.update(bytes);
         self.state = State::Verify;
         Ok(())
@@ -622,6 +690,13 @@ impl Client {
 
     /// Overwrites what is secret of a handshake that ends here. Dropping the client does the same.
     pub fn abandon(&mut self) {
+        self.used_up();
+        self.session = None;
+        self.resumption = None;
+        self.sessions.clear();
+    }
+
+    fn used_up(&mut self) {
         self.shares = Vec::new();
         self.schedule = None;
         self.secrets = None;
@@ -629,8 +704,8 @@ impl Client {
 
     fn finished(&mut self, data: &[u8], bytes: &[u8], out: &mut Vec<Output>) -> Result<(), u64> {
         let result = self.check_finished(data, bytes, out);
-        // Used up, whether the server's Finished held or not.
-        self.abandon();
+        // Whether the server's Finished held or not.
+        self.used_up();
         result
     }
 
@@ -655,8 +730,39 @@ impl Client {
             out.push(Output::Send(Level::Handshake, empty));
         }
         let verify = schedule::finished(self.alg, &secrets.client, &self.transcript.clone().finish());
-        out.push(Output::Send(Level::Handshake, encode(&Message::Finished(verify.as_slice().to_vec()))));
+        let own = encode(&Message::Finished(verify.as_slice().to_vec()));
+        self.transcript.update(&own);
+        out.push(Output::Send(Level::Handshake, own));
+        self.resumption = Some(Box::new(schedule.resumption(&self.transcript.clone().finish())));
         self.state = State::Connected;
+        Ok(())
+    }
+
+    /// Makes a session of a ticket, for the application to keep.
+    fn ticket(&mut self, ticket: Ticket) -> Result<(), u64> {
+        for extension in &ticket.extensions {
+            if let Extension::Other(EARLY_DATA, size) = extension {
+                // RFC 9001, 4.6.1.
+                if size.iter().any(|byte| *byte != 0xff) {
+                    return Err(PROTOCOL_VIOLATION);
+                }
+            }
+        }
+        if ticket.lifetime == 0 || ticket.ticket.len() > MAX_TICKET {
+            return Ok(());
+        }
+        let resumption = self.resumption.as_ref().ok_or(INTERNAL_ERROR)?;
+        if self.sessions.len() == SESSIONS {
+            self.sessions.pop_front();
+        }
+        self.sessions.push_back(Session {
+            suite: self.suite,
+            secret: Box::new(schedule::ticket_secret(self.alg, resumption, &ticket.nonce)),
+            ticket: ticket.ticket,
+            age_add: ticket.age_add,
+            lifetime: ticket.lifetime,
+            chain: self.chain.clone(),
+        });
         Ok(())
     }
 }

@@ -1,9 +1,10 @@
 #![dialect(Rust)]
 // The group `handshake` of spec/README.md.
-use crate::crypto::hash::{digest, Alg};
+use crate::crypto::hash::{digest, Alg, Digest};
 use crate::engine::crypto::{Crypto, Level};
 use crate::tls::client::Choices;
-use crate::tls::schedule::Suite;
+use crate::tls::resumption::{Session, Tickets};
+use crate::tls::schedule::{Secret, Suite};
 use crate::tls::session::{ClientConfig, ServerConfig, Tls};
 use crate::tls::signature::{Random, SigningKey};
 use crate::tls::x509::{Name, Trust};
@@ -72,7 +73,23 @@ fn written(tls: &mut Tls<Seeded>, line: &mut String) {
     }
 }
 
-fn run(mut tls: Tls<Seeded>, arriving: &[&str]) -> Option<Answer> {
+/// `suite:PSK:ticket:age_add:lifetime:chain`, in the numbers and lists of a question.
+fn push_session(line: &mut String, session: &Session) {
+    line.push_str(&format!(" {:04x}:", session.suite.code()));
+    push(line, session.secret.as_slice());
+    line.push(':');
+    push(line, &session.ticket);
+    line.push_str(&format!(":{}:{}:", session.age_add, session.lifetime));
+    for (i, one) in session.chain.iter().enumerate() {
+        if i > 0 {
+            line.push(',');
+        }
+        push(line, one);
+    }
+}
+
+/// `coming_back`: whether the answer also says if this was a resumption, and what sessions came.
+fn run(mut tls: Tls<Seeded>, arriving: &[&str], coming_back: bool) -> Option<Answer> {
     let mut line = String::new();
     written(&mut tls, &mut line);
     let mut refused = None;
@@ -107,6 +124,12 @@ fn run(mut tls: Tls<Seeded>, arriving: &[&str]) -> Option<Answer> {
     } else {
         line.push_str("no");
     }
+    if coming_back {
+        line.push_str(if tls.resumed() { " yes" } else { " no" });
+        while let Some(session) = tls.session() {
+            push_session(&mut line, &session);
+        }
+    }
     Some(Answer::Text(line))
 }
 
@@ -114,23 +137,48 @@ pub fn answer(words: &[&str]) -> Option<Answer> {
     let word = |i: usize| words.get(i).copied();
     let seeded = Seeded { seed: word(1)?.parse().ok()?, counter: 0 };
     let dcid = b"original";
+    let coming_back = words[0].starts_with("resume-");
     match words[0] {
-        "handshake-client" => {
-            let config = ClientConfig {
+        "handshake-client" | "resume-client" => {
+            let mut config = ClientConfig {
                 trust: Trust::Roots(list(word(2)?)?),
                 name: Name::Dns(hex(word(3)?)?),
                 now: word(4)?.parse().ok()?,
                 alpn: list(word(5)?)?,
+                session: None,
             };
             let params = hex(word(6)?)?;
             let choices = choices(word(7)?, word(8)?)?;
-            run(Tls::client_with(&config, &choices, params, dcid, seeded), &words[9..])
+            let mut arriving = 9;
+            if coming_back {
+                let session = Session {
+                    suite: Suite::from_code(u16::from_str_radix(word(9)?, 16).ok()?)?,
+                    secret: Box::new(Secret::new(Digest::from_slice(&hex(word(10)?)?)?)),
+                    ticket: hex(word(11)?)?,
+                    age_add: word(12)?.parse().ok()?,
+                    lifetime: word(13)?.parse().ok()?,
+                    chain: list(word(14)?)?,
+                };
+                config.session = Some((session, word(15)?.parse().ok()?));
+                arriving = 16;
+            }
+            run(Tls::client_with(&config, &choices, params, dcid, seeded), &words[arriving..], coming_back)
         }
-        "handshake-server" => {
-            let config = ServerConfig { chain: list(word(2)?)?, key: SigningKey::from_pkcs8(&hex(word(3)?)?)?, alpn: list(word(4)?)? };
+        "handshake-server" | "resume-server" => {
+            let mut config = ServerConfig {
+                chain: list(word(2)?)?,
+                key: SigningKey::from_pkcs8(&hex(word(3)?)?)?,
+                alpn: list(word(4)?)?,
+                tickets: None,
+            };
             let params = hex(word(5)?)?;
             let choices = choices(word(6)?, word(7)?)?;
-            run(Tls::server_with(&config, &choices, params, dcid, seeded), &words[8..])
+            let mut arriving = 8;
+            if coming_back {
+                config.tickets = Some(Tickets { key: hex(word(8)?)?.try_into().ok()?, now: word(9)?.parse().ok()? });
+                arriving = 10;
+            }
+            run(Tls::server_with(&config, &choices, params, dcid, seeded), &words[arriving..], coming_back)
         }
         _ => None,
     }

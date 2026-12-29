@@ -1,6 +1,8 @@
 // The group `tls` of spec/README.md.
+use crate::crypto::hash::Digest;
 use crate::tls::protection::Keys;
-use crate::tls::schedule::{self, Secrets, Schedule, Suite};
+use crate::tls::resumption::{self, Content};
+use crate::tls::schedule::{self, Schedule, Secret, Secrets, Suite};
 use crate::{alg, hex, value, Answer};
 
 fn suite(name: &str) -> Option<Suite> {
@@ -26,7 +28,9 @@ fn of_the_hash(kind: &str) -> Option<(usize, &'static [usize])> {
     match kind {
         "tls-expand" | "quic-next" => Some((1, &[2])),
         "tls-secrets" => Some((1, &[3, 4])),
-        "tls-finished" => Some((1, &[2, 3])),
+        "tls-finished" | "tls-binder" => Some((1, &[2, 3])),
+        "tls-psk" => Some((1, &[2, 4, 5, 6])),
+        "tls-ticket-secret" => Some((1, &[2])),
         "quic-keys" | "quic-seal" | "quic-open" => Some((2, &[3])),
         _ => None,
     }
@@ -58,6 +62,44 @@ pub fn answer(words: &[&str]) -> Option<Answer> {
         "tls-finished" => {
             let data = schedule::verify_data(alg(word(1)?)?, &bytes(2)?, &bytes(3)?);
             value(Some(data.as_slice().to_vec()))
+        }
+        "tls-psk" => {
+            let mut keys = Schedule::resuming(alg(word(1)?)?, &bytes(2)?);
+            let handshake = keys.handshake_hashed(&bytes(3)?, &bytes(4)?);
+            let application = keys.application_hashed(&bytes(5)?);
+            let mut out = join(&[handshake, application]);
+            out.extend_from_slice(keys.resumption_hashed(&bytes(6)?).as_slice());
+            value(Some(out))
+        }
+        "tls-binder" => {
+            let binder = Schedule::resuming(alg(word(1)?)?, &bytes(2)?).binder_hashed(&bytes(3)?);
+            value(Some(binder.as_slice().to_vec()))
+        }
+        "tls-ticket-secret" => {
+            let resumption = Secret::new(Digest::from_slice(&bytes(2)?)?);
+            value(Some(schedule::ticket_secret(alg(word(1)?)?, &resumption, &bytes(3)?).as_slice().to_vec()))
+        }
+        "ticket-seal" => {
+            let (Ok(key), Ok(salt)) = (bytes(1)?.try_into(), bytes(2)?.try_into()) else { return value(None) };
+            let content = Content {
+                suite: Suite::from_code(u16::from_str_radix(word(3)?, 16).ok()?)?,
+                issued: word(4)?.parse().ok()?,
+                age_add: word(5)?.parse().ok()?,
+                secret: Box::new(Secret::new(Digest::from_slice(&bytes(6)?)?)),
+            };
+            if content.secret.as_slice().len() != content.suite.hash().len() {
+                return value(None);
+            }
+            value(resumption::seal(&key, &salt, &content))
+        }
+        "ticket-open" => {
+            let Ok(key) = bytes(1)?.try_into() else { return value(None) };
+            let Some(content) = resumption::open(&key, &bytes(2)?) else { return value(None) };
+            let mut line = format!("{:04x} {} {} ", content.suite.code(), content.issued, content.age_add);
+            for byte in content.secret.as_slice() {
+                line.push_str(&format!("{:02x}", byte));
+            }
+            Some(Answer::Text(line))
         }
         "quic-initial" => value(Some(join(&[schedule::initial(&bytes(1)?)]))),
         "quic-keys" => {
