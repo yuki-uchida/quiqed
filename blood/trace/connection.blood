@@ -441,6 +441,10 @@ priv struct ConnRunSpec {
     loss1: u64
     dup1: u64
     jitter1: u64
+    // A third way for route 2; without one route 2 shares the second link.
+    delay2: u64
+    bw2: u64
+    loss2: u64
     link0_down: Option<u64>
     link0_up: Option<u64>
     link1_down: Option<u64>
@@ -500,6 +504,9 @@ priv fn conn_spec_for(index: u64) -> ConnRunSpec {
         loss1: 0,
         dup1: 0,
         jitter1: 0,
+        delay2: 0,
+        bw2: 0,
+        loss2: 0,
         link0_down: .None,
         link0_up: .None,
         link1_down: .None,
@@ -800,6 +807,37 @@ priv fn conn_spec_for(index: u64) -> ConnRunSpec {
         s.bw1 = 1_000_000
         s.late = .Some((600_000, 900_000, 60_000))
         s.until = 2_000_000
+    } else if kind >= 23 {
+        // Transfers over paths that differ, written in bursts: at the end of each one a path
+        // with nothing to send takes over, and in between data waits for a faster path.
+        // Delay, bytes per second and loss of each way.
+        let ways: [[u64; 9]; 8] = [
+            [10_000, 500_000, 0, 40_000, 500_000, 0, 0, 0, 0],
+            [5_000, 150_000, 0, 50_000, 1_200_000, 0, 0, 0, 0],
+            [8_000, 500_000, 0, 60_000, 250_000, 30, 0, 0, 0],
+            [10_000, 500_000, 25, 35_000, 400_000, 0, 0, 0, 0],
+            [5_000, 250_000, 0, 20_000, 500_000, 0, 80_000, 1_000_000, 0],
+            [10_000, 400_000, 10, 25_000, 250_000, 20, 70_000, 500_000, 15],
+            [20_000, 250_000, 0, 30_000, 250_000, 0, 45_000, 250_000, 0],
+            [5_000, 600_000, 0, 200_000, 30_000, 0, 30_000, 200_000, 0],
+        ]
+        let way = ways[kind - 23]
+        s.delay0 = way[0]
+        s.bw0 = way[1]
+        s.loss0 = way[2]
+        s.delay1 = way[3]
+        s.bw1 = way[4]
+        s.loss1 = way[5]
+        s.delay2 = way[6]
+        s.bw2 = way[7]
+        s.loss2 = way[8]
+        s.max_paths = if s.bw2 > 0 { 4 } else { 2 }
+        s.backup_path = false
+        s.app_interval = 60_000
+        s.write_chunk = 40_000
+        s.bidi_len = 400_000
+        s.uni_len = 100_000
+        s.until = 3_000_000
     } else {
         // The window grows while ACKs arrive with the pacer holding the rest.
         s.app_interval = 70_000
@@ -850,7 +888,8 @@ priv struct ConnFlight {
 }
 
 priv struct ConnNet {
-    links: [ConnLink; 2]
+    links: [ConnLink; 3]
+    three_ways: bool
     // What the server sends on the first link from one time to another takes so much longer.
     late: Option<(u64, u64, u64)>
     flights: Vec<ConnFlight>
@@ -893,7 +932,20 @@ priv fn conn_net_new(spec: ConnRunSpec) -> ConnNet {
                 down_at: spec.link1_down,
                 up_at: spec.link1_up,
             },
+            ConnLink {
+                delay: spec.delay2,
+                bandwidth: spec.bw2,
+                loss: spec.loss2,
+                dup: 0,
+                jitter: 0,
+                up: true,
+                free_to_server: 0,
+                free_to_client: 0,
+                down_at: .None,
+                up_at: .None,
+            },
         ],
+        three_ways: spec.bw2 > 0,
         late: spec.late,
         flights: Vec.new(),
         seq: 0,
@@ -932,7 +984,7 @@ priv fn conn_net_emit(
     if wire > 2 {
         return
     }
-    let idx: u64 = if wire == 0 { 0 } else { 1 }
+    let idx: u64 = if wire == 0 { 0 } else if wire == 2 && net.three_ways { 2 } else { 1 }
     if !net.links[idx].up {
         return
     }
@@ -1712,6 +1764,29 @@ priv fn conn_app_tick(
     conn_log_timeout(mut t, now, is_server, conn, mut tlog)
 }
 
+// How often data waited although a path had room, and how many packets a path took over.
+priv struct ConnChoice {
+    held: u64
+    took: u64
+}
+
+priv fn conn_handed_back(conn: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> u64 {
+    let count: u64 = 0
+    for p in conn.paths {
+        count += p.space.sent.handed_back()
+    }
+    count
+}
+
+priv fn conn_has_room(conn: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>, now: u64) -> bool {
+    for p in conn.paths {
+        if p.usable() && p.congestion.available() >= 1200 && p.credit(now) >= 1200 {
+            return true
+        }
+    }
+    false
+}
+
 priv fn conn_transmit_side(
     mut t: Trace,
     mut net: ConnNet,
@@ -1720,9 +1795,13 @@ priv fn conn_transmit_side(
     mut conn: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>,
     mut tlog: ConnTimeoutLog,
     mut connected: bool,
+    mut choice: ConnChoice,
 ) {
     let buf: Vec<u8> = Vec.new()
     let calls: u32 = 0
+    // Only taking over marks a packet while sending.
+    let before = conn_handed_back(conn)
+    let sent_all = false
     loop {
         let result = conn.transmit(now, mut buf)
         match result {
@@ -1744,12 +1823,19 @@ priv fn conn_transmit_side(
                 let _ignored = ec
                 conn_log_timeout(mut t, now, is_server, conn, mut tlog)
             }
-            .None => break,
+            .None => {
+                sent_all = true
+                break
+            }
         }
         calls += 1
         if calls >= 128 {
             break
         }
+    }
+    choice.took += conn_handed_back(conn).saturating_sub(before)
+    if sent_all && conn.streams.pending() && conn_has_room(conn, now) {
+        choice.held += 1
     }
 }
 
@@ -1841,6 +1927,7 @@ priv fn conn_run_one(mut t: Trace, index: u64) {
     conn_log_timeout(mut t, now, false, client, mut c_log)
     conn_log_timeout(mut t, now, true, server, mut s_log)
     let next_app = 1u64
+    let choice = ConnChoice { held: 0, took: 0 }
     let guard: u64 = 0
     while now < spec.until {
         guard += 1
@@ -1914,9 +2001,9 @@ priv fn conn_run_one(mut t: Trace, index: u64) {
         }
         let stalled = spec.stall_to > spec.stall_from && now > spec.stall_from && now < spec.stall_to
         if !stalled {
-            conn_transmit_side(mut t, mut net, now, false, mut client, mut c_log, mut c_app.connected)
+            conn_transmit_side(mut t, mut net, now, false, mut client, mut c_log, mut c_app.connected, mut choice)
         }
-        conn_transmit_side(mut t, mut net, now, true, mut server, mut s_log, mut s_app.connected)
+        conn_transmit_side(mut t, mut net, now, true, mut server, mut s_log, mut s_app.connected, mut choice)
         let tt = spec.until
         let at_flight = conn_next_flight_time(net)
         if at_flight is .Some(at) {
@@ -2006,11 +2093,20 @@ priv fn conn_run_one(mut t: Trace, index: u64) {
     t.nl()
     conn_put_state(mut t, now, false, client, c_app)
     conn_put_state(mut t, now, true, server, s_app)
+    t.text("connection choice run=")
+    t.num(index)
+    t.text(" paths=")
+    t.num(spec.max_paths.to_u64())
+    t.text(" held=")
+    t.num(choice.held)
+    t.text(" took=")
+    t.num(choice.took)
+    t.nl()
 }
 
 pub fn Trace.trace_connection(mut t: Trace) {
     let index: u64 = 0
-    while index < 56 {
+    while index < 64 {
         conn_run_one(mut t, index)
         index += 1
     }

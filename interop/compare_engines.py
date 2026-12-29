@@ -86,6 +86,18 @@ MISTAKES = [
     ("last validated path given up", "engine/connection_send.blood",
      "if c.paths[i].id != path && c.paths[i].validated && c.paths[i].abandon_code.is_none() {",
      "if c.paths[i].id != path && c.paths[i].abandon_code.is_none() {"),
+    ("faster path's round trip not taken off", "engine/connection_send.blood",
+     "c.paths[i].congestion.window, rtt - ahead)", "c.paths[i].congestion.window, rtt)"),
+    ("slower path not held back enough", "engine/connection_send.blood",
+     "waiting >= faster\n", "waiting >= faster / 2\n"),
+    ("nothing taken over", "engine/connection_send.blood", "        c.take_over(now)\n", ""),
+    ("slowest path takes over", "engine/connection_send.blood",
+     "c.paths[i].rtt.smoothed < rtt)", "c.paths[i].rtt.smoothed > rtt)"),
+    ("copy counted as there at once", "engine/connection_send.blood",
+     "let copy = std.u64.saturating_add(now, rtt)", "let copy = now"),
+    ("free window not used up", "engine/recovery.blood", "left -= pkt.bytes", "left -= 0"),
+    ("taken over twice", "engine/recovery.blood",
+     "if !full && pkt.eliciting && !pkt.payload.requeued &&", "if !full && pkt.eliciting &&"),
 ]
 
 
@@ -148,8 +160,24 @@ def validate(lines):
     for prefix in ("connection tx ", "connection recv ", "connection timeout ", "connection stats ", "connection paths ", "connection end "):
         if not any(line.startswith(prefix) for line in connection):
             raise AssertionError(f"connection trace has no {prefix.strip()!r} lines")
+    validate_choice(connection)
     validate_peer(lines)
     return counts
+
+
+def validate_choice(connection):
+    """Scenes with two and three ways use both the rule for slower paths and taking over often."""
+    sums = {}
+    for line in connection:
+        if line.startswith("connection choice "):
+            run, paths, held, took = (int(part.split("=")[1]) for part in line.split()[2:])
+            if run >= 56:
+                before = sums.get(paths, (0, 0))
+                sums[paths] = (before[0] + held, before[1] + took)
+    for paths in (2, 4):
+        held, took = sums.get(paths, (0, 0))
+        if held < 500 or took < 50:
+            raise AssertionError(f"max_paths={paths} scenes: data held back {held} times, {took} packets taken over")
 
 
 def validate_peer(lines):
