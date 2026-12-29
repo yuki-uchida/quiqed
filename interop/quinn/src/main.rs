@@ -113,7 +113,7 @@ async fn server(provider: Arc<CryptoProvider>, listen: SocketAddr, certificates:
     let block = Arc::new(pattern());
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
-            if retry && incoming.may_retry() {
+            if retry && !incoming.remote_address_validated() {
                 if let Err(error) = incoming.retry() {
                     eprintln!("retry: {error}");
                 }
