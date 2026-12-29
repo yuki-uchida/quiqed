@@ -2,6 +2,7 @@
 //! builds it on noq, a fork of Quinn.
 //! Quinn has one path, so `--paths` and `--local` work only on noq, with the feature `paths`. `--suite NAME`
 //! and `--group NAME` leave only one cipher suite or key exchange, so that the other side has to use it.
+//! rustls resumes whenever it can. Here it does so only with `--resume`, so that connections can be compared.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
@@ -151,7 +152,7 @@ fn stand_in() -> Result<SupportedCipherSuite> {
     }))))
 }
 
-async fn client(provider: Arc<CryptoProvider>, server: SocketAddr, name: &str, root: &str, streams: usize, size: usize, times: usize, locals: &[SocketAddr]) -> Result<()> {
+async fn client(provider: Arc<CryptoProvider>, server: SocketAddr, name: &str, root: &str, streams: usize, size: usize, times: usize, resume: bool, locals: &[SocketAddr]) -> Result<()> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(std::fs::read(root)?))?;
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
@@ -159,6 +160,9 @@ async fn client(provider: Arc<CryptoProvider>, server: SocketAddr, name: &str, r
         .with_root_certificates(roots)
         .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
+    if !resume {
+        tls.resumption = rustls::client::Resumption::disabled();
+    }
     // One socket serves all addresses.
     let endpoint = quinn::Endpoint::client(if locals.is_empty() { "127.0.0.1:0" } else { "0.0.0.0:0" }.parse()?)?;
     let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::with_initial(Arc::new(tls), initial()?)?));
@@ -215,6 +219,12 @@ fn option(args: &mut Vec<String>, name: &str) -> String {
     }
 }
 
+fn flag(args: &mut Vec<String>, name: &str) -> bool {
+    let before = args.len();
+    args.retain(|arg| arg != name);
+    args.len() < before
+}
+
 async fn run(mut args: Vec<String>) -> Result<()> {
     let provider = provider(&option(&mut args, "--suite"), &option(&mut args, "--group"))?;
     let times = option(&mut args, "--times").parse().unwrap_or(1);
@@ -223,13 +233,12 @@ async fn run(mut args: Vec<String>) -> Result<()> {
     while args.iter().any(|arg| arg == "--local") {
         locals.push(option(&mut args, "--local").parse::<SocketAddr>()?);
     }
-    let retry = args.iter().any(|arg| arg == "--retry");
-    args.retain(|arg| arg != "--retry");
+    let (retry, resume) = (flag(&mut args, "--retry"), flag(&mut args, "--resume"));
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
         ["server", listen, certificates, key] => server(provider, listen.parse()?, certificates, key, paths, retry).await,
         ["client", address, name, root, streams, size] => {
-            client(provider, address.parse()?, name, root, streams.parse()?, size.parse()?, times, &locals).await
+            client(provider, address.parse()?, name, root, streams.parse()?, size.parse()?, times, resume, &locals).await
         }
         _ => Err("wrong arguments, see docs/endpoint.md".into()),
     }
