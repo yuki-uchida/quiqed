@@ -80,6 +80,11 @@ def build_others(names):
     return {name: ROOT / f"interop/{OTHERS[name]}/target/release/quiqed-peer-{OTHERS[name]}.exe" for name in names}
 
 
+def locked(file):
+    """The packages of a Cargo.lock with their versions."""
+    return dict(re.findall(r'name = "([^"]+)"\nversion = "([^"]+)"', file.read_text(encoding="utf-8")))
+
+
 def build_release(name, version, pinned):
     """The program on another release of a library, with all other packages as in the current one."""
     source, folder = ROOT / "interop" / OTHERS[name], WORK / f"bench/releases/{name}-{version}"
@@ -98,6 +103,10 @@ def build_release(name, version, pinned):
             shutil.copytree(source / "src", folder / "src")
         for package, precise in pinned.items():
             done(["cargo", "update", "-p", package, "--precise", precise], folder)
+        # Most of the work is done in packages of their own, which Cargo.lock would leave at the current version.
+        for package, used in locked(folder / "Cargo.lock").items():
+            if package in (f"{name}-proto", f"{name}-udp") and pinned.get(package) != used:
+                sys.exit(f"bench/releases.json has to say which {package} belongs to {name} {version}; it would be {used}")
         target = WORK / "bench/releases/target"
         done(["cargo", "build", "--release", "--target-dir", target], folder)
         shutil.copy(target / f"release/quiqed-peer-{OTHERS[name]}.exe", exe)
@@ -108,8 +117,7 @@ def versions():
     """The versions of the other libraries that interop/ pins, with the packages that decide their speed."""
     found = {}
     for name, folder in OTHERS.items():
-        lock = (ROOT / "interop" / folder / "Cargo.lock").read_text(encoding="utf-8")
-        packages = dict(re.findall(r'name = "([^"]+)"\nversion = "([^"]+)"', lock))
+        packages = locked(ROOT / "interop" / folder / "Cargo.lock")
         found[name] = {package: packages[package] for package in (name, f"{name}-proto", f"{name}-udp", "aws-lc-rs") if package in packages}
     return found
 

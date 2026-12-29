@@ -48,7 +48,7 @@ description: quiqedのRattle版とBlood版の速さを、Quinnなどほかのラ
 
 比べる相手も、版ごとに速くなっているかを追う。性能を見直すときに、相手の新しい版が出ていないかも確かめ、出ていれば次を行う。
 
-1. `bench/releases.json`に版と公開日を足す。Quinnは`quinn-proto`と`quinn-udp`の版も書く。それぞれ、約2年前、約1年前、いまの版を残し、間の版は消してよい。消した版の数字は`releases.jsonl`に残る。
+1. `bench/releases.json`に版と公開日を足す。Quinnとnoqは、速さのほとんどを決める`-proto`と`-udp`の版も`with`に書く（その版の公開日より前で最新のもの）。書き忘れるとビルドで止まる。それぞれ、約2年前、約1年前、いまの版を残し、間の版は消してよい。消した版の数字は`releases.jsonl`に残る。
 2. `interop/<名前>/`の版も上げ、`python interop/run.py`で通信できることを確かめる。
 3. `python bench/bench.py releases --keep`で、全部の版を同じ回に測り、グラフと表を描き直す。
 4. `python bench/bench.py measure`と`python bench/bench.py log quinn "Quinnを0.11.13に上げる"`で、変更の記録にも足す。Quinnは100%の基準なので、上げるとRattleとBloodの割合も動く。その理由が記録に残るようにする。
