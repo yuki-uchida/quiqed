@@ -404,3 +404,24 @@ test "IDs of a path that was never opened are retired when the peer asks" {
     assert server.pending[at].unused.local_ids.active.len() == 2
     assert server.pending[at].unused.local_ids.active[0].sequence == 1
 }
+
+// RFC 9000 section 10.1: the idle period is never shorter than three PTOs, so a connection whose
+// negotiated idle timeout is small is not declared idle before loss recovery has had its chance.
+test "a short idle timeout still keeps a connection for three PTOs" {
+    let (client, server) = pair(Config.new(), Config.new(), 0)
+    let now: u64 = 0
+    exchange(mut client, mut server, mut now, 1_000_000, 5_000, 5_000, 0)
+    assert client.state is .Connected
+    let pto = client.largest_pto()
+    assert pto > 0
+    // A negotiated idle timeout below three PTOs is floored at three PTOs.
+    client.idle_timeout = 1
+    let base: u64 = 2_000_000
+    client.last_activity = base
+    // Just under three PTOs from the last activity: still connected.
+    client.on_timeout(base + pto.saturating_mul(3) - 1)
+    assert client.state is .Connected
+    // At three PTOs: closed because the connection went idle.
+    client.on_timeout(base + pto.saturating_mul(3))
+    assert !(client.state is .Connected)
+}
