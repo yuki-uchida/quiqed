@@ -2,7 +2,7 @@
 
 前につないだサーバーに、ハンドシェイクを待たずに最初のパケットからデータを送る（RFC 9001 4.6、RFC 8446 2.3、4.2.10、8）。[セッションの再開](tls.md#セッションの再開)の上に作る。RattleとBloodの両方に同じ動きで入れる。
 
-実装はまだない。この文書を先に決め、2つの版をここから別々に書く。
+この文書を先に決め、2つの版をここから別々に書いた。
 
 ## 危険と、引き受ける範囲
 
@@ -90,7 +90,7 @@ pub enum Early {
 }
 
 fn early(&self) -> Early;
-fn decide_early(&mut self, first: bool);
+fn decide_early(&mut self, first: bool) -> Result<(), u64>; // 失敗はreadと同じ。Askedでなければ何もしない
 fn early_params(&self) -> Option<Vec<u8>>;              // クライアント: EarlySession::params
 ```
 
@@ -103,11 +103,12 @@ fn early_params(&self) -> Option<Vec<u8>>;              // クライアント: E
 - 作ったときに`Offered`なら、`early_params`を`remembered`に入れ、ストリームの上限とDATAGRAMの大きさに使う。読めなければ`None`として扱う。`peer_params`は、これまでどおりハンドシェイクが終わるまで空。
 - 経路0のパケットは、`Offered`の間は`ZeroRtt`で送る。長いヘッダーの種類1で、接続IDは`Initial`と同じ選び方。`PADDING`、`PING`、ストリームとフロー制御のフレーム、`DATAGRAM`だけを入れ、`ACK`は入れない（RFC 9000 12.5、17.2.3）。
 - 送るのは、`ClientHello`を全部1度は送った後。先に送ると、サーバーは鍵を作れず捨てるため。
+- 0-RTTのパケットは、鍵の更新までの数（`key_update_after`）に数えない。
 - PTOは、いまの1-RTTと同じく、ハンドシェイクが確かめられるまで動かさない（RFC 9002 6.2.1）。
 - Retryを受けたら、`Initial`と同じように、送った0-RTTのデータを新しい番号で送り直す（RFC 9000 17.2.3）。
 - ハンドシェイクが終わったら`ZeroRtt`の鍵を消し、`Early`で分かれる。
   - `Accepted`: 新しいパラメーターを使う。ストリームの上限を、開いているものも含めて上げる。7.4.1の7つと`max_datagram_frame_size`のどれかが覚えたものより小さければ、`PROTOCOL_VIOLATION`で閉じる。
-  - `Refused`: 送った0-RTTのパケットを輻輳制御から外し、`Streams`を作り直し、待っているDATAGRAMを捨て、`Event::EarlyRefused`を、`Event::Connected`の前に出す。パケット番号は戻さない。
+  - `Refused`: 送った0-RTTのパケットを輻輳制御から外し、`Streams`を作り直し、待っているDATAGRAMを捨て、まだ読まれていないストリームとDATAGRAMのイベントも捨てて、`Event::EarlyRefused`を、`Event::Connected`の前に出す。パケット番号は戻さない。
 - `HelloRetryRequest`で断られたときも、`Streams`を作り直すのはハンドシェイクが終わったとき。それまでは0-RTTを送らない。利用者に知らせるのを1か所にするため。
 - 断られた後に、0-RTTで送った番号へのACKが来たら`PROTOCOL_VIOLATION`（RFC 9001 4.6.2）。断られたときの次の番号を覚えておき、それより小さい番号を含むACKを断る。
 

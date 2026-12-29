@@ -79,6 +79,7 @@ pub struct Attempt { pub params: Vec<u8>, pub original: Vec<u8>, pub peer: Addre
 
 - `Connection::receive_reset(now, datagram) -> bool`: 21バイト以上のデータグラムの末尾が、使っている接続IDのトークンなら、`Closed(Reason::Reset)`を出して排出期間に入る。`receive`も、最初のパケットがこの接続のものでないか復号できないときに、ヘッダーの形によらず同じ比べ方をする（RFC 9000 10.3、10.3.1）。
 - クライアントは、相手のパケットを1つも処理していないうちにRetryを受け取り、タグ（RFC 9001 5.8）が正しければ、そこで名乗られた接続IDから新しいInitialの鍵を作り、送ったものをトークンつきで初めから送り直す。パケット番号は続きを使う（RFC 9000 17.2.5.3）。2つ目のRetry、空のトークン、1,000バイトより長いトークン、自分が選んだ接続IDのままのRetryは無視する。サーバーがトランスポートパラメーターでRetryの接続IDを認めなければ、接続を終える（RFC 9000 7.3）。
+- 0-RTTは[early-data.md](early-data.md)のとおり。クライアントは`connect`のすぐ後からストリームを開いて書け、断られたら`Event::EarlyRefused`を受け取って初めからやり直す。サーバーは`Connected`の前に`Event::Early`を受け取り、`replayable`で、送り直しかもしれないストリームを見分ける。
 - クライアントは、相手のパケットを1つも処理していないうちにバージョンネゴシエーションを受け取り、接続IDが自分の送ったものの逆で、一覧にv1がなければ、すぐに`Closed(Reason::VersionMismatch)`と`Drained`を出して終わる。何も送らない（RFC 9000 6.2、17.2.1）。
 
 ## `udp`
@@ -108,14 +109,17 @@ impl<C: Crypto> Driver<C> {
 言語ごとに同じ使い方のプログラムを1つずつ置く（`rattle/peer.rt`、`blood/peer/`）。Quinnとrustlsを使う同じプログラムは`interop/quinn/`にあり、`--suite`と`--group`で暗号スイートと鍵交換を1つに絞れる。`interop/noq/`は同じソースを、Quinnから分かれて複数経路を足したnoqでビルドする。`python interop/run.py`が、すべての組み合わせを動かして表にする。間に中継を置き、サーバーが実際に送った量も数えるので、成功したと書くだけのプログラムは通らない。中身がQUICかどうかは中継では分からず、実装の違う相手との組み合わせで確かめる。やり取りはQUIC Interop Runnerの`hq-interop`と同じで、ALPNは`hq-interop`。クライアントは双方向ストリームごとに`GET /大きさ`と改行を送って閉じ、サーバーはその大きさのデータを返して閉じる。データの`i`バイト目は、`i`を251で割った余り。
 
 ```text
-peer server 127.0.0.1:0 CERTIFICATE.der[,ISSUER.der...] KEY.der [--paths N] [--retry]
+peer server 127.0.0.1:0 CERTIFICATE.der[,ISSUER.der...] KEY.der [--paths N] [--retry] [--early | --early-refused]
     最初に`listening 127.0.0.1:PORT`と1行書く。標準入力が閉じたら終わる。再開のためのチケットを配る
     Nは`Config::max_paths`。なければ1。--retryがあれば、Retryのトークンを持って戻った相手だけを受ける
-peer client 127.0.0.1:PORT NAME ROOT.der STREAMS SIZE [--local ADDRESS]... [--times N] [--resume]
+    --earlyがあれば0-RTTを受ける。--early-refusedなら、0-RTTを許すチケットを配り、届いた0-RTTは断る（`Tickets::early`を先の時刻にする）
+peer client 127.0.0.1:PORT NAME ROOT.der STREAMS SIZE [--local ADDRESS]... [--times N] [--resume | --early | --early-refused]
     STREAMS本で、それぞれSIZEバイトを受け取る。中身がすべて正しければ`ok 全バイト数 ミリ秒`と書き、0で終わる
     --localを足すたびに、そのアドレスのソケットからも経路を開く。max_pathsは1 + --localの数
     --timesがあれば、同じやり取りを、新しい接続で続けてN回行う。バイト数とミリ秒は全部の合計
     --resumeもあれば、2回目からは前の接続のチケットで再開する。サーバーが再開しなければ失敗とする
+    --earlyは、2回目からの要求を0-RTTで送る。サーバーが0-RTTを受けなければ失敗とする。チケットの時計は戻さない
+    --early-refusedは、チケットの年齢を1時間多く言って0-RTTで送る。サーバーが0-RTTを断り、再開はして、やり直した要求に答えなければ失敗とする
 ```
 
 失敗したら、理由を1行で標準エラー出力に書き、1で終わる。ほかの終わり方は、断ったのではなく壊れたものと見なす。
