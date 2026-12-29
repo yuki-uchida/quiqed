@@ -75,14 +75,14 @@ The percentages are the values of Rattle / Blood, with Quinn in the same rounds 
 <!-- bench: python bench/bench.py draw -->
 | Number | Measured | Version | Library | Change | Effect | Large transfer | Large transfer, efficiency | Small requests | New connections |
 |---:|---|---|---|---|---|---:|---:|---:|---:|
-| 1 | 2026-12-29 | 8395dcc | both | The version that the measurements start with (compared with itself, to see the error of the method) | No measurable difference | 21% / 37% | 19% / 41% | 216% / 324% | 138% / 100% |
-| 2 | 2026-12-29 | 7047705 | both | The client offers ChaCha20 first | Large transfer Rattle +47% Blood +15%; Small requests Rattle +52% Blood +11% | 36% / 43% | 33% / 51% | 230% / 249% | 151% / 102% |
-| 3 | 2026-12-29 | b968d00 | Rattle | Compute ChaCha20 eight blocks at a time with SIMD | Large transfer +17%; Small requests +14% | 41% / 42% | 37% / 52% | 238% / 223% | 168% / 106% |
-| 4 | 2026-12-29 | d908b09 | both | Send datagrams of the same size in one call (USO) | Large transfer Rattle +171% Blood +76%; Small requests Rattle +114% Blood +13% | 116% / 85% | 112% / 100% | 796% / 400% | 152% / 100% |
-| 5 | 2026-12-29 | 43cc8e4 | Blood | Copy stream data in blocks instead of byte by byte | Large transfer +25% | 121% / 105% | 152% / 132% | 725% / 453% | 153% / 101% |
-| 6 | 2026-12-29 | edc712d | both | Read the sockets first and wait only when they are empty; Rattle drops its reader threads | No measurable difference | 125% / 109% | 172% / 130% | 694% / 492% | 151% / 100% |
-| 7 | 2026-12-29 | 98bf217 | Blood | Compact the receive buffer only after half of it was read | No measurable difference | 121% / 108% | 161% / 131% | 760% / 495% | 153% / 99% |
-| 8 | 2026-12-29 | 5e22cc9 | both | Widen the socket buffers to 4 MiB | No measurable difference | 124% / 112% | 157% / 125% | 713% / 489% | 153% / 101% |
-| 9 | 2026-12-29 | 9da6be5 | both | Search for the datagram size that the path carries, and grow from 1,200 to 1,452 bytes | New connections Blood -3% | 141% / 122% | 199% / 155% | 796% / 527% | 149% / 97% |
-| 10 | 2026-12-29 | 187e6c6 | both | Send and accept 0-RTT | No measurable difference | 141% / 126% | 185% / 159% | 791% / 528% | 155% / 103% |
+| 1 | 2026-12-29 | 4a8fd8d | both | The version that the measurements start with (compared with itself, to see the error of the method) | No measurable difference | 21% / 37% | 19% / 41% | 216% / 324% | 138% / 100% |
+| 2 | 2026-12-29 | 9082780 | both | The client offers ChaCha20 first | Large transfer Rattle +47% Blood +15%; Small requests Rattle +52% Blood +11% | 36% / 43% | 33% / 51% | 230% / 249% | 151% / 102% |
+| 3 | 2026-12-29 | 38c43d6 | Rattle | Compute ChaCha20 eight blocks at a time with SIMD | Large transfer +17%; Small requests +14% | 41% / 42% | 37% / 52% | 238% / 223% | 168% / 106% |
+| 4 | 2026-12-29 | b307b43 | both | Send datagrams of the same size in one call (USO) | Large transfer Rattle +171% Blood +76%; Small requests Rattle +114% Blood +13% | 116% / 85% | 112% / 100% | 796% / 400% | 152% / 100% |
+| 5 | 2026-12-29 | 08ca5cd | Blood | Copy stream data in blocks instead of byte by byte | Large transfer +25% | 121% / 105% | 152% / 132% | 725% / 453% | 153% / 101% |
+| 6 | 2026-12-29 | 7e984a2 | both | Read the sockets first and wait only when they are empty; Rattle drops its reader threads | No measurable difference | 125% / 109% | 172% / 130% | 694% / 492% | 151% / 100% |
+| 7 | 2026-12-29 | d54977e | Blood | Compact the receive buffer only after half of it was read | No measurable difference | 121% / 108% | 161% / 131% | 760% / 495% | 153% / 99% |
+| 8 | 2026-12-29 | 1fab257 | both | Widen the socket buffers to 4 MiB | No measurable difference | 124% / 112% | 157% / 125% | 713% / 489% | 153% / 101% |
+| 9 | 2026-12-29 | d89a109 | both | Search for the datagram size that the path carries, and grow from 1,200 to 1,452 bytes | New connections Blood -3% | 141% / 122% | 199% / 155% | 796% / 527% | 149% / 97% |
+| 10 | 2026-12-29 | 2541f13 | both | Send and accept 0-RTT | No measurable difference | 141% / 126% | 185% / 159% | 791% / 528% | 155% / 103% |
 <!-- /bench -->
