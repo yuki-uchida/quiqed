@@ -269,7 +269,7 @@ def first_packet(suite, secret):
     key = expand_label(secret, b"quic key", key_len, hash_)
     iv = expand_label(secret, b"quic iv", 12, hash_)
     hp = expand_label(secret, b"quic hp", key_len, hash_)
-    first, dcid, number, payload = 0x43, b"\7" * 8, bytes(4), bytes(range(16))
+    first, dcid, number, payload = 0x43, b"\7" * 8, bytes([1, 2, 3, 4]), bytes(range(16))
     header = bytes([first]) + dcid + number
     nonce = bytes(a ^ b for a, b in zip(iv, bytes(12 - len(number)) + number))
     sealed = bytes.fromhex(asked_once(ASK, ("seal", aead, key.hex(), nonce.hex(), header.hex(), payload.hex())))
