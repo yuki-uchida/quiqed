@@ -119,7 +119,7 @@ DRIVER_TEMPLATE = r'''#![dialect(Rust)]
 __MODULES__
 
 use crate::connection::{Config, Connection, Ids, PathError, State};
-use crate::crypto::{Crypto, Level, Opened, Side};
+use crate::crypto::{Crypto, Early, Level, Opened, Side};
 use crate::fake_crypto::FakeCrypto;
 use crate::streams::Dir;
 
@@ -177,6 +177,7 @@ fn level_num(level: Level) -> u64 {
         Level::Initial => 0,
         Level::Handshake => 1,
         Level::OneRtt => 2,
+        Level::ZeroRtt => 3,
     }
 }
 
@@ -192,6 +193,15 @@ impl Crypto for RecCrypto {
     }
     fn peer_params(&self) -> Option<Vec<u8>> {
         self.inner.peer_params()
+    }
+    fn early(&self) -> Early {
+        self.inner.early()
+    }
+    fn decide_early(&mut self, first: bool) -> Result<(), u64> {
+        self.inner.decide_early(first)
+    }
+    fn early_params(&self) -> Option<Vec<u8>> {
+        self.inner.early_params()
     }
     fn ready(&self, level: Level) -> bool {
         self.inner.ready(level)
