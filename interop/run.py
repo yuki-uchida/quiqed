@@ -90,6 +90,30 @@ def certificates(folder):
     certificate("chained", p256, "intermediate", server)
 
 
+def packets(data):
+    """The types of the packets of version 1 in a datagram with long headers (RFC 9000, section 17.2)."""
+    def number(at):
+        size = 1 << (data[at] >> 6)
+        return int.from_bytes(data[at:at + size], "big") & (1 << 8 * size - 2) - 1, at + size
+
+    found, at = [], 0
+    try:
+        while data[at] >> 7 and data[at + 1:at + 5] == b"\0\0\0\1":
+            found.append(("Initial", "0-RTT", "Handshake", "Retry")[data[at] >> 4 & 3])
+            if found[-1] == "Retry":
+                break
+            behind = at + 6 + data[at + 5]
+            behind += 1 + data[behind]
+            if found[-1] == "Initial":
+                token, behind = number(behind)
+                behind += token
+            length, behind = number(behind)
+            at = behind + length
+    except IndexError:
+        pass
+    return found
+
+
 class Relay:
     """Forwards datagrams between the clients and one server. Every client address is a line of its own."""
 
@@ -105,7 +129,8 @@ class Relay:
         self.mtu, self.mtu_after = mtu, mtu_after
         self.too_long = self.long = 0
         self.bytes = Counter()
-        self.retries = 0
+        # Datagrams of the server with a Retry packet, and of the clients with early data.
+        self.retries = self.early = 0
         self.lines = {}
         self.waiting = []
         self.random = random.Random(1)
@@ -153,6 +178,7 @@ class Relay:
                 if source not in self.lines:
                     self.lines[source] = self.open()
                     self.lines[source].bind(("127.0.0.1", 0))
+                self.early += "0-RTT" in packets(data)
                 if source != self.cut:
                     self.forward(self.lines[source], self.server, data)
                 continue
@@ -160,8 +186,7 @@ class Relay:
             if client == self.cut:
                 continue
             self.bytes[client] += len(data)
-            # The long header of a Retry packet of version 1 (RFC 9000, section 17.2.5).
-            self.retries += data[0] >> 4 == 0xf and data[1:5] == b"\0\0\0\1"
+            self.retries += "Retry" in packets(data)
             self.forward(self.front, client, data)
             if self.cut is None and self.cut_after and sum(self.bytes.values()) >= self.cut_after:
                 self.cut = self.bytes.most_common(1)[0][0]
@@ -212,18 +237,20 @@ class Server:
             raise RuntimeError(f"the server ended with {self.process.returncode}: {errors[-500:]}")
 
 
-def client(program, line, *args, streams=1, size=SMALL, name="localhost", root="root.der", limit=TIMEOUT, folder):
+def client(program, line, *args, streams=1, size=SMALL, times=1, name="localhost", root="root.der", limit=TIMEOUT, folder):
     before = sum(line.bytes.values())
     try:
-        done = subprocess.run([*program, "client", line.address, name, folder / root, str(streams), str(size), *args],
+        again = ["--times", str(times)] if times > 1 else []
+        done = subprocess.run([*program, "client", line.address, name, folder / root, str(streams), str(size), *again, *args],
                               capture_output=True, text=True, timeout=limit)
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"the client is not done after {limit} s")
-    if done.returncode == 0 and done.stdout.split()[:2] != ["ok", str(streams * size)]:
+    total = times * streams * size
+    if done.returncode == 0 and done.stdout.split()[:2] != ["ok", str(total)]:
         raise RuntimeError(f"the client printed {done.stdout!r}")
     carried = sum(line.bytes.values()) - before
-    if done.returncode == 0 and carried <= streams * size:
-        raise RuntimeError(f"the client reports {streams * size} bytes, but the server sent {carried}")
+    if done.returncode == 0 and carried <= total:
+        raise RuntimeError(f"the client reports {total} bytes, but the server sent {carried}")
     return done
 
 
@@ -291,13 +318,14 @@ def asked_back(program, line, folder):
     return remark
 
 
-def comes_back(program, line, folder):
+def comes_back(option):
     """Three connections, the second and the third with the ticket of the one before."""
-    done = subprocess.run([*program, "client", line.address, "localhost", folder / "root.der", "1", str(SMALL), "--times", "3", "--resume"],
-                          capture_output=True, text=True, timeout=TIMEOUT)
-    if done.returncode == 0 and done.stdout.split()[:2] != ["ok", str(3 * SMALL)]:
-        raise RuntimeError(f"the client printed {done.stdout!r}")
-    return works(done)
+    def run(program, line, folder):
+        remark = works(client(program, line, option, times=3, folder=folder))
+        if option != "--resume" and line.early < 2:
+            raise RuntimeError(f"{line.early} datagrams of the client had early data")
+        return remark
+    return run
 
 
 def three_lines(program, line, folder):
@@ -318,7 +346,9 @@ CASES = {
     # Quinn looks again only a minute after a line has become narrower.
     "narrower": plain(narrow(False), relay=dict(delay=0.002, mtu=1300, mtu_after=3_000_000)),
     "Retry": plain(asked_back, server_args=["--retry"]),
-    "Resumption": plain(comes_back),
+    "Resumption": plain(comes_back("--resume")),
+    "0-RTT": plain(comes_back("--early"), server_args=["--early"]),
+    "0-RTT and losses": plain(comes_back("--early"), relay=dict(loss=0.03, delay=0.005, jitter=0.005), server_args=["--retry", "--early"]),
     "Retry and losses": plain(asked_back, relay=dict(loss=0.03, delay=0.005, jitter=0.005), server_args=["--retry"]),
     "P-384": plain(transfer(1, SMALL), "p384"),
     "Ed25519": plain(transfer(1, SMALL), "ed25519"),
@@ -344,6 +374,11 @@ def forced(server, option, value):
 
 def cases(server, client_):
     yield from CASES.items()
+    # A server with rustls refuses early data only with a ticket whose age is wrong, which a client with rustls
+    # does not send.
+    if server not in RUSTLS or client_ not in RUSTLS:
+        option = "--early" if server in RUSTLS else "--early-refused"
+        yield "0-RTT refused", plain(comes_back("--early-refused"), server_args=[option])
     if server in MULTIPLE and client_ in MULTIPLE:
         yield from MULTIPATH.items()
     if "quinn" in (server, client_):
@@ -362,6 +397,7 @@ def pretend(folder):
     lies = [("nothing", list(both), "but the server sent 0"),
             ("handshake", [name for name in CASES if name != "empty"], "but the server sent"),
             ("one-line", ["Retry"], "sent no Retry packet"),
+            ("one-line", ["0-RTT"], "0 datagrams of the client had early data"),
             ("one-line", ["three paths"], "not all lines were used"),
             ("one-line", ["a path cut"], "but the server sent"),
             ("crash", ["wrong name", "wrong root"], "instead of refusing")]
