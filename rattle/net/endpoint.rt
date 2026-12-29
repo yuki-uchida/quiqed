@@ -173,14 +173,6 @@ impl Table {
     }
 }
 
-// Closes a connection that is not over yet with an error of QUIC's own.
-fn give_up<C: Crypto>(conn: &mut Connection<C>, now: u64, code: u64) {
-    if matches!(conn.state, State::Handshaking | State::Connected) {
-        let close = Close { application: false, code, frame_type: None, reason: Vec::new() };
-        conn.begin_close(now, close);
-    }
-}
-
 // The connection IDs of a server's connection. `original` is where the client sends now.
 fn server_ids(local: Vec<u8>, original: &[u8], proof: &Proof, peer: &[u8]) -> Ids {
     let (original, retry) = match proof {
@@ -331,7 +323,9 @@ impl<C: Crypto> Endpoint<C> {
         let original = attempt.original.clone();
         let (socket, peer) = (attempt.socket, attempt.peer);
         let stale = matches!(attempt.proof, Proof::Stale(_));
-        let conn = self.server_connection(attempt, crypto, now);
+        let mut conn = self.server_connection(attempt, crypto, now);
+        // RFC 9000 section 8.1.2: the client takes no second Retry, so it has to start anew.
+        conn.refusal = stale.then_some(INVALID_TOKEN);
         let handle = self.insert(conn, local, socket, peer);
         // The client goes on sending to its own choice until it has heard from us.
         if let Some(entry) = self.connections.get_mut(&handle) {
@@ -351,13 +345,8 @@ impl<C: Crypto> Endpoint<C> {
         // A damaged or forged copy may have come first and named the wrong peer. Without one
         // authentic packet there is no connection, and the client's next datagram starts anew.
         let unheard = self.connections.get_mut(&handle).map_or(false, |entry| {
-            let unheard = entry.conn.stats().received_packets == 0
-                && matches!(entry.conn.state, State::Handshaking);
-            // RFC 9000 section 8.1.2: the client takes no second Retry, so it has to start anew.
-            if stale && !unheard {
-                give_up(&mut entry.conn, now, INVALID_TOKEN);
-            }
-            unheard
+            entry.conn.stats().received_packets == 0
+                && matches!(entry.conn.state, State::Handshaking)
         });
         if unheard {
             self.abandon(handle);
@@ -367,19 +356,16 @@ impl<C: Crypto> Endpoint<C> {
         Handle(handle)
     }
 
-    // Answers CONNECTION_REFUSED once and remembers nothing.
+    // Answers CONNECTION_REFUSED once and remembers nothing. TLS has no work with it.
     pub fn refuse(&mut self, attempt: Attempt, crypto: C, now: u64) {
         let pending = self.take_attempt(&attempt.original);
         let (socket, peer) = (attempt.socket, attempt.peer);
         let mut conn = self.server_connection(attempt, crypto, now);
+        conn.refusal = Some(CONNECTION_REFUSED);
         // RFC 9000 section 8.1: the client's bytes pay for the answer.
         for mut datagram in pending.into_iter().flat_map(|p| p.datagrams) {
             conn.receive(now, 0, &mut datagram.data);
         }
-        if conn.stats().received_packets == 0 {
-            return;
-        }
-        give_up(&mut conn, now, CONNECTION_REFUSED);
         let mut data = Vec::new();
         if conn.transmit(now, &mut data).is_some() {
             self.reply(socket, peer, data);

@@ -1332,16 +1332,22 @@ fn retry_fresh(out: &mut String, name: &str, packet: Vec<u8>, taken: bool) {
     retry_one(out, &mut p, name, false, packet, taken);
 }
 
+// The server that a client meets after its Retry packet.
+fn returned(value: Option<&Params>) -> Connection<FakeCrypto> {
+    let s = setup(1);
+    let mut ids = server_ids(s);
+    ids.retry = Some(renamed());
+    let honest = config(s).params_for(Side::Server, &ids);
+    let crypto = FakeCrypto::new(Side::Server, params::encode(value.unwrap_or(&honest)), &renamed(), s.seed);
+    Connection::server(config(s), crypto, ids, 0, 0)
+}
+
 // The handshake after a Retry packet, with a server that sends these parameters.
 fn retry_params(out: &mut String, name: &str, value: Params, want: u64, alt: u64) {
-    let s = setup(1);
     let mut p = at(out, FRESH);
     let mut packet = retry_packet(2, &renamed(), &[7; 40]);
     p.client.receive(p.now, 0, &mut packet);
-    let mut ids = server_ids(s);
-    ids.retry = Some(renamed());
-    let crypto = FakeCrypto::new(Side::Server, params::encode(&value), &renamed(), s.seed);
-    p.server = Connection::server(config(s), crypto, ids, 0, 0);
+    p.server = returned(Some(&value));
     flush(&mut p, false, true);
     flush(&mut p, true, true);
     let code = report(out, &mut p, false, true);
@@ -1387,6 +1393,18 @@ fn retry_rules(out: &mut String) {
     p.now += 1_000_000;
     serve_timer(out, &mut p, false, false);
     retry_one(out, &mut p, "retry-after-timeout", false, retry_packet(2, &scid, &[7; 40]), true);
+    // The longest token leaves room for the client to say what is wrong.
+    let mut p = at(out, FRESH);
+    p.client.receive(p.now, 0, &mut retry_packet(2, &scid, &[7; retry::MAX_TOKEN]));
+    p.server = returned(None);
+    flush(&mut p, false, true);
+    let wrong = hostile(0, varints(&[0x1e]));
+    header(out, "error-behind-longest-token", false, &wrong);
+    let mut datagram = send_from(&mut p, false, &wrong);
+    deliver(&mut p, false, 0, &mut datagram);
+    let code = report(out, &mut p, false, true);
+    verdict(out, "error-behind-longest-token", code, 0x0a, 0x0a);
+    expect(out, &p, "told", ended(&p.server), true);
     // The time that the client waits for the server starts again with the Retry packet.
     let mut p = at(out, FRESH);
     p.now += 5_000_000;

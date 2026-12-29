@@ -126,6 +126,7 @@ MISTAKES = [
      "    c.last_activity = now\n    c.sent_since_recv = false\n    // The server has forgotten",
      "    // The server has forgotten"),
     ("Retry ID not compared", "engine/connection_receive.blood", " || peer.retry_source_cid != c.ids.retry {", " {"),
+    ("no room to close behind a long token", "engine/connection_send.blood", "lo(limit, out.len() + 400)", "lo(limit, start + 400)"),
     ("ID and token run together", "engine/retry.blood", "    out.push(scid.len().to_u8())\n", ""),
 ]
 

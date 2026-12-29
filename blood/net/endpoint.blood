@@ -221,6 +221,8 @@ pub fn Endpoint.accept<C: quiqed.engine.crypto.Crypto>(
 ) -> Handle requires e.server.is_some() {
     let datagrams = e.take_waiting(attempt.original.view_of())
     let conn = e.server_connection(attempt, move crypto, now)
+    // RFC 9000 section 8.1.2: the client takes no second Retry, so it has to start anew.
+    if attempt.proof is .Stale(_) { conn.refusal = .Some(INVALID_TOKEN) }
     let at = e.add(move conn, Route { socket: attempt.socket, peer: attempt.peer })
     e.register(at, attempt.local.view_of(), true)
     e.register(at, attempt.original.view_of(), false)
@@ -233,17 +235,13 @@ pub fn Endpoint.accept<C: quiqed.engine.crypto.Crypto>(
     if e.slots[at].conn.stats().received_packets == 0 && e.slots[at].conn.state is .Handshaking {
         e.abandon(at)
     } else {
-        // RFC 9000 section 8.1.2: the client takes no second Retry, so it has to start anew.
-        if attempt.proof is .Stale(_) {
-            give_up(mut e.slots[at].conn, now, INVALID_TOKEN)
-        }
         e.mark(at)
         e.settle(at)
     }
     Handle { id: handle }
 }
 
-// Answers CONNECTION_REFUSED once and remembers nothing.
+// Answers CONNECTION_REFUSED once and remembers nothing. TLS has no work with it.
 pub fn Endpoint.refuse<C: quiqed.engine.crypto.Crypto>(
     mut e: Endpoint<C>,
     move attempt: Attempt,
@@ -252,17 +250,15 @@ pub fn Endpoint.refuse<C: quiqed.engine.crypto.Crypto>(
 ) requires e.server.is_some() {
     let datagrams = e.take_waiting(attempt.original.view_of())
     let conn = e.server_connection(attempt, move crypto, now)
+    conn.refusal = .Some(CONNECTION_REFUSED)
     // The peer's bytes allow the answer (RFC 9000 section 8.1).
     for d in move datagrams {
         let data = move d.data
         conn.receive(now, 0, mut data.slice_mut(0, data.len()))
     }
-    if conn.stats().received_packets > 0 {
-        give_up(mut conn, now, CONNECTION_REFUSED)
-        let out: Vec<u8> = Vec.new()
-        if conn.transmit(now, mut out) is .Some(_) {
-            e.reply(Received { socket: attempt.socket, peer: attempt.peer, data: out })
-        }
+    let out: Vec<u8> = Vec.new()
+    if conn.transmit(now, mut out) is .Some(_) {
+        e.reply(Received { socket: attempt.socket, peer: attempt.peer, data: out })
     }
     conn.tls.wipe()
 }
@@ -814,19 +810,6 @@ priv fn server_ids(local: [u8], original: [u8], proof: Proof, peer: [u8]) -> qui
         .Retry(first) | .Stale(first) => ids.retry = .Some(std.mem.replace(mut ids.original, first.clone())),
     }
     ids
-}
-
-// Closes a connection that is not over yet with an error of QUIC's own.
-priv fn give_up<C: quiqed.engine.crypto.Crypto>(mut conn: quiqed.engine.connection.Connection<C>, now: u64, code: u64) {
-    match conn.state {
-        .Handshaking | .Connected => conn.begin_close(now, quiqed.engine.connection.Close {
-            application: false,
-            code,
-            frame_type: .Some(0),
-            reason: Vec.new(),
-        }),
-        _ => {}
-    }
 }
 
 // A Version Negotiation packet (RFC 9000 section 17.2.1) with the IDs swapped.

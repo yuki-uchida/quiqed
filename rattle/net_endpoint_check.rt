@@ -31,7 +31,7 @@ mod net;
 use crate::engine::cids::LocalIds;
 use crate::engine::connection::{Close, Config, Event, PathError, Reason};
 use crate::engine::connection_net::{pattern, Rng};
-use crate::engine::crypto::{Crypto, Side};
+use crate::engine::crypto::{Crypto, Level, Side};
 use crate::engine::fake_crypto::FakeCrypto;
 use crate::engine::packet;
 use crate::engine::retry;
@@ -916,6 +916,15 @@ fn unauthentic() {
     let crypto = FakeCrypto::new(Side::Server, attempt.params.clone(), &attempt.original, 1);
     server.refuse(attempt, crypto, 0);
     assert!(server.transmit(0, &mut Vec::new()).is_none() && server.table_sizes() == [0; 10]);
+    // An authentic one gets a single packet, as the server has not begun a handshake.
+    server.receive(0, 0, peer, &mut initial.clone());
+    let attempt = server.incoming(vec![2; 8]).unwrap();
+    let crypto = FakeCrypto::new(Side::Server, attempt.params.clone(), &attempt.original, 1);
+    server.refuse(attempt, crypto, 0);
+    let mut out = Vec::new();
+    assert!(server.transmit(0, &mut out).is_some() && server.table_sizes() == [0; 10]);
+    let header = packet::parse(&out, 0, 0).unwrap();
+    assert!(header.kind == packet::PacketType::Initial && header.packet_end == out.len());
 }
 
 // The first packet of a client is authentic, but the handshake fails on it: the client is told.
@@ -1403,7 +1412,8 @@ fn retry_at_the_server() {
         let attempt = server.incoming(vec![9; 5]).unwrap();
         assert!(!attempt.validated);
         let attempt = server.retry(attempt, now).expect("a second Retry");
-        accept(&mut server, attempt, now);
+        let handle = accept(&mut server, attempt, now);
+        assert!(!server.connection(handle).unwrap().tls.ready(Level::Handshake), "TLS has worked for it");
         assert!(server.transmit(now, &mut out) == Some((3, from)));
         c.client.receive(now, 0, address(SERVER, 0), &mut out);
         match c.client.event() {

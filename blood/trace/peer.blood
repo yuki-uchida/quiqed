@@ -1513,17 +1513,21 @@ priv fn peer_returned_ids(s: PeerSetup) -> quiqed.engine.connection.Ids {
     ids
 }
 
+// The server that a client meets after its Retry packet.
+priv fn peer_returned(value: quiqed.engine.params.Params) -> quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto> {
+    let s = peer_setup(1)
+    let wire = quiqed.engine.params.encode(value)
+    let crypto = quiqed.engine.fake_crypto.FakeCrypto.new(.Server, move wire, peer_renamed().view_of(), s.seed)
+    quiqed.engine.connection.Connection.server(peer_config(s), move crypto, peer_returned_ids(s), 0, 0)
+}
+
 // The handshake after a Retry packet, with a server that sends these parameters.
 priv fn peer_retry_params(mut t: Trace, name: str, value: quiqed.engine.params.Params, want: u64, alt: u64) {
-    let s = peer_setup(1)
     let p = peer_at(mut t, FRESH)
-    let scid = peer_renamed()
-    let packet = peer_retry_packet(2, scid.view_of(), 40)
+    let packet = peer_retry_packet(2, peer_renamed().view_of(), 40)
     let now = p.now
     p.client.receive(now, 0, mut packet)
-    let wire = quiqed.engine.params.encode(value)
-    let crypto = quiqed.engine.fake_crypto.FakeCrypto.new(.Server, move wire, scid.view_of(), s.seed)
-    p.server = quiqed.engine.connection.Connection.server(peer_config(s), move crypto, peer_returned_ids(s), 0, 0)
+    p.server = peer_returned(value)
     peer_flush(mut p, false, true)
     peer_flush(mut p, true, true)
     let code = peer_report(mut t, mut p, false, true)
@@ -1570,6 +1574,21 @@ priv fn peer_retry_rules(mut t: Trace) {
     late.now += 1_000_000
     peer_serve_timer(mut t, mut late, false, false)
     peer_retry_one(mut t, mut late, "retry-after-timeout", false, peer_retry_packet(2, scid.view_of(), 40), true)
+    // The longest token leaves room for the client to say what is wrong.
+    let full = peer_at(mut t, FRESH)
+    let told = full.now
+    let long = peer_retry_packet(2, scid.view_of(), longest)
+    full.client.receive(told, 0, mut long)
+    let answering = peer_setup(1)
+    full.server = peer_returned(peer_config(answering).params_for(.Server, peer_returned_ids(answering)))
+    peer_flush(mut full, false, true)
+    let wrong = peer_hostile(0, peer_varints([0x1e]))
+    peer_header(mut t, "error-behind-longest-token", false, wrong)
+    let datagram = peer_send_from(mut full, false, wrong)
+    peer_deliver(mut full, false, 0, mut datagram)
+    let code = peer_report(mut t, mut full, false, true)
+    peer_verdict(mut t, "error-behind-longest-token", code, 0x0a, 0x0a)
+    peer_expect(mut t, full, "told", peer_ended(full.server), true)
     // The time that the client waits for the server starts again with the Retry packet.
     let silent = peer_at(mut t, FRESH)
     silent.now += 5_000_000
