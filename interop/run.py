@@ -32,6 +32,8 @@ REFUSAL = 10
 SMALL = 100_000
 # Those that can use several paths. Quinn cannot.
 MULTIPLE = ["rattle", "blood", "noq"]
+# Those with the TLS of rustls, whose suites and groups can be set.
+RUSTLS = ["quinn", "noq"]
 SUITES = ["AES_128_GCM", "AES_256_GCM", "CHACHA20"]
 GROUPS = ["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"]
 # Seconds of data that wait in front of a line of limited rate; what comes on top of them is lost.
@@ -311,8 +313,8 @@ MULTIPATH = {
 
 
 def forced(server, option, value):
-    """A small transfer where Quinn offers or accepts nothing else."""
-    if server == "quinn":
+    """A small transfer where rustls offers or accepts nothing else. A server that has it chooses by its own order."""
+    if server in RUSTLS:
         return plain(transfer(1, SMALL), server_args=[option, value])
     return plain(transfer(1, SMALL, option, value))
 
