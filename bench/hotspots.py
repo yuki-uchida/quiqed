@@ -5,11 +5,13 @@ python bench/hotspots.py {rattle|blood} [bulk|requests|connections] [--amount N]
 Looks about every millisecond where each thread is, and counts the cycles that it ran since the last look, but not
 more than LATE: after a late look nobody knows where the thread was meanwhile. Two runs should agree. Time in a
 system call counts for the function of ntdll that made it. Rattle writes no names into a program for Windows yet, so
-its source is built with rustc here: the functions are the same, but how fast each one is differs from the real build.
+its source is built with rustc here, with the vectors that stable Rust does not have yet: the functions are the same,
+but how fast each one is differs from the real build.
 A function holds the time of those that the compiler built into it; --lines tells them apart.
 """
 import argparse
 import ctypes
+import os
 import re
 import subprocess
 import sys
@@ -113,6 +115,11 @@ def build(library, folder):
         done([TOOLS / "bin/blood.exe", "build", "quiqed.peer.main", "--release", "--symbols", "-o", exe], ROOT / "blood")
         return exe
     copy_for_rustc(ROOT / "rattle", folder)
+    vectors = (ROOT / "rattle/crypto/lanes.rt").read_text(encoding="utf-8").replace("#![dialect(Rust)]", "", 1)
+    (folder / "crypto/lanes.rs").write_text(vectors, encoding="utf-8")
+    root = folder / "peer.rs"
+    root.write_text("#![feature(portable_simd)]\n" + root.read_text(encoding="utf-8"), encoding="utf-8")
+    os.environ["RUSTC_BOOTSTRAP"] = "1"
     done(["rustc", "--edition=2021", "-Adead_code", "-O", "-g", "-Coverflow-checks=on", "-Ctarget-cpu=x86-64-v3", "peer.rs", "-o", exe], folder)
     return exe
 

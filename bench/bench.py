@@ -40,6 +40,8 @@ SAMPLE = 0.6
 KINDS = {"bulk": 16 << 20, "requests": 1000, "connections": 20}
 SMALL = 1000
 TIMEOUT = 60
+# The most of the computer that others may have used for a result to be kept.
+BUSY = 0.3
 
 
 def arguments(kind, amount):
@@ -92,7 +94,8 @@ def build_release(name, version, pinned):
     # The program of noq is the one of Quinn.
     toml = toml.replace("../quinn/", f"{(ROOT / 'interop/quinn').as_posix()}/")
     program = ROOT / "interop" / ("quinn" if name == "noq" else OTHERS[name]) / "src/main.rs"
-    made_from = hashlib.sha256((toml + json.dumps(pinned) + program.read_text(encoding="utf-8")).encode()).hexdigest()[:12]
+    parts = [toml, json.dumps(pinned), program.read_text(encoding="utf-8"), (source / "Cargo.lock").read_text(encoding="utf-8")]
+    made_from = hashlib.sha256("".join(parts).encode()).hexdigest()[:12]
     exe = folder / f"{made_from}.exe"
     if not exe.exists():
         shutil.rmtree(folder, ignore_errors=True)
@@ -241,9 +244,15 @@ def releases(options):
              "dates": {f"{name} {version}": about["date"] for name, known in wanted.items() for version, about in known.items()}}
     report(entry)
     if options.keep:
+        refuse_busy(entry, options)
         with open(BENCH / "releases.jsonl", "a", encoding="utf-8", newline="\n") as file:
             file.write(json.dumps(entry) + "\n")
         chart.draw(BENCH / "log.jsonl")
+
+
+def refuse_busy(entry, options):
+    if entry["others_load"] > BUSY and not options.busy:
+        sys.exit(f"not kept: others used {entry['others_load']:.0%} of the computer. Measure again, or keep it with --busy")
 
 
 def report(entry):
@@ -262,6 +271,9 @@ def report(entry):
 
 def log(options):
     entry = json.loads(LAST.read_text(encoding="utf-8"))
+    refuse_busy(entry, options)
+    if left_out := {*OTHERS, *OWN} - set(entry["samples"]["bulk"]):
+        sys.exit(f"not kept: measured without {', '.join(sorted(left_out))}, and the charts show all of them")
     with open(options.log, "a", encoding="utf-8", newline="\n") as file:
         file.write(json.dumps({"change": options.change, "library": options.library, "kept": not options.reverted, **entry},
                               ensure_ascii=False) + "\n")
@@ -285,6 +297,8 @@ def main():
     one.add_argument("library", choices=[*OWN, "both", *OTHERS])
     one.add_argument("change")
     one.add_argument("--reverted", action="store_true")
+    for command in one, other:
+        command.add_argument("--busy", action="store_true", help=f"keep it although others used more than {BUSY:.0%} of the computer")
     for command in one, commands.add_parser("draw"), commands.add_parser("check"):
         command.add_argument("--log", type=Path, default=BENCH / "log.jsonl")
     options = parser.parse_args()
@@ -296,8 +310,10 @@ def main():
         log(options)
     elif options.command == "draw":
         chart.draw(options.log)
-    elif chart.outdated(options.log):
-        sys.exit("run `python bench/bench.py draw`: outdated " + ", ".join(chart.outdated(options.log)))
+    elif wrong := chart.outdated(options.log):
+        sys.exit("run `python bench/bench.py draw`: outdated " + ", ".join(wrong))
+    elif gone := chart.missing():
+        sys.exit("shown in a README, but not there: " + ", ".join(gone))
 
 
 if __name__ == "__main__":

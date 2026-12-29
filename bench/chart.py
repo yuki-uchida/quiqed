@@ -130,15 +130,19 @@ def beside_quinn(entry, kind, value, name):
 def effects(entry):
     """What the change did to the libraries it is about, where the runs before and after do not overlap."""
     names = OWN if entry["library"] == "both" else [entry["library"]]
-    found = {}
+    found, seen = [], {}
     for title, _, kind, value in PANELS:
-        changes = {name: moved(values(entry, kind, value, f"{name} before"), values(entry, kind, value, name)) for name in names}
-        changes = [f"{NAMES[name]} {change}" if len(names) > 1 else change for name, change in changes.items() if change]
-        # How light a transfer is matters by itself only if it did not get faster or slower.
-        if changes and kind not in found:
-            found[kind] = f"{title.replace('の速さ', '')} {' '.join(changes)}"
+        changes = []
+        for name in names:
+            change = moved(values(entry, kind, value, f"{name} before"), values(entry, kind, value, name))
+            # A faster transfer is lighter too. How light it is matters by itself only if it did not get faster.
+            if change and seen.get((kind, name)) != change[0]:
+                changes.append(f"{NAMES[name]} {change}" if len(names) > 1 else change)
+                seen[kind, name] = change[0]
+        if changes:
+            found.append(f"{title.replace('の速さ', '')} {' '.join(changes)}")
     compared = any(name.endswith("before") for name in entry["samples"]["bulk"])
-    return "、".join(found.values()) or ("差は測れない" if compared else "")
+    return "、".join(found) or ("差は測れない" if compared else "")
 
 
 def whose(entry):
@@ -203,11 +207,13 @@ def history_chart(entries):
                 parts.append(f'<circle {style} cx="{x(i):.1f}" cy="{y(ratio):.1f}">{note}</circle>')
             if kept:
                 ends.append([y(kept[-1][1]) + 4, f"{kept[-1][1]:.0f}%", name])
-        # The last values stand beside their points, also when these are close to each other or to Quinn's line.
+        # The last values stand beside their points. Where these are close to Quinn's line or to each other, they move
+        # away from the line, the nearest one first.
         taken = [y(100) + 4]
-        for at_y, label, name in sorted(ends, key=lambda end: -abs(end[0] - taken[0])):
+        for at_y, label, name in sorted(ends, key=lambda end: abs(end[0] - taken[0])):
+            away = 1 if at_y >= taken[0] else -1
             while any(abs(at_y - other) < 14 for other in taken):
-                at_y += 1 if at_y >= min(taken, key=lambda other: abs(at_y - other)) else -1
+                at_y += away
             taken.append(at_y)
             parts += [f'<circle class="{name}" cx="{left + wide + 10}" cy="{at_y - 4:.1f}" r="4"/>', text(left + wide + 18, at_y, label)]
     top = 74 + 2 * 205 - 12
@@ -305,18 +311,17 @@ def where(entry):
 
 def files(log):
     """Every drawn file and what belongs into it."""
-    entries = lines(log)
+    entries, out, tables = lines(log), {}, {}
     kept = [entry for entry in entries if entry["kept"]]
-    if not kept:
-        return {}
-    out = {log.with_name(f"{log.stem}-latest.svg"): latest_chart(kept[-1]), log.with_name(f"{log.stem}-history.svg"): history_chart(entries)}
+    if kept:
+        out[log.with_name(f"{log.stem}-latest.svg")] = latest_chart(kept[-1])
+        out[log.with_name(f"{log.stem}-history.svg")] = history_chart(entries)
+        tables[BENCH.parent / "README.md", "log"] = f"{latest_table(kept[-1])}\n\n{where(kept[-1])}"
+        tables[BENCH / "README.md", "log"] = history_table(entries)
     # Only what the computer measured on which the libraries are developed belongs into the text.
     if log != BENCH / "log.jsonl":
         return out
-    tables = {(BENCH.parent / "README.md", "log"): f"{latest_table(kept[-1])}\n\n{where(kept[-1])}",
-              (BENCH / "README.md", "log"): history_table(entries)}
-    releases = lines(BENCH / "releases.jsonl")[-1:]
-    for entry in releases:
+    for entry in lines(BENCH / "releases.jsonl")[-1:]:
         out[BENCH / "releases.svg"] = releases_chart(entry)
         tables[BENCH / "README.md", "releases"] = f"{releases_table(entry)}\n\n{where(entry)}"
     for (path, name), made in tables.items():
@@ -330,6 +335,12 @@ def files(log):
 def draw(log):
     for path, made in files(log).items():
         path.write_text(made, encoding="utf-8")
+
+
+def missing():
+    """The pictures that a README shows and that are not there."""
+    shown_in = {page: re.findall(r"\]\(([^)]+\.svg)\)", page.read_text(encoding="utf-8")) for page in (BENCH.parent / "README.md", BENCH / "README.md")}
+    return sorted({name for page, names in shown_in.items() for name in names if not (page.parent / name).exists()})
 
 
 def outdated(log):
