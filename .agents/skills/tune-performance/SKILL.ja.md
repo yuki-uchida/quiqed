@@ -26,7 +26,7 @@ description: quiqedのRattle版とBlood版の速さを、Quinnなどほかのラ
 
 ## 数字を信じる条件
 
-- `measure`の最初の行に出る「others used」が30%を超えたら、測り直す（`log`も断る）。自分が始めたビルドや証明は終わるまで待つ。ほかの人やほかのセッションのプロセスは止めない。
+- `measure`は、ほかのプログラムがPCの30%より多くを使った周を、合わせて5分ほどまで測り直す。それでも`TOO BUSY`と出たら、時間をおいて測り直す（`log`も断る）。自分が始めたビルドや証明は終わるまで待つ。ほかの人やほかのセッションのプロセスは止めない。
 - 別の日の絶対値と比べない。比べてよいのは、同じ回に測った変更前と変更後、同じ回のQuinnとの割合だけ。
 - 測り方（`KINDS`、`arguments`、`peer`の動き）を変えたら、そのあとの点は前とつながらない。変える前の版も新しい測り方で測り直し、「測り方を変えた」と1行足す。
 - 速さのために`interop/quinn`などの相手側を遅くしない。相手は`--release`で、設定は既定のまま。
@@ -65,4 +65,8 @@ description: quiqedのRattle版とBlood版の速さを、Quinnなどほかのラ
 
 ## CI
 
-`.github/workflows/bench.yml`が、同じ測定をGitHubのWindowsで行い、`bench/ci.jsonl`とそのグラフを更新する。まだ一度も動かしていない。リモートを作ったら手動で1回動かし、`others used`と、同じ版どうしを比べたときの差（`--before`に同じ版を渡す）を見てから、`push`で動くようにする。CIの記録は手元の`log.jsonl`と混ぜない。
+`.github/workflows/bench.yml`が、変更の前と後をGitHubのWindowsで測り、結果をその実行のページに出す。GitHubのPCは実行のたびに性能が違うので、この数字は`log.jsonl`にもREADMEにもグラフにも入れない。同じ実行の中の、変更前と変更後の差だけを見る。
+
+動かすのは`windows-2022`。`windows-latest`（2025）では、測定中にWindowsとDefenderの更新が走り、同じコードどうしを比べても最大28.5%の差が出た。`windows-2022`では、1回の実行で最大1.2%だった。更新はこちらでも走ることがあり（[GitHubへの報告](https://github.com/actions/runner-images/issues/15542)）、そのときは`measure`がその周を測り直す。
+
+いまは手動で動かす。この形で1回うまく動いたら、`push`で動くようにする。

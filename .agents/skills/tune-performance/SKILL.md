@@ -26,7 +26,7 @@ After taking back three changes in a row, stop that kind of idea, go back to 2 a
 
 ## When to believe a number
 
-- If "others used" in the first line of `measure` is above 30%, measure again (`log` refuses it too). Wait for builds and proofs that you started. Do not stop the processes of other people or other sessions.
+- `measure` repeats the rounds in which others used more than 30% of the computer, for up to about 5 minutes. If it still says `TOO BUSY`, measure again later (`log` refuses it too). Wait for builds and proofs that you started. Do not stop the processes of other people or other sessions.
 - Do not compare with absolute values of another day. Compare only before and after in the same rounds, and the ratio to Quinn in the same rounds.
 - After a change to the way of measuring (`KINDS`, `arguments`, what `peer` does), the points no longer connect to the earlier ones. Measure the version before in the new way as well, and add a line that says the way of measuring changed.
 - Do not slow down the other side, such as `interop/quinn`, to look faster. The others are built with `--release` and keep their default settings.
@@ -65,4 +65,8 @@ We also follow whether the others get faster from release to release. When you l
 
 ## CI
 
-`.github/workflows/bench.yml` runs the same measurement on GitHub's Windows computers and updates `bench/ci.jsonl` and its charts. It has never run yet. Once there is a remote, start it by hand once, look at `others used` and at the difference between two runs of the same version (pass the same version to `--before`), and only then let it run on `push`. The CI log is not mixed with `log.jsonl` from the development computer.
+`.github/workflows/bench.yml` measures before and after a change on GitHub's Windows computers and shows the result on the page of the run. GitHub's computers differ from run to run, so these numbers do not go into `log.jsonl`, the README or the charts. Look only at the difference between before and after in the same run.
+
+It runs on `windows-2022`. On `windows-latest` (2025), updates of Windows and Defender ran during the measurement, and the same code compared with itself differed by up to 28.5%. On `windows-2022` it was at most 1.2%, in one run. The updates can come there too ([report to GitHub](https://github.com/actions/runner-images/issues/15542)), and then `measure` repeats the rounds.
+
+It is started by hand. Once a run in this form has worked, let it run on `push`.
