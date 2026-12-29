@@ -27,6 +27,7 @@ ALPN = b"chat-1"
 SUITES, GROUPS = "1301,1302,1303", "11ec,001d,0017,0018"
 RETRY = hashlib.sha256(b"HelloRetryRequest").digest()  # RFC 8446, 4.1.3
 INITIAL, HANDSHAKE, ONE_RTT = 0, 1, 2
+EARLY, ASKED = "e", "a"  # Steps and answers of early data, see README.md.
 HASHES = {0x1301: hashlib.sha256, 0x1302: hashlib.sha384, 0x1303: hashlib.sha256}  # RFC 8446, B.4
 
 # How to ask a program one question; check.py sets it, for what depends on the bytes it writes.
@@ -267,6 +268,11 @@ def ticket_secret(shared, transcript, nonce, hash_=hashlib.sha256, psk=None):
     return expand(resumption, b"resumption", nonce, hash_)
 
 
+def early_traffic(psk, hello, hash_):
+    """What protects early data, after the whole ClientHello."""
+    return expand(early_secret(hash_, psk), b"c e traffic", hash_(hello).digest(), hash_)
+
+
 def binder_of(psk, transcript, hash_=hashlib.sha256):
     """For the messages up to the list of binders (4.2.11.2)."""
     key = expand(early_secret(hash_, psk), b"res binder", hash_(b"").digest(), hash_)
@@ -280,7 +286,12 @@ def expand_label(secret, label, out_len, hash_=hashlib.sha256):
     return mac(secret, info, hash_)[:out_len]
 
 
-def first_packet(suite, secret):
+PAYLOAD = bytes(range(16))
+NUMBER = bytes([1, 2, 3, 4])
+SHORT, LONG = b"\x43" + b"\7" * 8, b"\xd3\0\0\0\1\x08" + b"\7" * 8 + b"\x08" + b"\x09" * 8 + b"\x40\x24"
+
+
+def first_packet(suite, secret, head=SHORT):
     """The packet that a finished handshake shows its keys with, built here from the traffic secret
     so it does not borrow another program's answer. The QUIC key, IV and header key come from the
     secret (RFC 9001, 5.1), and `seal` and `mask`, which Wycheproof, FIPS 197 and RFC 9001 have
@@ -294,15 +305,14 @@ def first_packet(suite, secret):
     key = expand_label(secret, b"quic key", key_len, hash_)
     iv = expand_label(secret, b"quic iv", 12, hash_)
     hp = expand_label(secret, b"quic hp", key_len, hash_)
-    first, dcid, number, payload = 0x43, b"\7" * 8, bytes([1, 2, 3, 4]), bytes(range(16))
-    header = bytes([first]) + dcid + number
-    nonce = bytes(a ^ b for a, b in zip(iv, bytes(12 - len(number)) + number))
-    sealed = bytes.fromhex(asked_once(ASK, ("seal", aead, key.hex(), nonce.hex(), header.hex(), payload.hex())))
+    header = head + NUMBER
+    nonce = bytes(a ^ b for a, b in zip(iv, bytes(12 - len(NUMBER)) + NUMBER))
+    sealed = bytes.fromhex(asked_once(ASK, ("seal", aead, key.hex(), nonce.hex(), header.hex(), PAYLOAD.hex())))
     # The sample starts four bytes into the packet number field, here the start of the payload (5.4.2).
     mask = bytes.fromhex(asked_once(ASK, ("mask", hp_cipher, hp.hex(), sealed[:16].hex())))
-    first ^= mask[0] & 0x1f
-    number = bytes(b ^ m for b, m in zip(number, mask[1 : 1 + len(number)]))
-    return (bytes([first]) + dcid + number + sealed).hex()
+    first = head[0] ^ mask[0] & (0x0F if head[0] & 0x80 else 0x1F)
+    number = bytes(b ^ m for b, m in zip(NUMBER, mask[1:]))
+    return (bytes([first]) + head[1:] + number + sealed).hex()
 
 
 def finished(secret, transcript, hash_=hashlib.sha256):
@@ -350,25 +360,29 @@ def arriving(*steps):
     return [f"{level}:{data.hex()}" for level, data in steps]
 
 
-class Session(namedtuple("Session", "suite psk ticket age_add lifetime chain")):
-    """What a client keeps to come back with, as docs/tls.md has it."""
+class Session(namedtuple("Session", "suite psk ticket age_add lifetime chain early", defaults=[None])):
+    """What a client keeps to come back with, as docs/tls.md has it; `early`: the ALPN and the parameters that
+    early data relies on (docs/early-data.md)."""
 
-    def words(self):
+    def words(self, early):
         return (f"{self.suite:04x}", self.psk.hex(), self.ticket.hex(), self.age_add, self.lifetime,
-                ",".join(map(bytes.hex, self.chain)) or "-")
+                ",".join(map(bytes.hex, self.chain)) or "-",
+                *([(part.hex() or "-") for part in self.early or (b"", b"")] if early else ()))
 
 
-def client(*steps, groups=GROUPS, suites=SUITES, alpn=(ALPN,), host=NAME, now=NOW, session=None, age=0):
-    return ("resume-client" if session else "handshake-client", 1, ROOT.hex(), host.hex(), now,
+def client(*steps, groups=GROUPS, suites=SUITES, alpn=(ALPN,), host=NAME, now=NOW, session=None, age=0, early=False):
+    """`early`: the client wants to send early data with its session."""
+    return ("early-client" if early else "resume-client" if session else "handshake-client", 1, ROOT.hex(), host.hex(), now,
             ",".join(map(bytes.hex, alpn)), b"client params".hex(), suites, groups,
-            *((*session.words(), age) if session else ()), *arriving(*steps))
+            *((*session.words(early), age) if session else ()), *arriving(*steps))
 
 
-def server(*steps, chain=(LEAF,), key=LEAF_KEY, alpn=(ALPN,), tickets=None):
-    """`tickets`: the key that they are sealed with, and the time in milliseconds."""
-    return ("resume-server" if tickets else "handshake-server", 2, ",".join(map(bytes.hex, chain)), key.hex(),
-            ",".join(map(bytes.hex, alpn)), b"server params".hex(), SUITES, GROUPS,
-            *((tickets[0].hex(), tickets[1]) if tickets else ()), *arriving(*steps))
+def server(*steps, chain=(LEAF,), key=LEAF_KEY, alpn=(ALPN,), params=b"server params", tickets=None):
+    """`tickets`: the key that they are sealed with, the time in milliseconds and, for a server that takes early
+    data or could, from which time on it takes it, or None."""
+    return (("handshake-server", "", "resume-server", "early-server")[len(tickets or ())], 2, ",".join(map(bytes.hex, chain)),
+            key.hex(), ",".join(map(bytes.hex, alpn)), params.hex(), SUITES, GROUPS,
+            *((tickets[0].hex(), *("-" if one is None else one for one in tickets[1:])) if tickets else ()), *arriving(*steps))
 
 
 def pkcs8(algorithm, private):
@@ -387,7 +401,7 @@ def other_keys():
 
 def read(answer):
     """The writes before the first step and after each, then [state, ALPN, parameters, name, packet], and for the
-    questions of a resumption whether it is one and the sessions that came.
+    questions of a resumption whether it is one, what became of early data and the sessions that came.
 
     Writes that follow one another at a level are one: how a stream is cut up means nothing.
     """
@@ -403,7 +417,7 @@ def read(answer):
 
 
 def parsed(writes):
-    return [(int(word[0]), bytes.fromhex(word[2:].strip("-"))) for word in writes]
+    return [(word[0] if word[0] in (EARLY, ASKED) else int(word[0]), bytes.fromhex(word[2:].strip("-"))) for word in writes]
 
 
 @lru_cache(None)
@@ -472,6 +486,10 @@ def done(params, name, alpn=ALPN):
 
 CLIENT_DONE = done(b"server params", None)
 SERVER_DONE = done(b"client params", NAME)
+
+
+# What early data keeps of the parameters of a server that the questions have; nothing of any others.
+PARAMETERS = {encoded: kept for _, encoded, kept in tls.early_parameters()}
 
 
 # -- The server, played to our client --------------------------------------------------------------
@@ -660,11 +678,15 @@ def usable(session, age, name, now, suites):
             and session.chain in [(LEAF,), DEEP] and name == NAME and abs(now - NOW) <= 86400)
 
 
-def check_client_hello(data, seed, name, alpn, params, suites, groups, draw, session, age):
+def check_client_hello(data, seed, name, alpn, params, suites, groups, draw, session, age, early):
     """The first ClientHello, field by field; the order of the extensions is free (4.2)."""
     version, random_, legacy_session, offered, compression, extensions = client_hello_fields(data)
     if session:
         check_offer(data, b"", session, age)
+        extensions = extensions[:-1]
+    if early:
+        # docs/early-data.md: right before pre_shared_key.
+        must(extensions[-1] == (42, b""), "early_data of the ClientHello")
         extensions = extensions[:-1]
     # docs/tls.md: shares for the first two groups.
     keys = [(group, client_share(group, draw)) for group in groups[:2]]
@@ -692,7 +714,7 @@ def check_second_hello(data, first, request, draw, session, age):
     """The first one again, changed only as the request asks (4.1.2). `session` is what it still offers."""
     *same, extensions = client_hello_fields(data)
     *fields, expected = client_hello_fields(first)
-    expected = without(expected, 41)
+    expected = without(without(expected, 41), 42)
     if session:
         check_offer(data, first_of_a_retry(first, HASHES[session.suite]) + request, session, age)
         extensions = extensions[:-1]
@@ -718,8 +740,21 @@ def certificates_of(flight):
     return tuple(chain)
 
 
-def sessions_of(data, suite, secret_for, chain):
-    """docs/tls.md: what becomes of the tickets in these messages, for a client that has taken none out yet."""
+def early_state(delivered):
+    """What has become of an offer of early data after these messages of the server (docs/early-data.md)."""
+    for message in messages(delivered):
+        if len(message) != 4 + int.from_bytes(message[1:4], "big"):
+            break
+        if message[0] == 2 and message[6:38] == RETRY:
+            return "refused"
+        if message[0] == 8:
+            return "accepted" if (42, b"") in extensions_of(message) else "refused"
+    return "offered"
+
+
+def sessions_of(data, suite, secret_for, chain, relies):
+    """docs/tls.md: what becomes of the tickets in these messages, for a client that has taken none out yet.
+    `relies`: the ALPN and the parameters for early data with a ticket that allows any."""
     out = []
     while len(data) >= 4 and len(data) >= 4 + int.from_bytes(data[1:4], "big"):
         body, data = data[4:4 + int.from_bytes(data[1:4], "big")], data[4 + int.from_bytes(data[1:4], "big"):]
@@ -727,33 +762,46 @@ def sessions_of(data, suite, secret_for, chain):
         ticket = body[at + 2:at + 2 + int.from_bytes(body[at:at + 2], "big")]
         lifetime, age_add = int.from_bytes(body[:4], "big"), int.from_bytes(body[4:8], "big")
         if lifetime and len(ticket) <= 1 << 14:
-            out.append(Session(suite, secret_for(body[9:at]), ticket, age_add, lifetime, chain))
+            early = relies if len(body) > at + 4 + len(ticket) else None
+            out.append(Session(suite, secret_for(body[9:at]), ticket, age_add, lifetime, chain, early))
     return out[-4:]
 
 
 def check_client(question, writes, refused):
     """Gives what the client's packets are protected with, once a whole flight has arrived, whether it was a
-    resumption, and the sessions."""
+    resumption, what became of early data, and the sessions."""
     kind, seed, _, name, now, alpn, params, suites, groups, *steps = question
     suites, groups = ([int(code, 16) for code in listed.split(",")] for listed in (suites, groups))
     alpn, name = [bytes.fromhex(one) for one in alpn.split(",")], bytes.fromhex(name)
     session, age, inherited = None, 0, ()
-    if kind == "resume-client":
-        suite, psk, ticket, age_add, lifetime, chain, age, *steps = steps
+    if kind != "handshake-client":
+        suite, psk, ticket, age_add, lifetime, chain, *steps = steps
+        early = None
+        if kind == "early-client":
+            protocol, kept, *steps = steps
+            early = None if protocol == "-" else (bytes.fromhex(protocol), bytes.fromhex(kept.strip("-")))
+        age, *steps = steps
         chain = tuple(bytes.fromhex(one) for one in chain.strip("-").split(",") if one)
-        session = Session(int(suite, 16), bytes.fromhex(psk), bytes.fromhex(ticket), age_add, lifetime, chain)
+        session = Session(int(suite, 16), bytes.fromhex(psk), bytes.fromhex(ticket), age_add, lifetime, chain, early)
         inherited = chain
         if not usable(session, age, name, now, suites):
             session = None
+    # docs/early-data.md: when a client offers early data.
+    early = bool(session and session.early and session.suite in suites and session.early[0] in alpn)
     draw = drawn(seed)
     must([level for level, _ in writes[0]] == [INITIAL], "no ClientHello at the start")
     first = writes[0][0][1]
-    check_client_hello(first, seed, name, alpn, bytes.fromhex(params), suites, groups, draw, session, age)
+    check_client_hello(first, seed, name, alpn, bytes.fromhex(params), suites, groups, draw, session, age, early)
+    packet = bytes.fromhex(first_packet(session.suite, early_traffic(session.psk, first, HASHES[session.suite]), LONG)) if early else b""
     delivered, retried, keys, resumed, later, secret_for = b"", False, None, False, b"", None
     for number, (step, written_) in enumerate(zip(steps, writes[1:]), 1):
         if number == refused:
             must(not written_, "something written while refusing")
             break
+        if step[0] == EARLY:
+            sealed = packet if early_state(delivered) == "offered" else b""
+            must(written_ == [(EARLY, sealed)], "the packet of early data (RFC 8446, 7.1, and RFC 9001, 4.6.1 and 5.1)")
+            continue
         before = len(delivered)
         delivered += bytes.fromhex(step[2:])
         if keys:
@@ -775,7 +823,13 @@ def check_client(question, writes, refused):
             must(written_ == [(HANDSHAKE, reply)], "not the client's Finished for this flight (4.4.4)")
         else:
             must(not written_, "something written without a reason to")
-    return keys, resumed, sessions_of(later, keys[0], secret_for, chain) if keys and refused is None else []
+    state = early_state(delivered) if early else "none"
+    if not keys or refused is not None:
+        return keys, resumed, state, []
+    found = dict(extensions_of(next(message for message in messages(delivered) if message[0] == 8)))
+    kept = PARAMETERS.get(found[0x39])
+    relies = None if kept is None else (names(found[16])[0], kept)
+    return keys, resumed, state, sessions_of(later, keys[0], secret_for, chain, relies)
 
 
 def verifies(key, scheme, content, signature):
@@ -819,12 +873,13 @@ def server_keys():
 
 
 def offers_of(data):
-    """The identities and the binders of a pre_shared_key, and how many bytes the list of binders has."""
+    """The identities with their ages and the binders of a pre_shared_key, and how many bytes the list of binders
+    has."""
     end = 2 + int.from_bytes(data[:2], "big")
     identities, binders, at = [], [], 2
     while at < end:
         size = int.from_bytes(data[at:at + 2], "big")
-        identities.append(data[at + 2:at + 2 + size])
+        identities.append((data[at + 2:at + 2 + size], int.from_bytes(data[at + 2 + size:at + 6 + size], "big")))
         at += 2 + size + 4
     at = end + 2
     while at < len(data):
@@ -837,18 +892,53 @@ def taken_up(hello, before, extensions, hash_, tickets):
     """docs/tls.md: (its place, the PSK) of the offer that the server resumes with, or None."""
     if not tickets or 41 not in extensions or 1 not in extensions[45][1:]:
         return None
-    key, now = tickets
+    key, now, *_ = tickets
     identities, binders, tail = offers_of(extensions[41])
     must(len(identities) == len(binders), "an answer to an offer without a binder")
-    for place, identity in enumerate(identities[:4]):
-        suite, issued, _, psk = tls.open_ticket(key, identity) or (None, 0, 0, b"")
+    for place, (identity, _) in enumerate(identities[:4]):
+        suite, issued, _, psk, _ = tls.open_ticket(key, identity) or (None, 0, 0, b"", b"")
         if suite and now - issued <= 86400 * 1000 and HASHES[suite] == hash_:
             must(binders[place] == binder_of(psk, before + hello[:-tail], hash_), "an answer to a wrong binder")
             return place, psk
     return None
 
 
-def check_answer_to(hello, before, writes, seed, chain, key, alpn, params, suites, groups, tickets):
+def protocol_of(alpn, extensions):
+    """docs/tls.md: the first protocol of the server that the client offers."""
+    return next((one for one in alpn if one in names(extensions[16])), None)
+
+
+def groups_for(extensions, groups):
+    """docs/tls.md: the hybrid whenever both can, else a group whose share is here."""
+    mutual, keys = [group for group in groups if group in numbers(extensions[10])], key_shares(extensions[51])
+    return [X25519MLKEM768] if X25519MLKEM768 in mutual else [group for group in mutual if group in keys] or mutual
+
+
+def may_send_early(hello, before, seed, chain, key, alpn, params, suites, groups, tickets):
+    """docs/early-data.md: the binder by which the server asks whether it has seen this ClientHello, what protects
+    the early data, and the ClientHello, or None if the server refuses early data anyway."""
+    if before or not tickets or tickets[2:] in ((), (None,)):
+        return None
+    extensions = dict(client_hello_fields(hello)[5])
+    if 42 not in extensions or 41 not in extensions:
+        return None
+    suite = next(code for code in client_hello_fields(hello)[3] if code in suites)
+    taken = taken_up(hello, before, extensions, HASHES[suite], tickets)
+    # Without a share of the group, the answer is a HelloRetryRequest.
+    if not taken or taken[0] != 0 or groups_for(extensions, groups)[0] not in key_shares(extensions[51]):
+        return None
+    key, now, since = tickets
+    identities, binders, _ = offers_of(extensions[41])
+    own, issued, age_add, psk, terms = tls.open_ticket(key, identities[0][0])
+    kept = PARAMETERS.get(params)
+    theirs, ours = (identities[0][1] - age_add) % 2**32, max(now - issued, 0)
+    if (issued < since or own != suite or kept is None or terms != tls.terms(protocol_of(alpn, extensions), kept)
+            or abs(theirs - ours) > 10_000):
+        return None
+    return binders[0][:32], (suite, early_traffic(psk, hello, HASHES[suite])), hello
+
+
+def check_answer_to(hello, before, writes, early, seed, chain, key, alpn, params, suites, groups, tickets):
     """What a server writes for a ClientHello it accepts. Gives the HelloRetryRequest, if it is one,
     and else what the server's packets are protected with, whether it resumes, and what gives the
     ticket for the client's Finished, if there is to be one."""
@@ -858,10 +948,7 @@ def check_answer_to(hello, before, writes, seed, chain, key, alpn, params, suite
     suite = next((code for code in offered if code in suites), None)
     must(suite is not None, "an answer without a common suite")
     hash_ = HASHES[suite]
-    listed, keys = numbers(extensions[10]), key_shares(extensions[51])
-    # docs/tls.md: the hybrid whenever both can, else a group whose share is here.
-    mutual = [group for group in groups if group in listed]
-    allowed = [X25519MLKEM768] if X25519MLKEM768 in mutual else [group for group in mutual if group in keys] or mutual
+    allowed, keys = groups_for(extensions, groups), key_shares(extensions[51])
     must(writes and writes[0][0] == INITIAL, "no ServerHello")
     message = writes[0][1]
     version, random_, session, chosen, compression, answered = server_hello_fields(message)
@@ -888,12 +975,11 @@ def check_answer_to(hello, before, writes, seed, chain, key, alpn, params, suite
     sent = messages(writes[1][1])
     must([one[0] for one in sent] == ([8, 20] if taken else [8, 11, 15, 20]), f"the flight {[one[0] for one in sent]}")
     encrypted_, *shown, proof = sent
-    # docs/tls.md: the first protocol of the server that the client offers.
-    protocol = next((one for one in alpn if one in names(extensions[16])), None)
+    protocol = protocol_of(alpn, extensions)
     found = extensions_of(only_message(encrypted_, 8))
     # RFC 9001, 8.1 and 8.2; neither server_name nor supported_groups has a use with one chain.
-    must(sorted(found) == [(16, protocols(protocol)), (0x39, params)] and encrypted_ == msg(8, block(found)),
-         "EncryptedExtensions")
+    due = [(16, protocols(protocol)), *([(42, b"")] if early else []), (0x39, params)]
+    must(sorted(found) == due and encrypted_ == msg(8, block(found)), "EncryptedExtensions")
     transcript = before + hello + message + encrypted_
     if shown:
         certificate_, verify = shown
@@ -913,8 +999,11 @@ def check_answer_to(hello, before, writes, seed, chain, key, alpn, params, suite
         # A signature with random bytes in it would have drawn some more, which no question with tickets has.
         salt, age_add = draw(16), int.from_bytes(draw(4), "big")
         fresh = ticket_secret(shared, transcript + finished_, b"\0", hash_, psk)
-        sealed = tls.ticket(tickets[0], salt, suite, tickets[1], age_add, fresh)
-        return msg(4, u32(86400) + u32(age_add) + v8(b"\0") + v16(sealed) + block([]))
+        kept = None if tickets[2:] in ((), (None,)) else PARAMETERS.get(params)
+        terms = b"" if kept is None else tls.terms(protocol, kept)
+        sealed = tls.ticket(tickets[0], salt, suite, tickets[1], age_add, fresh, terms)
+        allows = [(42, b"\xff" * 4)] if terms else []  # RFC 9001, 4.6.1.
+        return msg(4, u32(86400) + u32(age_add) + v8(b"\0") + v16(sealed) + block(allows))
 
     gives = ticket if tickets and 1 in extensions.get(45, b"")[1:] else None
     return None, ((suite, application_secrets(shared, transcript, hash_, psk)[1]), bool(taken), gives)
@@ -926,15 +1015,27 @@ def check_server(question, writes, refused):
     if kind == "resume-server":
         ticket_key, now, *steps = steps
         tickets = bytes.fromhex(ticket_key), now
+    if kind == "early-server":
+        ticket_key, now, since, *steps = steps
+        tickets = bytes.fromhex(ticket_key), now, None if since == "-" else since
     suites, groups = ([int(code, 16) for code in listed.split(",")] for listed in (suites, groups))
     chain, alpn = ([bytes.fromhex(one) for one in listed.split(",")] for listed in (chain, alpn))
     config = seed, chain, server_keys()[bytes.fromhex(key)], alpn, bytes.fromhex(params), suites, groups, tickets
     must(not writes[0], "something written before anything arrived")
-    buffer, before, answered, proven = b"", b"", None, b""
+    buffer, before, answered, proven, state, asked = b"", b"", None, b"", "none", None
     for number, (step, written_) in enumerate(zip(steps, writes[1:]), 1):
         if number == refused:
             must(not written_, "something written while refusing")
             break
+        if step[0] == EARLY:
+            packet = first_packet(*asked[1], LONG) if state == "accepted" else None
+            opened = LONG + NUMBER + PAYLOAD if step[2:] == packet else b""
+            must(written_ == [(EARLY, opened)], "what a packet of early data opened to")
+            continue
+        if step[0] == ASKED and state == "asked":
+            state = "accepted" if step == "a:01" else "refused"
+            _, answered = check_answer_to(asked[2], b"", written_, state == "accepted", *config)
+            continue
         hello = None
         if answered and step[0] == "1":
             proven += bytes.fromhex(step[2:])
@@ -950,10 +1051,17 @@ def check_server(question, writes, refused):
         if hello is None:
             must(not written_, "something written without a ClientHello")
             continue
-        request, answered = check_answer_to(hello, before, written_, *config)
+        asked = may_send_early(hello, before, *config)
+        if asked:
+            must(written_ == [(ASKED, asked[0])], "not the question whether early data is new")
+            state = "asked"
+            continue
+        request, answered = check_answer_to(hello, before, written_, False, *config)
+        if 42 in dict(client_hello_fields(hello)[5]) and not request:
+            state = "refused"
         if request:
             before = first_of_a_retry(hello, HASHES[int.from_bytes(server_hello_fields(request)[3], "big")]) + request
-    return (*answered[:2], []) if answered else (None, False, [])
+    return (*answered[:2], state, []) if answered else (None, False, state, [])
 
 
 def written_wrongly(question, writes, state, rest):
@@ -961,14 +1069,17 @@ def written_wrongly(question, writes, state, rest):
     refused = None if state in ("done", "waiting") else len(writes) - 1
     packet, *rest = rest
     try:
-        keys, resumed, sessions = (check_server if question[0].endswith("-server") else check_client)(question, writes, refused)
+        keys, resumed, early, sessions = (check_server if question[0].endswith("-server") else check_client)(question, writes, refused)
         if state == "done":
             must(keys, "done without a whole flight of the peer")
             must(packet == first_packet(*keys), "the first 1-RTT packet (RFC 8446, 7.1, and RFC 9001, 5.1)")
         expected = []
-        if question[0].startswith("resume-"):
-            expected = ["yes" if resumed and state == "done" else "no", *(":".join(map(str, one.words())) for one in sessions)]
-        must(rest == expected, "whether it was a resumption, and the sessions")
+        if not question[0].startswith("handshake-"):
+            expected.append("yes" if resumed and state == "done" else "no")
+        if question[0].startswith("early-"):
+            expected.append("none" if refused is not None else early)
+        expected += [":".join(map(str, one.words(question[0].startswith("early-")))) for one in sessions]
+        must(rest == expected, "whether it was a resumption, what became of early data, and the sessions")
     except Wrong as wrong:
         return str(wrong)
     except (IndexError, KeyError, ValueError):
@@ -1737,9 +1848,9 @@ def bound(hello, psks, before=b"", damage=()):
     return hello[:-tail] + v16(b"".join(v8(bytes(binder)) for binder in binders))
 
 
-def with_offer(tickets, psks, extensions=(*OFFERED, MODES), before=b"", damage=(), **fields):
-    """A ClientHello that offers these tickets."""
-    offer = v16(b"".join(v16(ticket) + bytes(4) for ticket in tickets)) + v16(b"".join(v8(bytes(len(psk))) for psk in psks))
+def with_offer(tickets, psks, extensions=(*OFFERED, MODES), before=b"", damage=(), age=0, **fields):
+    """A ClientHello that offers these tickets, all with this obfuscated age."""
+    offer = v16(b"".join(v16(ticket) + u32(age) for ticket in tickets)) + v16(b"".join(v8(bytes(len(psk))) for psk in psks))
     return bound(client_hello([*extensions, (41, offer)], **fields), psks, before, damage)
 
 
@@ -1871,8 +1982,233 @@ def returning_server_cases():
     yield from case("a ticket from the client", "10a", (INITIAL, hello), (HANDSHAKE, last), (ONE_RTT, new_ticket()))
 
 
+PARAMS = tls.parameters({**tls.DROPPED, **tls.KEPT})
+FEWER, MOVED = tls.parameters({0x04: 1}), tls.parameters({**tls.DROPPED, **tls.KEPT, 0x0F: b"other"})
+PARAMETERS |= {FEWER: FEWER, MOVED: PARAMETERS[PARAMS]}
+MEETS = [(16, protocols(ALPN)), (0x39, PARAMS)]
+EARLY_DATA = 42, b""
+EARLY_SESSION = SESSION._replace(early=(ALPN, PARAMETERS[PARAMS]))
+EARLY_DONE = done(PARAMS, None)
+SEAL = EARLY, b""
+
+
+def early_client_cases():
+    """docs/early-data.md; what is not about early data is the same as in returning_client_cases."""
+    def case(name, expected, *steps, session=EARLY_SESSION, **config):
+        yield f"client with early data, {name}", client(*steps, **{"session": session, "early": True, **config}), expected
+
+    def handshake(name, *later, answer=(EARLY_DATA,), expected=EARLY_DONE, session=EARLY_SESSION, taken=True, request=None,
+                  group=X25519, suite=None, first=(SEAL,), **config):
+        """The whole handshake with a server that has `answer` in its EncryptedExtensions, besides what has to be there."""
+        hello = written(client(session=session, early=True, **config), 0)[0][1]
+        after, before = None, []
+        if request:
+            before = [(INITIAL, request)]
+            second = written(client(*before, session=session, early=True, **config), 1)
+            after, hello = (hello, request), second[0][1] if second else hello
+        peer = Peer(hello, after, group, suite or session.suite, session.psk if taken else None)
+        steps = peer.arrives(ee=encrypted([*MEETS, *answer]))
+        yield from case(name, expected, *first, *before, *steps, *((ONE_RTT, one) for one in later), session=session, **config)
+
+    ask_p256 = (51, u16(SECP256R1))
+    for suite, psk in PSK.items():
+        session = EARLY_SESSION._replace(suite=suite, psk=psk)
+        of = f"a session of {suite:#06x}"
+        yield from handshake(f"{of}, accepted", session=session)
+        yield from handshake(f"{of}, refused", session=session, answer=())
+        yield from handshake(f"{of}, passed over", session=session, answer=(), taken=False)
+        yield from handshake(f"{of}, accepted without a resumption", session=session, taken=False, expected="12f")
+        for request, group in [(retry(ask_p256, suite=suite), SECP256R1), (retry((44, v16(b"c")), suite=suite), X25519)]:
+            how = f"{of}, after a retry for {'a group' if group != X25519 else 'a cookie'}"
+            yield from handshake(how, session=session, answer=(), request=request, group=group)
+            yield from handshake(f"{how}, passed over", session=session, answer=(), request=request, group=group, taken=False)
+            yield from handshake(f"{how}, and accepted all the same", session=session, request=request, group=group, expected="16e")
+            yield from case(f"{how}, a packet after it", "waiting", (INITIAL, request), SEAL, session=session)
+        for other in PSK:
+            if other != suite:
+                if HASHES[other] == HASHES[suite]:
+                    yield from handshake(f"{of}, accepted with {other:#06x}", session=session, suite=other, expected="12f")
+                    yield from handshake(f"{of}, refused with {other:#06x}", session=session, suite=other, answer=())
+                yield from case(f"{of} for a client of {other:#06x} alone", "waiting", SEAL, session=session, suites=f"{other:04x}")
+    hello = written(client(session=EARLY_SESSION, early=True), 0)[0][1]
+    server_hello_, (accepting, proof_) = Peer(hello, psk=EARLY_SESSION.psk).flight(ee=encrypted([*MEETS, EARLY_DATA]))
+    _, (refusing, _) = Peer(hello, psk=EARLY_SESSION.psk).flight(ee=encrypted(MEETS))
+    yield from case("a packet behind the ServerHello", "waiting", (INITIAL, server_hello_), SEAL)
+    yield from case("accepted, before the Finished", "waiting", (INITIAL, server_hello_), (HANDSHAKE, accepting))
+    yield from case("accepted, before all of EncryptedExtensions", "waiting", (INITIAL, server_hello_), (HANDSHAKE, accepting[:-1]))
+    yield from case("refused, before the Finished", "waiting", (INITIAL, server_hello_), (HANDSHAKE, refusing), SEAL)
+    yield from case("accepted, and another Finished", "133", (INITIAL, server_hello_), (HANDSHAKE, accepting + msg(20, bytes(32))))
+
+    # -- when it is offered
+    two = b"h3", ALPN
+    for name, session, config in [
+        ("a session without early data", SESSION, {}), ("a session too old", EARLY_SESSION, {"age": DAY + 1}),
+        ("a session as old as its lifetime", EARLY_SESSION, {"age": DAY}), ("another name", EARLY_SESSION, {"host": b"other.test"}),
+        ("the protocol among others", EARLY_SESSION, {"alpn": two}), ("another protocol", EARLY_SESSION, {"alpn": (b"h3",)}),
+        ("the suite among others", EARLY_SESSION, {"suites": "1303,1301"}),
+        ("one group", EARLY_SESSION, {"groups": "0017"}), ("a ticket of 16 KiB", EARLY_SESSION._replace(ticket=bytes(1 << 14)), {}),
+        ("parameters that nobody can read", EARLY_SESSION._replace(early=(ALPN, b"\1")), {}),
+    ]:
+        yield from case(name, "waiting", SEAL, session=session, **config)
+    yield from handshake("not offered, accepted", session=SESSION, expected="16e")
+    yield from handshake("not offered", session=SESSION, answer=())
+    yield from handshake("not offered for want of the protocol, accepted", alpn=(b"h3",), expected="16e", answer=(EARLY_DATA,))
+
+    # -- the answer
+    for name, expected, extensions in [
+        ("with a byte in it", "132", [*MEETS, (42, b"\0")]), ("with the size of a ticket", "132", [*MEETS, (42, b"\xff" * 4)]),
+        ("twice", "refused", [*MEETS, EARLY_DATA, EARLY_DATA]), ("in front", EARLY_DONE, [EARLY_DATA, *MEETS]),
+        ("without ALPN", "178", [MEETS[1], EARLY_DATA]), ("without parameters", "16d", [MEETS[0], EARLY_DATA]),
+    ]:
+        yield from case(f"accepted {name}", expected, *Peer(hello, psk=EARLY_SESSION.psk).arrives(ee=encrypted(extensions)))
+    for answer, expected in [((EARLY_DATA,), "12f"), ((), done(PARAMS, None, b"h3"))]:
+        hello_ = written(client(session=EARLY_SESSION, early=True, alpn=two), 0)[0][1]
+        steps = Peer(hello_, psk=EARLY_SESSION.psk).arrives(ee=encrypted([(16, protocols(b"h3")), (0x39, PARAMS), *answer]))
+        yield from case(f"{'accepted' if answer else 'refused'} with another protocol", expected, *steps, alpn=two)
+    steps = Peer(hello, psk=EARLY_SESSION.psk).arrives(ee=encrypted([MEETS[0], (0x39, FEWER), EARLY_DATA]))
+    yield from case("accepted with lower limits, which are for the connection to judge", done(FEWER, None), *steps)
+
+    # -- the tickets that come then
+    allowing = new_ticket(extensions=[(42, b"\xff" * 4)])
+    for answer in [(EARLY_DATA,), ()]:
+        how = "accepted" if answer else "refused"
+        yield from handshake(f"{how}, and a ticket for early data", allowing, answer=answer)
+        yield from handshake(f"{how}, and a ticket for none", new_ticket(), allowing, new_ticket(nonce=b""), answer=answer)
+    yield from handshake("a ticket for no bytes of early data", new_ticket(extensions=[(42, bytes(4))]), expected="a")
+    for name, encoded, _ in tls.early_parameters():
+        steps = Peer(hello, psk=EARLY_SESSION.psk).arrives(ee=encrypted([MEETS[0], (0x39, encoded)]))
+        yield from case(f"a ticket of a server with {name}", done(encoded, None) if encoded else f"done {ALPN.hex()} - no",
+                        *steps, (ONE_RTT, allowing))
+
+
+EARLY_TICKETS = *TICKETS, NOW * 1000 - 60_000
+TERMS = tls.terms(ALPN, PARAMETERS[PARAMS])
+
+
+def early_ticket(suite=0x1301, age=1000, terms=TERMS, age_add=7):
+    return tls.ticket(TICKET_KEY, bytes(range(16)), suite, NOW * 1000 - age, age_add, PSK[suite], terms)
+
+
+def early_server_cases():
+    offered = [*OFFERED, MODES, EARLY_DATA]
+    new, known = (ASKED, b"\1"), (ASKED, b"\0")
+
+    def asking(ticket_=None, says=1000, suite=0x1301, extensions=offered, age_add=7, **fields):
+        """A ClientHello with early data and one ticket, which the client says is `says` milliseconds old."""
+        fields = {"suites": (suite,), "age": (says + age_add) % 2**32, **fields}
+        return with_offer([ticket_ or early_ticket(suite)], [PSK[suite]], extensions, **fields)
+
+    def packet_for(hello, psk=PSK[0x1301]):
+        """Early data of a client that offers one suite."""
+        suite = client_hello_fields(hello)[3][0]
+        return bytes.fromhex(first_packet(suite, early_traffic(psk, hello, HASHES[suite]), LONG))
+
+    def case(name, expected, *steps, tickets=EARLY_TICKETS, params=PARAMS, **config):
+        yield f"server and early data, {name}", server(*steps, tickets=tickets, params=params, **config), expected
+
+    def handshake(name, hello, decision=None, psk=PSK[0x1301], expected=SERVER_DONE, first=(), **config):
+        """The whole handshake. `decision` answers the server's question, if there is to be one."""
+        steps = [*first, (INITIAL, hello), *([decision] if decision else [])]
+        config = {"tickets": EARLY_TICKETS, "params": PARAMS, **config}
+        packet = packet_for(hello, psk)
+        damaged = packet[:-1] + u8(packet[-1] ^ 1)
+        proven = proof(written(server(*steps, **config), len(steps)), hello, psk)
+        yield from case(name, expected, *steps, (EARLY, packet), (EARLY, damaged), (HANDSHAKE, proven), **config)
+
+    for suite, psk in PSK.items():
+        hello = asking(suite=suite)
+        yield from handshake(f"new, with {suite:#06x}", hello, new, psk)
+        yield from handshake(f"seen before, with {suite:#06x}", hello, known, psk)
+        yield from case(f"not answered yet, with {suite:#06x}", "waiting", (INITIAL, hello))
+        for other in PSK:
+            if other != suite:
+                same = HASHES[other] == HASHES[suite]
+                yield from handshake(f"a ticket of {suite:#06x} with {other:#06x}", asking(suite=suite, suites=(other,)),
+                                     psk=psk if same else None)
+    hello = asking()
+    packet = packet_for(hello)
+    yield from case("a packet before the answer", "waiting", (INITIAL, hello), (EARLY, packet))
+    yield from case("a packet before the ClientHello", "waiting", (EARLY, packet), (INITIAL, hello), new)
+    yield from case("in two pieces", "waiting", (INITIAL, hello[:-1]), (INITIAL, hello[-1:]), new, (EARLY, packet))
+    yield from handshake("an answer before the question", hello, new, first=[new])
+    yield from case("a second answer", "waiting", (INITIAL, hello), new, known, (EARLY, packet))
+    yield from case("EndOfEarlyData", "10a", (INITIAL, hello), new, (HANDSHAKE, msg(5, b"")))
+    yield from case("a wrong Finished", "133", (INITIAL, hello), new, (HANDSHAKE, msg(20, bytes(32))))
+
+    # -- the age that the client says, and the time that the endpoint started
+    for name, ticket_, says, asks in [
+        ("10 seconds more", early_ticket(), 11_000, True), ("more than 10 seconds more", early_ticket(), 11_001, False),
+        ("10 seconds less", early_ticket(age=30_000), 20_000, True), ("more than 10 seconds less", early_ticket(age=30_000), 19_999, False),
+        ("less than nothing", early_ticket(), -1, False), ("half of all more", early_ticket(), 2**31, False),
+        ("nothing, of a ticket from later than now", early_ticket(age=-5000), 0, True),
+        ("10 seconds, of a ticket from later than now", early_ticket(age=-5000), 10_000, True),
+        ("more than 10 seconds, of a ticket from later than now", early_ticket(age=-5000), 10_001, False),
+        ("the time since the start", early_ticket(age=60_000), 60_000, True),
+        ("more than the time since the start", early_ticket(age=60_001), 60_001, False),
+    ]:
+        yield from handshake(f"an age of {name}", asking(ticket_, says), new if asks else None)
+    for age_add in [0, 2**32 - 1, 2**32 - 1000]:
+        yield from handshake(f"an age with {age_add} added", asking(early_ticket(age_add=age_add), age_add=age_add), new)
+    yield from handshake("on the first day of the clock", asking(tls.ticket(TICKET_KEY, bytes(16), 0x1301, 0, 7, PSK[0x1301], TERMS), 0), new,
+                         tickets=(TICKET_KEY, 0, 0))
+
+    # -- what the ticket relies on
+    for name, ticket_ in [
+        ("without terms", early_ticket(terms=b"")), ("for another protocol", early_ticket(terms=tls.terms(b"h3", PARAMETERS[PARAMS]))),
+        ("for other parameters", early_ticket(terms=tls.terms(ALPN, b""))),
+        ("for what the server says besides", early_ticket(terms=tls.terms(ALPN, PARAMS))),
+    ]:
+        yield from handshake(f"a ticket {name}", asking(ticket_))
+    yield from handshake("a server that takes none", hello, tickets=(*TICKETS, None))
+    yield from handshake("a server that never did", hello, tickets=TICKETS)
+    yield from handshake("a server with other limits", hello, params=FEWER)
+    yield from handshake("a server with parameters that nobody can read", hello, params=b"server params")
+    yield from handshake("a server with parameters that nobody can read and a ticket without terms", asking(early_ticket(terms=b"")),
+                         params=b"server params")
+    yield from handshake("a server with another connection ID", hello, new, params=MOVED)
+    both = b"h3", ALPN
+    speaking = asking(extensions=[*replaced(OFFERED, 16, protocols(*both)), MODES, EARLY_DATA])
+    yield from handshake("a client of two protocols", speaking, new)
+    yield from handshake("a server that prefers another protocol", speaking, alpn=both, expected=done(b"client params", NAME, b"h3"))
+    for name, encoded, kept in tls.early_parameters():
+        ticket_ = early_ticket(terms=tls.terms(ALPN, kept or b""))
+        yield from handshake(f"a server with {name}", asking(ticket_), None if kept is None else new, params=encoded)
+
+    # -- what else the ClientHello has
+    yield from handshake("a ticket for it, but none sent", asking(extensions=[*OFFERED, MODES]))
+    yield from handshake("the extension in front", asking(extensions=[EARLY_DATA, *OFFERED, MODES]), new)
+    yield from handshake("without a ticket", client_hello(offered), psk=None)
+    yield from handshake("a ticket that is none", with_offer([b"none of ours"], [bytes(32)], offered), psk=None)
+    yield from handshake("a good ticket behind another", with_offer([b"none of ours", early_ticket()], [bytes(32), PSK[0x1301]], offered, age=1007))
+    yield from handshake("a good ticket before another", with_offer([early_ticket(), b"none of ours"], [PSK[0x1301], bytes(32)], offered, age=1007), new)
+    yield from handshake("no modes that the server has", asking(extensions=[*OFFERED, (45, v8(b"\0")), EARLY_DATA]), psk=None)
+    yield from case("a wrong binder", "133", (INITIAL, asking(damage=[0])))
+    yield from case("a share of zeros", "12f", (INITIAL, asking(extensions=[*replaced(OFFERED, 51, shares((0x001D, bytes(32)))), MODES, EARLY_DATA])))
+    for data in [b"\0", b"\xff" * 4]:
+        yield from case(f"early_data of {len(data)} bytes", "132", (INITIAL, asking(extensions=[*OFFERED, MODES, (42, data)])))
+    yield from case("early_data twice", "refused", (INITIAL, asking(extensions=[*offered, EARLY_DATA])))
+
+    # -- after a retry
+    asks_p256 = [*replaced(replaced(OFFERED, 10, u16list([SECP256R1])), 51, shares()), MODES]
+    sharing = replaced(asks_p256, 51, shares((SECP256R1, p256_base())))
+    first = asking(extensions=[*asks_p256, EARLY_DATA])
+    config = {"tickets": EARLY_TICKETS, "params": PARAMS}
+    request = written(server((INITIAL, first), **config), 1)
+    before = first_of_a_retry(first) + (request[0][1] if request else b"")
+    yield from case("a retry", "waiting", (INITIAL, first))
+    again = asking(extensions=sharing, before=before)
+    proven = proof(written(server((INITIAL, first), (INITIAL, again), **config), 2), before + again, PSK[0x1301])
+    yield from case("after a retry", SERVER_DONE, (INITIAL, first), (INITIAL, again), (HANDSHAKE, proven))
+    yield from case("after a retry, and once more", "12f", (INITIAL, first), (INITIAL, asking(extensions=[*sharing, EARLY_DATA], before=before)))
+    plain = asking(extensions=asks_p256)
+    request = written(server((INITIAL, plain), **config), 1)
+    before = first_of_a_retry(plain) + (request[0][1] if request else b"")
+    yield from case("after a retry for the first time", "12f", (INITIAL, plain),
+                    (INITIAL, asking(extensions=[*sharing, EARLY_DATA], before=before)))
+
+
 def questions():
-    for cases in (client_cases, server_cases, returning_client_cases, returning_server_cases):
+    for cases in (client_cases, server_cases, returning_client_cases, returning_server_cases, early_client_cases, early_server_cases):
         for name, question, expected in cases():
             yield name, question, Judged(expected, name, question)
 
@@ -1950,11 +2286,17 @@ def random_questions(count, seed):
     psks = [bytes(32), PSK[0x1301]]
     returning = with_offer([b"not a ticket of ours", sealed_ticket()], psks)
     proven = proof(written(server((INITIAL, returning), tickets=TICKETS), 1), returning, PSK[0x1301])
+    eager = Peer(written(client(session=EARLY_SESSION, early=True), 0)[0][1], psk=EARLY_SESSION.psk)
+    allowing = new_ticket(extensions=[(42, b"\xff" * 4)])
+    psk = PSK[0x1301]
+    hurried = with_offer([early_ticket()], [psk], [*OFFERED, MODES, EARLY_DATA], age=1007)
+    data = bytes.fromhex(first_packet(0x1301, early_traffic(psk, hurried, hashlib.sha256), LONG))
 
     for number in range(count):
         r = random.Random(f"{seed} {number}")
         base = r.choice(["flight", "flight", "flight", "request", "cookie", "retry", "ticket", "hello", "finished", "second",
-                         "resumed", "resumed", "session", "offer", "offer", "resumed finished"])
+                         "resumed", "resumed", "session", "offer", "offer", "resumed finished", "early", "early", "early session",
+                         "early offer", "early offer"])
         if base in ("flight", "request", "cookie"):
             server_side = after if base == "cookie" else peer
             before = [cookie] if base == "cookie" else []
@@ -1990,22 +2332,35 @@ def random_questions(count, seed):
         elif base == "ticket":
             what = "the ticket"
             question = client(*peer.arrives(), (ONE_RTT, changed_message(r, ticket)))
-        elif base == "resumed":
-            server_hello_, sent = resumed.flight()
+        elif base in ("resumed", "early"):
+            early = base == "early"
+            server_side, ee = (eager, encrypted([*MEETS, EARLY_DATA])) if early else (resumed, encrypted())
+            server_hello_, sent = server_side.flight(ee=ee)
             which = r.randrange(4)
             what = f"message {which}"
             if which == 0:
-                server_hello_, sent = resumed.flight(changed_message(r, server_hello_))
+                server_hello_, sent = server_side.flight(changed_message(r, server_hello_), ee=ee)
             elif which == 1:
-                server_hello_, sent = resumed.flight(ee=changed_message(r, sent[0]))
+                server_hello_, sent = server_side.flight(ee=changed_message(r, ee))
             elif which == 2:
                 sent[1] = changed_message(r, sent[1])
             else:
                 what, sent = "the order", changed_order(r, sent)
-            question = client((INITIAL, server_hello_), (HANDSHAKE, b"".join(sent)), (ONE_RTT, new_ticket()), session=SESSION)
+            question = client((INITIAL, server_hello_), (HANDSHAKE, b"".join(sent)), (ONE_RTT, allowing if early else new_ticket()),
+                              session=EARLY_SESSION if early else SESSION, early=early)
         elif base == "session":
             what = "the ticket of a session"
             question = client(*resumed.arrives(), (ONE_RTT, changed_message(r, new_ticket())), (ONE_RTT, new_ticket()), session=SESSION)
+        elif base == "early session":
+            what = "the ticket of a session with early data"
+            question = client(*eager.arrives(ee=encrypted([*MEETS, EARLY_DATA])), (ONE_RTT, changed_message(r, allowing)), (ONE_RTT, allowing),
+                              session=EARLY_SESSION, early=True)
+        elif base == "early offer":
+            what = "the offer with early data"
+            changed = changed_message(r, hurried)
+            if changed[-35:-33] == u16(33) and r.random() < 0.7:
+                changed, what = bound(changed, [psk]), "the offer with early data, with a new binder,"
+            question = server((INITIAL, changed), (ASKED, b"\1"), (EARLY, data), tickets=EARLY_TICKETS, params=PARAMS)
         elif base == "offer":
             what = "the offer"
             changed = changed_message(r, returning)

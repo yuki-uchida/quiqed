@@ -2,7 +2,7 @@
 
 `rattle/tls/`と`blood/tls/`の共通の設計。型と関数の名前をここで決め、中身は、互いのソースを見ずに仕様書から別々に書く。片方の読み違いが、もう片方との通信か共通の問題で見つかるようにするため。
 
-QUICの上のTLS 1.3だけを扱う。レコード層、TLS 1.2、0-RTT、クライアント証明書は持たない。
+QUICの上のTLS 1.3だけを扱う。レコード層、TLS 1.2、クライアント証明書は持たない。0-RTTは[early-data.md](early-data.md)にまとめてある。
 
 | 項目 | 対応するもの |
 |---|---|
@@ -65,6 +65,7 @@ impl Schedule {
     // 再開
     pub fn resuming(alg: Alg, psk: &[u8]) -> Schedule;
     pub fn binder(&self, transcript: &Digest) -> Digest;        // resumingの直後だけ。"res binder"のfinished
+    pub fn early(&self, transcript: &[u8]) -> Secret;           // resumingの直後だけ。"c e traffic"
     pub fn resumption(&self, transcript: &Digest) -> Secret;    // applicationの後だけ。"res master"
 }
 pub fn ticket_secret(alg: Alg, resumption: &Secret, nonce: &[u8]) -> Secret; // "resumption"
@@ -86,11 +87,15 @@ impl Protection {
 
 // session
 pub struct ClientConfig { pub trust: Trust, pub name: Name, pub alpn: Vec<Vec<u8>>, pub now: u64,
-    pub session: Option<(Session, u64)> }                       // 前の接続のものと、届いてからのミリ秒
+    pub session: Option<(Session, u64)>,                        // 前の接続のものと、届いてからのミリ秒
+    pub early: bool }                                           // 0-RTTを送るか
 pub struct ServerConfig { pub chain: Vec<Vec<u8>>, pub key: SigningKey, pub alpn: Vec<Vec<u8>>,
     pub tickets: Option<Tickets> }                              // なければ再開を受けず、チケットも出さない
-pub struct Session { pub suite: Suite, pub secret: Secret, pub ticket: Vec<u8>, pub age_add: u32, pub lifetime: u32, pub chain: Vec<Vec<u8>> }
-pub struct Tickets { pub key: [u8; 32], pub now: u64 }          // チケットを封じる鍵と、1970年からのミリ秒
+pub struct Session { pub suite: Suite, pub secret: Secret, pub ticket: Vec<u8>, pub age_add: u32, pub lifetime: u32, pub chain: Vec<Vec<u8>>,
+    pub early: Option<EarlySession> }                           // サーバーが0-RTTを許したときだけ
+pub struct EarlySession { pub alpn: Vec<u8>, pub params: Vec<u8> }
+pub struct Tickets { pub key: [u8; 32], pub now: u64,           // チケットを封じる鍵と、1970年からのミリ秒
+    pub early: Option<u64> }                                    // 0-RTTを受けるなら、受け始めた時刻
 impl<R: Random> Tls<R> {                                        // Cryptoを実装する
     pub fn client(config: &ClientConfig, params: Vec<u8>, dcid: &[u8], random: R) -> Tls<R>;
     pub fn server(config: &ServerConfig, params: Vec<u8>, dcid: &[u8], random: R) -> Tls<R>;
@@ -129,7 +134,7 @@ impl<R: Random> Tls<R> {                                        // Cryptoを実�
 - binderは、`ServerHello`を返すことに決めてから、鍵交換の計算より前に確かめる。合わなければ`decrypt_error`（4.2.11）。`HelloRetryRequest`を返すときは確かめない。
 - `pre_shared_key`があるときの`signature_algorithms`は、再開するなら要らない（9.2）。再開しないことになってから、鍵交換の計算より前に、なければ`missing_extension`、合うものがなければ`handshake_failure`にする。`HelloRetryRequest`を返すときは、まだ決めない。
 - 再開したら、`EncryptedExtensions`の次に`Finished`を送る。証明書は送らない。
-- クライアントの`Finished`が合ったら、`psk_dhe_ke`を許す相手に、`NewSessionTicket`を1つ、1-RTTで送る。再開した接続でも送る。`ticket_lifetime`は86,400秒、`ticket_nonce`は1バイトの0、拡張はない。乱数は、`salt`の16バイト、`ticket_age_add`の4バイト（ビッグエンディアン）の順に、2回に分けて引く。
+- クライアントの`Finished`が合ったら、`psk_dhe_ke`を許す相手に、`NewSessionTicket`を1つ、1-RTTで送る。再開した接続でも送る。`ticket_lifetime`は86,400秒、`ticket_nonce`は1バイトの0、拡張は[0-RTT](early-data.md)を許すときの`early_data`だけ。乱数は、`salt`の16バイト、`ticket_age_add`の4バイト（ビッグエンディアン）の順に、2回に分けて引く。
 
 **チケット**は、2つの版で同じ形にする。鍵を分け合えば、違う版のサーバーが並んでいても再開できる。
 
@@ -139,12 +144,13 @@ secret = HKDF-Extract(SHA-256, salt, Ticketsのkey)
 key    = HKDF-Expand-Label(secret, "ticket key", "", 32)
 nonce  = HKDF-Expand-Label(secret, "ticket iv", "", 12)
 中身   = 1（形の版、1バイト） || スイートの番号（2） || 作った時刻（8、Ticketsのnow） || ticket_age_add（4） || PSK（ハッシュの長さ）
+         || 0-RTTの前提（32、0-RTTを許すときだけ）
 ```
 
 - チケットごとに鍵を作るので、1つの鍵で出せる数に実際上の限りはない。
 - `Tickets`の`key`を知る人は、チケットからPSKを取り出し、サーバーのふりをできる。証明書の秘密鍵と同じように守り、ときどき替える。替えると、それまでのチケットは普通のハンドシェイクになる。
 - 時刻が戻って、作った時刻が未来に見えるチケットは、できたばかりとして扱う。
-- `Tickets`の`now`は、接続を受けるたびに今の時刻にする。同じ値を使い続けると、チケットの期限が切れない。
+- `Tickets`の`now`は、`Tls::server`を呼ぶたびに今の時刻にし、すぐに`accept`する。同じ値を使い続けると、チケットの期限が切れず、0-RTTの送り直しも見分けられない。
 
 ## 決めたこと
 

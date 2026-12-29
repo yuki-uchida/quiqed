@@ -47,6 +47,8 @@ CONNECTION_EVENT_KINDS = (
     "PathAvailable",
     "PathOpened",
     "PathClosed",
+    "Early",
+    "EarlyRefused",
 )
 
 
@@ -128,6 +130,21 @@ MISTAKES = [
     ("Retry ID not compared", "engine/connection_receive.blood", " || peer.retry_source_cid != c.ids.retry {", " {"),
     ("no room to close behind a long token", "engine/connection_send.blood", "lo(limit, out.len() + 400)", "lo(limit, start + 400)"),
     ("ID and token run together", "engine/retry.blood", "    out.push(scid.len().to_u8())\n", ""),
+    ("early data kept after a refusal", "engine/connection_receive.blood", "        c.forget_early()\n", ""),
+    ("early data stays in flight after a refusal", "engine/connection_receive.blood",
+     "            c.paths[pi].congestion.forget(packet.bytes)\n", ""),
+    ("early data answered only after the handshake", "engine/connection_send.blood",
+     "\n        && !(c.side == .Server && c.tls.early() == .Accepted) {", " {"),
+    ("early data never announced to the server", "engine/connection_receive.blood",
+     "        c.events.push_back(Event.Early)\n", ""),
+    ("early data without the remembered limits", "engine/connection.blood",
+     "                c.streams.set_peer(old)\n", ""),
+    ("early data taken, and open streams keep the old limits", "engine/connection_receive.blood",
+     "c.streams.raise_peer(peer)", "c.streams.set_peer(peer)"),
+    ("early data that nobody answers for is not refused", "engine/connection_send.blood",
+     "    c.answer_early(now, false)\n", ""),
+    ("early streams counted one too many", "engine/connection.blood",
+     "(id >> 2) < c.early_streams", "(id >> 2) <= c.early_streams"),
 ]
 
 

@@ -15,6 +15,8 @@ pub const MAX_TICKET: u64 = 1 << 14
 priv const VERSION: u8 = 1
 // The content before the PSK: version, suite, time and ticket_age_add.
 priv const HEAD: u64 = 15
+// What follows the PSK in a ticket that allows early data.
+priv const TERMS: u64 = 32
 priv const SALT: u64 = 16
 priv const TAG: u64 = 16
 
@@ -25,6 +27,18 @@ pub struct Ticket {
     pub created: u64
     pub age_add: u32
     pub psk: quiqed.crypto.hash.Digest
+    /// What early data with this ticket relies on, from `terms`; none if it allows none.
+    pub terms: Option<quiqed.crypto.hash.Digest>
+}
+
+/// The protocol of a connection and the parameters that a client remembers of it
+/// (docs/early-data.md). A server takes early data only while both are as they were.
+pub fn terms(alpn: [u8], kept: [u8]) -> quiqed.crypto.hash.Digest {
+    let both: Vec<u8> = []
+    both.push(alpn.len().to_u8())
+    both.push_bytes(alpn)
+    both.push_bytes(kept)
+    quiqed.crypto.hash.digest(.Sha256, both)
 }
 
 pub fn Ticket.wipe(mut t: Ticket) {
@@ -48,7 +62,7 @@ priv fn keys_of(key: [u8; 32], salt: [u8]) -> (quiqed.crypto.chacha.ChaCha20Poly
 /// The ticket under `key`; `salt` is random and new for every ticket.
 pub fn seal(key: [u8; 32], salt: [u8; 16], ticket: Ticket) -> Vec<u8> {
     // Made at its full length, so that no copy of the PSK stays behind where it grew.
-    let content: Vec<u8> = Vec.with_capacity(HEAD + ticket.psk.len)
+    let content: Vec<u8> = Vec.with_capacity(HEAD + ticket.psk.len + TERMS)
     content.push(VERSION)
     content.push((ticket.suite.code() >> 8).to_u8())
     content.push(ticket.suite.code().to_u8())
@@ -56,6 +70,9 @@ pub fn seal(key: [u8; 32], salt: [u8; 16], ticket: Ticket) -> Vec<u8> {
     content.push_u32_be((ticket.created & 0xffff_ffff).to_u32())
     content.push_u32_be(ticket.age_add)
     content.push_bytes(ticket.psk.as_slice())
+    if ticket.terms is .Some(terms) {
+        content.push_bytes(terms.as_slice())
+    }
     let (cipher, nonce) = keys_of(key, salt)
     defer cipher.wipe()
     let tag = cipher.seal(nonce, b"", mut content)
@@ -69,7 +86,7 @@ pub fn seal(key: [u8; 32], salt: [u8; 16], ticket: Ticket) -> Vec<u8> {
 /// What the ticket holds, when it was sealed under `key` and nothing of it has changed.
 pub fn open(key: [u8; 32], ticket: [u8]) -> Option<Ticket> {
     // No longer than the content with the longest PSK: what a stranger sends is not copied first.
-    if ticket.len() < SALT + HEAD + TAG || ticket.len() > SALT + HEAD + 48 + TAG {
+    if ticket.len() < SALT + HEAD + TAG || ticket.len() > SALT + HEAD + 48 + TERMS + TAG {
         return .None
     }
     let (cipher, nonce) = keys_of(key, ticket[..SALT])
@@ -81,7 +98,9 @@ pub fn open(key: [u8; 32], ticket: [u8]) -> Option<Ticket> {
         return .None
     }
     let suite = quiqed.tls.schedule.Suite.from_code((content[1].to_u16() << 8) | content[2].to_u16())?
-    if content.len() != HEAD + suite.hash().len() {
+    // The hash fixes the length of the PSK, so the length says whether terms follow it.
+    let end = HEAD + suite.hash().len()
+    if content.len() != end && content.len() != end + TERMS {
         return .None
     }
     let created: u64 = 0
@@ -92,17 +111,22 @@ pub fn open(key: [u8; 32], ticket: [u8]) -> Option<Ticket> {
     for i in 11..15 {
         age_add = (age_add << 8) | content[i].to_u32()
     }
-    .Some(Ticket { suite, created, age_add, psk: quiqed.tls.schedule.digest_of(content[HEAD..]) })
+    let terms: Option<quiqed.crypto.hash.Digest> = .None
+    if content.len() > end {
+        terms = .Some(quiqed.tls.schedule.digest_of(content[end..]))
+    }
+    .Some(Ticket { suite, created, age_add, psk: quiqed.tls.schedule.digest_of(content[HEAD..end]), terms })
 }
 
 // ---------------------------------------------------------------------------
 // The data of the extensions. `.None` means that it cannot be decoded.
 // ---------------------------------------------------------------------------
 
-/// The pre-shared keys that a ClientHello offers. Their ages matter for early data only, of
-/// which there is none.
+/// The pre-shared keys that a ClientHello offers.
 pub struct Psks {
     pub identities: Vec<Vec<u8>>
+    /// The obfuscated_ticket_age of each, which matters for early data only.
+    pub ages: Vec<u32>
     pub binders: Vec<Vec<u8>>
     /// Bytes of the list of binders with its length: what ends the hello.
     pub binders_len: u64
@@ -133,13 +157,14 @@ pub fn decode_offer(data: [u8]) -> Option<Psks> {
         return .None
     }
     let identities: Vec<Vec<u8>> = []
+    let ages: Vec<u32> = []
     let each = std.bytes.Reader.new(names.view_of())
     while !each.is_empty() {
         let identity = vector16(mut each)?
         if identity.is_empty() {
             return .None
         }
-        let _ = each.u32_be()?
+        ages.push(each.u32_be()?)
         identities.push(identity)
     }
     let binders: Vec<Vec<u8>> = []
@@ -154,7 +179,7 @@ pub fn decode_offer(data: [u8]) -> Option<Psks> {
     if identities.is_empty() || binders.is_empty() {
         return .None
     }
-    .Some(Psks { identities, binders, binders_len: 2 + proofs.len() })
+    .Some(Psks { identities, ages, binders, binders_len: 2 + proofs.len() })
 }
 
 /// The offer of one ticket, with zeros where its binder goes: the binder is made over the whole

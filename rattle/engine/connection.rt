@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, VecDeque};
 use super::acks::Received;
 use super::buffers::{Chunk, RecvBuffer, SendBuffer};
 use super::cids::{LocalIds, RemoteIds};
-use super::crypto::{Crypto, Level, Side};
+use super::crypto::{Crypto, Early, Level, Side};
 use super::mtu::Mtu;
-use super::params::Params;
+use super::params::{self, Params};
 use super::recovery::{NewReno, Pacer, Rtt, SentPackets};
 use super::streams::{StreamEvent, StreamRecord, Streams};
 
@@ -118,6 +118,10 @@ pub struct Close {
 }
 
 pub enum Event {
+    // On a server, before Connected: the client sends early data, which may be a copy (docs/early-data.md).
+    Early,
+    // On a client, before Connected: the server did not take the early data. All streams are gone.
+    EarlyRefused,
     Connected,
     Closed(Reason),
     Drained,
@@ -487,6 +491,15 @@ pub struct Connection<C: Crypto> {
     pub refusal: Option<u64>,
     pub peer_scid: Option<Vec<u8>>,
     pub peer_params: Option<Params>,
+    // On a client that sends early data, what holds until the handshake is over: the server's parameters of the
+    // connection before.
+    pub remembered: Option<Params>,
+    // The first packet number of path 0 after early data was refused.
+    pub refused_before: u64,
+    // On a server, how many streams of each direction the client had opened when the handshake was over: all of them
+    // with early data.
+    pub replayable: [u64; 2],
+    pub waiting: Option<Waiting>,
     pub state: State,
     pub initial: Option<PacketSpace>,
     pub handshake: Option<PacketSpace>,
@@ -542,7 +555,8 @@ pub fn level_index(level: Level) -> usize {
     match level {
         Level::Initial => 0,
         Level::Handshake => 1,
-        Level::OneRtt => 2,
+        // Early data shares the packet numbers with 1-RTT, and has no handshake bytes.
+        Level::ZeroRtt | Level::OneRtt => 2,
     }
 }
 
@@ -555,6 +569,14 @@ pub struct Built {
     // Asks whether the path carries its size.
     pub asks: bool,
     pub records: Vec<Record>,
+}
+
+// A datagram, or its rest from `start` on, that waits for `answer_early`.
+pub struct Waiting {
+    pub route: u32,
+    pub datagram: Vec<u8>,
+    pub start: usize,
+    pub tail: [u8; 16],
 }
 
 pub struct PacketInfo {
@@ -607,6 +629,10 @@ impl<C: Crypto> Connection<C> {
             refusal: None,
             peer_scid,
             peer_params: None,
+            remembered: None,
+            refused_before: 0,
+            replayable: [0; 2],
+            waiting: None,
             state: State::Handshaking,
             initial: Some(initial),
             handshake: Some(handshake),
@@ -670,6 +696,12 @@ impl<C: Crypto> Connection<C> {
                 conn.events.push_back(Event::Closed(Reason::Local(close)));
                 conn.events.push_back(Event::Drained);
             }
+            if conn.tls.early() == Early::Offered {
+                conn.remembered = conn.tls.early_params().and_then(|encoded| params::decode(&encoded, false).ok());
+            }
+            if let Some(server) = &conn.remembered {
+                conn.streams.set_peer(server);
+            }
         }
         conn
     }
@@ -728,7 +760,7 @@ impl<C: Crypto> Connection<C> {
         let space = match level {
             Level::Initial => self.initial.take(),
             Level::Handshake => self.handshake.take(),
-            Level::OneRtt => None,
+            Level::ZeroRtt | Level::OneRtt => None,
         };
         let mut space = match space {
             Some(s) => s,

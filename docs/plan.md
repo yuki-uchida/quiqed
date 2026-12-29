@@ -50,7 +50,7 @@
 | 1、2 | `python interop/run.py`。2つの版とQuinn、noqの16通りの組み合わせと、転送中に経路を切る試験（Quinn以外の9通り）。`--mutate`は、成功したふりをするプログラムを見破れるかを試す |
 | 3 | `python spec/check.py rattle blood`。同じでたらめな入力に対する2つの版の答えも比べる |
 | 4 | `blood test --release`（`blood/`で）。モデルは`blood/model/`、両端のシミュレーションは`blood/simulation/`。どのモデルにも、規則を1つ抜いた版で壊れる例が見つかることを確かめる試験がある。`python interop/compare_engines.py`は、2つの版の接続の処理が1行ずつ同じ動きをするかを比べる |
-| 5 | `python rattle/prove.py`と`antt check proof`。わざと誤らせる`python rattle/prove.py --mutate`は1時間ほどかかるので`verify.py`に入れず、`rattle/proved/`か証明を変えたときに動かす。2026-12-29は65個すべてを断った |
+| 5 | `python rattle/prove.py`と`antt check proof`。わざと誤らせる`python rattle/prove.py --mutate`は1時間ほどかかるので`verify.py`に入れず、`rattle/proved/`か証明を変えたときに動かす。変えた所だけなら`--mutate seen`のように名前を足す。2026-12-29は、そのときの65個と、後から足した`seen`の7個をすべて断った |
 
 複数経路の仕様は、2026年11月に[RFC 10069](https://www.rfc-editor.org/rfc/rfc10069.html)になった。実装の元にしたdraft-21と比べ、フレームとエラーの番号、フレームの形、nonceの作り方、上限に違いはなかった。draftのIANAの章だけは読めていない。節の番号も同じなので、ソースのdraft-21という注釈はRFCの節として読める。
 
@@ -59,6 +59,6 @@
 上から順に進める。
 
 1. 速さ。手順は[スキル](../.agents/skills/tune-performance/SKILL.md)、記録は[bench/](../bench/README.md)。
-2. まだない機能: 0-RTT、次にECN。ECNを後に回すのは、Windowsで届いた印を読む方法がBloodにまだないため。読むには`WSARecvMsg`が要り、これは`WSAIoctl`が返す関数ポインターからしか呼べない。機能は2つの版でそろえるので、Rattle版だけには足さない。
+2. まだない機能: ECN。止まっているのは、Windowsで届いた印を読む方法がBloodにまだないため。読むには`WSARecvMsg`が要り、これは`WSAIoctl`が返す関数ポインターからしか呼べない。機能は2つの版でそろえるので、Rattle版だけには足さない。
 3. Windows x86-64以外での確認。OSに頼るのは`rattle/net/`の`random`、`segments`、`wait`と、`blood/net/segments`だけ。
 4. 暗号の専門家による監査。それまでは本番に使わない。

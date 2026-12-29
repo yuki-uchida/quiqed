@@ -97,6 +97,8 @@ priv fn conn_put_event(mut t: Trace, now: u64, is_server: bool, ev: quiqed.engin
     t.text(" side=")
     t.text(conn_side_name(is_server))
     match ev {
+        .Early => t.text(" kind=Early"),
+        .EarlyRefused => t.text(" kind=EarlyRefused"),
         .Connected => t.text(" kind=Connected"),
         .Closed(reason) => {
             t.text(" kind=Closed reason=")
@@ -216,7 +218,7 @@ priv fn conn_drain_events(
             .None => break,
         }
         match ev {
-            .Connected => {
+            .Connected | .Early => {
                 connected = true
             }
             _ => {}
@@ -479,6 +481,12 @@ priv struct ConnRunSpec {
     shrink: Option<(u64, u64)>
     // When a Retry packet arrives, before the server knows the client. 0 for none.
     retry_at: u64
+    // Early data: 0 for none, 1 if the server takes it, 2 if it takes none, 3 if it has seen the ClientHello
+    // before, and 4 if nobody answers whether it has.
+    early: u64
+    // The window and the streams of each kind that the client remembers.
+    known_window: u64
+    known_streams: u64
 }
 
 priv fn conn_spec_for(index: u64) -> ConnRunSpec {
@@ -546,6 +554,9 @@ priv fn conn_spec_for(index: u64) -> ConnRunSpec {
         limit1: 0,
         shrink: .None,
         retry_at: 0,
+        early: 0,
+        known_window: 0,
+        known_streams: 0,
     }
     if kind == 0 {
         s.window = if round % 2 == 0 { 1024 } else { 1 << 20 }
@@ -821,6 +832,36 @@ priv fn conn_spec_for(index: u64) -> ConnRunSpec {
         s.delay1 = 8_000
         s.bw1 = 1_000_000
         s.late = .Some((600_000, 900_000, 60_000))
+        s.until = 2_000_000
+    } else if kind >= 41 {
+        // What becomes of early data, the window and the streams that the client remembers, the loss and the
+        // jitter, when a Retry packet comes, and the datagrams.
+        let cases: [[u64; 7]; 10] = [
+            [1, 20_000, 1, 0, 0, 0, 0],
+            [1, 1 << 20, 64, 80, 6_000, 0, 900],
+            [2, 1 << 20, 64, 0, 0, 0, 900],
+            [2, 1 << 20, 64, 80, 6_000, 0, 0],
+            [3, 20_000, 1, 40, 3_000, 0, 900],
+            [4, 1 << 20, 64, 0, 0, 0, 0],
+            [1, 1 << 21, 64, 0, 0, 0, 0],
+            [1, 1 << 20, 65, 0, 0, 0, 0],
+            [1, 1 << 20, 64, 20, 3_000, 40_000, 900],
+            [3, 1 << 20, 64, 20, 3_000, 700_000, 0],
+        ]
+        let case = cases[kind - 41]
+        s.early = case[0]
+        s.known_window = case[1]
+        s.known_streams = case[2]
+        s.loss0 = case[3]
+        s.jitter0 = case[4]
+        s.retry_at = case[5]
+        s.datagram_size = case[6]
+        s.max_paths = 2
+        s.delay0 = 40_000
+        s.app_interval = 15_000
+        s.write_chunk = 12_000
+        s.bidi_len = 60_000
+        s.uni_len = 30_000
         s.until = 2_000_000
     } else if kind >= 39 {
         // The server asks for a proof of the address first, before or after the client has repeated itself.
@@ -2009,11 +2050,24 @@ priv fn conn_run_one(mut t: Trace, index: u64) {
     let cc = quiqed.engine.fake_crypto.FakeCrypto.new(.Client, move cp_wire, client_ids.original.view_of(), seed)
     let first = conn_cid_of(if spec.retry_at > 0 { 4 } else { 2 }, 8)
     let sc = quiqed.engine.fake_crypto.FakeCrypto.new(.Server, move sp_wire, first.view_of(), seed)
+    if spec.early > 0 {
+        let known = sp.clone()
+        known.initial_max_data = spec.known_window
+        known.initial_max_stream_data_bidi_remote = spec.known_window
+        known.initial_max_stream_data_uni = spec.known_window
+        known.initial_max_streams_bidi = spec.known_streams
+        known.initial_max_streams_uni = spec.known_streams
+        cc.offer_early(quiqed.engine.early.remembered(quiqed.engine.params.encode(known).view_of()) ?? Vec.new())
+        sc.takes_early = spec.early != 2
+    }
     let client = quiqed.engine.connection.Connection.client(move client_config, move cc, move client_ids, 0, 0)
     let server = quiqed.engine.connection.Connection.server(move server_config, move sc, move server_ids, 0, 0)
     let net = conn_net_new(spec)
     let c_app = conn_app_new(false, spec, seed)
     let s_app = conn_app_new(true, spec, seed)
+    // Nothing waits for the handshake; the application begins once more if its early data was refused.
+    c_app.connected = spec.early > 0
+    let begun_again = false
     let c_log = conn_timeout_log_new()
     let s_log = conn_timeout_log_new()
     let now = 0u64
@@ -2061,6 +2115,9 @@ priv fn conn_run_one(mut t: Trace, index: u64) {
             if to_server {
                 let before = conn_fingerprint(server)
                 server.receive(now, route, mut data)
+                if (spec.early == 1 || spec.early == 3) && server.tls.early() is .Asked(_) {
+                    server.answer_early(now, spec.early == 1)
+                }
                 let ec = conn_drain_events(mut t, now, true, mut server, mut s_app.connected)
                 let after = conn_fingerprint(server)
                 if ec > 0 || before != after {
@@ -2082,6 +2139,11 @@ priv fn conn_run_one(mut t: Trace, index: u64) {
                 }
                 conn_log_timeout(mut t, now, false, client, mut c_log)
             }
+        }
+        if c_app.connected && !begun_again && client.tls.early() is .Refused {
+            begun_again = true
+            c_app = conn_app_new(false, spec, seed)
+            c_app.connected = true
         }
         while now >= next_app {
             conn_app_tick(mut t, now, false, mut client, mut c_app, spec, mut c_log)
@@ -2204,6 +2266,17 @@ priv fn conn_run_one(mut t: Trace, index: u64) {
     t.nl()
     conn_put_state(mut t, now, false, client, c_app)
     conn_put_state(mut t, now, true, server, s_app)
+    if spec.early > 0 {
+        t.text("connection early run=")
+        t.num(index)
+        t.text(" again=")
+        t.boolean(begun_again)
+        t.text(" replayable=")
+        for id in s_app.recv {
+            t.boolean(server.replayable(id))
+        }
+        t.nl()
+    }
     t.text("connection choice run=")
     t.num(index)
     t.text(" paths=")
@@ -2217,7 +2290,7 @@ priv fn conn_run_one(mut t: Trace, index: u64) {
 
 pub fn Trace.trace_connection(mut t: Trace) {
     let index: u64 = 0
-    while index < 74 {
+    while index < 84 {
         conn_run_one(mut t, index)
         index += 1
     }

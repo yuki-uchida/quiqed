@@ -93,6 +93,8 @@ pub struct World {
     // When each side gave up each path: (server, path ID, time).
     abandoned: Vec<(bool, u32, u64)>
     cut_done: bool
+    // Early data, if the client offers it.
+    plan: Option<quiqed.simulation.early.Plan>
     pub failure: Option<(str, str)>
     pub done: bool
     pub seen: Seen
@@ -103,9 +105,17 @@ pub fn World.new(move s: quiqed.simulation.scenario.Scenario) -> World {
 }
 
 pub fn World.with_tls(move s: quiqed.simulation.scenario.Scenario, real: bool) -> World {
+    World.with_early(move s, real, .None)
+}
+
+pub fn World.with_early(
+    move s: quiqed.simulation.scenario.Scenario,
+    real: bool,
+    plan: Option<quiqed.simulation.early.Plan>,
+) -> World {
     let net = quiqed.simulation.net.Net.new(s)
-    let client = quiqed.simulation.host.Host.new(false, s, real)
-    let server = quiqed.simulation.host.Host.new(true, s, real)
+    let client = quiqed.simulation.host.Host.with_early(false, s, real, plan)
+    let server = quiqed.simulation.host.Host.with_early(true, s, real, plan)
     let step_at = if s.steps.len() > 0 { s.steps[0].gap } else { 0 }
     let deadline = s.faults
     let w = World {
@@ -128,6 +138,7 @@ pub fn World.with_tls(move s: quiqed.simulation.scenario.Scenario, real: bool) -
         quiet_from: .None,
         abandoned: Vec.new(),
         cut_done: false,
+        plan,
         failure: .None,
         done: false,
         seen: Seen {
@@ -398,7 +409,11 @@ priv fn World.deliver(mut w: World) {
     loop {
         let .Some(f) = w.net.pop(w.now) else { break }
         if f.to_server {
+            if w.retried(f.route, f.data.view_of()) {
+                continue
+            }
             w.server.conn.receive(w.now, f.route, mut f.data)
+            w.answer_early()
             let n = w.server.conn.stats().received_packets
             if n != w.received[1] {
                 w.received[1] = n
@@ -415,6 +430,36 @@ priv fn World.deliver(mut w: World) {
             }
             let _ = w.client.drain(w.now)
         }
+    }
+}
+
+// A server that asks for a proof of the address first answers the first Initial with a Retry,
+// as often as it comes.
+priv fn World.retried(mut w: World, route: u32, datagram: [u8]) -> bool {
+    if !(w.plan is .Some(p) && p.retry) || datagram.len() < 14 || datagram[0] & 0xf0 != 0xc0 {
+        return false
+    }
+    let original = quiqed.simulation.host.cid_of(2)
+    if !std.slice.eq(datagram[6..14], original.view_of()) {
+        return false
+    }
+    let token: Vec<u8> = Vec.filled(90, 7u8)
+    let packet = quiqed.engine.retry.write(
+        original.view_of(),
+        quiqed.simulation.host.cid_of(1).view_of(),
+        quiqed.simulation.host.cid_of(4).view_of(),
+        token.view_of(),
+        { d => quiqed.tls.retry.tag(d) },
+    )
+    w.net.emit(w.now, true, route, packet.view_of())
+    true
+}
+
+// What the server's record of seen ClientHellos would say.
+priv fn World.answer_early(mut w: World) {
+    let .Some(p) = w.plan else { return }
+    if w.server.conn.tls.early() is .Asked(_) && p.answer != .Unanswered {
+        w.server.conn.answer_early(w.now, p.answer == .Take)
     }
 }
 
@@ -553,6 +598,11 @@ priv fn side_problem(
         if streams.announced_data > streams.conn_consumed + s.conn_window {
             return .Some(("flow control", "${who} allows ${streams.announced_data} after consuming ${streams.conn_consumed}"))
         }
+    }
+    // A client that sends early data goes by what it remembers of the server's limits, which may
+    // be more than the server's now, until the handshake says what they are.
+    if h.early && h.conn.peer_params.is_none() {
+        return .None
     }
     for o in h.outs {
         let read = read_of(peer, o.id)

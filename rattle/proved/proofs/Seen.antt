@@ -1,0 +1,405 @@
+-- The goals of `src/seen.rt`: going over a part takes out what is outlived and nothing else, so that an ID that
+-- came is refused for as long as it is remembered.
+from RattleGenerated.Prelude use ThisTarget
+mod Seen ⦃this_target : ThisTarget⦄ where
+
+use Rattle.proved.crate.needs as needs
+from Rattle.proved.specs use Few, Full, Holds, Known, first_byte
+from Rattle.proved.types use seen-Seen
+from Rattle.alloc.specs.Vec use swap_remove
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from RattleGenerated.Prelude use false, ltb, true
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length, length-set, lengths, set, take
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- lists
+
+mod _ {A : Type 0} where
+  inside : (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ some x → i < length xs
+  inside [] _ _ found = absurd (grind only found)
+  inside (_ ∷ _) zero _ _ = grind only
+  inside (_ ∷ rest) (suc i) x found =
+    let smaller = inside rest i x found in grind only smaller
+
+  set_here : (xs : List A) (k : ℕ) (x : A) → k < length xs → get_elem? (set xs k x) k ≡ some x
+  set_here [] _ _ less = absurd (grind only less)
+  set_here (_ ∷ _) zero _ _ = refl
+  set_here (_ ∷ rest) (suc k) x less =
+    let smaller : k < length rest = grind only less in set_here rest k x smaller
+
+  set_there : (xs : List A) (k i : ℕ) (x : A) → (i ≡ k → ⊥) → get_elem? (set xs k x) i ≡ get_elem? xs i
+  set_there [] _ _ _ _ = refl
+  set_there (_ ∷ _) zero zero _ other = absurd (other refl)
+  set_there (_ ∷ _) zero (suc _) _ _ = refl
+  set_there (_ ∷ _) (suc _) zero _ _ = refl
+  set_there (_ ∷ rest) (suc k) (suc i) x other = set_there rest k i x λ same. other (ap suc same)
+
+  take_front : (xs : List A) (k i : ℕ) → i < k → get_elem? (take k xs) i ≡ get_elem? xs i
+  take_front _ zero _ less = absurd (omega only less)
+  take_front [] (suc _) _ _ = refl
+  take_front (_ ∷ _) (suc _) zero _ = refl
+  take_front (_ ∷ rest) (suc k) (suc i) less =
+    let smaller : i < k = omega less in take_front rest k i smaller
+
+  push_here : (xs : List A) (x : A) → get_elem? (xs ++ [ x ]) (length xs) ≡ some x
+  push_here [] _ = refl
+  push_here (_ ∷ rest) x = push_here rest x
+
+  push_keeps : (xs : List A) (x y : A) (i : ℕ) → get_elem? xs i ≡ some y → get_elem? (xs ++ [ x ]) i ≡ some y
+  push_keeps [] _ _ _ found = absurd (grind only found)
+  push_keeps (_ ∷ _) _ _ zero found = found
+  push_keeps (_ ∷ rest) x y (suc i) found = push_keeps rest x y i found
+
+  pushed : (xs : List A) (x y : A) (i : ℕ) → get_elem? (xs ++ [ x ]) i ≡ some y → (get_elem? xs i ≡ some y) ⊎ (y ≡ x)
+  pushed [] _ _ zero found = inr (grind only found)
+  pushed [] _ _ (suc _) found = absurd (grind only found)
+  pushed (_ ∷ _) _ _ zero found = inl found
+  pushed (_ ∷ rest) x y (suc i) found = pushed rest x y i found
+
+  swap_length : (xs : List A) (at : ℕ) (x : A) → at < length xs → length (swap_remove xs at x) + 1 ≡ length xs
+  swap_length xs at x less = omega lengths
+
+  -- Everything but the element at `at` is still there.
+  swap_keeps : (xs : List A) (at i : ℕ) (x y : A) → at < length xs → get_elem? xs i ≡ some y → (i ≡ at → ⊥)
+      → (j : ℕ) × (get_elem? (swap_remove xs at x) j ≡ some y)
+  swap_keeps xs at i x y less found other =
+    let last = length xs - 1 in
+    let moved = set xs at (get_or xs last x) in
+    let short : i < length xs = inside xs i y found in
+    by_bool (ltb i last)
+      (λ yes.
+        let front : i < last = grind only yes in
+        (i, take_front moved last i front ∙ set_there xs at i (get_or xs last x) other ∙ found))
+      λ no.
+        let equal : last ≡ i = grind only (no, short) in
+        let front : at < last =
+          by_bool (ltb at last) (λ yes. grind only yes)
+            λ not. absurd (other (grind only (not, less, equal))) in
+        let present : last < length xs = omega only (less) in
+        (at, take_front moved last at front ∙ set_here xs at (get_or xs last x) less
+          ∙ sym (get_elem?-eq-get_or xs x {n = last} present) ∙ ap (get_elem? xs) equal ∙ found)
+
+  -- Nothing new comes in, and only the place `at` changes.
+  swap_from : (xs : List A) (at i : ℕ) (x y : A) → at < length xs → get_elem? (swap_remove xs at x) i ≡ some y
+      → (j : ℕ) × (get_elem? xs j ≡ some y) × ((i ≡ at → ⊥) → j ≡ i)
+  swap_from xs at i x y less found =
+    let last = length xs - 1 in
+    let moved = set xs at (get_or xs last x) in
+    let short : i < length (take last moved) = inside (take last moved) i y found in
+    let front : i < last = omega (short, lengths) in
+    let there : get_elem? moved i ≡ some y = sym (take_front moved last i front) ∙ found in
+    by_bool (eqb i at)
+      (λ yes.
+        let equal : i ≡ at = grind only yes in
+        let present : last < length xs = omega only (less) in
+        let taken : get_elem? moved at ≡ some (get_or xs last x) = set_here xs at (get_or xs last x) less in
+        (last, get_elem?-eq-get_or xs x {n = last} present ∙ sym taken ∙ sym (ap (get_elem? moved) equal) ∙ there,
+          λ other. absurd (other equal)))
+      λ no.
+        let other : i ≡ at → ⊥ = λ same. absurd (grind only (no, same)) in
+        (i, sym (set_there xs at i (get_or xs last x) other) ∙ there, λ _. refl)
+
+-- Two lists that agree up to `i`, and there, agree up to the next place.
+longer : (xs ys : List ℕ) (i x : ℕ) → take i xs ≡ take i ys → get_elem? xs i ≡ some x → get_elem? ys i ≡ some x
+    → take (suc i) xs ≡ take (suc i) ys
+longer [] _ _ _ _ found _ = absurd (grind only found)
+longer (_ ∷ _) [] _ _ _ _ found = absurd (grind only found)
+longer (a ∷ _) (b ∷ _) zero x _ first second = let same : a ≡ b = grind only (first, second) in ap (λ v. [ v ]) same
+longer (a ∷ xs) (b ∷ ys) (suc i) x same first second =
+  let heads : a ≡ b = grind only same in
+  let tails : take i xs ≡ take i ys = grind only same in
+  λ at. heads at ∷ longer xs ys i x tails first second at
+
+-- ---- going over a part
+
+abbrev Entry : Type 0
+Entry = ℕ × List ℕ
+
+-- What the loop of `first` keeps, see Invariants.antt.
+abbrev Gone_over : (old part : List Entry) (at : ℕ) (id : List ℕ) (now : ℕ) → Type 0
+Gone_over old part at id now =
+    (at ≤ length part) × (length part ≤ length old)
+  × ((i until : ℕ) (other : List ℕ) → i < at → get_elem? part i ≡ some (until, other)
+      → (now < until) × (other ≡ id → ⊥))
+  × ((other : List ℕ) (t : ℕ) → now ≤ t → Holds old other t → Holds part other t)
+  × ((i : ℕ) (entry : Entry) → get_elem? part i ≡ some entry → (j : ℕ) × (get_elem? old j ≡ some entry))
+
+taken_out : (old part : List Entry) (at : ℕ) (id : List ℕ) (now : ℕ) (entry x : Entry)
+    → get_elem? part at ≡ some entry → entry.0 ≤ now
+    → Gone_over old part at id now → Gone_over old (swap_remove part at x) at id now
+taken_out old part at id now entry x here outlived (_, fits, before, kept, came) =
+  let less : at < length part = inside part at entry here in
+  let shorter = swap_length part at x less in
+  ( omega only (less, shorter)
+  , omega only (fits, shorter)
+  , (λ i until other early found.
+      let (j, there, still) = swap_from part at i x (until, other) less found in
+      let same : j ≡ i = still λ equal. absurd (omega only (equal, early)) in
+      before i until other early (sym (ap (get_elem? part) same) ∙ there))
+  , (λ other t late held.
+      let (i, until, found, alive) = kept other t late held in
+      let (j, there) = swap_keeps part at i x (until, other) less found λ equal.
+        let again : some (until, other) ≡ some entry = sym found ∙ ap (get_elem? part) equal ∙ here in
+        let ends : until ≡ entry.0 = grind only again in
+        absurd (omega only (ends, outlived, late, alive)) in
+      (j, until, there, alive))
+  , λ i other found. let (j, there, _) = swap_from part at i x other less found in came j other there )
+
+passed_by : (old part : List Entry) (at : ℕ) (id : List ℕ) (now : ℕ) (entry : Entry)
+    → get_elem? part at ≡ some entry → now < entry.0 → (entry.1 ≡ id → ⊥)
+    → Gone_over old part at id now → Gone_over old part (at + 1) id now
+passed_by old part at id now entry here alive differs (_, fits, before, kept, came) =
+  let less : at < length part = inside part at entry here in
+  ( omega only less
+  , fits
+  , (λ i until other early found.
+      by_bool (ltb i at)
+        (λ yes. before i until other (grind only yes) found)
+        λ no.
+          let equal : i ≡ at = grind only (no, early) in
+          let again : some (until, other) ≡ some entry = sym found ∙ ap (get_elem? part) equal ∙ here in
+          let ends : until ≡ entry.0 = grind only again in
+          let names : other ≡ entry.1 = grind only again in
+          (omega only (ends, alive), λ same. differs (sym names ∙ same)))
+  , kept
+  , came )
+
+-- ---- one part of all
+
+abbrev Parts : Type 0
+Parts = List (List Entry)
+
+starts_with : (id : List ℕ) (byte : ℕ) → get_elem? id 0 ≡ some byte → first_byte id ≡ byte
+starts_with [] _ found = absurd (grind only found)
+starts_with (_ ∷ _) _ found = grind only found
+
+few_after : (parts : Parts) (k : ℕ) (part : List Entry) → Few parts → length part ≤ 512 → Few (set parts k part)
+few_after parts k part few fits = record {
+  all = length-set parts k part ∙ few.all;
+  small = λ p other found.
+    by_bool (eqb p k)
+      (λ yes.
+        let equal : p ≡ k = grind only yes in
+        let stored : p < length parts = omega (inside (set parts k part) p other found, length-set parts k part) in
+        let here : get_elem? (set parts k part) k ≡ some part =
+          set_here parts k part (omega only (stored, equal)) in
+        let again : some other ≡ some part = sym found ∙ ap (get_elem? (set parts k part)) equal ∙ here in
+        let same : other ≡ part = grind only again in
+        subst (λ list. length list ≤ 512) (sym same) fits)
+      λ no.
+        let differs : p ≡ k → ⊥ = λ same. absurd (grind only (no, same)) in
+        few.small p other (sym (set_there parts k p part differs) ∙ found);
+}
+
+known_here : (parts : Parts) (k : ℕ) (old part : List Entry) (id : List ℕ) (t : ℕ)
+    → get_elem? parts k ≡ some old → first_byte id ≡ k → Holds part id t → Known (set parts k part) id t
+known_here parts k old part id t stood mine held =
+  (part, ap (get_elem? (set parts k part)) mine ∙ set_here parts k part (inside parts k old stood), held)
+
+known_there : (parts : Parts) (k : ℕ) (old : List Entry) (id : List ℕ) (t : ℕ)
+    → get_elem? parts k ≡ some old → first_byte id ≡ k → Known parts id t → Holds old id t
+known_there parts k old id t stood mine (part, found, held) =
+  let again : some part ≡ some old = sym found ∙ ap (get_elem? parts) mine ∙ stood in
+  let same : part ≡ old = grind only again in
+  subst (λ list. Holds list id t) same held
+
+known_after : (parts : Parts) (k : ℕ) (old part : List Entry) (id : List ℕ) (t : ℕ)
+    → get_elem? parts k ≡ some old → (Holds old id t → Holds part id t)
+    → Known parts id t → Known (set parts k part) id t
+known_after parts k old part id t stood keeps known =
+  by_bool (eqb (first_byte id) k)
+    (λ yes.
+      let mine : first_byte id ≡ k = grind only yes in
+      known_here parts k old part id t stood mine (keeps (known_there parts k old id t stood mine known)))
+    λ no.
+      let other : first_byte id ≡ k → ⊥ = λ same. absurd (grind only (no, same)) in
+      (known.0, set_there parts k (first_byte id) part other ∙ known.1, known.2)
+
+-- ---- the goals
+
+pub seen-impl-Seen-new-loop-parts-preserved {𝓁} : needs.seen-impl-Seen-new-loop-parts-preserved-goal {𝓁}
+seen-impl-Seen-new-loop-parts-preserved known =
+  let parts = known.loop-parts.parts in
+  let made : known.borrow-push.new ≡ parts ++ [ [] ] =
+    known.push.ensures.value ∙ ap (λ part. parts ++ [ part ]) known.new.ensures.value in
+  ( grind (made, lengths, known.loop-parts-test.is, known.len.ensures.value)
+  , λ p part found.
+      elim (pushed parts [] part p (sym (ap (λ list. get_elem? list p) made) ∙ found)) [
+        inl before ↦ known.loop-parts.invariant.1 p part before
+      | inr new ↦ new
+      ] )
+
+pub seen-same-loop-i-preserved {𝓁} : needs.seen-same-loop-i-preserved-goal {𝓁}
+seen-same-loop-i-preserved known =
+  let a = known.args.a.now in
+  let b = known.args.b.now in
+  let i = known.loop-i.i in
+  let next : known.i.result ≡ suc i = omega only known.i.is in
+  let bytes : some known.element-a.value ≡ some known.element-b.value = ap some known.if-a-b.is in
+  let goal : take (suc i) a ≡ take (suc i) b =
+    longer a b i known.element-a.value known.loop-i.invariant.1 known.element-a.is
+      (known.element-b.is ∙ sym bytes) in
+  (omega only (next, known.loop-i-test.is), subst (λ k. take k a ≡ take k b) (sym next) goal)
+
+pub seen-impl-Seen-first-loop-at-preserved {𝓁} : needs.seen-impl-Seen-first-loop-at-preserved-goal {𝓁}
+seen-impl-Seen-first-loop-at-preserved known =
+  let old = known.element-value.value in
+  let part = known.loop-at.part in
+  let at = known.loop-at.at in
+  let id = known.args.id.now in
+  let now = known.args.now in
+  let entry = known.element-value-2.value in
+  let inv : Gone_over old part at id now = known.loop-at.invariant in
+  let here : get_elem? part at ≡ some entry =
+    sym (ap (λ xs. get_elem? xs at) known.deref.ensures.value) ∙ known.element-value-2.is in
+  elim known.if-deref-now.branch [
+    inl way ↦
+      let x = way.swap_remove.result in
+      let made : known.if-deref-now.part ≡ swap_remove part at x = way.part-is ∙ way.swap_remove.ensures.rest in
+      subst (λ list. Gone_over old list known.if-deref-now.at id now) (sym made)
+        (subst (λ place. Gone_over old (swap_remove part at x) place id now) (sym way.at-is)
+          (taken_out old part at id now entry x here way.if-deref-now.is inv))
+  | inr way ↦
+      let again : get_elem? part at ≡ some way.element-value-3.value =
+        sym (ap (λ xs. get_elem? xs at) way.deref-else-deref-now.ensures.value) ∙ way.element-value-3.is in
+      let twice : some way.element-value-3.value ≡ some entry = sym again ∙ here in
+      let names : way.element-value-3.value.1 ≡ entry.1 = grind only twice in
+      let differs : entry.1 ≡ id → ⊥ = λ same. way.same.ensures.other way.if-same.is (names ∙ same) in
+      subst (λ list. Gone_over old list known.if-deref-now.at id now) (sym way.part-is)
+        (subst (λ place. Gone_over old part place id now) (sym (way.at-is ∙ way.at.is))
+          (passed_by old part at id now entry here way.if-deref-now.is differs inv))
+  ]
+
+-- ---- how `first` ends
+
+-- The borrow of one part, seen from all of them: what it was, and what `first` leaves behind.
+standing : {lent parts : Parts} {k : ℕ} {old : List Entry} → lent ≡ parts → get_elem? lent k ≡ some old
+    → get_elem? parts k ≡ some old
+standing {k = k} same found = sym (ap (λ list. get_elem? list k) same) ∙ found
+
+left_behind : {self : seen-Seen} {parts made lent back : Parts} {k : ℕ} {new part : List Entry}
+    → self ≡ record { parts = made } → lent ≡ parts → back ≡ made → back ≡ set lent k new → new ≡ part
+    → self.parts ≡ set parts k part
+left_behind {k = k} {new = new} {part = part} is before after changed same =
+  ap (λ s. s.parts) is ∙ sym after ∙ changed ∙ ap (λ list. set list k new) before ∙ ap (set _ k) same
+
+mod _ {parts : Parts} {k : ℕ} {old part : List Entry} {id : List ℕ} {now at : ℕ}
+    (stood : get_elem? parts k ≡ some old) (mine : first_byte id ≡ k) (over : Gone_over old part at id now) where
+
+  unknown_at_end : length part ≤ at → Known parts id now → ⊥
+  unknown_at_end done known =
+    let (i, until, found, _) = over.3 id now (omega) (known_there parts k old id now stood mine known) in
+    let short : i < length part = inside part i (until, id) found in
+    (over.2 i until id (omega only (short, done)) found).1 refl
+
+  full_at_end : length part ≤ at → 512 ≤ length part → length old ≤ 512 → Full (set parts k part) id now
+  full_at_end done many few =
+    ( part
+    , ap (get_elem? (set parts k part)) mine ∙ set_here parts k part (inside parts k old stood)
+    , omega only (many, few, over.1)
+    , λ i until other found.
+        let short : i < length part = inside part i (until, other) found in
+        (over.2 i until other (omega only (short, done)) found).0 )
+
+  others_kept : (other : List ℕ) (t : ℕ) → now ≤ t → Known parts other t → Known (set parts k part) other t
+  others_kept other t late = known_after parts k old part other t stood (over.3 other t late)
+
+  others_kept_beside : (entry : Entry) (other : List ℕ) (t : ℕ) → now ≤ t → Known parts other t
+      → Known (set parts k (part ++ [ entry ])) other t
+  others_kept_beside entry other t late = known_after parts k old (part ++ [ entry ]) other t stood λ held.
+    let (i, until, found, alive) = over.3 other t late held in
+    (i, until, push_keeps part entry (until, other) i found, alive)
+
+  remembered : (until t : ℕ) → t < until → Known (set parts k (part ++ [ (until, id) ])) id t
+  remembered until t alive = known_here parts k old (part ++ [ (until, id) ]) id t stood mine
+    (length part, until, push_here part (until, id), alive)
+
+pub seen-impl-Seen-first-returns-then-same-clause-sound {𝓁} : needs.seen-impl-Seen-first-returns-then-same-clause-sound-goal {𝓁}
+seen-impl-Seen-first-returns-then-same-clause-sound known =
+  let stood = standing known.deref_mut.ensures.before known.element-value.is in
+  let left = left_behind known.end-self known.deref_mut.ensures.before known.deref_mut.ensures.after
+      known.end-value known.end-part in
+  let fits : length known.loop-at.part ≤ 512 = omega only (known.loop-at.invariant.1, known.requires.sound.small known.element-id.value known.element-value.value stood) in
+  subst Few (sym left) (few_after _ _ _ known.requires.sound fits)
+
+pub seen-impl-Seen-first-returns-then-same-clause-kept {𝓁} : needs.seen-impl-Seen-first-returns-then-same-clause-kept-goal {𝓁}
+seen-impl-Seen-first-returns-then-same-clause-kept known =
+  let stood = standing known.deref_mut.ensures.before known.element-value.is in
+  let mine = starts_with known.args.id.now known.element-id.value known.element-id.is in
+  let left = left_behind known.end-self known.deref_mut.ensures.before known.deref_mut.ensures.after
+      known.end-value known.end-part in
+  λ other t late before.
+    subst (λ all. Known all other t) (sym left) (others_kept stood mine known.loop-at.invariant other t late before)
+
+pub seen-impl-Seen-first-returns-then-len-ge512-clause-sound {𝓁} : needs.seen-impl-Seen-first-returns-then-len-ge512-clause-sound-goal {𝓁}
+seen-impl-Seen-first-returns-then-len-ge512-clause-sound known =
+  let stood = standing known.deref_mut.ensures.before known.element-value.is in
+  let left = left_behind known.end-self known.deref_mut.ensures.before known.deref_mut.ensures.after
+      known.end-value known.end-part in
+  let fits : length known.loop-at.part ≤ 512 = omega only (known.loop-at.invariant.1, known.requires.sound.small known.element-id.value known.element-value.value stood) in
+  subst Few (sym left) (few_after _ _ _ known.requires.sound fits)
+
+pub seen-impl-Seen-first-returns-then-len-ge512-clause-kept {𝓁} : needs.seen-impl-Seen-first-returns-then-len-ge512-clause-kept-goal {𝓁}
+seen-impl-Seen-first-returns-then-len-ge512-clause-kept known =
+  let stood = standing known.deref_mut.ensures.before known.element-value.is in
+  let mine = starts_with known.args.id.now known.element-id.value known.element-id.is in
+  let left = left_behind known.end-self known.deref_mut.ensures.before known.deref_mut.ensures.after
+      known.end-value known.end-part in
+  λ other t late before.
+    subst (λ all. Known all other t) (sym left) (others_kept stood mine known.loop-at.invariant other t late before)
+
+pub seen-impl-Seen-first-returns-then-len-ge512-clause-otherwise {𝓁} : needs.seen-impl-Seen-first-returns-then-len-ge512-clause-otherwise-goal {𝓁}
+seen-impl-Seen-first-returns-then-len-ge512-clause-otherwise known =
+  let stood = standing known.deref_mut.ensures.before known.element-value.is in
+  let mine = starts_with known.args.id.now known.element-id.value known.element-id.is in
+  let left = left_behind known.end-self known.deref_mut.ensures.before known.deref_mut.ensures.after
+      known.end-value known.end-part in
+  let done : length known.loop-at.part ≤ known.loop-at.at =
+    omega only (known.len.ensures.value, known.loop-at-test.is) in
+  let many : 512 ≤ length known.loop-at.part = omega only (known.len-2.ensures.value, known.if-len-ge512.is) in
+  let few = known.requires.sound.small known.element-id.value known.element-value.value stood in
+  λ _. inr (subst (λ all. Full all known.args.id.now known.args.now) (sym left)
+    (full_at_end stood mine known.loop-at.invariant done many few))
+
+pub seen-impl-Seen-first-returns-clause-sound {𝓁} : needs.seen-impl-Seen-first-returns-clause-sound-goal {𝓁}
+seen-impl-Seen-first-returns-clause-sound known =
+  let stood = standing known.deref_mut.ensures.before known.element-value.is in
+  let left = left_behind known.end-self known.deref_mut.ensures.before known.deref_mut.ensures.after
+      known.end-value known.push.ensures.value in
+  let entry : Entry = (known.saturating_add.result, known.args.id.now) in
+  let fits : length (known.loop-at.part ++ [ entry ]) ≤ 512 =
+    omega (lengths, known.len-2.ensures.value, known.if-len-ge512.is) in
+  subst Few (sym left) (few_after _ _ _ known.requires.sound fits)
+
+pub seen-impl-Seen-first-returns-clause-once {𝓁} : needs.seen-impl-Seen-first-returns-clause-once-goal {𝓁}
+seen-impl-Seen-first-returns-clause-once known =
+  let stood = standing known.deref_mut.ensures.before known.element-value.is in
+  let mine = starts_with known.args.id.now known.element-id.value known.element-id.is in
+  let done : length known.loop-at.part ≤ known.loop-at.at =
+    omega only (known.len.ensures.value, known.loop-at-test.is) in
+  λ before. absurd (unknown_at_end stood mine known.loop-at.invariant done before)
+
+pub seen-impl-Seen-first-returns-clause-remembered {𝓁} : needs.seen-impl-Seen-first-returns-clause-remembered-goal {𝓁}
+seen-impl-Seen-first-returns-clause-remembered known =
+  let stood = standing known.deref_mut.ensures.before known.element-value.is in
+  let mine = starts_with known.args.id.now known.element-id.value known.element-id.is in
+  let left = left_behind known.end-self known.deref_mut.ensures.before known.deref_mut.ensures.after
+      known.end-value known.push.ensures.value in
+  λ t _ soon small.
+    let alive : t < known.saturating_add.result = grind (known.saturating_add.ensures.value, soon, small) in
+    subst (λ all. Known all known.args.id.now t) (sym left) (remembered stood mine known.loop-at.invariant _ t alive)
+
+pub seen-impl-Seen-first-returns-clause-kept {𝓁} : needs.seen-impl-Seen-first-returns-clause-kept-goal {𝓁}
+seen-impl-Seen-first-returns-clause-kept known =
+  let stood = standing known.deref_mut.ensures.before known.element-value.is in
+  let mine = starts_with known.args.id.now known.element-id.value known.element-id.is in
+  let left = left_behind known.end-self known.deref_mut.ensures.before known.deref_mut.ensures.after
+      known.end-value known.push.ensures.value in
+  λ other t late before.
+    subst (λ all. Known all other t) (sym left)
+      (others_kept_beside stood mine known.loop-at.invariant _ other t late before)

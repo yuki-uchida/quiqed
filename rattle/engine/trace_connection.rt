@@ -2,7 +2,8 @@
 // same seeded LCG as the other trace groups. Ported line for line to
 // blood/trace/connection.blood.
 use super::connection::{Close, Config, Connection, DatagramError, Event, Ids, PathStats, Reason, Stats};
-use super::crypto::{Crypto, Side};
+use super::crypto::{Crypto, Early, Side};
+use super::early::remembered;
 use super::fake_crypto::FakeCrypto;
 use super::params;
 use super::retry;
@@ -102,6 +103,8 @@ pub fn put_event(out: &mut String, now: u64, is_server: bool, ev: Event) {
     out.push_str(" side=");
     out.push_str(side_name(is_server));
     match ev {
+        Event::Early => out.push_str(" kind=Early"),
+        Event::EarlyRefused => out.push_str(" kind=EarlyRefused"),
         Event::Connected => out.push_str(" kind=Connected"),
         Event::Closed(reason) => {
             out.push_str(" kind=Closed reason=");
@@ -207,7 +210,7 @@ fn drain_events(
     let mut count = 0u64;
     while let Some(ev) = conn.event() {
         match ev {
-            Event::Connected => { *connected = true; }
+            Event::Connected | Event::Early => { *connected = true; }
             _ => {}
         }
         put_event(out, now, is_server, ev);
@@ -428,6 +431,12 @@ struct RunSpec {
     shrink: Option<(u64, u64)>,
     // When a Retry packet arrives, before the server knows the client. 0 for none.
     retry_at: u64,
+    // Early data: 0 for none, 1 if the server takes it, 2 if it takes none, 3 if it has seen the ClientHello
+    // before, and 4 if nobody answers whether it has.
+    early: u64,
+    // The window and the streams of each kind that the client remembers.
+    known_window: u64,
+    known_streams: u64,
 }
 
 fn spec_for(index: u64) -> RunSpec {
@@ -495,6 +504,9 @@ fn spec_for(index: u64) -> RunSpec {
         limit1: 0,
         shrink: None,
         retry_at: 0,
+        early: 0,
+        known_window: 0,
+        known_streams: 0,
     };
     if kind == 0 {
         s.window = if round % 2 == 0 { 1024 } else { 1 << 20 };
@@ -770,6 +782,36 @@ fn spec_for(index: u64) -> RunSpec {
         s.delay1 = 8_000;
         s.bw1 = 1_000_000;
         s.late = Some((600_000, 900_000, 60_000));
+        s.until = 2_000_000;
+    } else if kind >= 41 {
+        // What becomes of early data, the window and the streams that the client remembers, the loss and the
+        // jitter, when a Retry packet comes, and the datagrams.
+        let cases: [[u64; 7]; 10] = [
+            [1, 20_000, 1, 0, 0, 0, 0],
+            [1, 1 << 20, 64, 80, 6_000, 0, 900],
+            [2, 1 << 20, 64, 0, 0, 0, 900],
+            [2, 1 << 20, 64, 80, 6_000, 0, 0],
+            [3, 20_000, 1, 40, 3_000, 0, 900],
+            [4, 1 << 20, 64, 0, 0, 0, 0],
+            [1, 1 << 21, 64, 0, 0, 0, 0],
+            [1, 1 << 20, 65, 0, 0, 0, 0],
+            [1, 1 << 20, 64, 20, 3_000, 40_000, 900],
+            [3, 1 << 20, 64, 20, 3_000, 700_000, 0],
+        ];
+        let case = cases[(kind - 41) as usize];
+        s.early = case[0];
+        s.known_window = case[1];
+        s.known_streams = case[2];
+        s.loss0 = case[3];
+        s.jitter0 = case[4];
+        s.retry_at = case[5];
+        s.datagram_size = case[6];
+        s.max_paths = 2;
+        s.delay0 = 40_000;
+        s.app_interval = 15_000;
+        s.write_chunk = 12_000;
+        s.bidi_len = 60_000;
+        s.uni_len = 30_000;
         s.until = 2_000_000;
     } else if kind >= 39 {
         // The server asks for a proof of the address first, before or after the client has repeated itself.
@@ -1841,13 +1883,26 @@ fn run_one(out: &mut String, lcg: &mut Lcg, index: u64) {
     let server_config = make_config(&spec);
     let cp = client_config.params_for(Side::Client, &client_ids);
     let sp = server_config.params_for(Side::Server, &server_ids);
-    let cc = FakeCrypto::new(Side::Client, params::encode(&cp), &client_ids.original, seed);
-    let sc = FakeCrypto::new(Side::Server, params::encode(&sp), renamed.as_ref().unwrap_or(&server_ids.original), seed);
+    let mut cc = FakeCrypto::new(Side::Client, params::encode(&cp), &client_ids.original, seed);
+    let mut sc = FakeCrypto::new(Side::Server, params::encode(&sp), renamed.as_ref().unwrap_or(&server_ids.original), seed);
+    if spec.early > 0 {
+        let mut known = sp.clone();
+        known.initial_max_data = spec.known_window;
+        known.initial_max_stream_data_bidi_remote = spec.known_window;
+        known.initial_max_stream_data_uni = spec.known_window;
+        known.initial_max_streams_bidi = spec.known_streams;
+        known.initial_max_streams_uni = spec.known_streams;
+        cc.offer_early(remembered(&params::encode(&known)).unwrap_or(Vec::new()));
+        sc.takes_early = spec.early != 2;
+    }
     let mut client = Connection::client(client_config, cc, client_ids, 0, 0);
     let mut server = Connection::server(server_config, sc, server_ids, 0, 0);
     let mut net = Net::new(&spec);
     let mut c_app = App::new(false, &spec, seed);
     let mut s_app = App::new(true, &spec, seed);
+    // Nothing waits for the handshake; the application begins once more if its early data was refused.
+    c_app.connected = spec.early > 0;
+    let mut begun_again = false;
     let mut c_log = TimeoutLog::new();
     let mut s_log = TimeoutLog::new();
     let mut now = 0u64;
@@ -1889,6 +1944,9 @@ fn run_one(out: &mut String, lcg: &mut Lcg, index: u64) {
                 let hash = fnv_update(fnv_init(), &data);
                 let route = f.route;
                 server.receive(now, route, &mut data);
+                if let (1 | 3, Early::Asked(_)) = (spec.early, server.tls.early()) {
+                    server.answer_early(now, spec.early == 1);
+                }
                 let ec = drain_events(out, now, true, &mut server, &mut s_app.connected);
                 let after = fingerprint(&server);
                 if ec > 0 || before != after {
@@ -1929,6 +1987,11 @@ fn run_one(out: &mut String, lcg: &mut Lcg, index: u64) {
                 }
                 log_timeout(out, now, false, &client, &mut c_log);
             }
+        }
+        if c_app.connected && !begun_again && client.tls.early() == Early::Refused {
+            begun_again = true;
+            c_app = App::new(false, &spec, seed);
+            c_app.connected = true;
         }
         while now >= next_app {
             one_app(out, now, false, &mut client, &mut c_app, &spec, &mut c_log);
@@ -2029,6 +2092,17 @@ fn run_one(out: &mut String, lcg: &mut Lcg, index: u64) {
     out.push('\n');
     put_state(out, now, false, &mut client, &c_app);
     put_state(out, now, true, &mut server, &s_app);
+    if spec.early > 0 {
+        out.push_str("connection early run=");
+        put_u64(out, index);
+        out.push_str(" again=");
+        put_bool(out, begun_again);
+        out.push_str(" replayable=");
+        for id in &s_app.recv {
+            put_bool(out, server.replayable(*id));
+        }
+        out.push('\n');
+    }
     out.push_str("connection choice run=");
     put_u64(out, index);
     out.push_str(" paths=");
@@ -2042,7 +2116,7 @@ fn run_one(out: &mut String, lcg: &mut Lcg, index: u64) {
 
 pub fn trace_connection(out: &mut String, lcg: &mut Lcg) {
     let mut index = 0u64;
-    while index < 74 {
+    while index < 84 {
         run_one(out, lcg, index);
         index += 1;
     }

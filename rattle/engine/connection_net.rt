@@ -1,9 +1,9 @@
 // A simulated network with two connections for the checks: loss, duplication,
 // jitter, bandwidth, address changes and forged datagrams, all from one seed.
-use super::connection::{Close, Config, Connection, Event, Ids, Reason};
-use super::crypto::Side;
+use super::connection::{Close, Config, Connection, Event, Ids, Reason, SpaceId};
+use super::crypto::{Crypto, Early, Level, Side};
 use super::fake_crypto::FakeCrypto;
-use super::{params, streams};
+use super::{early, packet, params, streams};
 use std::collections::BTreeMap;
 
 // One link per route for multipath tests: delay, jitter, loss and duplication per thousand,
@@ -103,6 +103,35 @@ pub fn pair(seed: u64) -> Pair {
     pair_with(config(seed), config(seed), seed)
 }
 
+// The client sends early data, for which it remembers the server's parameters as `before` gives them.
+pub fn early_pair(before: &Config, client: Config, server: Config, takes: bool, seed: u64) -> Pair {
+    early_pair_with_ids(before, client, server, takes, seed, [8; 3])
+}
+
+// Connection IDs of the given lengths: the client's, the one it makes up for the server, and the server's.
+pub fn early_pair_with_ids(
+    before: &Config,
+    client: Config,
+    server: Config,
+    takes: bool,
+    seed: u64,
+    lengths: [usize; 3],
+) -> Pair {
+    let ids = Ids { local: cid(8, 8), original: cid(9, 8), retry: None, peer: None };
+    let remembered = early::remembered(&params::encode(&before.params_for(Side::Server, &ids))).unwrap();
+    let (own_cid, first, server_cid) = (cid(1, lengths[0]), cid(2, lengths[1]), cid(3, lengths[2]));
+    let ids = Ids { local: own_cid.clone(), original: first.clone(), retry: None, peer: None };
+    let own = params::encode(&client.params_for(Side::Client, &ids));
+    let mut crypto = FakeCrypto::new(Side::Client, own, &ids.original, seed);
+    crypto.offer_early(remembered);
+    let client = Connection::client(client, crypto, ids, 0, 0);
+    let ids = Ids { local: server_cid, original: first, retry: None, peer: Some(own_cid) };
+    let own = params::encode(&server.params_for(Side::Server, &ids));
+    let mut crypto = FakeCrypto::new(Side::Server, own, &ids.original, seed);
+    crypto.takes_early = takes;
+    Pair { client, server: Connection::server(server, crypto, ids, 0, 0) }
+}
+
 pub struct Rng {
     pub s: u64,
 }
@@ -147,6 +176,8 @@ pub struct Net {
     pub loss: u64,
     pub dup: u64,
     pub bandwidth: u64,
+    // What the server hears of a ClientHello with early data.
+    pub first_hello: bool,
     pub client_route: u32,
     pub dead_routes: Vec<u32>,
     pub drop_nth: Option<u64>,
@@ -189,6 +220,7 @@ impl Net {
             loss: 0,
             dup: 0,
             bandwidth: 0,
+            first_hello: true,
             client_route: 0,
             dead_routes: Vec::new(),
             drop_nth: None,
@@ -612,6 +644,9 @@ pub fn run_net<A: App>(p: &mut Pair, net: &mut Net, now: &mut u64, until: u64, a
                 net.datagrams_to_server += 1;
                 net.bytes_to_server += len;
                 p.server.receive(*now, f.route, &mut data);
+                if let Early::Asked(_) = p.server.tls.early() {
+                    p.server.answer_early(*now, net.first_hello);
+                }
                 wake(net, true, *now);
             } else {
                 net.datagrams_to_client += 1;
@@ -810,6 +845,8 @@ pub fn run_net<A: App>(p: &mut Pair, net: &mut Net, now: &mut u64, until: u64, a
 }
 
 pub struct EvLog {
+    pub early: u32,
+    pub early_refused: u32,
     pub connected: u32,
     pub closed: u32,
     pub drained: u32,
@@ -826,6 +863,8 @@ pub struct EvLog {
 impl EvLog {
     pub fn new() -> Self {
         Self {
+            early: 0,
+            early_refused: 0,
             connected: 0,
             closed: 0,
             drained: 0,
@@ -851,6 +890,8 @@ impl EvLog {
 pub fn collect(conn: &mut Connection<FakeCrypto>, log: &mut EvLog) {
     while let Some(ev) = conn.event() {
         match ev {
+            Event::Early => log.early += 1,
+            Event::EarlyRefused => log.early_refused += 1,
             Event::Connected => log.connected += 1,
             Event::Closed(reason) => {
                 log.closed += 1;
@@ -940,6 +981,8 @@ impl BulkApp {
                         *opened = conn.streams().accept(streams::Dir::Bi);
                     }
                 }
+                Event::Early => log.early += 1,
+                Event::EarlyRefused => log.early_refused += 1,
                 Event::Connected => log.connected += 1,
                 Event::Closed(reason) => {
                     log.closed += 1;
@@ -1011,8 +1054,14 @@ impl BulkApp {
 
 impl App for BulkApp {
     fn pump(&mut self, p: &mut Pair, _now: u64) {
+        let refused = self.client_log.early_refused;
         BulkApp::drain_events(&mut p.client, &mut self.client_log, &mut self.client_recv);
         BulkApp::drain_events(&mut p.server, &mut self.server_log, &mut self.server_recv);
+        if self.client_log.early_refused > refused {
+            self.client_stream = None;
+            self.client_off = 0;
+            self.client_fin = false;
+        }
         if self.client_stream.is_none() {
             self.client_stream = p.client.streams().open(streams::Dir::Bi);
         }
@@ -1045,5 +1094,61 @@ impl App for BulkApp {
             &mut self.client_got,
             &mut self.client_done,
         );
+    }
+}
+
+// A packet with the given payload, sealed with the sender's own keys. It uses up a number.
+pub fn crafted(
+    from: &mut Connection<FakeCrypto>,
+    level: Level,
+    token: &[u8],
+    payload: &[u8],
+) -> Vec<u8> {
+    let (kind, id) = match level {
+        Level::Initial => (packet::PacketType::Initial, SpaceId::Initial),
+        Level::ZeroRtt => (packet::PacketType::ZeroRtt, SpaceId::Path(0)),
+        Level::Handshake => (
+            packet::PacketType::Handshake,
+            SpaceId::Handshake,
+        ),
+        Level::OneRtt => (packet::PacketType::Short, SpaceId::Path(0)),
+    };
+    let space = from.space_mut(id).unwrap();
+    let pn = space.sent.next_pn().unwrap();
+    space.sent.skip();
+    let dcid = match from.paths.get(&0).unwrap().remote_ids.current() {
+        Some(id) => id.to_vec(),
+        None => from.ids.original.clone(),
+    };
+    let short = kind == packet::PacketType::Short;
+    let scid = if short {
+        Vec::new()
+    } else {
+        from.ids.local.clone()
+    };
+    let params = packet::HeaderParams {
+        kind,
+        dcid: &dcid,
+        scid: &scid,
+        token,
+        spin: false,
+        key_phase: short && from.tls.key_phase(),
+    };
+    let mut buf = vec![0u8; 1300];
+    let mut writer = packet::begin(&mut buf, &params, pn, 4, payload.len(), 16).unwrap();
+    writer.write(payload).unwrap();
+    let pn_offset = writer.pn_offset();
+    let end = writer.finish();
+    buf.truncate(end - 16);
+    assert!(from.tls.seal(level, None, pn, pn_offset, &mut buf));
+    buf
+}
+
+pub fn local_close(conn: &mut Connection<FakeCrypto>) -> Option<u64> {
+    let mut log = EvLog::new();
+    collect(conn, &mut log);
+    match log.reason {
+        Some(Reason::Local(c)) => Some(c.code),
+        _ => None,
     }
 }

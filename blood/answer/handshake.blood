@@ -1,6 +1,6 @@
 namespace quiqed.answer.handshake
 
-// The group `handshake` of spec/README.md, with resumption.
+// The group `handshake` of spec/README.md, with resumption and early data.
 
 /// The random bytes of a question, as spec/README.md says how they come from its seed.
 priv struct Seeded {
@@ -90,6 +90,8 @@ priv fn written(mut tls: quiqed.tls.session.Tls<Seeded>, mut line: Vec<u8>) {
     while tls.write() is .Some((at, bytes)) {
         match at {
             .Initial => line.push('0'),
+            // Nothing of a handshake goes in packets of early data.
+            .ZeroRtt => line.push('e'),
             .Handshake => line.push('1'),
             .OneRtt => line.push('2'),
         }
@@ -119,8 +121,9 @@ priv fn learned(mut line: Vec<u8>, value: Option<Vec<u8>>) {
     }
 }
 
-// A session of a client as one word, as the question gives its parts.
-priv fn session(mut line: Vec<u8>, s: quiqed.tls.session.Session) {
+// A session of a client as one word, as the question gives its parts; `early` for the kinds of
+// early data, which give two more.
+priv fn session(mut line: Vec<u8>, s: quiqed.tls.session.Session, early: bool) {
     let code = s.suite.code()
     push(mut line, [(code >> 8).to_u8(), code.to_u8()])
     line.push(':')
@@ -134,32 +137,112 @@ priv fn session(mut line: Vec<u8>, s: quiqed.tls.session.Session) {
         }
         push(mut line, s.chain[i].view_of())
     }
+    if early {
+        line.push(':')
+        match s.early {
+            .Some(kept) => {
+                push(mut line, kept.alpn.view_of())
+                line.push(':')
+                push(mut line, kept.params.view_of())
+            }
+            .None => text(mut line, "-:-"),
+        }
+    }
 }
 
-// The answer of the resume kinds says after the first packet whether the connection was resumed,
-// and a client then what sessions it got.
+priv fn state_of(early: quiqed.engine.crypto.Early) -> str {
+    match early {
+        .None => "none",
+        .Offered => "offered",
+        .Asked(_) => "asked",
+        .Accepted => "accepted",
+        .Refused => "refused",
+    }
+}
+
+// The question of a server whether early data is new, written once, before what it then writes.
+priv fn asked(tls: quiqed.tls.session.Tls<Seeded>, mut line: Vec<u8>, mut already: bool) {
+    if !already && tls.early() is .Asked(id) {
+        already = true
+        text(mut line, "a:")
+        push(mut line, id)
+        line.push(' ')
+    }
+}
+
+// The first packet, to seal or to open: a short header, or the long one of early data.
+priv fn first_packet(early: bool) -> Vec<u8> {
+    let packet: Vec<u8> = []
+    if early {
+        packet.push_bytes([0xd3u8, 0, 0, 0, 1, 8, 7, 7, 7, 7, 7, 7, 7, 7, 8, 9, 9, 9, 9, 9, 9, 9, 9, 0x40, 0x24])
+    } else {
+        packet.push_bytes([0x43u8, 7, 7, 7, 7, 7, 7, 7, 7])
+    }
+    packet.push_bytes([1u8, 2, 3, 4])
+    for i in 0u8..16 {
+        packet.push(i)
+    }
+    packet
+}
+
+// An arrival `e:`: on a client a packet of early data to seal, on a server one to open.
+priv fn early_packet(mut tls: quiqed.tls.session.Tls<Seeded>, mut line: Vec<u8>, client: bool, word: str) {
+    text(mut line, "e:")
+    if client {
+        let packet = first_packet(true)
+        if tls.seal(.ZeroRtt, .None, 0x0102_0304, 25, mut packet) {
+            push(mut line, packet.view_of())
+        } else {
+            line.push('-')
+        }
+    } else {
+        let packet = quiqed.answer.hex(word[2..].clone())
+        match tls.open(.ZeroRtt, .None, .None, 25, mut packet.view_of_mut()) {
+            .Some(opened) => push(mut line, packet[..opened.end]),
+            .None => line.push('-'),
+        }
+    }
+    line.push(' ')
+}
+
+// The answer of the resume and early kinds says after the first packet whether the connection
+// was resumed, then for early data what became of it, and a client then what sessions it got.
 priv fn run(
     mut tls: quiqed.tls.session.Tls<Seeded>,
     words: Vec<str>,
     first: u64,
+    client: bool,
     resume: bool,
+    early: bool,
 ) -> quiqed.answer.Answer {
     let line: Vec<u8> = []
     written(mut tls, mut line)
     let refused: u64 = 0
+    let told = false
     for i in first..words.len() {
         let word = words[i]
         if word.len() < 2 || word.byte(1) != ':' {
             return .Unknown
         }
-        let .Some(at) = level(word.byte(0)) else { return .Unknown }
+        let kind = word.byte(0)
+        if resume && kind == 'e' {
+            text(mut line, "/ ")
+            early_packet(mut tls, mut line, client, word)
+            continue
+        }
         refused = try {
-            tls.read(at, quiqed.answer.hex(word[2..].clone()))?
+            if resume && kind == 'a' {
+                tls.decide_early(word[2..] == "01")?
+            } else {
+                let .Some(at) = level(kind) else { return .Unknown }
+                tls.read(at, quiqed.answer.hex(word[2..].clone()))?
+            }
             0
         } catch {
             e => e.code
         }
         text(mut line, "/ ")
+        asked(tls, mut line, mut told)
         written(mut tls, mut line)
         if refused != 0 {
             break
@@ -175,10 +258,7 @@ priv fn run(
     learned(mut line, tls.peer_params())
     learned(mut line, tls.server_name())
     if refused == 0 && !tls.handshaking() {
-        let packet: Vec<u8> = [0x43, 7, 7, 7, 7, 7, 7, 7, 7, 1, 2, 3, 4]
-        for i in 0u8..16 {
-            packet.push(i)
-        }
+        let packet = first_packet(false)
         let _ = tls.seal(.OneRtt, .None, 0x0102_0304, 9, mut packet)
         learned(mut line, .Some(packet))
     } else {
@@ -186,17 +266,22 @@ priv fn run(
     }
     if resume {
         text(mut line, if tls.resumed() { " yes" } else { " no" })
+        if early {
+            line.push(' ')
+            text(mut line, state_of(tls.early()))
+        }
         while refused == 0 && tls.session() is .Some(kept) {
             line.push(' ')
-            session(mut line, kept)
+            session(mut line, kept, early)
         }
     }
     .Text(line)
 }
 
-// The session that a resume-client question offers: suite, PSK, ticket, age_add, lifetime and
-// chain, then the milliseconds since it came.
-priv fn offered(words: Vec<str>) -> Result<(quiqed.tls.session.Session, u64), quiqed.answer.Answer> {
+// The session that a question of a client offers: suite, PSK, ticket, age_add, lifetime and
+// chain, for early data the ALPN and parameters that it relies on, then the milliseconds since
+// it came.
+priv fn offered(words: Vec<str>, early: bool) -> Result<(quiqed.tls.session.Session, u64), quiqed.answer.Answer> {
     let .Some(suite) = quiqed.tls.schedule.Suite.from_code(code(words[9])) else { return .Err(.Unknown) }
     let psk = quiqed.answer.hex(words[10])
     if psk.len() != suite.hash().len() {
@@ -204,9 +289,16 @@ priv fn offered(words: Vec<str>) -> Result<(quiqed.tls.session.Session, u64), qu
     }
     let age_add = std.num.parse_u64(words[12]) catch { _ => return .Err(.Unknown) }
     let lifetime = std.num.parse_u64(words[13]) catch { _ => return .Err(.Unknown) }
-    let age = std.num.parse_u64(words[15]) catch { _ => return .Err(.Unknown) }
+    let age = std.num.parse_u64(words[if early { 17 } else { 15 }]) catch { _ => return .Err(.Unknown) }
     if age_add > 0xffff_ffff || lifetime > 0xffff_ffff {
         return .Err(.Unknown)
+    }
+    let relied: Option<quiqed.tls.session.EarlySession> = .None
+    if early && words[15] != "-" {
+        relied = .Some(quiqed.tls.session.EarlySession {
+            alpn: quiqed.answer.hex(words[15]),
+            params: quiqed.answer.hex(words[16]),
+        })
     }
     let session = quiqed.tls.session.Session {
         suite,
@@ -215,20 +307,23 @@ priv fn offered(words: Vec<str>) -> Result<(quiqed.tls.session.Session, u64), qu
         age_add: age_add.to_u32(),
         lifetime: lifetime.to_u32(),
         chain: list(words[14]),
+        early: relied,
     }
     .Ok((session, age))
 }
 
 pub fn answer(words: Vec<str>) -> quiqed.answer.Answer {
     let kind = words[0]
-    let resume = kind == "resume-client" || kind == "resume-server"
-    let client = kind == "handshake-client" || kind == "resume-client"
+    let early = kind == "early-client" || kind == "early-server"
+    let resume = early || kind == "resume-client" || kind == "resume-server"
+    let client = kind == "handshake-client" || kind == "resume-client" || kind == "early-client"
     if !resume && kind != "handshake-client" && kind != "handshake-server" {
         return .Unknown
     }
     // What the arrivals come after: the suites and groups end the arguments that both share.
     let shared: u64 = if client { 9 } else { 8 }
     let first: u64 = shared + if !resume { 0 } else if client { 7 } else { 2 }
+        + if !early { 0 } else if client { 2 } else { 1 }
     if words.len() < first {
         return .Unknown
     }
@@ -239,7 +334,7 @@ pub fn answer(words: Vec<str>) -> quiqed.answer.Answer {
     if client {
         let session: Option<(quiqed.tls.session.Session, u64)> = .None
         if resume {
-            match offered(words) {
+            match offered(words, early) {
                 .Ok(kept) => session = .Some(kept),
                 .Err(refused) => return refused,
             }
@@ -250,10 +345,11 @@ pub fn answer(words: Vec<str>) -> quiqed.answer.Answer {
             now: std.num.parse_u64(words[4]) catch { _ => return .Unknown },
             alpn: list(words[5]),
             session,
+            early,
         }
         let params = quiqed.answer.hex(words[6])
         let tls = quiqed.tls.session.Tls.client_with(config, choices, params, dcid, random)
-        run(mut tls, words, first, resume)
+        run(mut tls, words, first, client, resume, early)
     } else {
         let .Some(key) = quiqed.tls.signature.SigningKey.from_pkcs8(quiqed.answer.hex(words[3])) else { return .Unknown }
         let tickets: Option<quiqed.tls.session.Tickets> = .None
@@ -263,11 +359,16 @@ pub fn answer(words: Vec<str>) -> quiqed.answer.Answer {
                 return .No
             }
             let now = std.num.parse_u64(words[9]) catch { _ => return .Unknown }
-            tickets = .Some(quiqed.tls.session.Tickets { key: quiqed.answer.tls.key32(bytes), now })
+            let since: Option<u64> = if early && words[10] != "-" {
+                .Some(std.num.parse_u64(words[10]) catch { _ => return .Unknown })
+            } else {
+                .None
+            }
+            tickets = .Some(quiqed.tls.session.Tickets { key: quiqed.answer.tls.key32(bytes), now, early: since })
         }
         let config = quiqed.tls.session.ServerConfig { chain: list(words[2]), key, alpn: list(words[4]), tickets }
         let params = quiqed.answer.hex(words[5])
         let tls = quiqed.tls.session.Tls.server_with(config, choices, params, dcid, random)
-        run(mut tls, words, first, resume)
+        run(mut tls, words, first, client, resume, early)
     }
 }

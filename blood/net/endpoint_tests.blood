@@ -1595,3 +1595,74 @@ test "a packet that cannot be read may be a reset, whatever its header" {
     assert own_id_trial(9, false)
     assert own_id_trial(1, true)
 }
+
+// What a client with early data sends before it has heard anything: its ClientHello and a
+// request on its first stream.
+priv fn early_flight(mut w: World) -> Vec<Vec<u8>> {
+    let client: Endpoint<quiqed.engine.fake_crypto.FakeCrypto> = Endpoint.new(.None)
+    let settings = config(false)
+    let ids = quiqed.engine.connection.Ids { local: [1], original: [2], retry: .None, peer: .None }
+    let theirs = quiqed.engine.params.encode(settings.params_for(.Server, ids))
+    let start = Endpoint.prepare(settings, fresh_id(mut w.seed), fresh_id(mut w.seed))
+    let crypto = quiqed.engine.fake_crypto.FakeCrypto.new(.Client, start.params.clone(), start.original.view_of(), 3)
+    crypto.offer_early(quiqed.engine.early.remembered(theirs.view_of()) ?? Vec.new())
+    let handle = client.connect(move settings, move start, move crypto, 0, address(0, 0), 0)
+    let wrote = client.connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> bool =>
+        let .Some(stream) = c.streams.open(.Bi) else { return false }
+        try {
+            let n = c.streams.write(stream, b"request")?
+            c.streams.finish(stream)?
+            n == 7
+        } catch {
+            _ => false
+        }
+    }
+    assert wrote == .Some(true)
+    let flight: Vec<Vec<u8>> = Vec.new()
+    let out: Vec<u8> = Vec.new()
+    while client.transmit(0, mut out) is .Some(_) {
+        flight.push(out.clone())
+    }
+    flight
+}
+
+// Sends the recorded datagrams to a server that takes early data, which accepts what they begin.
+// How many streams that gives it.
+priv fn played(mut e: Endpoint<quiqed.engine.fake_crypto.FakeCrypto>, flight: Vec<Vec<u8>>, now: u64) -> u64 {
+    for d in flight {
+        feed(mut e, now, d.view_of())
+    }
+    let .Some(attempt) = e.incoming([4, 4, 4, 4, 4, 4, 4, 4]) else { assert false }
+    let crypto = quiqed.engine.fake_crypto.FakeCrypto.new(.Server, attempt.params.clone(), attempt.original.view_of(), now + 5)
+    crypto.takes_early = true
+    let handle = e.accept(move attempt, move crypto, now)
+    e.connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> u64 =>
+        let streams: u64 = 0
+        while c.streams.accept(.Bi) is .Some(_) {
+            streams += 1
+        }
+        streams
+    } ?? 0
+}
+
+test "the datagrams of early data, sent again, never deliver a stream twice" {
+    let w = World.new(false)
+    let flight = early_flight(mut w)
+    let server = server_endpoint(false)
+    assert played(mut server, flight, 0) == 1
+    // The same connection gets copies while it lasts.
+    for d in flight {
+        feed(mut server, 1, d.view_of())
+    }
+    assert server.len() == 1 && server.waiting.len() == 0
+    // Once it is gone, they begin another, up to the end of the time that the ID is kept.
+    for now in [10_000 * MS, 26_000 * MS - 1] {
+        server.on_timeout(now - 1)
+        while server.event().is_some() {}
+        assert server.len() == 0
+        assert played(mut server, flight, now) == 0
+    }
+    // Only the record stops them: another endpoint takes the same.
+    let other = server_endpoint(false)
+    assert played(mut other, flight, 10_000 * MS) == 1
+}

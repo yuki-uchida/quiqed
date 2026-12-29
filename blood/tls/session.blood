@@ -13,6 +13,9 @@ pub struct ClientConfig {
     pub now: u64
     /// A session of an earlier connection, and the milliseconds since its ticket came.
     pub session: Option<(Session, u64)>
+    /// Whether to send early data with it, if it allows any. An attacker can send such data a
+    /// second time, and a leaked ticket key opens it.
+    pub early: bool
 }
 
 pub struct ServerConfig {
@@ -38,6 +41,17 @@ pub struct Session {
     pub lifetime: u32
     /// The certificates that proved the server, checked again before the session is offered.
     pub chain: Vec<Vec<u8>>
+    /// What early data relies on, if the server allowed any.
+    pub early: Option<EarlySession>
+}
+
+/// What a connection with early data takes over from the one before it (docs/early-data.md).
+pub struct EarlySession {
+    /// The protocol of that connection.
+    pub alpn: Vec<u8>
+    /// The server's transport parameters that are remembered, from
+    /// `quiqed.engine.early.remembered`.
+    pub params: Vec<u8>
 }
 
 pub fn Session.wipe(mut s: Session) {
@@ -45,10 +59,16 @@ pub fn Session.wipe(mut s: Session) {
 }
 
 /// The key that seals the tickets of a server, to be guarded like its private key, and the time
-/// in milliseconds since 1970.
+/// in milliseconds since 1970, from a clock that does not go back.
 pub struct Tickets {
     pub key: [u8; 32]
+    /// Read it right before the connection is accepted: the longer that takes, the longer the same
+    /// ClientHello passes the check of its age, and it may be taken twice.
     pub now: u64
+    /// With a time, the server allows early data and takes it with tickets made then or later.
+    /// The time at which whatever keeps the ClientHellos that were seen began: what it did not
+    /// see it cannot refuse. None for servers that share the key.
+    pub early: Option<u64>
 }
 
 pub struct Tls<R> {
@@ -207,6 +227,7 @@ priv fn Tls.apply<R: quiqed.tls.signature.Random>(mut s: Tls<R>, move out: Vec<q
     for output in move out {
         match move output {
             .Send(level, bytes) => s.outgoing.push_back((level, bytes)),
+            .Discard(level) => s.protection.discard(level),
             .Install(level, suite, secrets) => {
                 // Only the pointer to the secrets moves.
                 let boxed = move secrets
@@ -322,6 +343,39 @@ impl<R: quiqed.tls.signature.Random> quiqed.engine.crypto.Crypto for Tls<R> {
 
     fn ready(s: Tls<R>, level: quiqed.engine.crypto.Level) -> bool {
         s.protection.ready(level)
+    }
+
+    fn early(s: Tls<R>) -> quiqed.engine.crypto.Early {
+        if s.failure.is_some() {
+            return .None
+        }
+        if s.client.is_empty() { s.server[0].early } else { s.client[0].early }
+    }
+
+    fn decide_early(mut s: Tls<R>, first: bool) -> () fails { quiqed.engine.crypto.CryptoError } {
+        if s.failure is .Some(e) {
+            fail e
+        }
+        if s.server.is_empty() {
+            return
+        }
+        try {
+            let out: Vec<quiqed.tls.messages.Output> = []
+            s.server[0].decide_early(first, mut s.source, mut out)?
+            s.apply(move out)
+        } catch {
+            e => {
+                s.stop(e)
+                fail e
+            }
+        }
+    }
+
+    fn early_params(s: Tls<R>) -> Option<Vec<u8>> {
+        if s.client.is_empty() || s.failure.is_some() {
+            return .None
+        }
+        s.client[0].early_params()
     }
 
     fn retry_tag(signed: [u8]) -> [u8; 16] {

@@ -281,6 +281,59 @@ pub fn Streams.set_peer(mut s: Streams, peer: quiqed.engine.params.Params) {
     }
 }
 
+/// The limits that a server says after it has taken early data, none of which is below what the
+/// streams were opened by: they grow, those of the open streams too.
+pub fn Streams.raise_peer(mut s: Streams, peer: quiqed.engine.params.Params) {
+    // Only we have opened streams until now.
+    for i in 0..s.streams.len() {
+        let limit = match dir_of(s.streams[i].id) {
+            .Bi => peer.initial_max_stream_data_bidi_remote,
+            .Uni => peer.initial_max_stream_data_uni,
+        }
+        s.raise_stream(i, limit)
+    }
+    s.raise_data(peer.initial_max_data)
+    s.set_peer(peer)
+}
+
+/// How many streams of each direction the peer has opened.
+pub fn Streams.peer_opened(s: Streams) -> [u64; 2] {
+    s.next_peer
+}
+
+// The peer takes more on the whole connection.
+priv fn Streams.raise_data(mut s: Streams, limit: u64) {
+    if limit <= s.peer_max_data {
+        return
+    }
+    s.peer_max_data = limit
+    s.control_remove(Control.DataBlocked)
+    let parked = s.parked.clone()
+    s.parked.clear()
+    for parked_id in parked {
+        let found = s.stream_index(parked_id)
+        if found is .Some(idx) {
+            s.streams[idx].send.parked = false
+            if s.streams[idx].has_send && s.streams[idx].send.place == Place.Parked {
+                s.make_ready(parked_id)
+            }
+        }
+    }
+}
+
+// The peer takes more on the stream in this place.
+priv fn Streams.raise_stream(mut s: Streams, cut: u64, limit: u64) {
+    if limit > s.streams[cut].send.limit {
+        s.streams[cut].send.limit = limit
+        if s.streams[cut].send.limited {
+            let id = s.streams[cut].id
+            s.streams[cut].send.limited = false
+            s.control_remove(Control.StreamDataBlocked(id))
+            s.events.push_back(StreamEvent.Writable(id))
+        }
+    }
+}
+
 priv fn Streams.local_id(s: Streams, dir: Dir, seq: u64) -> u64 {
     make_id(initiator_bit(s.side), dir, seq)
 }
@@ -971,14 +1024,7 @@ priv fn Streams.handle_max_stream_data(mut s: Streams, id: u64, limit: u64) -> (
     if !s.streams[cut].has_send {
         fail FrameError { code: 0x05 }
     }
-    if limit > s.streams[cut].send.limit {
-        s.streams[cut].send.limit = limit
-        if s.streams[cut].send.limited {
-            s.streams[cut].send.limited = false
-            s.control_remove(Control.StreamDataBlocked(id))
-            s.events.push_back(StreamEvent.Writable(id))
-        }
-    }
+    s.raise_stream(cut, limit)
 }
 
 pub fn Streams.on_frame(mut s: Streams, frame: quiqed.engine.frames.Frame) -> bool fails { FrameError } {
@@ -989,23 +1035,7 @@ pub fn Streams.on_frame(mut s: Streams, frame: quiqed.engine.frames.Frame) -> bo
         }
         .StopSending { id, code } => s.handle_stop_sending(id, code)?,
         .MaxStreamData { id, limit } => s.handle_max_stream_data(id, limit)?,
-        .MaxData(limit) => {
-            if limit > s.peer_max_data {
-                s.peer_max_data = limit
-                s.control_remove(Control.DataBlocked)
-                let parked = s.parked.clone()
-                s.parked.clear()
-                for parked_id in parked {
-                    let found = s.stream_index(parked_id)
-                    if found is .Some(idx) {
-                        s.streams[idx].send.parked = false
-                        if s.streams[idx].has_send && s.streams[idx].send.place == Place.Parked {
-                            s.make_ready(parked_id)
-                        }
-                    }
-                }
-            }
-        }
+        .MaxData(limit) => s.raise_data(limit),
         .MaxStreams { bidi, limit } => {
             let dir = if bidi { Dir.Bi } else { Dir.Uni }
             let idx = dir_index(dir)

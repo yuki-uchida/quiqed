@@ -23,6 +23,14 @@ pub fn Either.new(real: bool, side: quiqed.engine.crypto.Side, move params: Vec<
     Either { stand_in: [], real: [move tls] }
 }
 
+pub fn Either.of_stand_in(move tls: quiqed.engine.fake_crypto.FakeCrypto) -> Either {
+    Either { stand_in: [move tls], real: [] }
+}
+
+pub fn Either.of_real(move tls: quiqed.tls.session.Tls<quiqed.tls.session.Dice>) -> Either {
+    Either { stand_in: [], real: [move tls] }
+}
+
 impl quiqed.engine.crypto.Crypto for Either {
     fn read(mut s: Either, level: quiqed.engine.crypto.Level, data: [u8]) -> () fails { quiqed.engine.crypto.CryptoError } {
         if s.real.is_empty() { s.stand_in[0].read(level, data)? } else { s.real[0].read(level, data)? }
@@ -42,6 +50,18 @@ impl quiqed.engine.crypto.Crypto for Either {
 
     fn ready(s: Either, level: quiqed.engine.crypto.Level) -> bool {
         if s.real.is_empty() { s.stand_in[0].ready(level) } else { s.real[0].ready(level) }
+    }
+
+    fn early(s: Either) -> quiqed.engine.crypto.Early {
+        if s.real.is_empty() { s.stand_in[0].early() } else { s.real[0].early() }
+    }
+
+    fn decide_early(mut s: Either, first: bool) -> () fails { quiqed.engine.crypto.CryptoError } {
+        if s.real.is_empty() { s.stand_in[0].decide_early(first)? } else { s.real[0].decide_early(first)? }
+    }
+
+    fn early_params(s: Either) -> Option<Vec<u8>> {
+        if s.real.is_empty() { s.stand_in[0].early_params() } else { s.real[0].early_params() }
     }
 
     // The real ones also for the stand-in: nothing depends on which it is, as long as both ends agree.
@@ -92,4 +112,249 @@ impl quiqed.engine.crypto.Crypto for Either {
     fn random(mut s: Either, mut out: [u8]) {
         if s.real.is_empty() { s.stand_in[0].random(mut out) } else { s.real[0].random(mut out) }
     }
+}
+
+// ---------------------------------------------------------------------------
+// A recorded flight with early data, sent again and again
+// ---------------------------------------------------------------------------
+
+const SECOND: u64 = 1_000_000
+
+priv fn replay_ids(server: bool) -> quiqed.engine.connection.Ids {
+    quiqed.engine.connection.Ids {
+        local: if server { [3u8, 3, 3, 3, 3, 3, 3, 3] } else { [1u8, 1, 1, 1, 1, 1, 1, 1] },
+        original: [2u8, 2, 2, 2, 2, 2, 2, 2],
+        retry: .None,
+        peer: if server { .Some([1u8, 1, 1, 1, 1, 1, 1, 1]) } else { .None },
+    }
+}
+
+priv fn replay_params(side: quiqed.engine.crypto.Side) -> Vec<u8> {
+    let ids = replay_ids(side == .Server)
+    quiqed.engine.params.encode(quiqed.engine.connection.Config.new().params_for(side, ids))
+}
+
+// What a client with a ticket 15 s old sends before it has heard anything: its ClientHello,
+// which the hybrid share makes too long for one datagram, and a request.
+priv fn recorded() -> Vec<Vec<u8>> {
+    let config = quiqed.tls.session.client_config()
+    config.session = .Some((quiqed.simulation.early.session(replay_params(.Server)), 15_000))
+    config.early = true
+    let ids = replay_ids(false)
+    let tls = quiqed.tls.session.Tls.client(config, replay_params(.Client), ids.original.view_of(), quiqed.tls.session.Dice.new(3))
+    let client = quiqed.engine.connection.Connection.client(quiqed.engine.connection.Config.new(), Either.of_real(move tls), move ids, 0, 0)
+    let .Some(stream) = client.streams.open(.Bi) else { assert false }
+    try {
+        assert client.streams.write(stream, b"request")? == 7
+    } catch {
+        _ => assert false
+    }
+    let flight: Vec<Vec<u8>> = Vec.new()
+    let out: Vec<u8> = Vec.new()
+    while client.transmit(0, mut out) is .Some(_) {
+        flight.push(out.clone())
+    }
+    assert flight.len() >= 2
+    flight
+}
+
+// A connection of the server that the recording is played to: when it is made, by the first
+// datagram, and how long after that the rest arrives.
+@derive(Copy)
+priv struct Replay {
+    made: u64
+    gap: u64
+}
+
+priv fn server_of(made: u64, seed: u64) -> quiqed.engine.connection.Connection<Either> {
+    let config = quiqed.tls.session.server_config(0)
+    // The time of the tickets when the connection is made. The ticket came at the time 0.
+    let now = quiqed.tls.session.client_config().now * 1000 + made / 1000
+    config.tickets = .Some(quiqed.tls.session.Tickets { key: [7; 32], now, early: .Some(0) })
+    let ids = replay_ids(true)
+    let tls = quiqed.tls.session.Tls.server(config, replay_params(.Server), ids.original.view_of(), quiqed.tls.session.Dice.new(seed))
+    quiqed.engine.connection.Connection.server(quiqed.engine.connection.Config.new(), Either.of_real(move tls), move ids, 0, made)
+}
+
+// How many of the connections, which share one record, take the early data.
+priv fn taken(flight: Vec<Vec<u8>>, replays: Vec<Replay>) -> u64 {
+    let seen = quiqed.engine.seen.Seen.new()
+    // (when, which connection, whether it is the first datagram), in the order of time.
+    let arrivals: Vec<(u64, u64, bool)> = Vec.new()
+    for i in 0..replays.len() {
+        for (at, first) in [(replays[i].made, true), (replays[i].made + replays[i].gap, false)] {
+            let place: u64 = 0
+            while place < arrivals.len() && arrivals[place].0 <= at {
+                place += 1
+            }
+            try { arrivals.insert(place, (at, i, first))? } catch { _ => assert false }
+        }
+    }
+    let servers: Vec<quiqed.engine.connection.Connection<Either>> = Vec.new()
+    for i in 0..replays.len() {
+        servers.push(server_of(replays[i].made, 100 + i))
+    }
+    for (at, i, first) in arrivals {
+        for d in 0..flight.len() {
+            if (d == 0) != first {
+                continue
+            }
+            let datagram = flight[d].clone()
+            servers[i].receive(at, 0, mut datagram.slice_mut(0, datagram.len()))
+            if servers[i].tls.early() is .Asked(id) {
+                let new = seen.first(id, at)
+                servers[i].answer_early(at, new)
+            }
+        }
+    }
+    let count: u64 = 0
+    for server in servers {
+        if server.tls.early() == .Accepted {
+            count += 1
+        }
+    }
+    count
+}
+
+test "a recorded ClientHello is taken once, however late its copies are finished" {
+    let flight = recorded()
+    // The ticket passes for its age on a connection made from 5 s to 25 s.
+    assert taken(flight, [Replay { made: 5 * SECOND, gap: 0 }]) == 1
+    assert taken(flight, [Replay { made: 25 * SECOND, gap: 5 * SECOND }]) == 1
+    assert taken(flight, [Replay { made: 26 * SECOND, gap: 0 }]) == 0
+    // The last moment at which a copy is taken still finds the first one remembered.
+    assert taken(flight, [Replay { made: 5 * SECOND, gap: 0 }, Replay { made: 25 * SECOND, gap: 5 * SECOND }]) == 1
+    // Finished after the record has forgotten the first one, a copy is too late.
+    assert taken(flight, [Replay { made: 5 * SECOND, gap: 0 }, Replay { made: 25 * SECOND, gap: 6 * SECOND }]) == 1
+}
+
+@timeout(ms: 120_000)
+test "a recorded ClientHello, sent for a minute in parts, is taken at most once" {
+    let flight = recorded()
+    verify.property(seed: 7, trials: 40) { mut t =>
+        let replays: Vec<Replay> = Vec.new()
+        for _ in 0..1 + t.pick(12) {
+            let made = quiqed.simulation.scenario.pick_of(mut t, [5, 10, 25, 15, 20, 0, 40, 60]) * SECOND
+                + quiqed.simulation.scenario.pick_of(mut t, [0, 1, 500_000])
+            let gap = quiqed.simulation.scenario.pick_of(mut t, [0, 1, 4_000_000, 5_000_000, 5_000_001, 6_000_000, 8_000_000, 20_000_000, 30_000_000])
+            replays.push(Replay { made, gap })
+        }
+        taken(flight, replays) <= 1
+    }
+}
+
+// A client with a ticket and early data: a request on its first stream, already written.
+priv fn offering(seed: u64) -> quiqed.engine.connection.Connection<Either> {
+    let config = quiqed.tls.session.client_config()
+    config.session = .Some((quiqed.simulation.early.session(replay_params(.Server)), 0))
+    config.early = true
+    let ids = replay_ids(false)
+    let tls = quiqed.tls.session.Tls.client(config, replay_params(.Client), ids.original.view_of(), quiqed.tls.session.Dice.new(seed))
+    let client = quiqed.engine.connection.Connection.client(quiqed.engine.connection.Config.new(), Either.of_real(move tls), move ids, 0, 0)
+    request(mut client)
+    client
+}
+
+priv fn request(mut client: quiqed.engine.connection.Connection<Either>) {
+    let .Some(stream) = client.streams.open(.Bi) else { assert false }
+    try {
+        assert client.streams.write(stream, b"request")? == 7
+        client.streams.finish(stream)?
+    } catch {
+        _ => assert false
+    }
+}
+
+// Carries the datagrams both ways until neither side has more, with a server that asks the
+// record. The client writes its request again if it hears of a refusal; says whether it did.
+priv fn talk(
+    mut client: quiqed.engine.connection.Connection<Either>,
+    mut server: quiqed.engine.connection.Connection<Either>,
+    mut seen: quiqed.engine.seen.Seen,
+) -> bool {
+    let again = false
+    let out: Vec<u8> = Vec.new()
+    for round in 0..50u64 {
+        let now = round * 1_000
+        client.on_timeout(now)
+        server.on_timeout(now)
+        while client.transmit(now, mut out) is .Some(_) {
+            server.receive(now, 0, mut out.slice_mut(0, out.len()))
+            if server.tls.early() is .Asked(id) {
+                let new = seen.first(id, now)
+                server.answer_early(now, new)
+            }
+        }
+        while server.transmit(now, mut out) is .Some(_) {
+            client.receive(now, 0, mut out.slice_mut(0, out.len()))
+        }
+        while client.event() is .Some(event) {
+            assert !(event is .Closed(_))
+            if event is .EarlyRefused {
+                request(mut client)
+                again = true
+            }
+        }
+    }
+    again
+}
+
+priv fn heard(mut server: quiqed.engine.connection.Connection<Either>) -> bool {
+    let buf = [0u8; 16]
+    try {
+        server.streams.accept(.Bi) == .Some(0)
+            && server.streams.read(0, mut buf)? is .Data(n) && n == 7 && std.slice.eq(buf[..7], b"request")
+    } catch {
+        _ => false
+    }
+}
+
+test "early data with the real TLS is taken, refused as a repetition, or given up for a HelloRetryRequest" {
+    let seen = quiqed.engine.seen.Seen.new()
+    let client = offering(11)
+    let recording: Vec<Vec<u8>> = Vec.new()
+    let out: Vec<u8> = Vec.new()
+    while client.transmit(0, mut out) is .Some(_) {
+        recording.push(out.clone())
+    }
+    // The first one hears the client out.
+    let server = server_of(0, 12)
+    for d in recording {
+        let datagram = d.clone()
+        server.receive(0, 0, mut datagram.slice_mut(0, datagram.len()))
+        if server.tls.early() is .Asked(id) {
+            let new = seen.first(id, 0)
+            server.answer_early(0, new)
+        }
+    }
+    assert server.tls.early() == .Accepted && heard(mut server)
+    assert !talk(mut client, mut server, mut seen)
+    assert !client.tls.handshaking() && client.tls.early() == .Accepted
+
+    // The same ClientHello once more.
+    let second = server_of(0, 13)
+    for d in recording {
+        let datagram = d.clone()
+        second.receive(0, 0, mut datagram.slice_mut(0, datagram.len()))
+        if second.tls.early() is .Asked(id) {
+            let new = seen.first(id, 0)
+            assert !new
+            second.answer_early(0, new)
+        }
+    }
+    assert second.tls.early() == .Refused && !heard(mut second)
+
+    // A server whose group the client sent no share of asks for another ClientHello.
+    let config = quiqed.tls.session.server_config(0)
+    let now = quiqed.tls.session.client_config().now * 1000
+    config.tickets = .Some(quiqed.tls.session.Tickets { key: [7; 32], now, early: .Some(0) })
+    let choices = quiqed.tls.messages.Choices.all()
+    choices.groups = [quiqed.tls.messages.SECP384R1]
+    let ids = replay_ids(true)
+    let tls = quiqed.tls.session.Tls.server_with(config, choices, replay_params(.Server), ids.original.view_of(), quiqed.tls.session.Dice.new(14))
+    let third = quiqed.engine.connection.Connection.server(quiqed.engine.connection.Config.new(), Either.of_real(move tls), move ids, 0, 0)
+    let client = offering(15)
+    assert talk(mut client, mut third, mut seen)
+    assert !client.tls.handshaking() && client.tls.early() == .Refused && third.tls.early() == .None
+    assert heard(mut third)
 }

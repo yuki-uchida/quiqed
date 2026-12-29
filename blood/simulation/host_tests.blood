@@ -68,6 +68,13 @@ pub struct Host {
     pub auto_paths: u64
     // Counts what the application learnt: bytes, ends of streams, the handshake.
     pub progress: u64
+    // The application does not wait for the handshake: a client with early data from the start,
+    // a server once it has taken some.
+    pub early: bool
+    // How often it began again because its early data was refused, and the bytes that it read
+    // before the handshake ended.
+    pub restarts: u64
+    pub early_bytes: u64
     pub last_rx: u64
     pub bad: Vec<str>
 }
@@ -93,7 +100,7 @@ priv fn config_of(s: quiqed.simulation.scenario.Scenario) -> quiqed.engine.conne
     c
 }
 
-priv fn cid_of(seed: u8) -> Vec<u8> {
+pub fn cid_of(seed: u8) -> Vec<u8> {
     let out: Vec<u8> = Vec.new()
     for i in 0..8 {
         out.push(seed.wrapping_mul(31).wrapping_add(i.to_u8()).wrapping_add(1))
@@ -101,17 +108,40 @@ priv fn cid_of(seed: u8) -> Vec<u8> {
     out
 }
 
-pub fn Host.new(server: bool, s: quiqed.simulation.scenario.Scenario, real_tls: bool) -> Host {
-    let ids = quiqed.engine.connection.Ids {
+priv fn ids_of(server: bool, retry: bool) -> quiqed.engine.connection.Ids {
+    quiqed.engine.connection.Ids {
         local: cid_of(if server { 3 } else { 1 }),
         original: cid_of(2),
-        retry: .None,
+        retry: if server && retry { .Some(cid_of(4)) } else { .None },
         peer: if server { .Some(cid_of(1)) } else { .None },
     }
+}
+
+pub fn Host.new(server: bool, s: quiqed.simulation.scenario.Scenario, real_tls: bool) -> Host {
+    Host.with_early(server, s, real_tls, .None)
+}
+
+pub fn Host.with_early(
+    server: bool,
+    s: quiqed.simulation.scenario.Scenario,
+    real_tls: bool,
+    plan: Option<quiqed.simulation.early.Plan>,
+) -> Host {
+    let retry = plan is .Some(p) && p.retry
+    let ids = ids_of(server, retry)
     let config = config_of(s)
     let side: quiqed.engine.crypto.Side = if server { .Server } else { .Client }
     let wire = quiqed.engine.params.encode(config.params_for(side, ids))
-    let tls = quiqed.simulation.tls.Either.new(real_tls, side, move wire, ids.original.view_of(), s.seed)
+    // After a Retry the keys come from the connection ID that it gave.
+    let keyed = cid_of(if server && retry { 4 } else { 2 })
+    let tls = match plan {
+        .Some(p) => {
+            // What the client remembers of the server, and what the server said the first time.
+            let theirs = config.params_for(.Server, ids_of(true, false))
+            quiqed.simulation.early.tls_of(real_tls, side, move wire, keyed.view_of(), s.seed, p, theirs)
+        }
+        .None => quiqed.simulation.tls.Either.new(real_tls, side, move wire, keyed.view_of(), s.seed),
+    }
     let conn = if server {
         quiqed.engine.connection.Connection.server(move config, move tls, move ids, 0, 0)
     } else {
@@ -137,6 +167,9 @@ pub fn Host.new(server: bool, s: quiqed.simulation.scenario.Scenario, real_tls: 
         app_abandoned: false,
         auto_paths: if server { 0 } else { s.auto_paths },
         progress: 0,
+        early: !server && plan.is_some(),
+        restarts: 0,
+        early_bytes: 0,
         last_rx: 0,
         bad: Vec.new(),
     }
@@ -334,7 +367,7 @@ pub fn Host.act(mut h: Host, now: u64, action: quiqed.simulation.scenario.Action
     if h.ended.is_some() || h.app_closed.is_some() {
         return
     }
-    if !h.connected {
+    if !h.connected && !h.early {
         h.queued.push(action)
         return
     }
@@ -444,11 +477,21 @@ pub fn Host.drain(mut h: Host, now: u64) -> u64 {
                 }
                 h.connected = true
                 h.progress += 1
-                let queued = h.queued.clone()
-                h.queued.clear()
-                for action in queued {
-                    h.act(now, action)
+                h.act_queued(now)
+            }
+            .Early => {
+                if !h.server || h.connected || h.early {
+                    h.fail("Early on a client, twice or after Connected")
                 }
+                h.early = true
+                h.progress += 1
+                h.act_queued(now)
+            }
+            .EarlyRefused => {
+                if h.server || h.connected || h.restarts > 0 {
+                    h.fail("EarlyRefused on a server, twice or after Connected")
+                }
+                h.begin_again()
             }
             .Closed(reason) => {
                 if h.ended.is_some() {
@@ -499,6 +542,36 @@ pub fn Host.drain(mut h: Host, now: u64) -> u64 {
         }
     }
     count
+}
+
+priv fn Host.act_queued(mut h: Host, now: u64) {
+    let queued = h.queued.clone()
+    h.queued.clear()
+    for action in queued {
+        h.act(now, action)
+    }
+}
+
+// The early data was refused: every stream is gone, and what was to be written is written again.
+priv fn Host.begin_again(mut h: Host) {
+    h.restarts += 1
+    let again: [Vec<u64>; 2] = [Vec.new(), Vec.new()]
+    for o in h.outs {
+        again[(o.id & 2) >> 1].push(o.written + o.want)
+    }
+    for d in 0..2 {
+        for want in h.wanted[d] {
+            again[d].push(want)
+        }
+        h.wanted[d] = again[d].clone()
+        h.open_blocked[d] = false
+    }
+    h.outs.clear()
+    h.ins.clear()
+    // A datagram that was waiting or went as early data must not arrive.
+    for i in 0..h.datagrams.len() {
+        h.datagrams[i].accepted = false
+    }
 }
 
 priv fn Host.open_wanted(mut h: Host) -> bool {
@@ -596,6 +669,9 @@ priv fn Host.read_all(mut h: Host, peer: Host) -> bool {
                             }
                         }
                         h.ins[i].got += n
+                        if !h.connected {
+                            h.early_bytes += n
+                        }
                     }
                     .Blocked => h.ins[i].readable = false,
                     .Finished => {
@@ -652,7 +728,7 @@ priv fn Host.read_datagrams(mut h: Host, mut peer: Host) {
 
 // What the application does once it is told something. Returns whether it did anything.
 pub fn Host.pump(mut h: Host, now: u64, mut peer: Host) -> bool {
-    if !h.connected || h.ended.is_some() || h.app_closed.is_some() {
+    if (!h.connected && !h.early) || h.ended.is_some() || h.app_closed.is_some() {
         return false
     }
     let did = h.open_wanted()

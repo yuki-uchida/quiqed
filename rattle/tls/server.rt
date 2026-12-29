@@ -1,21 +1,25 @@
 //! The handshake of a server (RFC 8446, sections 2 and 4).
 use super::client::{respond, Choices, Output, X25519MLKEM768};
 use super::messages::*;
-use super::resumption::{open, seal, Content, Offer, Tickets, LIFETIME};
-use super::schedule::{self, Schedule, Secret, Suite};
+use super::resumption::{open, seal, terms, Content, Offer, Tickets, LIFETIME};
+use super::schedule::{self, Schedule, Secret, Secrets, Suite};
 use super::session::ServerConfig;
 use super::signature::{Random, SigningKey};
 use crate::crypto::constant_time::{equal, wipe};
 use crate::crypto::hash::{Alg, Hasher};
-use crate::engine::crypto::Level;
+use crate::engine::crypto::{Early, Level};
 
 /// The most identities of an offer that are looked at.
 const OFFERS: usize = 4;
+/// How far a client's age of a ticket may be from ours for early data, in milliseconds (RFC 8446, 8.3).
+const TOLERANCE: u64 = 10_000;
 
 /// What the server waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     ClientHello,
+    /// Whether to take early data, see `Early::Asked`.
+    Decision,
     Finished,
     Connected,
 }
@@ -26,6 +30,20 @@ enum Proof {
     Signature(u16),
     /// With the PSK of the offer at this place.
     Resumed(u16, Schedule),
+}
+
+/// What `flight` needs once it is known whether early data is taken.
+struct Paused {
+    suite: Suite,
+    schedule: Schedule,
+    share: Share,
+    shared: Vec<u8>,
+}
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        wipe(&mut self.shared);
+    }
 }
 
 pub struct Server {
@@ -45,6 +63,8 @@ pub struct Server {
     /// Kept to the client's Finished for a client that takes tickets.
     schedule: Option<Box<Schedule>>,
     pub resumed: bool,
+    pub early: Early,
+    paused: Option<Box<Paused>>,
     /// What the client's Finished is made with.
     client_secret: Option<Box<Secret>>,
     pub alpn: Option<Vec<u8>>,
@@ -81,6 +101,8 @@ impl Server {
             tickets: config.tickets.clone(),
             schedule: None,
             resumed: false,
+            early: Early::None,
+            paused: None,
             client_secret: None,
             alpn: None,
             peer_params: None,
@@ -94,6 +116,7 @@ impl Server {
         self.key = None;
         self.tickets = None;
         self.schedule = None;
+        self.paused = None;
     }
 
     pub fn connected(&self) -> bool {
@@ -104,7 +127,7 @@ impl Server {
     pub fn level(&self) -> Level {
         match self.state {
             State::ClientHello => Level::Initial,
-            State::Finished => Level::Handshake,
+            State::Decision | State::Finished => Level::Handshake,
             State::Connected => Level::OneRtt,
         }
     }
@@ -115,7 +138,7 @@ impl Server {
             State::ClientHello => kind == CLIENT_HELLO,
             State::Finished => kind == FINISHED,
             // A client has nothing to say after the handshake: QUIC updates keys its own way.
-            State::Connected => false,
+            State::Decision | State::Connected => false,
         };
         if expected {
             Ok(())
@@ -275,8 +298,18 @@ impl Server {
             Some(offer) if resumes => self.resume(offer, suite, bytes)?,
             _ => None,
         };
+        let mut asked = None;
+        if has(EARLY_DATA) {
+            self.early = Early::Refused;
+            // Only with the first offer (RFC 8446, 4.2.10). Its binder is a name for the whole ClientHello.
+            if let (Some((0, _, content)), Some(offer)) = (&resumed, &offer) {
+                if self.takes_early(content, offer.ages[0], suite, &protocol) {
+                    asked = offer.binders[0].first_chunk::<32>().copied();
+                }
+            }
+        }
         let proof = match resumed {
-            Some((place, schedule)) => Proof::Resumed(place, schedule),
+            Some((place, schedule, _)) => Proof::Resumed(place, schedule),
             None => Proof::Signature(scheme?),
         };
         let (share, shared) = respond(group, &entry.key, random)?;
@@ -287,11 +320,46 @@ impl Server {
         self.peer_params = Some(params.clone());
         self.alpn = Some(protocol);
         self.transcript.update(bytes);
-        self.flight(suite, proof, Share { group, key: share }, shared, random, out)
+        let share = Share { group, key: share };
+        match (asked, proof) {
+            (Some(id), Proof::Resumed(_, schedule)) => {
+                self.early = Early::Asked(id);
+                self.paused = Some(Box::new(Paused { suite, schedule, share, shared }));
+                self.state = State::Decision;
+                Ok(())
+            }
+            (_, proof) => self.flight(suite, proof, share, shared, random, out),
+        }
+    }
+
+    /// Whether early data that came with this ticket could be taken, unless it is a repetition (docs/early-data.md).
+    fn takes_early(&self, content: &Content, age: u32, suite: Suite, protocol: &[u8]) -> bool {
+        let Some(tickets) = &self.tickets else { return false };
+        let theirs = age.wrapping_sub(content.age_add) as u64;
+        let ours = tickets.now.saturating_sub(content.issued);
+        tickets.early.map_or(false, |since| content.issued >= since)
+            && content.suite == suite
+            && content.terms.is_some()
+            && content.terms == terms(protocol, &self.params)
+            && ours.abs_diff(theirs) <= TOLERANCE
+    }
+
+    /// Goes on after `Early::Asked`.
+    pub fn decide_early<R: Random>(&mut self, first: bool, random: &mut R, out: &mut Vec<Output>) -> Result<(), u64> {
+        let Some(mut paused) = self.paused.take() else { return Ok(()) };
+        self.early = if first { Early::Accepted } else { Early::Refused };
+        if first {
+            let secret = paused.schedule.early(self.transcript.clone().finish().as_slice());
+            out.push(Output::Keys(Level::ZeroRtt, paused.suite, Secrets { client: secret.clone(), server: secret }));
+        }
+        let shared = std::mem::take(&mut paused.shared);
+        let schedule = std::mem::replace(&mut paused.schedule, Schedule::new(self.alg));
+        let share = Share { group: paused.share.group, key: std::mem::take(&mut paused.share.key) };
+        self.flight(paused.suite, Proof::Resumed(0, schedule), share, shared, random, out)
     }
 
     /// The first offer that a ticket of ours stands behind, and where it stands. An error if its binder is wrong.
-    fn resume(&self, offer: &Offer, suite: Suite, bytes: &[u8]) -> Result<Option<(u16, Schedule)>, u64> {
+    fn resume(&self, offer: &Offer, suite: Suite, bytes: &[u8]) -> Result<Option<(u16, Schedule, Content)>, u64> {
         let Some(tickets) = &self.tickets else { return Ok(None) };
         for (place, identity) in offer.identities.iter().take(OFFERS).enumerate() {
             let Some(content) = open(&tickets.key, identity) else { continue };
@@ -306,7 +374,7 @@ impl Server {
             if !equal(offer.binders[place], schedule.binder(&transcript.finish()).as_slice()) {
                 return Err(DECRYPT_ERROR);
             }
-            return Ok(Some((place as u16, schedule)));
+            return Ok(Some((place as u16, schedule, content)));
         }
         Ok(None)
     }
@@ -346,10 +414,11 @@ impl Server {
         out.push(Output::Keys(Level::Handshake, suite, secrets.clone()));
 
         let protocol = self.alpn.clone().ok_or(INTERNAL_ERROR)?;
-        let mut flight = encode(&Message::EncryptedExtensions(vec![
-            Extension::Alpn(vec![protocol]),
-            Extension::TransportParameters(self.params.clone()),
-        ]));
+        let mut extensions = vec![Extension::Alpn(vec![protocol]), Extension::TransportParameters(self.params.clone())];
+        if self.early == Early::Accepted {
+            extensions.push(Extension::Other(EARLY_DATA, Vec::new()));
+        }
+        let mut flight = encode(&Message::EncryptedExtensions(extensions));
         if let Some(scheme) = scheme {
             let mut entries = Vec::new();
             for data in &self.chain {
@@ -415,13 +484,19 @@ impl Server {
             issued: tickets.now,
             age_add: u32::from_be_bytes(add),
             secret: Box::new(schedule::ticket_secret(self.alg, &resumption, &nonce)),
+            terms: self.alpn.as_ref().filter(|_| tickets.early.is_some()).and_then(|alpn| terms(alpn, &self.params)),
+        };
+        // RFC 9001, 4.6.1.
+        let extensions = match content.terms {
+            Some(_) => vec![Extension::Other(EARLY_DATA, vec![0xff; 4])],
+            None => Vec::new(),
         };
         let message = encode(&Message::NewSessionTicket(Ticket {
             lifetime: LIFETIME,
             age_add: content.age_add,
             nonce,
             ticket: seal(&tickets.key, &salt, &content).ok_or(INTERNAL_ERROR)?,
-            extensions: Vec::new(),
+            extensions,
         }));
         out.push(Output::Send(Level::OneRtt, message));
         Ok(())

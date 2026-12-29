@@ -76,10 +76,13 @@ pub struct Protection {
     initial: Vec<Fixed>
     handshake: Vec<Fixed>
     one_rtt: Vec<OneRtt>
+    /// Of early data. Both directions have the client's key, of which each side uses one.
+    zero_rtt: Vec<Fixed>
     /// The levels, in the order of `Level`, whose keys were installed once.
-    installed: [bool; 3]
+    installed: [bool; 4]
     initial_used: Used
     handshake_used: Used
+    zero_rtt_used: Used
     /// Packets sealed with the current 1-RTT keys, of all paths together.
     one_rtt_packets: u64
     one_rtt_sent: Vec<PathSent>
@@ -98,9 +101,11 @@ pub fn Protection.new(side: quiqed.engine.crypto.Side, dcid: [u8]) -> Protection
         initial: [],
         handshake: [],
         one_rtt: [],
-        installed: [false, false, false],
+        zero_rtt: [],
+        installed: [false, false, false, false],
         initial_used: Used { packets: 0, next_pn: 0 },
         handshake_used: Used { packets: 0, next_pn: 0 },
+        zero_rtt_used: Used { packets: 0, next_pn: 0 },
         one_rtt_packets: 0,
         one_rtt_sent: Vec.new(),
         seen: Vec.new(),
@@ -186,8 +191,9 @@ priv fn limit_of(suite: quiqed.tls.schedule.Suite) -> u64 {
 priv fn index_of(level: quiqed.engine.crypto.Level) -> u64 {
     match level {
         .Initial => 0,
-        .Handshake => 1,
-        .OneRtt => 2,
+        .ZeroRtt => 1,
+        .Handshake => 2,
+        .OneRtt => 3,
     }
 }
 
@@ -233,10 +239,10 @@ pub fn Protection.install(
         recv_hp: header_key(suite, recv),
         limit: limit_of(suite),
     }
-    if level == .Initial {
-        p.initial.push(move fixed)
-    } else {
-        p.handshake.push(move fixed)
+    match level {
+        .Initial => p.initial.push(move fixed),
+        .ZeroRtt => p.zero_rtt.push(move fixed),
+        _ => p.handshake.push(move fixed),
     }
 }
 
@@ -250,6 +256,7 @@ pub fn Protection.restart(mut p: Protection, dcid: [u8]) {
 pub fn Protection.ready(p: Protection, level: quiqed.engine.crypto.Level) -> bool {
     match level {
         .Initial => !p.initial.is_empty(),
+        .ZeroRtt => !p.zero_rtt.is_empty(),
         .Handshake => !p.handshake.is_empty(),
         .OneRtt => !p.one_rtt.is_empty(),
     }
@@ -263,6 +270,12 @@ pub fn Protection.discard(mut p: Protection, level: quiqed.engine.crypto.Level) 
                 keys.wipe()
             }
             p.initial.clear()
+        }
+        .ZeroRtt => {
+            for keys in mut p.zero_rtt {
+                keys.wipe()
+            }
+            p.zero_rtt.clear()
         }
         .Handshake => {
             for keys in mut p.handshake {
@@ -283,6 +296,7 @@ pub fn Protection.discard(mut p: Protection, level: quiqed.engine.crypto.Level) 
 /// dropped, so that nothing is overwritten unless this is called.
 pub fn Protection.wipe(mut p: Protection) {
     p.discard(.Initial)
+    p.discard(.ZeroRtt)
     p.discard(.Handshake)
     p.discard(.OneRtt)
 }
@@ -421,6 +435,8 @@ pub fn Protection.seal(
     match level {
         .Initial => !p.initial.is_empty()
             && seal_fixed(p.initial[0], mut p.initial_used, pn, pn_offset, mut packet, mut p.header),
+        .ZeroRtt => p.side == .Client && !p.zero_rtt.is_empty()
+            && seal_fixed(p.zero_rtt[0], mut p.zero_rtt_used, pn, pn_offset, mut packet, mut p.header),
         .Handshake => !p.handshake.is_empty()
             && seal_fixed(p.handshake[0], mut p.handshake_used, pn, pn_offset, mut packet, mut p.header),
         .OneRtt => p.seal_one_rtt(path ?? 0, pn, pn_offset, mut packet),
@@ -528,6 +544,12 @@ pub fn Protection.open(
                 return .None
             }
             p.initial[0].open(largest, pn_offset, mut packet, mut p.header)?
+        }
+        .ZeroRtt => {
+            if p.side != .Server || p.zero_rtt.is_empty() {
+                return .None
+            }
+            p.zero_rtt[0].open(largest, pn_offset, mut packet, mut p.header)?
         }
         .Handshake => {
             if p.handshake.is_empty() {

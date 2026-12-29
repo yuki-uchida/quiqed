@@ -1,0 +1,179 @@
+namespace quiqed.simulation.early
+
+// Early data between two engines over a bad network. The client offers it, opens its streams
+// at once and begins again if it is refused; the worlds check the rest as for any connection.
+
+// What the server's record of ClientHellos says of this one, or that it takes no early data.
+@derive(Copy, Eq, Show)
+pub enum Answer {
+    Take
+    // Tickets that allow early data, and none is taken.
+    Refuse
+    // The ClientHello was here before.
+    Seen
+    // Nothing answers the question before the server sends.
+    Unanswered
+}
+
+@derive(Copy, Eq, Show)
+pub struct Plan {
+    pub answer: Answer
+    // The server asks for a proof of the address first.
+    pub retry: bool
+    // What the client remembers of the server's limits: 0 what they are, 1 half of them,
+    // 2 twice them, which only a server that does not take the data can have said.
+    pub remembered: u64
+}
+
+pub fn draw(mut t: std.Tape) -> Plan {
+    let answer: Answer = [Answer.Take, Answer.Take, Answer.Refuse, Answer.Seen, Answer.Unanswered][t.pick(5)]
+    Plan { answer, retry: t.pick(4) == 3, remembered: t.pick(3) }
+}
+
+priv fn scaled(value: u64, remembered: u64) -> u64 {
+    if remembered == 1 {
+        std.num.max(value / 2, 1)
+    } else if remembered == 2 {
+        value * 2
+    } else {
+        value
+    }
+}
+
+// The parameters that the client remembers of `theirs`, those of the server.
+priv fn known(theirs: quiqed.engine.params.Params, plan: Plan) -> Vec<u8> {
+    let how = if plan.remembered == 2 && plan.answer != .Refuse { 0 } else { plan.remembered }
+    let kept = theirs.clone()
+    kept.initial_max_data = scaled(theirs.initial_max_data, how)
+    kept.initial_max_stream_data_bidi_local = scaled(theirs.initial_max_stream_data_bidi_local, how)
+    kept.initial_max_stream_data_bidi_remote = scaled(theirs.initial_max_stream_data_bidi_remote, how)
+    kept.initial_max_stream_data_uni = scaled(theirs.initial_max_stream_data_uni, how)
+    kept.initial_max_streams_bidi = scaled(theirs.initial_max_streams_bidi, how)
+    kept.initial_max_streams_uni = scaled(theirs.initial_max_streams_uni, how)
+    quiqed.engine.params.encode(kept)
+}
+
+priv fn ticketing(params: [u8], since: u64) -> quiqed.tls.session.ServerConfig {
+    let config = quiqed.tls.session.server_config(0)
+    let now = quiqed.tls.session.client_config().now * 1000
+    config.tickets = .Some(quiqed.tls.session.Tickets { key: [7; 32], now, early: .Some(since) })
+    config
+}
+
+// The session of a connection that was made before, to a server with these parameters.
+pub fn session(move params: Vec<u8>) -> quiqed.tls.session.Session {
+    let dcid = std.bytes.of_str("original")
+    let c = quiqed.tls.session.Tls.client(quiqed.tls.session.client_config(), std.bytes.of_str("p"), dcid, quiqed.tls.session.Dice.new(1))
+    let config = ticketing(params.view_of(), 0)
+    let s = quiqed.tls.session.Tls.server(config, move params, dcid, quiqed.tls.session.Dice.new(2))
+    let moved = true
+    while moved {
+        moved = false
+        while c.write() is .Some((level, bytes)) {
+            moved = true
+            try { s.read(level, bytes.view_of())? } catch { _ => {} }
+        }
+        while s.write() is .Some((level, bytes)) {
+            moved = true
+            try { c.read(level, bytes.view_of())? } catch { _ => {} }
+        }
+    }
+    let .Some(made) = c.session() else { assert false }
+    made
+}
+
+// One side's TLS: the client with its offer, the server with its mind made up.
+pub fn tls_of(
+    real: bool,
+    side: quiqed.engine.crypto.Side,
+    move wire: Vec<u8>,
+    original: [u8],
+    seed: u64,
+    plan: Plan,
+    theirs: quiqed.engine.params.Params,
+) -> quiqed.simulation.tls.Either {
+    let .Some(kept) = quiqed.engine.early.remembered(known(theirs, plan).view_of()) else { assert false }
+    if !real {
+        let tls = quiqed.engine.fake_crypto.FakeCrypto.new(side, move wire, original, seed)
+        if side == .Client {
+            tls.offer_early(move kept)
+        } else {
+            tls.takes_early = plan.answer != .Refuse
+        }
+        return quiqed.simulation.tls.Either.of_stand_in(move tls)
+    }
+    let dice = quiqed.tls.session.Dice.new(seed ^ if side == .Server { 0x5345525645u64 } else { 0 })
+    if side == .Server {
+        let since = if plan.answer == .Refuse { std.u64.MAX } else { 0 }
+        let config = ticketing(wire.view_of(), since)
+        return quiqed.simulation.tls.Either.of_real(quiqed.tls.session.Tls.server(config, move wire, original, move dice))
+    }
+    // The ticket binds the parameters that the server had then: other ones refuse the data.
+    let config = quiqed.tls.session.client_config()
+    config.session = .Some((session(known(theirs, plan)), 0))
+    config.early = true
+    quiqed.simulation.tls.Either.of_real(quiqed.tls.session.Tls.client(config, move wire, original, move dice))
+}
+
+priv fn holds(mut t: std.Tape, real_tls: bool) -> bool {
+    let plan = draw(mut t)
+    let s = quiqed.simulation.scenario.draw(mut t)
+    let w = quiqed.simulation.world.World.with_early(move s, real_tls, .Some(plan))
+    w.run()
+    if w.failure is .Some(f) {
+        t.show("plan", "${plan}")
+        t.show("check", f.0)
+        return false
+    }
+    true
+}
+
+test "early data over a bad network" {
+    verify.property(seed: 3, trials: 200) { mut t => holds(mut t, false) }
+}
+
+@timeout(ms: 120_000)
+test "early data with the real TLS over a bad network" {
+    verify.property(seed: 4, trials: 80) { mut t => holds(mut t, true) }
+}
+
+// On a network that loses nothing, what is taken arrives before the handshake ends, and what
+// is not taken is written again and arrives after it.
+priv fn arrives(mut t: std.Tape, real_tls: bool) -> bool {
+    let plan = draw(mut t)
+    plan.remembered = 0
+    let s = quiqed.simulation.scenario.draw(mut t)
+    for i in 0..quiqed.simulation.scenario.LINES {
+        s.lines[i].loss = 0
+        s.lines[i].dup = 0
+        s.lines[i].jitter = 0
+        s.lines[i].rate = 0
+    }
+    s.steps = Vec.new()
+    s.faults = 4_000_000
+    s.idle_ms = 30_000
+    s.blackout = false
+    s.stay_cut = 0
+    let w = quiqed.simulation.world.World.with_early(move s, real_tls, .Some(plan))
+    w.run()
+    let taken = plan.answer == .Take
+    if w.failure is .Some(f) {
+        t.show("plan", "${plan}")
+        t.show("check", f.0)
+        return false
+    }
+    if (w.server.early_bytes > 0) != taken || (w.client.restarts > 0) == taken {
+        t.show("plan", "${plan}")
+        t.show("read early, began again", "${w.server.early_bytes}, ${w.client.restarts}")
+        return false
+    }
+    true
+}
+
+test "early data that is taken arrives before the handshake ends, and other data after it" {
+    verify.property(seed: 5, trials: 50) { mut t => arrives(mut t, false) }
+}
+
+test "early data with the real TLS is taken or given up as the server says" {
+    verify.property(seed: 6, trials: 20) { mut t => arrives(mut t, true) }
+}

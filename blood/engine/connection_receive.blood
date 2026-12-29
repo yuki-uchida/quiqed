@@ -26,6 +26,8 @@ pub fn Connection.space_received_largest<C: quiqed.engine.crypto.Crypto>(c: Conn
 }
 
 pub fn Connection.receive<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, now: u64, route: u32, mut datagram: [u8]) {
+    // Nothing goes on before the question about early data is answered.
+    c.answer_early(now, false)
     let n = datagram.len()
     if n == 0 {
         return
@@ -84,13 +86,72 @@ pub fn Connection.receive<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, 
             t += 1
         }
     }
+    let processed = c.receive_packets(now, route, mut datagram, n)
+    // RFC 9000 section 10.3.1: a first packet that is not ours to read may be a reset,
+    // whatever its header looks like.
+    if !processed && n >= MIN_RESET_LEN {
+        let _ = c.on_reset_token(now, tail[..])
+    }
+}
+
+// How long after a connection was made its ClientHello may be complete and still have its early
+// data taken. The age of the ticket was checked against the time of the making, so without this a
+// recorded hello could be finished after its ID is forgotten (docs/early-data.md).
+pub const EARLY_WITHIN: u64 = 5_000_000
+
+// A server that asks whether it has seen a ClientHello goes on: with `first` it takes the early
+// data that came with it, else it refuses it, as it does when too long has passed since it was
+// made. Does nothing unless it asked.
+pub fn Connection.answer_early<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, now: u64, first: bool) {
+    if !(c.tls.early() is .Asked(_)) || !(c.state is .Handshaking) {
+        return
+    }
+    try {
+        c.tls.decide_early(first && now <= c.created_at.saturating_add(EARLY_WITHIN))?
+    } catch {
+        e => {
+            c.fail(now, e.code, 0)
+            return
+        }
+    }
+    c.drain_crypto()
+    if c.tls.early() == .Accepted {
+        // The binder covers the whole ClientHello, so its parameters can be used at once.
+        try {
+            c.apply_peer_params()?
+        } catch {
+            e => {
+                c.fail(now, e.code, 0)
+                return
+            }
+        }
+        c.events.push_back(Event.Early)
+    }
+    if !c.held.is_empty() {
+        let held = c.held.remove(0) ?? Held { route: 0, rest: Vec.new(), size: 0 }
+        let _ = c.receive_packets(now, held.route, mut held.rest.view_of_mut(), held.size)
+    }
+}
+
+// The packets of a datagram of `size` bytes, or of what was left of it. True if the first of
+// them was one of ours.
+priv fn Connection.receive_packets<C: quiqed.engine.crypto.Crypto>(
+    mut c: Connection<C>,
+    now: u64,
+    route: u32,
+    mut datagram: [u8],
+    size: u64,
+) -> bool {
+    let local_cid_len = c.ids.local.len()
+    let asked = c.tls.early() is .Asked(_)
     let processed = false
     let start = 0
     while start < datagram.len() {
         // A close or a reset ends the connection in the middle of a datagram.
         match c.state {
             .Handshaking | .Connected => {}
-            _ => return,
+            // The connection is over: the datagram says nothing more.
+            _ => return true,
         }
         let pstart = start
         let header = match parse_packet(datagram, pstart, local_cid_len) {
@@ -103,12 +164,14 @@ pub fn Connection.receive<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, 
             .Initial => .Initial,
             .Handshake => .Handshake,
             .Short => .OneRtt,
+            // Only a server opens early data.
+            .ZeroRtt if c.side == .Server => .ZeroRtt,
             .VersionNegotiation => {
                 if pstart == 0 {
                     let versions = 7 + header.dcid.len() + header.scid.len()
                     let dcid = std.slice.to_vec(header.dcid)
                     let scid = std.slice.to_vec(header.scid)
-                    c.on_version_negotiation(dcid.view_of(), scid.view_of(), datagram[versions..n])
+                    c.on_version_negotiation(dcid.view_of(), scid.view_of(), datagram[versions..])
                 }
                 break
             }
@@ -131,7 +194,7 @@ pub fn Connection.receive<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, 
         }
         start = end_abs
         // RFC 9000 section 14.1
-        if level == .Initial && c.side == .Server && n < 1200 {
+        if level == .Initial && c.side == .Server && size < 1200 {
             continue
         }
         // RFC 9000 section 17.2.2: a server does not send tokens.
@@ -168,7 +231,7 @@ pub fn Connection.receive<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, 
         } catch {
             e => {
                 c.fail(now, e.code, 0)
-                return
+                return true
             }
         }
         if result is .Some(info) {
@@ -181,18 +244,21 @@ pub fn Connection.receive<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, 
                         .None => false,
                     }
                     if differs {
-                        c.migrate(now, path, route, n)
+                        c.migrate(now, path, route, size)
                     }
                 }
             }
             c.pump_stream_events()
         }
+        // Nothing more is read until `answer_early` says whether the early data is taken.
+        if !asked && c.tls.early() is .Asked(_) {
+            if start < datagram.len() {
+                c.held.push(Held { route, rest: datagram[start..].to_vec(), size })
+            }
+            break
+        }
     }
-    // RFC 9000 section 10.3.1: a first packet that is not ours to read may be a reset,
-    // whatever its header looks like.
-    if !processed && n >= MIN_RESET_LEN {
-        let _ = c.on_reset_token(now, tail[..])
-    }
+    processed
 }
 
 // A datagram that may be a stateless reset, such as one with an unknown connection ID.
@@ -292,6 +358,12 @@ priv fn Connection.on_retry<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>
     for pkt in sent {
         c.requeue_records(pkt.payload.records.view_of())
     }
+    // So does early data (RFC 9000 section 17.2.3); nothing else is in this space yet.
+    if c.path_index(0) is .Some(i) {
+        for pkt in c.paths[i].space.sent.take_all() {
+            c.requeue_records(pkt.payload.records.view_of())
+        }
+    }
 }
 
 // The connection ID to which a client sends its first packets.
@@ -326,7 +398,8 @@ priv fn Connection.header_path<C: quiqed.engine.crypto.Crypto>(
         .Some(0) => return .Some(0),
         _ => {}
     }
-    if level == .Initial && c.side == .Server && std.slice.eq(dcid, c.first_dcid().view_of()) {
+    // Early data goes to the ID that the client chose, too (RFC 9000 section 7.2).
+    if (level == .Initial || level == .ZeroRtt) && c.side == .Server && std.slice.eq(dcid, c.first_dcid().view_of()) {
         return .Some(0)
     }
     .None
@@ -368,7 +441,7 @@ priv fn Connection.receive_packet<C: quiqed.engine.crypto.Crypto>(
     let space_id: SpaceId = match level {
         .Initial => .Initial,
         .Handshake => .Handshake,
-        .OneRtt => .Path(path_id),
+        .ZeroRtt | .OneRtt => .Path(path_id),
     }
     let largest: Option<u64> = if c.space_existing(space_id) {
         c.space_received_largest(space_id)
@@ -494,6 +567,10 @@ priv fn Connection.receive_packet<C: quiqed.engine.crypto.Crypto>(
                 fail TransportError { code: PROTOCOL_VIOLATION }
             }
         }
+        // RFC 9000 section 12.4; multipath frames are refused above (docs/early-data.md).
+        if level == .ZeroRtt && !allowed_early(frame) {
+            fail TransportError { code: PROTOCOL_VIOLATION }
+        }
         c.on_frame(now, space_id, dcid, frame)?
         if frame is .PathChallenge(data) {
             let token = [0u8; 8]
@@ -520,7 +597,7 @@ priv fn Connection.receive_packet<C: quiqed.engine.crypto.Crypto>(
         .Some(l) => pn > l,
     }
     let local_ack_delay = c.local_params.max_ack_delay.saturating_mul(1000)
-    let ack_delay = if level == .OneRtt { local_ack_delay } else { 0 }
+    let ack_delay = if level == .OneRtt || level == .ZeroRtt { local_ack_delay } else { 0 }
     match space_id {
         .Initial => if c.has_initial {
             c.initial.received.record(pn, eliciting, now, ack_delay)
@@ -949,6 +1026,10 @@ priv fn Connection.on_ack<C: quiqed.engine.crypto.Crypto>(
     ranges: quiqed.engine.ranges.RangeSet,
     now: u64,
 ) -> () fails { TransportError } {
+    // RFC 9001 section 4.6.2: what was sent as early data and refused cannot have arrived.
+    if space == .Path(0) && ranges.first() is .Some(lowest) && lowest.0 < c.refused_below {
+        fail TransportError { code: PROTOCOL_VIOLATION }
+    }
     let acked: Vec<quiqed.engine.recovery.Sent<Payload>> = match space {
         .Initial => if c.has_initial {
             try {
@@ -1283,14 +1364,21 @@ priv fn Connection.poll_handshake<C: quiqed.engine.crypto.Crypto>(mut c: Connect
     if c.tls.handshaking() {
         return
     }
+    // Before the new parameters: what was opened for refused early data is gone.
+    if !c.handshake_complete && c.side == .Client && c.tls.early() == .Refused {
+        c.forget_early()
+    }
     if c.peer_params.is_none() {
         c.apply_peer_params()?
     }
     if !c.handshake_complete {
+        // Early data is over: none is sent or read from here on (RFC 9001 section 4.9.3).
+        c.tls.discard(.ZeroRtt)
         c.handshake_complete = true
         c.state = .Connected
         c.events.push_back(Event.Connected)
         if c.side == .Server {
+            c.early_streams = c.streams.peer_opened()
             c.handshake_confirmed = true
             c.handshake_done_due = true
             c.discard(.Handshake)
@@ -1328,7 +1416,16 @@ priv fn Connection.apply_peer_params<C: quiqed.engine.crypto.Crypto>(mut c: Conn
             fail TransportError { code: TRANSPORT_PARAMETER_ERROR }
         }
     }
-    c.streams.set_peer(peer)
+    let remembered = c.remembered.take()
+    if remembered is .Some(old) && c.tls.early() == .Accepted {
+        // RFC 9000 section 7.4.1: nothing that early data went by may have shrunk.
+        if quiqed.engine.early.shrunk(old, peer) {
+            fail TransportError { code: PROTOCOL_VIOLATION }
+        }
+        c.streams.raise_peer(peer)
+    } else {
+        c.streams.set_peer(peer)
+    }
     c.config.mtu = lo(c.config.mtu, peer.max_udp_payload_size)
     c.config.max_mtu = lo(c.config.max_mtu, peer.max_udp_payload_size)
     c.stats.mtu = c.config.mtu
@@ -1392,6 +1489,30 @@ priv fn Connection.apply_peer_params<C: quiqed.engine.crypto.Crypto>(mut c: Conn
         }
     }
     c.issue_ids()
+}
+
+// A server took none of a client's early data: the packets that carried it say nothing about
+// the path, and all that the application gave the connection is gone.
+priv fn Connection.forget_early<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>) {
+    if c.path_index(0) is .Some(pi) {
+        c.refused_below = c.paths[pi].space.sent.next_pn() ?? std.u64.MAX
+        for packet in c.paths[pi].space.sent.take_all() {
+            c.paths[pi].congestion.forget(packet.bytes)
+        }
+    }
+    c.streams = quiqed.engine.streams.Streams.new(c.side, c.local_params, c.config.send_window)
+    c.datagrams_out = std.VecDeque.new()
+    c.datagram_bytes_out = 0
+    c.datagrams_blocked = false
+    let kept: std.VecDeque<Event> = std.VecDeque.new()
+    while c.events.pop_front() is .Some(event) {
+        match move event {
+            .Stream(_) | .DatagramReceived | .DatagramsUnblocked => {}
+            other => kept.push_back(other),
+        }
+    }
+    c.events = kept
+    c.events.push_back(Event.EarlyRefused)
 }
 
 priv fn Connection.fail<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, now: u64, code: u64, frame_type: u64) {
@@ -1479,6 +1600,14 @@ priv fn Connection.on_receive_closing<C: quiqed.engine.crypto.Crypto>(mut c: Con
             }
             i += 1
         }
+    }
+}
+
+// What early data may hold (RFC 9000 section 12.4, docs/early-data.md).
+priv fn allowed_early(frame: quiqed.engine.frames.Frame) -> bool {
+    match frame {
+        .Ack(_) | .Crypto { .. } | .HandshakeDone | .NewToken { .. } | .PathResponse(_) | .RetireConnectionId(_) => false,
+        _ => true,
     }
 }
 

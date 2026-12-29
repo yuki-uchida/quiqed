@@ -15,7 +15,9 @@ import sys
 import tempfile
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from threading import Timer
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -268,12 +270,40 @@ def ask_one(exe, question):
     return done.stdout.split("\n")[0]
 
 
+@contextmanager
+def asking(language, exe):
+    """How to ask one question after the other. The program of Rattle answers each line at once, so that one process
+    is enough; that of Blood reads all of them first."""
+    if language != "rattle":
+        yield lambda question: ask_one(exe, question)
+        return
+    with subprocess.Popen([str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8") as process:
+        watch = Timer(TIMEOUT, process.kill)
+        watch.start()
+
+        def ask_next(question):
+            try:
+                process.stdin.write(line(question) + "\n")
+                process.stdin.flush()
+                if answer := process.stdout.readline():
+                    return answer.rstrip("\n")
+            except OSError:
+                pass
+            sys.exit(f"{exe.name} stopped at: {line(question)[:300]}")
+
+        try:
+            yield ask_next
+        finally:
+            watch.cancel()
+            process.kill()
+
+
 def compare_answers(languages, questions, answers):
     """The handshake questions have to be answered alike, whatever is expected; says whether any was not."""
     first, second = languages
     found = Counter()
     for (name, question, expected), one, other in zip(questions, answers[first], answers[second]):
-        if question[0].startswith(("handshake-", "resume-")):
+        if question[0].startswith(("handshake-", "resume-", "early-")):
             found[how := handshake.alike(one, other, expected)] += 1
             if how == "differ" and found[how] <= 8:
                 print(f"{name}\n  {first} {' '.join(one.split()[-5:])[:80]}, {second} {' '.join(other.split()[-5:])[:80]}")
@@ -285,7 +315,6 @@ def compare_answers(languages, questions, answers):
 def compare_handshakes(programs, count, seed):
     """Asks both languages about changed handshakes and prints where they differ; says whether they did."""
     first, second = programs
-    handshake.ASK = lambda question: ask_one(programs[first], question)
     questions = [(description, question, "") for description, question in handshake.random_questions(count, seed)]
     with ThreadPoolExecutor(2) as askers:
         answers = list(askers.map(lambda language: ask(programs[language], questions), programs))
@@ -369,12 +398,14 @@ def main():
         sys.exit("--random, --random-x509 and --random-handshake compare two languages")
     WORK.mkdir(exist_ok=True)
     failed = False
-    with tempfile.TemporaryDirectory(dir=WORK) as folder, ThreadPoolExecutor(2) as pool:
+    with tempfile.TemporaryDirectory(dir=WORK) as folder, ThreadPoolExecutor(2) as pool, ExitStack() as running:
         built = list(pool.map(lambda language: LANGUAGES[language].build(Path(folder)), languages))
         for language, (result, _) in zip(languages, built):
             if result.returncode:
                 sys.exit(f"{language} does not build\n{result.stdout[-3000:]}{result.stderr[-3000:]}")
         programs = {language: exe for language, (_, exe) in zip(languages, built)}
+        # Some questions of the handshake, and answers to them, are made from what a program writes.
+        handshake.ASK = running.enter_context(asking(languages[0], programs[languages[0]]))
         if options.random_x509:
             sys.exit(compare_chains(programs, options.random_x509, options.seed))
         if options.random_handshake:
@@ -382,8 +413,6 @@ def main():
         if options.random:
             questions = list(random_questions(options.random, options.seed))
         else:
-            # Some questions of the handshake, and answers to them, are made from what a program writes.
-            handshake.ASK = lambda question: ask_one(programs[languages[0]], question)
             questions = []
             for name in options.only.split(","):
                 some = [(f"{name}: {case}", question, expected) for case, question, expected in GROUPS[name]()]
@@ -396,7 +425,7 @@ def main():
             for number_, (name, question, expected) in enumerate(questions):
                 expected = answers[languages[0]][number_] if options.random else expected
                 got = answers[language][number_]
-                if question[0].startswith(("handshake-", "resume-")) and not options.random:
+                if question[0].startswith(("handshake-", "resume-", "early-")) and not options.random:
                     right = handshake.meets(got, expected)
                 else:
                     right = got == expected and got != "?"

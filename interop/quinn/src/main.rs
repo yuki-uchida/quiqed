@@ -3,7 +3,8 @@
 //! Quinn has one path, so `--paths` and `--local` work only on noq, with the feature `paths`. `--suite NAME`
 //! and `--group NAME` leave only one cipher suite or key exchange, so that the other side has to use it.
 //! rustls resumes whenever it can. Here it does so only with `--resume`, so that connections can be compared, and
-//! then it has to from the second one on.
+//! then it has to from the second one on. With `--early` it sends early data as well, which the server has to take,
+//! with `--early-refused` the server must not.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
@@ -99,7 +100,7 @@ fn initial() -> Result<Suite> {
     Ok(suite.tls13().and_then(|s| s.quic_suite()).ok_or("no QUIC in rustls")?)
 }
 
-async fn server(provider: Arc<CryptoProvider>, listen: SocketAddr, certificates: &str, key: &str, paths: u32, retry: bool) -> Result<()> {
+async fn server(provider: Arc<CryptoProvider>, listen: SocketAddr, certificates: &str, key: &str, paths: u32, retry: bool, early: bool) -> Result<()> {
     let chain = certificates.split(',').map(|path| Ok(CertificateDer::from(std::fs::read(path)?))).collect::<Result<Vec<_>>>()?;
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -107,6 +108,8 @@ async fn server(provider: Arc<CryptoProvider>, listen: SocketAddr, certificates:
         .with_single_cert(chain, PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(std::fs::read(key)?)))?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
     tls.ignore_client_order = true;
+    // The two values that QUIC allows (RFC 9001, 4.6.1).
+    tls.max_early_data_size = if early { u32::MAX } else { 0 };
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::with_initial(Arc::new(tls), initial()?)?));
     if paths > 1 {
         config.transport_config(transport(paths)?);
@@ -125,7 +128,7 @@ async fn server(provider: Arc<CryptoProvider>, listen: SocketAddr, certificates:
             }
             let block = block.clone();
             tokio::spawn(async move {
-                let connection = match incoming.await {
+                let connection = match serve(incoming, early).await {
                     Ok(connection) => connection,
                     Err(error) => return eprintln!("handshake: {error}"),
                 };
@@ -143,6 +146,15 @@ async fn server(provider: Arc<CryptoProvider>, listen: SocketAddr, certificates:
     // Whoever started the server ends it by closing its input.
     tokio::task::spawn_blocking(|| std::io::stdin().read_to_end(&mut Vec::new())).await??;
     std::process::exit(0)
+}
+
+/// The connection, before the handshake is over if there may be early data.
+async fn serve(incoming: quinn::Incoming, early: bool) -> Result<quinn::Connection> {
+    let connecting = incoming.accept()?;
+    match if early { connecting.into_0rtt() } else { Err(connecting) } {
+        Ok((connection, _)) => Ok(connection),
+        Err(connecting) => Ok(connecting.await?),
+    }
 }
 
 /// rustls does no QUIC without AES-128. When the options leave it out, this is listed behind the others: the
@@ -181,7 +193,7 @@ impl ServerCertVerifier for Counting {
     }
 }
 
-async fn client(provider: Arc<CryptoProvider>, server: SocketAddr, name: &str, root: &str, streams: usize, size: usize, times: usize, resume: bool, locals: &[SocketAddr]) -> Result<()> {
+async fn client(provider: Arc<CryptoProvider>, server: SocketAddr, name: &str, root: &str, streams: usize, size: usize, times: usize, resume: bool, early: Option<bool>, locals: &[SocketAddr]) -> Result<()> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(std::fs::read(root)?))?;
     let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone()).build()?;
@@ -195,6 +207,7 @@ async fn client(provider: Arc<CryptoProvider>, server: SocketAddr, name: &str, r
     if !resume {
         tls.resumption = rustls::client::Resumption::disabled();
     }
+    tls.enable_early_data = early.is_some();
     // One socket serves all addresses.
     let endpoint = quinn::Endpoint::client(if locals.is_empty() { "127.0.0.1:0" } else { "0.0.0.0:0" }.parse()?)?;
     let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::with_initial(Arc::new(tls), initial()?)?));
@@ -203,12 +216,25 @@ async fn client(provider: Arc<CryptoProvider>, server: SocketAddr, name: &str, r
     }
     let block = Arc::new(pattern());
     let start = Instant::now();
-    for _ in 0..times {
-        let connection = endpoint.connect_with(config.clone(), server, name)?.await?;
+    for time in 0..times {
+        let connecting = endpoint.connect_with(config.clone(), server, name)?;
+        let (connection, done) = match early {
+            Some(hoped) if time > 0 => {
+                let (connection, accepted) = connecting.into_0rtt().map_err(|_| "the ticket allows no early data")?;
+                let got = fetch(&connection, streams, size, &block).await;
+                if accepted.await != hoped || got.is_ok() != hoped {
+                    return Err(format!("early data: {got:?}").into());
+                }
+                (connection, hoped)
+            }
+            _ => (connecting.await?, false),
+        };
         for from in locals {
             tokio::spawn(open(connection.clone(), from.ip()));
         }
-        fetch(&connection, streams, size, &block).await?;
+        if !done {
+            fetch(&connection, streams, size, &block).await?;
+        }
         connection.close(0u32.into(), b"");
     }
     let shown = verifier.1.load(Ordering::Relaxed);
@@ -270,11 +296,12 @@ async fn run(mut args: Vec<String>) -> Result<()> {
         locals.push(option(&mut args, "--local").parse::<SocketAddr>()?);
     }
     let (retry, resume) = (flag(&mut args, "--retry"), flag(&mut args, "--resume"));
+    let early = if flag(&mut args, "--early") { Some(true) } else { flag(&mut args, "--early-refused").then_some(false) };
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
-        ["server", listen, certificates, key] => server(provider, listen.parse()?, certificates, key, paths, retry).await,
+        ["server", listen, certificates, key] => server(provider, listen.parse()?, certificates, key, paths, retry, early == Some(true)).await,
         ["client", address, name, root, streams, size] => {
-            client(provider, address.parse()?, name, root, streams.parse()?, size.parse()?, times, resume, &locals).await
+            client(provider, address.parse()?, name, root, streams.parse()?, size.parse()?, times, resume || early.is_some(), early, &locals).await
         }
         _ => Err("wrong arguments, see docs/endpoint.md".into()),
     }

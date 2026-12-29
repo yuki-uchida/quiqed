@@ -150,6 +150,8 @@ pub fn Connection.space_largest_acked<C: quiqed.engine.crypto.Crypto>(c: Connect
 
 pub fn Connection.transmit<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, now: u64, mut out: Vec<u8>) -> Option<u32> {
     out.clear()
+    // A server that nobody has answered refuses the early data, so that the handshake goes on.
+    c.answer_early(now, false)
     match c.state {
         .Closed | .Draining { .. } => return .None,
         .Closing { .. } => return c.transmit_close(mut out),
@@ -285,6 +287,7 @@ priv fn Connection.transmit_response<C: quiqed.engine.crypto.Crypto>(mut c: Conn
         eliciting: false,
         off_route: true,
         asks: false,
+        early: false,
         records,
     }
     c.record_sent(id, now, built)
@@ -332,7 +335,7 @@ priv fn Connection.transmit_question<C: quiqed.engine.crypto.Crypto>(mut c: Conn
     c.paths[pi].mtu.asks(pkt.pn, size, now)
     c.stats.sent_bytes = c.stats.sent_bytes.saturating_add(size)
     let records: Vec<Record> = Vec.new()
-    let built = Built { pn: pkt.pn, len: out.len(), eliciting: true, off_route: false, asks: true, records }
+    let built = Built { pn: pkt.pn, len: out.len(), eliciting: true, off_route: false, asks: true, early: false, records }
     c.record_sent(id, now, built)
     c.route(path)
 }
@@ -353,11 +356,13 @@ priv fn Connection.try_send_space<C: quiqed.engine.crypto.Crypto>(
     coalesce_handshake: bool,
     mut initial_elicited: bool,
 ) -> Option<u32> {
-    let level = id.level()
+    let level = c.send_level(id)
     if !c.tls.ready(level) {
         return .None
     }
-    if level == .OneRtt && (!c.handshake_complete || c.tls.handshaking()) {
+    // A server that has taken early data answers it before the handshake is complete.
+    if level == .OneRtt && (!c.handshake_complete || c.tls.handshaking())
+        && !(c.side == .Server && c.tls.early() == .Accepted) {
         return .None
     }
     if !c.level_due(id, now) {
@@ -375,7 +380,7 @@ priv fn Connection.try_send_space<C: quiqed.engine.crypto.Crypto>(
     let pad = match level {
         .Initial => elicits || c.side == .Client,
         .Handshake => initial_elicited,
-        .OneRtt => false,
+        .ZeroRtt | .OneRtt => false,
     }
     let mut_room = room
     let mut_pad = pad
@@ -731,6 +736,7 @@ priv fn Connection.record_sent<C: quiqed.engine.crypto.Crypto>(mut c: Connection
     let len: u64 = if b.off_route { 0 } else { b.len }
     // A question does not wait for the congestion window, so it takes nothing of it (RFC 8899 section 3).
     let asks = b.asks
+    let early = b.early
     let bytes: u64 = if eliciting && !asks { len } else { 0 }
     let pn = b.pn
     let records = b.records
@@ -819,8 +825,11 @@ priv fn Connection.record_sent<C: quiqed.engine.crypto.Crypto>(mut c: Connection
         .None => {}
     }
     if id is .Path(path) {
-        c.phase.packets = c.phase.packets.saturating_add(1)
-        c.phase.note_start(path, pn)
+        // Early data is under no key of a phase.
+        if !early {
+            c.phase.packets = c.phase.packets.saturating_add(1)
+            c.phase.note_start(path, pn)
+        }
         match c.path_index(path) {
             .Some(pi) => {
                 if eliciting && !asks {
@@ -859,6 +868,12 @@ priv fn Connection.measure_idle_paths<C: quiqed.engine.crypto.Crypto>(mut c: Con
     }
 }
 
+// The level of the next packet of a space. Path 0 of a client whose early data waits for the
+// server's answer sends it in 0-RTT packets.
+priv fn Connection.send_level<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, id: SpaceId) -> quiqed.engine.crypto.Level {
+    if id == .Path(0) && c.remembered.is_some() { .ZeroRtt } else { id.level() }
+}
+
 // Appends a packet header at the current end of `out` and prepares to write frames.
 priv fn Connection.start_packet<C: quiqed.engine.crypto.Crypto>(
     mut c: Connection<C>,
@@ -867,7 +882,7 @@ priv fn Connection.start_packet<C: quiqed.engine.crypto.Crypto>(
     allow_update: bool,
 ) -> Option<PacketStart> {
     let start = out.len()
-    let level = id.level()
+    let level = c.send_level(id)
     let length_width: u64 = if c.config.mtu < 16384 { 2 } else { 4 }
     let key_phase = false
     if level == .OneRtt {
@@ -890,7 +905,7 @@ priv fn Connection.start_packet<C: quiqed.engine.crypto.Crypto>(
     }
     let largest_acked = c.space_largest_acked(id)
     let pn_len = pn_len_for(pn, largest_acked)
-    let dcid: Vec<u8> = if level == .Initial {
+    let dcid: Vec<u8> = if level == .Initial || level == .ZeroRtt {
         match c.path_index(0) {
             .Some(pi) => match c.paths[pi].remote_ids.current() {
                 .Some(cid) => cid,
@@ -985,7 +1000,10 @@ priv fn Connection.build<C: quiqed.engine.crypto.Crypto>(
         .Some(v) => v,
         .None => return .None,
     }
-    let level = id.level()
+    let level = c.send_level(id)
+    // Early data is streams, datagrams and what flow control says of them; no ACK and nothing
+    // about paths or the connection (RFC 9000 sections 12.5 and 17.2.3).
+    let early = level == .ZeroRtt
     let start = pkt.start
     let limit = start + room - 16
     // Only an ACK may leave while the congestion window is closed.
@@ -1009,7 +1027,7 @@ priv fn Connection.build<C: quiqed.engine.crypto.Crypto>(
         .Some(d) => d <= now,
         .None => false,
     }
-    let ack_largest: Option<u64> = if c.space_ack_pending(id) && (sending_other || ack_due) {
+    let ack_largest: Option<u64> = if !early && c.space_ack_pending(id) && (sending_other || ack_due) {
         match id {
             .Initial => if c.has_initial {
                 c.initial.received.write(mut out, limit, ack_path, now, exp)
@@ -1078,10 +1096,10 @@ priv fn Connection.build<C: quiqed.engine.crypto.Crypto>(
             break
         }
     }
-    if own is .Some(path) {
+    if own is .Some(path) && !early {
         validation_frame = c.write_path_frames(path, mut out, data_limit, mut records)
     }
-    if own.is_some() && data_ok {
+    if own.is_some() && data_ok && !early {
         c.write_connection_frames(mut out, data_limit, mut records)
     }
     // A PATH_RESPONSE is never repeated, so it has no record.
@@ -1159,6 +1177,7 @@ priv fn Connection.build<C: quiqed.engine.crypto.Crypto>(
         eliciting,
         off_route: false,
         asks: false,
+        early,
         records,
     })
 }
@@ -1541,7 +1560,7 @@ priv fn Connection.least_room<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, 
     if c.path_space_index(id) is .Some(i) {
         if c.paths[i].remote_ids.current_len() is .Some(len) { dcid = len }
     }
-    match id.level() {
+    match c.send_level(id) {
         .OneRtt => ROOM_SHORT + dcid,
         _ => ROOM_LONG + dcid + c.ids.local.len(),
     }
@@ -1925,7 +1944,10 @@ pub fn Connection.event<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>) ->
 pub fn Connection.max_datagram<C: quiqed.engine.crypto.Crypto>(c: Connection<C>) -> Option<u64> {
     let advertised = match c.peer_params {
         .Some(p) => p.max_datagram_frame_size,
-        .None => return .None,
+        .None => match c.remembered {
+            .Some(p) => p.max_datagram_frame_size,
+            .None => return .None,
+        },
     }
     if advertised == 0 || c.local_params.max_datagram_frame_size == 0 {
         return .None
@@ -1938,6 +1960,11 @@ pub fn Connection.max_datagram<C: quiqed.engine.crypto.Crypto>(c: Connection<C>)
         p = advertised.saturating_sub(1 + w)
         w = quiqed.engine.encode.varint_len(p)
     }
+    // Until the server has answered, a datagram may go in a packet of early data. Its long header
+    // has a version, two lengths of connection IDs, our own ID and a length beside what a short one
+    // has, and the server's ID may turn out to be of any length.
+    let early = c.peer_params.is_none()
+    let long = if early { 10 + c.ids.local.len() } else { 0 }
     let remote_cid: u64 = 0
     let i: u64 = 0
     while i < c.paths.len() {
@@ -1947,7 +1974,7 @@ pub fn Connection.max_datagram<C: quiqed.engine.crypto.Crypto>(c: Connection<C>)
                     remote_cid = id.len()
                 }
             }
-            .None => {}
+            .None => if early { remote_cid = MAX_CID_LEN },
         }
         i += 1
     }
@@ -1963,7 +1990,7 @@ pub fn Connection.max_datagram<C: quiqed.engine.crypto.Crypto>(c: Connection<C>)
             }
         }
     }
-    let cap = lo(p, (smallest ?? silent ?? c.config.mtu).saturating_sub(ROOM_DATAGRAM + remote_cid))
+    let cap = lo(p, (smallest ?? silent ?? c.config.mtu).saturating_sub(ROOM_DATAGRAM + remote_cid + long))
     if cap == 0 {
         .None
     } else {
@@ -2477,7 +2504,11 @@ priv fn cut_header(
         let token_len = if level == .Initial { token.len() } else { 0 }
         header_len = 1 + 4 + 1 + dcid.len() + 1 + scid.len() + token_width + token_len + length_width + pn_len
         out.resize_u8(start + header_len, 0)
-        let kind: u8 = if level == .Initial { 0xc0 } else { 0xe0 }
+        let kind: u8 = match level {
+            .Initial => 0xc0,
+            .ZeroRtt => 0xd0,
+            _ => 0xe0,
+        }
         out[start] = kind | low
         out[start + 1] = 0
         out[start + 2] = 0

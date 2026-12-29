@@ -1,0 +1,475 @@
+#![dialect(Rust)]
+// Early data: a client that writes before the handshake is over, to a server that takes it or does not.
+mod acks;
+mod buffers;
+mod cids;
+mod connection;
+mod connection_net;
+mod connection_receive;
+mod connection_send;
+mod core;
+mod crypto;
+mod early;
+mod encode;
+mod fake_crypto;
+mod frames;
+mod mtu;
+mod packet;
+mod params;
+mod path_frames;
+mod ranges;
+mod recovery;
+mod retry;
+mod stream;
+mod streams;
+
+use crate::connection::{Config, Connection, DatagramError, Event, Ids, SpaceId, State};
+use crate::connection_net::*;
+use crate::crypto::{Crypto, Early, Level, Side};
+use crate::fake_crypto::FakeCrypto;
+use crate::streams::{Dir, Read};
+
+const PROTOCOL_VIOLATION: u64 = 0xa;
+
+fn early(takes: bool, seed: u64) -> Pair {
+    early_pair(&config(seed), config(seed), config(seed), takes, seed)
+}
+
+// Everything that one side has to send now, handed to the other.
+fn exchange(from: &mut Connection<FakeCrypto>, to: &mut Connection<FakeCrypto>, now: u64) {
+    let mut buf = Vec::new();
+    while from.transmit(now, &mut buf).is_some() {
+        to.receive(now, 0, &mut buf);
+        if let Early::Asked(_) = to.tls.early() {
+            to.answer_early(now, true);
+        }
+    }
+}
+
+fn events(conn: &mut Connection<FakeCrypto>) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    while let Some(event) = conn.event() {
+        out.push(match event {
+            Event::Early => "early",
+            Event::EarlyRefused => "refused",
+            Event::Connected => "connected",
+            Event::Closed(_) => "closed",
+            Event::Stream(_) => "stream",
+            Event::DatagramReceived => "datagram",
+            Event::DatagramsUnblocked => "room",
+            _ => continue,
+        });
+    }
+    out.dedup();
+    out
+}
+
+fn read(conn: &mut Connection<FakeCrypto>, id: u64) -> Vec<u8> {
+    let mut buf = [0; 100];
+    match conn.streams().read(id, &mut buf) {
+        Ok(Read::Data(n)) => buf[..n].to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+// When the first byte of the server's data reaches the client.
+struct Timed {
+    app: BulkApp,
+    first: Option<u64>,
+}
+
+impl App for Timed {
+    fn pump(&mut self, p: &mut Pair, now: u64) {
+        self.app.pump(p, now);
+        if !self.app.client_got.is_empty() && self.first.is_none() {
+            self.first = Some(now);
+        }
+    }
+}
+
+fn an_answer_takes_one_round_trip() {
+    let round_trip = 20_000;
+    for (mut p, trips) in [(early(true, 1), 1), (early(false, 1), 2), (pair(1), 2)] {
+        let mut net = Net::new(1);
+        net.delay = round_trip / 2;
+        let mut app = Timed { app: BulkApp::new(500, 500, 1), first: None };
+        let mut now = 0;
+        run_net(&mut p, &mut net, &mut now, 1_000_000, &mut app);
+        let first = app.first.unwrap();
+        assert!(first >= trips * round_trip && first < trips * round_trip + 1000);
+        assert!(app.app.server_got == app.app.client_data);
+    }
+}
+
+fn events_come_in_order() {
+    let mut p = early(true, 2);
+    let id = p.client.streams().open(Dir::Bi).unwrap();
+    assert!(p.client.streams().write(id, b"early") == Ok(5));
+    exchange(&mut p.client, &mut p.server, 0);
+    assert!(events(&mut p.server) == ["early", "stream"]);
+    assert!(p.server.streams().accept(Dir::Bi) == Some(id));
+    assert!(read(&mut p.server, id) == b"early");
+    let uni = p.server.streams().open(Dir::Uni).unwrap();
+    assert!(p.server.streams().write(uni, b"at once") == Ok(7));
+    exchange(&mut p.server, &mut p.client, 1);
+    assert!(events(&mut p.client) == ["connected", "stream"]);
+    assert!(read(&mut p.client, uni) == b"at once");
+    let late = p.client.streams().open(Dir::Bi).unwrap();
+    assert!(p.client.streams().write(late, b"late") == Ok(4));
+    exchange(&mut p.client, &mut p.server, 2);
+    assert!(events(&mut p.server) == ["connected", "stream"]);
+    assert!(p.server.replayable(id) && !p.server.replayable(late) && !p.server.replayable(uni));
+    assert!(!p.client.replayable(id) && !p.client.replayable(uni));
+    // Nor can early data come any more.
+    let mut packet = crafted(&mut p.server, Level::OneRtt, b"", &[1; 20]);
+    packet[0] = 0xd0;
+    p.client.receive(3, 0, &mut packet);
+    assert!(!p.server.tls.ready(Level::ZeroRtt) && !p.client.tls.ready(Level::ZeroRtt));
+}
+
+fn after_a_refusal_everything_starts_again() {
+    let mut p = early(false, 3);
+    let id = p.client.streams().open(Dir::Bi).unwrap();
+    assert!(p.client.streams().write(id, b"early") == Ok(5));
+    exchange(&mut p.client, &mut p.server, 0);
+    assert!(events(&mut p.server).is_empty());
+    assert!(p.client.paths.get(&0).unwrap().congestion.in_flight > 0);
+    exchange(&mut p.server, &mut p.client, 1);
+    assert!(events(&mut p.client) == ["refused", "connected"]);
+    assert!(p.client.streams().write(id, b"more").is_err());
+    assert!(p.client.streams().open(Dir::Bi) == Some(id));
+    assert!(p.client.streams().write(id, b"again") == Ok(5));
+    exchange(&mut p.client, &mut p.server, 2);
+    assert!(events(&mut p.server) == ["connected", "stream"]);
+    assert!(read(&mut p.server, id) == b"again");
+    assert!(!p.server.replayable(id));
+    exchange(&mut p.server, &mut p.client, 100_000);
+    assert!(events(&mut p.client).is_empty());
+}
+
+// RFC 9001 section 4.6.2.
+fn an_ack_of_refused_data_is_an_error() {
+    for (number, fine) in [(0, false), (1, true)] {
+        let mut p = early(false, 4);
+        let id = p.client.streams().open(Dir::Bi).unwrap();
+        assert!(p.client.streams().write(id, b"early") == Ok(5));
+        exchange(&mut p.client, &mut p.server, 0);
+        exchange(&mut p.server, &mut p.client, 1);
+        assert!(p.client.refused_before == 1);
+        exchange(&mut p.client, &mut p.server, 2);
+        assert!(p.client.space_mut(SpaceId::Path(0)).unwrap().sent.next_pn().unwrap() > 1);
+        let mut ack = vec![0; 20];
+        ack[0] = 2;
+        ack[1] = number;
+        let mut packet = crafted(&mut p.server, Level::OneRtt, b"", &ack);
+        p.client.receive(3, 0, &mut packet);
+        assert!(local_close(&mut p.client) == if fine { None } else { Some(PROTOCOL_VIOLATION) });
+    }
+}
+
+// Nobody answers whether the ClientHello is new.
+fn no_answer_is_a_no() {
+    let mut p = early(true, 5);
+    let id = p.client.streams().open(Dir::Bi).unwrap();
+    assert!(p.client.streams().write(id, b"early") == Ok(5));
+    let mut buf = Vec::new();
+    assert!(p.client.transmit(0, &mut buf).is_some());
+    p.server.receive(0, 0, &mut buf);
+    assert!(matches!(p.server.tls.early(), Early::Asked(_)));
+    exchange(&mut p.server, &mut p.client, 1);
+    assert!(events(&mut p.client) == ["refused", "connected"]);
+    // Closing does not wait for an answer either.
+    let mut p = early(true, 5);
+    assert!(p.client.transmit(0, &mut buf).is_some());
+    p.server.receive(0, 0, &mut buf);
+    p.server.close(0, 1, b"");
+    p.server.answer_early(0, true);
+    assert!(!matches!(p.server.tls.early(), Early::Accepted));
+}
+
+// The age of a ticket is measured when a connection is made. A ClientHello that takes its time must not outlast
+// the memory of who came before.
+fn a_late_hello_brings_nothing_early() {
+    for (now, taken) in [(5_000_000, true), (5_000_001, false)] {
+        let mut p = early(true, 14);
+        let id = p.client.streams().open(Dir::Bi).unwrap();
+        assert!(p.client.streams().write(id, b"early") == Ok(5));
+        exchange(&mut p.client, &mut p.server, now);
+        assert!(events(&mut p.server) == if taken { vec!["early", "stream"] } else { vec![] });
+        exchange(&mut p.server, &mut p.client, now);
+        assert!(events(&mut p.client) == if taken { vec!["connected"] } else { vec!["refused", "connected"] });
+        exchange(&mut p.client, &mut p.server, now);
+        assert!(events(&mut p.server) == ["connected"]);
+    }
+}
+
+// What follows the ClientHello in its datagram waits for the answer.
+fn the_rest_of_a_datagram_waits() {
+    for first in [true, false] {
+        let mut p = early(true, 6);
+        let id = p.client.streams().open(Dir::Bi).unwrap();
+        assert!(p.client.streams().write(id, b"early") == Ok(5));
+        let (mut datagram, mut more) = (Vec::new(), Vec::new());
+        assert!(p.client.transmit(0, &mut datagram).is_some());
+        assert!(p.client.transmit(0, &mut more).is_some());
+        assert!(more[0] & 0xf0 == 0xd0);
+        datagram.extend_from_slice(&more);
+        p.server.receive(0, 0, &mut datagram);
+        assert!(events(&mut p.server).is_empty());
+        p.server.answer_early(0, first);
+        assert!(events(&mut p.server) == if first { vec!["early", "stream"] } else { vec![] });
+    }
+}
+
+// RFC 9000 section 12.4, and no frame that names a path.
+fn only_some_frames_go_early() {
+    let cases: [(&[u8], bool); 12] = [
+        (&[1], true),
+        (&[0x1a, 1, 2, 3, 4, 5, 6, 7, 8], true),
+        (&[0x10, 0x40, 0], true),
+        (&[8, 0, 7], true),
+        (&[2, 0, 0, 0, 0], false),
+        (&[6, 0, 1, 0], false),
+        (&[7, 1, 1], false),
+        (&[0x19, 0], false),
+        (&[0x1b, 1, 2, 3, 4, 5, 6, 7, 8], false),
+        (&[0x1e], false),
+        // MAX_PATH_ID and PATHS_BLOCKED.
+        (&[0x7e, 0x7a, 5], false),
+        (&[0x7e, 0x7b, 5], false),
+    ];
+    for (frame, fine) in cases {
+        let mut several = config(7);
+        several.max_paths = 4;
+        let mut p = early_pair(&several, several.clone(), several.clone(), true, 7);
+        exchange(&mut p.client, &mut p.server, 0);
+        assert!(events(&mut p.server) == ["early"]);
+        let mut payload = frame.to_vec();
+        payload.resize(40, 0);
+        let mut packet = crafted(&mut p.client, Level::ZeroRtt, b"", &payload);
+        p.server.receive(1, 0, &mut packet);
+        assert!(local_close(&mut p.server) == if fine { None } else { Some(PROTOCOL_VIOLATION) }, "{:?}", frame);
+    }
+}
+
+// The packet that opens a stream closes the connection, and the application may read the stream still.
+fn a_copy_even_if_the_handshake_is_never_over() {
+    let mut p = early(true, 16);
+    exchange(&mut p.client, &mut p.server, 0);
+    let mut payload = vec![0x0a, 0, 1, 7, 0x1c, 0, 0, 0];
+    payload.resize(40, 0);
+    let mut packet = crafted(&mut p.client, Level::ZeroRtt, b"", &payload);
+    p.server.receive(1, 0, &mut packet);
+    assert!(!matches!(p.server.state, State::Handshaking | State::Connected));
+    assert!(p.server.streams().accept(Dir::Bi) == Some(0));
+    assert!(p.server.replayable(0) && !p.client.replayable(0));
+}
+
+// RFC 9000 section 7.4.1.
+fn a_server_that_takes_early_data_lowers_no_limit() {
+    let lowers: [fn(&mut Config); 9] = [
+        |_| {},
+        |c| c.params.active_connection_id_limit -= 1,
+        |c| c.params.initial_max_data -= 1,
+        |c| c.params.initial_max_stream_data_bidi_local -= 1,
+        |c| c.params.initial_max_stream_data_bidi_remote -= 1,
+        |c| c.params.initial_max_stream_data_uni -= 1,
+        |c| c.params.initial_max_streams_bidi -= 1,
+        |c| c.params.initial_max_streams_uni -= 1,
+        |c| c.params.max_datagram_frame_size -= 1,
+    ];
+    for (i, lower) in lowers.iter().enumerate() {
+        for takes in [true, false] {
+            let mut before = config(8);
+            before.params.max_datagram_frame_size = 1000;
+            let mut now = before.clone();
+            lower(&mut now);
+            let mut p = early_pair(&before, config(8), now, takes, 8);
+            exchange(&mut p.client, &mut p.server, 0);
+            exchange(&mut p.server, &mut p.client, 1);
+            assert!(local_close(&mut p.client) == if takes && i > 0 { Some(PROTOCOL_VIOLATION) } else { None });
+        }
+    }
+}
+
+// Higher limits hold for streams that are open already.
+fn a_higher_limit_reaches_open_streams() {
+    let mut before = config(9);
+    before.params.initial_max_data = 150;
+    before.params.initial_max_stream_data_bidi_local = 100;
+    before.params.initial_max_stream_data_bidi_remote = 100;
+    before.params.initial_max_stream_data_uni = 100;
+    before.params.initial_max_streams_bidi = 1;
+    before.params.initial_max_streams_uni = 1;
+    let mut after = config(9);
+    after.params.initial_max_stream_data_bidi_local = 100;
+    let mut p = early_pair(&before, config(9), after, true, 9);
+    let data = vec![7; 3000];
+    let bi = p.client.streams().open(Dir::Bi).unwrap();
+    let uni = p.client.streams().open(Dir::Uni).unwrap();
+    assert!(p.client.streams().open(Dir::Bi).is_none() && p.client.streams().open(Dir::Uni).is_none());
+    assert!(p.client.streams().write(bi, &data) == Ok(100));
+    assert!(p.client.streams().write(uni, &data) == Ok(100));
+    exchange(&mut p.client, &mut p.server, 0);
+    let got = |p: &mut Pair, id| {
+        let mut n = 0;
+        while let Ok(Read::Data(more)) = p.server.streams().read(id, &mut [0; 1000]) {
+            n += more;
+        }
+        n
+    };
+    assert!(got(&mut p, bi) + got(&mut p, uni) == 150);
+    exchange(&mut p.server, &mut p.client, 1);
+    assert!(p.client.streams().write(bi, &data) == Ok(3000));
+    assert!(p.client.streams().write(uni, &data) == Ok(3000));
+    assert!(p.client.streams().open(Dir::Bi).is_some() && p.client.streams().open(Dir::Uni).is_some());
+    let mut more = 0;
+    for now in 2..50 {
+        exchange(&mut p.client, &mut p.server, now * 100_000);
+        more += got(&mut p, bi) + got(&mut p, uni);
+        exchange(&mut p.server, &mut p.client, now * 100_000 + 1);
+    }
+    assert!(more == 6200 - 150);
+}
+
+fn datagrams_go_early() {
+    for takes in [true, false] {
+        let mut with = config(10);
+        with.params.max_datagram_frame_size = 1000;
+        let mut p = early_pair(&with, with.clone(), with.clone(), takes, 10);
+        assert!(p.client.send_datagram(vec![5; 50], false).is_ok());
+        assert!(p.client.send_datagram(vec![5; 1000], false).is_err());
+        exchange(&mut p.client, &mut p.server, 0);
+        assert!(events(&mut p.server) == if takes { vec!["early", "datagram"] } else { vec![] });
+    }
+}
+
+// `max_datagram` holds for every packet that may carry the datagram: one of early data, whose header is longer, and
+// one after the handshake, when the server has chosen its connection ID.
+fn the_longest_datagrams_go_early() {
+    for lengths in [[8, 8, 8], [20, 20, 8], [0, 8, 20]] {
+        let mut with = config(15);
+        with.params.max_datagram_frame_size = 65536;
+        let mut p = early_pair_with_ids(&with, with.clone(), with.clone(), true, 15, lengths);
+        let most = p.client.max_datagram().unwrap();
+        assert!(most > 1100);
+        assert!(p.client.send_datagram(vec![5; most + 1], false) == Err(DatagramError::TooLarge));
+        // More than the first congestion window holds.
+        for n in 0..30 {
+            assert!(p.client.send_datagram(vec![n; most], false).is_ok());
+        }
+        let mut got = Vec::new();
+        for now in 0..20 {
+            exchange(&mut p.client, &mut p.server, now * 50_000);
+            while let Some(datagram) = p.server.receive_datagram() {
+                got.push(datagram);
+            }
+            assert!(now > 0 || got.len() > 5 && got.len() < 30);
+            exchange(&mut p.server, &mut p.client, now * 50_000);
+        }
+        assert!(got == (0..30).map(|n| vec![n; most]).collect::<Vec<_>>());
+        assert!(p.client.max_datagram().unwrap() >= most);
+    }
+}
+
+// What waits when the refusal comes was meant for a connection that never was.
+fn a_refusal_drops_datagrams() {
+    let mut with = config(13);
+    with.params.max_datagram_frame_size = 1000;
+    with.datagram_buffer = 100;
+    let mut p = early_pair(&with, with.clone(), with.clone(), false, 13);
+    let fill = |p: &mut Pair| {
+        assert!(p.client.send_datagram(vec![5; 100], false).is_ok());
+        assert!(p.client.send_datagram(vec![5; 100], false) == Err(DatagramError::Full));
+    };
+    fill(&mut p);
+    exchange(&mut p.client, &mut p.server, 0);
+    // The application has not heard yet that there is room again, and fills it.
+    fill(&mut p);
+    exchange(&mut p.server, &mut p.client, 1);
+    assert!(events(&mut p.client) == ["refused", "connected"]);
+    exchange(&mut p.client, &mut p.server, 2);
+    assert!(events(&mut p.server) == ["connected"]);
+    fill(&mut p);
+    exchange(&mut p.client, &mut p.server, 100_000);
+    assert!(events(&mut p.server) == ["datagram"]);
+}
+
+// RFC 9000 section 17.2.3: after a Retry, early data goes out again with new numbers.
+fn a_retry_repeats_early_data() {
+    let mut p = early(true, 11);
+    let id = p.client.streams().open(Dir::Bi).unwrap();
+    assert!(p.client.streams().write(id, b"early") == Ok(5));
+    let mut out = Vec::new();
+    while p.client.transmit(0, &mut out).is_some() {}
+    let sent = p.client.space_mut(SpaceId::Path(0)).unwrap().sent.next_pn().unwrap();
+    assert!(sent > 0);
+    let mut answer = retry::write(&cid(2, 8), &cid(1, 8), &cid(6, 8), b"token", FakeCrypto::retry_tag).unwrap();
+    p.client.receive(1, 0, &mut answer);
+    let ids = Ids { local: cid(3, 8), original: cid(2, 8), retry: Some(cid(6, 8)), peer: Some(cid(1, 8)) };
+    let params = params::encode(&config(11).params_for(Side::Server, &ids));
+    let mut crypto = FakeCrypto::new(Side::Server, params, &cid(6, 8), 11);
+    crypto.takes_early = true;
+    p.server = Connection::server(config(11), crypto, ids, 0, 0);
+    exchange(&mut p.client, &mut p.server, 1);
+    assert!(p.client.space_mut(SpaceId::Path(0)).unwrap().sent.next_pn().unwrap() > sent);
+    assert!(events(&mut p.server) == ["early", "stream"]);
+    assert!(read(&mut p.server, id) == b"early");
+    exchange(&mut p.server, &mut p.client, 2);
+    assert!(events(&mut p.client) == ["connected"]);
+}
+
+// Whatever the network does, every byte arrives once, early or later.
+fn any_network() {
+    for seed in 0..300 {
+        let mut rng = Rng::new(seed);
+        let takes = rng.range(3) > 0;
+        let first = rng.range(3) > 0;
+        let taken = takes && first;
+        let mut server = config(seed);
+        server.key_update_after = [1 << 23, 5, 40][rng.range(3) as usize];
+        let mut client = config(seed);
+        client.key_update_after = [1 << 23, 5, 40][rng.range(3) as usize];
+        let mut before = server.clone();
+        if rng.range(2) == 0 || !taken {
+            before.params.initial_max_data = 1 + rng.range(5000);
+            before.params.initial_max_stream_data_bidi_remote = 1 + rng.range(5000);
+        }
+        let mut p = early_pair(&before, client, server, takes, seed);
+        p.server.tls.server_hello_len = rng.range(2) as usize * 2000;
+        let mut net = Net::new(seed);
+        net.first_hello = first;
+        net.delay = 1000 + rng.range(30_000);
+        net.jitter = rng.range(20_000);
+        net.loss = rng.range(200);
+        net.dup = rng.range(100);
+        let mut app = BulkApp::new(rng.range(30_000) as usize, rng.range(30_000) as usize, seed);
+        let mut now = 0;
+        run_net(&mut p, &mut net, &mut now, 25_000_000, &mut app);
+        assert!(app.client_log.closed == 0 && app.server_log.closed == 0, "seed {}", seed);
+        assert!(app.client_log.connected == 1 && app.server_log.connected == 1, "seed {}", seed);
+        assert!(app.server_log.early == taken as u32 && app.client_log.early_refused == !taken as u32, "seed {}", seed);
+        assert!(app.server_done && app.server_got == app.client_data, "seed {}", seed);
+        assert!(app.client_done && app.client_got == app.server_data, "seed {}", seed);
+    }
+}
+
+fn main() {
+    an_answer_takes_one_round_trip();
+    events_come_in_order();
+    after_a_refusal_everything_starts_again();
+    an_ack_of_refused_data_is_an_error();
+    no_answer_is_a_no();
+    a_late_hello_brings_nothing_early();
+    the_rest_of_a_datagram_waits();
+    only_some_frames_go_early();
+    a_copy_even_if_the_handshake_is_never_over();
+    a_server_that_takes_early_data_lowers_no_limit();
+    a_higher_limit_reaches_open_streams();
+    datagrams_go_early();
+    the_longest_datagrams_go_early();
+    a_refusal_drops_datagrams();
+    a_retry_repeats_early_data();
+    any_network();
+    println!("early_data ok");
+}

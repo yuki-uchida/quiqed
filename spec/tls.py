@@ -335,6 +335,8 @@ RESUMED = {
     "nonce": "0000",
     "prefix": "63224b2e4573f2d3454ca84b9d009a04f6be9e05711a8396473aefa01e924a14",
     "binder": "3add4fb2d8fdf822a0ca3cf7678ef5e88dae990141c5924d57bb6fa31b9e5f9d",
+    "hello": "08ad0fa05d7c7233b1775ba2ff9f4c5b8b59276b7f227f13a976245f5d960913",
+    "c e": "3fbbe6a60deb66c30a32795aba0eff7eaa10105586e7be5c09678d63b6caab62",
     "shared": "f44194756ff9ec9d25180635d66ea6824c6ab3bf179977be37f723570e7ccb2e",
     "hs": "f736cb34fe25e701551bee6fd24c1cc7102a7daf9405cb15d97aafe16f757d03",
     "ap": "b0aeffc46a2cfe33114e6fd7d51f9f04b1ca3c497dab08934a774a9d9ad7dbf3",
@@ -417,20 +419,72 @@ def ticket_cipher(key, salt):
     return hash_(secret, label(32, b"tls13 ticket key")), hash_(secret, label(12, b"tls13 ticket iv"))[:12]
 
 
-def ticket(key, salt, suite, issued, age_add, psk, form=1):
-    content = bytes([form]) + suite.to_bytes(2, "big") + issued.to_bytes(8, "big") + age_add.to_bytes(4, "big") + psk
+def ticket(key, salt, suite, issued, age_add, psk, terms=b"", form=1):
+    """`terms`: what early data relies on, if the server takes any (docs/early-data.md)."""
+    content = bytes([form]) + suite.to_bytes(2, "big") + issued.to_bytes(8, "big") + age_add.to_bytes(4, "big") + psk + terms
     return salt + chacha_seal(*ticket_cipher(key, salt), b"", content)
 
 
 def open_ticket(key, sealed):
-    """(suite, time, age_add, PSK) of a ticket of this key, or None."""
+    """(suite, time, age_add, PSK, terms) of a ticket of this key, or None."""
     if len(sealed) < 32 or (content := chacha_open(*ticket_cipher(key, sealed[:16]), b"", sealed[16:])) is None:
         return None
     number = lambda start, end: int.from_bytes(content[start:end], "big")
-    suite, psk = number(1, 3), content[15:]
-    if content[:1] != b"\1" or len(psk) != {0x1301: 32, 0x1302: 48, 0x1303: 32}.get(suite):
+    suite = number(1, 3)
+    end = 15 + {0x1301: 32, 0x1302: 48, 0x1303: 32}.get(suite, len(content))
+    if content[:1] != b"\1" or len(content) not in (end, end + 32):
         return None
-    return suite, number(3, 11), number(11, 15), psk
+    return suite, number(3, 11), number(11, 15), content[15:end], content[end:]
+
+
+def varint(number):
+    """RFC 9000, 16."""
+    size = next(size for size in range(4) if number < 1 << (8 << size) - 2)
+    return (number | size << (8 << size) - 2).to_bytes(1 << size, "big")
+
+
+def parameter(number, value):
+    """A transport parameter (RFC 9000, 18)."""
+    data = varint(value) if isinstance(value, int) else value
+    return varint(number) + varint(len(data)) + data
+
+
+def parameters(values):
+    return b"".join(parameter(number, value) for number, value in values.items())
+
+
+# What early data takes over from the connection before (RFC 9000, 7.4.1; RFC 9221, 3), in the order it is written in.
+KEPT = {
+    0x01: 30_000, 0x03: 1472, 0x04: 1 << 20, 0x05: 70_000, 0x06: 80_000, 0x07: 90_000, 0x08: 100, 0x09: 3, 0x0C: b"", 0x0E: 8,
+    0x20: 65535,
+}
+# What it does not (RFC 9000, 7.4.1; RFC 10069, 2.1), and what nobody knows.
+DROPPED = {
+    0x00: b"original", 0x02: bytes(range(16)), 0x0A: 5, 0x0B: 40, 0x0D: bytes(24) + b"\4four" + bytes(16), 0x0F: b"source",
+    0x10: b"retry", 0x3E: 7, 0x1A2B: b"grease",
+}
+
+
+def early_parameters():
+    """(name, the parameters of a server, what early data keeps of them or None if they cannot be read)."""
+    everything = {**DROPPED, **KEPT}
+    yield "no parameters", b"", b""
+    yield "every parameter", parameters(everything), parameters(KEPT)
+    yield "every parameter from behind", parameters(dict(reversed(everything.items()))), parameters(KEPT)
+    for number, value in everything.items():
+        alone = parameter(number, value)
+        yield f"parameter {number:#x} alone", alone, alone if number in KEPT else b""
+        yield f"parameter {number:#x} twice", alone * 2, None
+        yield f"parameter {number:#x} cut short", alone[:-1], None
+        if isinstance(value, int):
+            long = value.to_bytes(8, "big")
+            yield f"parameter {number:#x} in eight bytes", parameter(number, bytes([long[0] | 0xC0]) + long[1:]), alone if number in KEPT else b""
+            yield f"parameter {number:#x} with a byte behind", parameter(number, varint(value) + b"\0"), None
+            if number not in (0x03, 0x0E):
+                yield f"parameter {number:#x} of 0", parameter(number, 0), b""
+    yield "the values that hold without a parameter", parameters({0x03: 65527, 0x0E: 2, 0x0A: 3, 0x0B: 25}), b""
+    yield "a datagram of 1,199 bytes at most", parameter(0x03, 1199), None
+    yield "one connection ID", parameter(0x0E, 1), None
 
 
 def chacha_packet(nonce, header, pn_offset, payload):
@@ -485,6 +539,7 @@ def resumption():
         yield f"RFC 8448 {name}, secrets with a PSK", (
             "tls-psk", "sha256", psk, trace["shared"], trace["hs"], trace["ap"], transcript), secrets
     yield "RFC 8448 section 4, binder", ("tls-binder", "sha256", RESUMED["psk"], RESUMED["prefix"]), RESUMED["binder"]
+    yield "RFC 8448 section 4, early data", ("tls-early", "sha256", RESUMED["psk"], RESUMED["hello"]), RESUMED["c e"]
     yield "RFC 8448 section 3, secret of the ticket", (
         "tls-ticket-secret", "sha256", RESUMPTION[0][1], RESUMED["nonce"]), RESUMED["psk"]
     for wrong in [CHACHA_SECRET[2:], CHACHA_SECRET + "00", "-"]:
@@ -494,22 +549,39 @@ def resumption():
             yield f"argument {at} of tls-psk of another length", tuple(words), "no"
         yield "PSK for a binder of another length", ("tls-binder", "sha256", wrong, CHACHA_SECRET), "no"
         yield "transcript for a binder of another length", ("tls-binder", "sha256", CHACHA_SECRET, wrong), "no"
+        yield "PSK for early data of another length", ("tls-early", "sha256", wrong, CHACHA_SECRET), "no"
+        yield "ClientHello for early data of another length", ("tls-early", "sha256", CHACHA_SECRET, wrong), "no"
         yield "resumption master secret of another length", ("tls-ticket-secret", "sha256", wrong, "00"), "no"
+
+
+def terms(alpn, kept):
+    """What a ticket says of early data (docs/early-data.md)."""
+    return hashlib.sha256(bytes([len(alpn)]) + alpn + kept).digest()
+
+
+def early_data():
+    for name, encoded, kept in early_parameters():
+        words = [(part.hex() or "-") for part in [encoded, kept or b""]]
+        yield f"early data keeps of {name}", ("tls-early-params", words[0]), "no" if kept is None else words[1]
+        for alpn in [b"h3", b"", bytes(255)]:
+            yield f"terms of {len(alpn)} bytes of ALPN and {name}", ("tls-early-terms", alpn.hex() or "-", words[0]), (
+                "no" if kept is None else terms(alpn, kept).hex())
 
 
 def tickets():
     """No text has values for these, so they are worked out here after docs/tls.md."""
-    key, salt = bytes(range(32)), bytes(range(100, 116))
+    key, salt, early = bytes(range(32)), bytes(range(100, 116)), bytes(range(50, 82))
     good = None
     for suite, size in [(0x1301, 32), (0x1302, 48), (0x1303, 32)]:
         for issued, age_add in [(0, 0), (1_800_000_000_123, 0x89ABCDEF), (2**64 - 1, 2**32 - 1)]:
             psk = bytes(range(200, 200 + size))
-            good = ticket(key, salt, suite, issued, age_add, psk)
-            assert open_ticket(key, good) == (suite, issued, age_add, psk)
-            name = f"ticket of {suite:#06x} from {issued}"
-            words = f"{suite:04x} {issued} {age_add} {psk.hex()}"
-            yield f"{name}, seal", ("ticket-seal", key.hex(), salt.hex(), *words.split()), good.hex()
-            yield f"{name}, open", ("ticket-open", key.hex(), good.hex()), words
+            for how, terms_ in [("for early data ", early), ("", b"")]:
+                good = ticket(key, salt, suite, issued, age_add, psk, terms_)
+                assert open_ticket(key, good) == (suite, issued, age_add, psk, terms_)
+                name = f"ticket {how}of {suite:#06x} from {issued}"
+                words = f"{suite:04x} {issued} {age_add} {psk.hex()} {terms_.hex()}".strip()
+                yield f"{name}, seal", ("ticket-seal", key.hex(), salt.hex(), *words.split()), good.hex()
+                yield f"{name}, open", ("ticket-open", key.hex(), good.hex()), words
     for at in range(len(good)):
         damaged = good[:at] + bytes([good[at] ^ 1 << at % 8]) + good[at + 1:]
         yield f"ticket with a change at {at}", ("ticket-open", key.hex(), damaged.hex()), "no"
@@ -522,12 +594,15 @@ def tickets():
         ("with a PSK a byte short", ticket(key, salt, 0x1301, 1, 2, psk[1:])), ("with a PSK a byte long", ticket(key, salt, 0x1301, 1, 2, psk + b"0")),
         ("with a PSK of the other hash", ticket(key, salt, 0x1302, 1, 2, psk)), ("without a PSK", ticket(key, salt, 0x1301, 1, 2, b"")),
         ("without content", salt + chacha_seal(*ticket_cipher(key, salt), b"", b"")),
+        ("with terms a byte short", ticket(key, salt, 0x1301, 1, 2, psk, early[1:])),
+        ("with terms a byte long", ticket(key, salt, 0x1301, 1, 2, psk, early + b"0")),
     ]:
         yield f"ticket {name}", ("ticket-open", key.hex(), sealed.hex()), "no"
     content = ("1301", 1, 2, psk.hex())
     yield "key of 31 bytes to seal a ticket", ("ticket-seal", key[1:].hex(), salt.hex(), *content), "no"
     yield "salt of 15 bytes", ("ticket-seal", key.hex(), salt[1:].hex(), *content), "no"
     yield "PSK of 31 bytes to seal", ("ticket-seal", key.hex(), salt.hex(), *content[:3], psk[1:].hex()), "no"
+    yield "terms of 31 bytes to seal", ("ticket-seal", key.hex(), salt.hex(), *content, early[1:].hex()), "no"
     yield "key of 31 bytes to open a ticket", ("ticket-open", key[1:].hex(), good.hex()), "no"
 
 
@@ -578,4 +653,5 @@ def questions():
     yield from key_phase()
     yield from lengths()
     yield from resumption()
+    yield from early_data()
     yield from tickets()
