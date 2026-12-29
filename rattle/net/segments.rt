@@ -47,24 +47,25 @@ impl Cut {
     }
 
     /// Sends datagrams of `size` bytes, where only the last may be shorter. One that cannot be sent is a lost
-    /// one.
-    pub fn send(&mut self, udp: &UdpSocket, datagrams: &[u8], size: usize, to: SocketAddr) {
+    /// one. True when the system took all of them with one call.
+    pub fn send(&mut self, udp: &UdpSocket, datagrams: &[u8], size: usize, to: SocketAddr) -> bool {
         // One datagram alone must only not be cut.
         let fits = |now| size == now || datagrams.len() == size && (now == 0 || size < now);
         if self.0.is_some_and(|now| !fits(now)) {
             self.0 = set(udp, IPPROTO_UDP, UDP_SEND_MSG_SIZE, size as u32).then_some(size);
         }
-        send_run(datagrams, size, self.0.is_some(), |part| udp.send_to(part, to).is_ok());
+        send_run(datagrams, size, self.0.is_some(), |part| udp.send_to(part, to).is_ok())
     }
 }
 
 /// Gives `send` the whole run if it may, or else each datagram. When the system refuses the run they also go
-/// one by one, so that one too large for the way out does not take the others with it.
-pub fn send_run(run: &[u8], size: usize, at_once: bool, mut send: impl FnMut(&[u8]) -> bool) {
-    if at_once && (send(run) || run.len() <= size) {
-        return;
+/// one by one, so that one too large for the way out does not take the others with it. True when it took the run.
+pub fn send_run(run: &[u8], size: usize, at_once: bool, mut send: impl FnMut(&[u8]) -> bool) -> bool {
+    let taken = at_once && send(run);
+    if !taken && !(at_once && run.len() <= size) {
+        for one in run.chunks(size.max(1)) {
+            send(one);
+        }
     }
-    for one in run.chunks(size.max(1)) {
-        send(one);
-    }
+    taken
 }

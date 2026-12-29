@@ -18,15 +18,17 @@ const RUN: usize = 65507;
 // The largest datagram that connections look for: what an Ethernet frame holds over IPv6.
 const LARGEST: usize = 1452;
 
-struct Socket {
-    udp: UdpSocket,
+pub(crate) struct Socket {
+    pub(crate) udp: UdpSocket,
     ipv4: bool,
     cut: Cut,
+    // Reading it failed. Nothing more comes from it.
+    pub(crate) failed: bool,
 }
 
 pub struct Driver<C: Crypto> {
     endpoint: Endpoint<C>,
-    sockets: Vec<Socket>,
+    pub(crate) sockets: Vec<Socket>,
     // No socket lets a datagram be cut on its way.
     whole: bool,
     start: Instant,
@@ -83,6 +85,7 @@ impl<C: Crypto> Driver<C> {
             udp,
             ipv4,
             cut: Cut::new(),
+            failed: false,
         });
         Ok(number)
     }
@@ -107,7 +110,7 @@ impl<C: Crypto> Driver<C> {
     // Waits until a datagram arrives, a timer is due or `until` comes, then handles what
     // arrived and sends what there is to send. It does not wait while the application has events
     // to read. When a socket fails, the others and the timers still get their turn before the error is
-    // returned, so an application may go on with the paths that are left.
+    // returned. That socket is not read any more, so an application may go on with the paths that are left.
     pub fn step(&mut self, until: u64) -> io::Result<()> {
         let mut failed = None;
         let more = self.send();
@@ -116,7 +119,8 @@ impl<C: Crypto> Driver<C> {
         if !self.receive(&mut failed) && failed.is_none() && !more && !self.endpoint.has_events() {
             let left = deadline.saturating_sub(self.now());
             if left > 0 {
-                failed = wait(self.sockets.iter().map(|socket| &socket.udp), left).err();
+                let sockets = self.sockets.iter().filter(|socket| !socket.failed);
+                failed = wait(sockets.map(|socket| &socket.udp), left).err();
                 self.receive(&mut failed);
             }
         }
@@ -130,6 +134,9 @@ impl<C: Crypto> Driver<C> {
     fn receive(&mut self, failed: &mut Option<io::Error>) -> bool {
         let mut any = false;
         for number in 0..self.sockets.len() {
+            if self.sockets[number].failed {
+                continue;
+            }
             for _ in 0..BATCH {
                 match self.sockets[number].udp.recv_from(&mut self.incoming) {
                     Ok((n, from)) => {
@@ -143,6 +150,7 @@ impl<C: Crypto> Driver<C> {
                     // or an expired TTL (WSAENETRESET).
                     Err(e) if e.kind() == io::ErrorKind::ConnectionReset || e.raw_os_error() == Some(10052) => {}
                     Err(e) => {
+                        self.sockets[number].failed = true;
                         *failed = Some(e);
                         break;
                     }

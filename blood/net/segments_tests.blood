@@ -3,7 +3,8 @@ namespace quiqed.net.segments
 const LOOPBACK: std.sys.Ipv4Addr = std.sys.Ipv4Addr { addr: 0x7f00_0001 }
 
 // What one call sends arrives as datagrams of the right sizes, whatever the socket sent before.
-priv fn send_runs() -> Cut needs { std.sys.Net, Segments } fails { std.sys.IoError } {
+// `at_once` if the system is to cut those of several.
+priv fn send_runs(at_once: bool) needs { std.sys.Net, Segments } fails { std.sys.IoError } {
     let from = std.sys.bind_udp(std.sys.SocketAddr.V4 { ip: LOOPBACK, port: 0 })?
     defer std.sys.Net.close_quiet(move from)
     let to = std.sys.bind_udp(std.sys.SocketAddr.V4 { ip: LOOPBACK, port: 0 })?
@@ -16,7 +17,8 @@ priv fn send_runs() -> Cut needs { std.sys.Net, Segments } fails { std.sys.IoErr
         for i in 0..len {
             sent.push((i % 251).to_u8())
         }
-        cut.send(from, sent.view_of(), size, address)
+        let taken = cut.send(from, sent.view_of(), size, address)
+        assert taken == at_once || len == size
         let at: u64 = 0
         while at < len {
             let got = std.bytes.Bytes.new()
@@ -27,12 +29,11 @@ priv fn send_runs() -> Cut needs { std.sys.Net, Segments } fails { std.sys.IoErr
             at = end
         }
     }
-    cut
 }
 
 test "the system cuts a run into its datagrams" {
     provide { std.sys.Host, Segments.System } {
-        assert send_runs()?.size == .Some(1200)
+        send_runs(true)?
     }
 }
 
@@ -41,28 +42,29 @@ test "the system cuts a run into its datagrams" {
 test "a refused run goes one by one" {
     let run: Vec<u8> = Vec.filled(2652, 7u8)
     let tried: Vec<u64> = Vec.new()
-    send_run(run.view_of(), 1452, true) { part =>
+    let taken = send_run(run.view_of(), 1452, true) { part =>
         tried.push(part.len())
         part.len() <= 1400
     }
-    assert tried == [2652, 1452, 1200]
+    assert tried == [2652, 1452, 1200] && !taken
     tried.clear()
-    send_run(run.view_of(), 1452, false) { part =>
+    taken = send_run(run.view_of(), 1452, false) { part =>
         tried.push(part.len())
         true
     }
-    assert tried == [1452, 1200]
+    assert tried == [1452, 1200] && !taken
     // One alone is not tried again, and nor is what got out.
     tried.clear()
-    send_run(run.view_of()[0..1452], 1452, true) { part =>
+    taken = send_run(run.view_of()[0..1452], 1452, true) { part =>
         tried.push(part.len())
         false
     }
-    send_run(run.view_of(), 1452, true) { part =>
+    assert !taken
+    taken = send_run(run.view_of(), 1452, true) { part =>
         tried.push(part.len())
         true
     }
-    assert tried == [1452, 2652]
+    assert tried == [1452, 2652] && taken
 }
 
 test "datagrams stay whole" {
@@ -99,7 +101,7 @@ test "several runs wait in a socket until someone reads them" {
 }
 
 test "without help from the system each datagram of a run is sent alone" {
-    provide { std.sys.Host, Segments.Never } {
-        assert send_runs()?.size == .None
+    provide { std.sys.Host, Segments.Simulated } {
+        send_runs(false)?
     }
 }

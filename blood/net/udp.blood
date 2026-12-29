@@ -21,6 +21,8 @@ priv struct Bound {
     v4: bool
     address: quiqed.net.endpoint.Address
     cut: quiqed.net.segments.Cut
+    // Reading it failed. Nothing more comes from it.
+    failed: bool
 }
 
 pub struct Driver<C> {
@@ -83,7 +85,7 @@ pub fn Driver.bind<C: quiqed.engine.crypto.Crypto>(
         std.sys.Interest.of(.Readable),
     )?
     d.sockets.push_linear(move fd)
-    d.bound.push(Bound { v4, address: local, cut: quiqed.net.segments.Cut.new() })
+    d.bound.push(Bound { v4, address: local, cut: quiqed.net.segments.Cut.new(), failed: false })
     number.to_u32()
 }
 
@@ -103,7 +105,8 @@ pub fn Driver.now<C: quiqed.engine.crypto.Crypto>(d: Driver<C>) -> u64 needs { s
 // Waits until something arrives, a deadline of the endpoint passes or `until` comes, then
 // deals with what arrived and what is to be sent. It does not wait while there is work, or while
 // the application has events to read. When a socket fails, the others and the timers still get their turn
-// before the error is returned, so an application may go on with the paths that are left.
+// before the error is returned. That socket is not read any more, so an application may go on with the paths
+// that are left.
 pub fn Driver.step<C: quiqed.engine.crypto.Crypto>(
     mut d: Driver<C>,
     until: u64,
@@ -210,12 +213,13 @@ priv fn Driver.send<C: quiqed.engine.crypto.Crypto>(
 priv fn Driver.drain<C: quiqed.engine.crypto.Crypto>(
     mut d: Driver<C>,
     mut failed: Option<std.sys.IoError>,
-) -> bool needs { std.sys.Net, std.sys.Clock } {
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let any = false
+    let broken: Option<u64> = .None
     let number: u32 = 0
     for fd in d.sockets {
         let taken: u64 = 0
-        while taken < BURST {
+        while taken < BURST && !d.bound[number.to_u64()].failed {
             taken += 1
             d.incoming.clear()
             let got = try std.sys.Net.recv_from(fd, mut d.incoming, DATAGRAM_MAX)
@@ -231,6 +235,7 @@ priv fn Driver.drain<C: quiqed.engine.crypto.Crypto>(
                     }
                     if !unreachable_report(error.kind) {
                         failed = .Some(error)
+                        broken = .Some(number.to_u64())
                         break
                     }
                 }
@@ -238,7 +243,21 @@ priv fn Driver.drain<C: quiqed.engine.crypto.Crypto>(
         }
         number += 1
     }
+    if broken is .Some(at) { d.leave_out(at) }
     any
+}
+
+// Nothing is read from this socket any more, so what arrives there must not end a wait.
+fn Driver.leave_out<C: quiqed.engine.crypto.Crypto>(mut d: Driver<C>, at: u64) needs { std.sys.Poll } {
+    d.bound[at].failed = true
+    let number: u64 = 0
+    for fd in d.sockets {
+        if number == at {
+            // A socket that is gone may have left by itself.
+            try { std.sys.Poll.deregister(mut d.poller, fd.borrow().raw_fd())? } catch { _ => {} }
+        }
+        number += 1
+    }
 }
 
 // Windows can report on a later read that a datagram of ours reached nobody.
@@ -250,7 +269,7 @@ priv fn unreachable_report(kind: std.sys.IoKind) -> bool {
 }
 
 // None when a socket of that family cannot reach the address.
-priv fn to_socket(a: quiqed.net.endpoint.Address, v4: bool) -> Option<std.sys.SocketAddr> {
+fn to_socket(a: quiqed.net.endpoint.Address, v4: bool) -> Option<std.sys.SocketAddr> {
     if !v4 {
         return .Some(std.sys.SocketAddr.V6 {
             ip: std.sys.Ipv6Addr { hi: word(a.ip, 0), lo: word(a.ip, 8) },

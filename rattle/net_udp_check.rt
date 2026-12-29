@@ -35,6 +35,7 @@ use crate::net::endpoint::{Address, Endpoint, Handle};
 use crate::net::segments::{keep_whole, send_run, widen, Cut};
 use crate::net::udp::Driver;
 use std::net::{SocketAddr, UdpSocket};
+use std::os::windows::io::AsRawSocket;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
@@ -374,6 +375,38 @@ fn told_at_once() {
     assert!(matches!(driver.endpoint().event(), Some((_, Event::Closed(_)))));
 }
 
+#[link(name = "ws2_32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn closesocket(socket: usize) -> i32;
+}
+
+// The application hears of a socket that fails, once. After that the driver sleeps as before, and still reads the
+// other one.
+fn a_failed_socket_is_left_out() {
+    let mut driver: Driver<FakeCrypto> = Driver::new(Endpoint::new(None));
+    for _ in 0..2 {
+        driver.bind("127.0.0.1:0").unwrap();
+    }
+    assert!(unsafe { closesocket(driver.sockets[0].udp.as_raw_socket() as usize) } == 0);
+    let start = driver.now();
+    assert!(driver.step(start + 5 * SECOND).is_err());
+    assert!(driver.now() < start + SECOND);
+    let start = driver.now();
+    driver.step(start + SECOND / 5).unwrap();
+    assert!(driver.now() >= start + SECOND / 5);
+    let other = driver.sockets[1].udp.local_addr().unwrap();
+    UdpSocket::bind("127.0.0.1:0").unwrap().send_to(b"wakes it", other).unwrap();
+    let start = driver.now();
+    driver.step(start + 5 * SECOND).unwrap();
+    assert!(driver.now() < start + SECOND);
+    // Nor does what still arrives there wake the driver, which would never read it.
+    driver.sockets[1].failed = true;
+    UdpSocket::bind("127.0.0.1:0").unwrap().send_to(b"wakes nobody", other).unwrap();
+    let start = driver.now();
+    driver.step(start + SECOND / 5).unwrap();
+    assert!(driver.now() >= start + SECOND / 5);
+}
+
 // What one call sends arrives as datagrams of the right sizes, whatever the socket sent before.
 fn runs_are_cut() {
     let (from, to) = (UdpSocket::bind("127.0.0.1:0").unwrap(), UdpSocket::bind("127.0.0.1:0").unwrap());
@@ -382,14 +415,12 @@ fn runs_are_cut() {
     let mut buffer = [0; 2000];
     for (size, len) in [(40, 40), (1200, 3800), (1452, 1452), (1200, 1400), (1300, 1300), (40, 40), (1200, 48_000)] {
         let sent: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
-        cut.send(&from, &sent, size, to.local_addr().unwrap());
+        assert!(cut.send(&from, &sent, size, to.local_addr().unwrap()), "the system does not cut");
         for datagram in sent.chunks(size) {
             let n = to.recv(&mut buffer).unwrap();
             assert_eq!(buffer[..n], *datagram);
         }
     }
-    // The system did it.
-    assert_eq!(cut.0, Some(1200));
 }
 
 // The rest of a run gets out although its first datagram is too large for the way out. Loopback takes any size,
@@ -397,20 +428,20 @@ fn runs_are_cut() {
 fn a_refused_run_goes_one_by_one() {
     for (at_once, tries) in [(true, vec![2652, 1452, 1200]), (false, vec![1452, 1200])] {
         let mut tried = Vec::new();
-        send_run(&[7; 2652], 1452, at_once, |part| {
+        let taken = send_run(&[7; 2652], 1452, at_once, |part| {
             tried.push(part.len());
             part.len() <= 1400
         });
-        assert_eq!(tried, tries);
+        assert!(tried == tries && !taken);
     }
     // One alone is not tried again, and nor is what got out.
     for (len, takes) in [(1452, false), (2652, true)] {
         let mut tries = 0;
-        send_run(&[7; 2652][..len], 1452, true, |_| {
+        let taken = send_run(&[7; 2652][..len], 1452, true, |_| {
             tries += 1;
             takes
         });
-        assert_eq!(tries, 1);
+        assert!(tries == 1 && taken == takes);
     }
 }
 
@@ -454,6 +485,7 @@ fn random_bytes_differ() {
 
 fn main() {
     told_at_once();
+    a_failed_socket_is_left_out();
     runs_are_cut();
     a_refused_run_goes_one_by_one();
     datagrams_stay_whole();
