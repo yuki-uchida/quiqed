@@ -87,6 +87,8 @@ MUTATIONS = [
     ("src/stream.rt", "fin: flags & 1 != 0,", "fin: flags & 2 != 0,"),
     ("src/ranges.rt", "if self.ranges[mid].1 < n {", "if self.ranges[mid].1 <= n {"),
     ("src/ranges.rt", "if n < end => start <= n,", "if n <= end => start <= n,"),
+    ("src/ranges.rt", "low <= start && end <= high,", "end <= high,"),
+    ("src/ranges.rt", "low <= start && end <= high,", "low <= start && end < high,"),
     ("src/ranges.rt", "self.ranges[drop - 1].1;", "self.ranges[drop - 1].0;"),
     ("src/ranges.rt", "self.ranges[to].0 <= end {", "self.ranges[to].0 < end {"),
     ("src/ranges.rt", "high = high.max(b);", "high = high.max(end);"),
