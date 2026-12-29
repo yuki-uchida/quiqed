@@ -1769,7 +1769,11 @@ fn shown(run: &Run) -> bool {
 
 /// Whether the client offered its session.
 fn offered(run: &Run) -> bool {
-    hello_of(&run.log[0].bytes).extensions.iter().any(|extension| extension.kind() == PRE_SHARED_KEY)
+    offers(&run.log[0].bytes)
+}
+
+fn offers(hello: &[u8]) -> bool {
+    hello_of(hello).extensions.iter().any(|extension| extension.kind() == PRE_SHARED_KEY)
 }
 
 fn coming_back() {
@@ -1802,7 +1806,19 @@ fn coming_back() {
     ] {
         let (run, _) = visit(&back_with(session.clone(), 0), &giving(Kind::P256, 0), &all, &only(suite, group));
         assert!(run.client.resumed() == resumed && run.server.resumed() == resumed && offered(&run) && shown(&run) != resumed);
+        // After a retry for a suite of another hash the offer is gone.
+        let hello = run.log.iter().rev().find(|sent| sent.bytes[0] == 1).expect("a ClientHello");
+        assert!(offers(&hello.bytes) == (resumed || group == X25519));
     }
+    // Neither side claims it before the other has proved that it knows the secret.
+    let mut run = Run::with(&back_with(session, 0), &giving(Kind::P256, 0), &all, &only(Suite::Aes128GcmSha256, X25519));
+    let mut claims = Vec::new();
+    while !run.queue.is_empty() {
+        run.take(1);
+        claims.push((run.client.resumed(), run.server.resumed()));
+    }
+    // ClientHello, ServerHello, EncryptedExtensions, the two Finished and the ticket.
+    assert!(claims == [(false, false), (false, false), (false, false), (true, false), (true, true), (true, true)]);
 }
 
 /// What makes a client keep its session to itself, and what makes a server overlook one.
@@ -1826,7 +1842,7 @@ fn unusable_sessions() {
     assert!(tried(back_with(longer, LONGEST as u64 * 1000 + 1), &server, &all) == (false, false));
     let of_384 = Choices { suites: vec![Suite::Aes256GcmSha384], groups: all.groups.clone() };
     assert!(tried(back_with(session.clone(), 0), &server, &of_384) == (false, false));
-    for (len, offers) in [(MAX_TICKET, true), (MAX_TICKET + 1, false)] {
+    for (len, offers) in [(0, false), (1, true), (MAX_TICKET, true), (MAX_TICKET + 1, false)] {
         let mut large = session.clone();
         large.ticket = vec![7; len];
         assert!(tried(back_with(large, 0), &server, &all) == (offers, false));
@@ -1865,8 +1881,9 @@ fn offer_of(identities: &[&[u8]], binders: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-/// What a server makes of `before` unknown tickets in front of the good one, whose binder is changed by `damage`.
-fn offering_behind(session: &Session, before: usize, damage: u8) -> Result<Option<Vec<u8>>, u64> {
+/// What a server makes of `before` unknown tickets in front of the good one, whose binder is changed by `damage`,
+/// from a client of these modes.
+fn offering_behind(session: &Session, before: usize, damage: u8, modes: &[u8]) -> Result<Option<Vec<u8>>, u64> {
     let (_, mut random, bytes) = offering();
     let mut hello = hello_of(&bytes);
     let unknown = [7; 100];
@@ -1874,6 +1891,7 @@ fn offering_behind(session: &Session, before: usize, damage: u8) -> Result<Optio
     identities.push(&session.ticket);
     // Nothing has to be signed.
     remove(&mut hello, SIGNATURE_ALGORITHMS);
+    set(&mut hello, Extension::Other(PSK_KEY_EXCHANGE_MODES, modes.to_vec()));
     let zeros = [0; 32];
     hello.extensions.push(Extension::Other(PRE_SHARED_KEY, offer_of(&identities, &vec![&zeros[..]; before + 1])));
     let mut bytes = encode(&Message::ClientHello(hello));
@@ -1897,11 +1915,14 @@ fn server_rules_of_the_offer() {
     let of_256 = only(Suite::Aes128GcmSha256, X25519);
     let (_, session) = visit(&client_config(Kind::P256), &giving(Kind::P256, 0), &Choices::all(), &of_256);
     for before in 0..4 {
-        assert!(offering_behind(&session, before, 0) == Ok(Some(vec![0, before as u8])));
-        assert!(offering_behind(&session, before, 1) == Err(DECRYPT_ERROR));
+        assert!(offering_behind(&session, before, 0, &[1, 1]) == Ok(Some(vec![0, before as u8])));
+        assert!(offering_behind(&session, before, 1, &[1, 1]) == Err(DECRYPT_ERROR));
     }
-    // It looks no further, so that it needs a signature again and has no scheme for it.
-    assert!(offering_behind(&session, 4, 0) == Err(MISSING_EXTENSION));
+    // It looks no further, so that it needs a signature again and has no scheme for it. So it is with a client
+    // that wants no key exchange.
+    assert!(offering_behind(&session, 4, 0, &[1, 1]) == Err(MISSING_EXTENSION));
+    assert!(offering_behind(&session, 0, 0, &[1, 0]) == Err(MISSING_EXTENSION));
+    assert!(offering_behind(&session, 0, 0, &[2, 0, 1]) == Ok(Some(vec![0, 0])));
     let counts = |identities: usize, binders: usize| {
         let offer = offer_of(&vec![&[7][..]; identities], &vec![&[0; 32][..]; binders]);
         serve(|h| h.extensions.push(Extension::Other(PRE_SHARED_KEY, offer.clone())))
@@ -1944,7 +1965,7 @@ fn client_rules_of_the_answer() {
     assert!(answer(&|h| h.suites = vec![0x1302]) == Err(ILLEGAL_PARAMETER));
     assert!(answer(&|h| set(h, Extension::Other(PRE_SHARED_KEY, vec![0, 1]))) == Err(ILLEGAL_PARAMETER));
     assert!(answer(&|h| set(h, Extension::Other(PRE_SHARED_KEY, vec![0]))) == Err(DECODE_ERROR));
-    assert!(answer(&|h| remove(h, KEY_SHARE)) == Err(MISSING_EXTENSION));
+    assert!(answer(&|h| remove(h, KEY_SHARE)) == Err(ILLEGAL_PARAMETER));
 }
 
 fn sessions_that_wait() {
