@@ -60,4 +60,4 @@ Here the TLS of both versions meets TLS that other people wrote, but only rustls
 
 ## Comparing the two versions
 
-The connection engine of the Blood version is a port of `rattle/engine/`. `interop/compare_engines.py` runs the same connections through both and checks that the logs of packets, timers and events do not differ in a single line. There are 84 connections with a correct peer, a table that breaks the rules one by one, and 600 connections into which random packets are mixed. For each rule in the table, it also checks that the connection closes with the error that the specification asks for.
+The connection engine of the Blood version is a port of `rattle/engine/`. `interop/compare_engines.py` runs the same connections through both and checks that the logs of packets, timers and events do not differ in a single line. There are 84 connections with a correct peer, a table that tests the rules of the specification one by one, and 600 connections into which random packets are mixed. In the table, it also checks that each broken rule closes the connection with the error that the specification asks for, or is ignored where the specification says so.

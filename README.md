@@ -41,7 +41,7 @@ Both libraries exchange data with each other and with [Quinn](https://github.com
 
 What the proofs cover, and what they do not:
 
-- Proved on the running Rattle code, for every input: variable-length integers, packet numbers and range sets do what their definitions say. Reading packet headers, frames, transport parameters, TLS messages and DER never crashes or leaves the input. The search for the datagram size keeps to its limits. A copy of a ClientHello brings no 0-RTT data a second time. The field arithmetic of Curve25519 is right.
+- Proved on the running Rattle code, for every input: variable-length integers, packet numbers and range sets do what their definitions say. Reading packet headers, frames, transport parameters, TLS messages and DER never crashes or leaves the input. The search for the datagram size keeps to its limits. The record of seen ClientHellos refuses a second one for 26 seconds. Addition, subtraction and multiplication in the field of Curve25519 are right.
 - Proved on models in AnTT: receiving, sending, flow control, congestion accounting, and that no nonce is used twice. The proofs are about the models. A copy of their rules in Python, written by hand, is compared with the code on the same inputs.
 - **Not proved**: the connection as a whole, timers, the TLS handshake and most of the cryptography. Tests, simulation and model checking cover these.
 
