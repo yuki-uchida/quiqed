@@ -22,6 +22,8 @@ def run(*command, cwd=ROOT, skipped=None, **env):
 
 
 CHECKS = {
+    # The longest first: started late, it would run on alone at the end.
+    "Blood comparison finds planted mistakes": lambda: run(sys.executable, "interop/compare_engines.py", "--mutate"),
     "Rattle modules": lambda: run(sys.executable, "rattle/check.py"),
     "contracts of the Rattle code": lambda: run(sys.executable, "rattle/prove.py", skipped=3),
     "Rattle answers of the specifications": lambda: run(sys.executable, "spec/check.py", "rattle", "--only", "hash,aead,curve,rsa,mlkem,tls,x509,handshake"),
@@ -46,7 +48,6 @@ CHECKS = {
     "nonces match Rattle": lambda: run(sys.executable, "proof/check_nonce.py"),
     "nonce check finds a reused number": lambda: run(sys.executable, "proof/check_nonce.py", "--mutate"),
     "Blood port matches Rattle": lambda: run(sys.executable, "interop/compare_engines.py"),
-    "Blood comparison finds planted mistakes": lambda: run(sys.executable, "interop/compare_engines.py", "--mutate"),
     "interoperability runner finds out programs that pretend": lambda: run(sys.executable, "interop/run.py", "--mutate"),
     "Rattle talks to Rattle": lambda: run(sys.executable, "interop/run.py", "--servers", "rattle", "--clients", "rattle"),
     "Quinn talks to the Rattle server": lambda: run(sys.executable, "interop/run.py", "--servers", "rattle", "--clients", "quinn"),
