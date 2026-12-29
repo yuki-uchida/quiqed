@@ -22,6 +22,9 @@ pub struct SendBuffer {
     acked_fin: bool,
     lost: RangeSet,
     lost_fin: bool,
+    // What only the path that took it over may send again: neither lost nor pending for the others.
+    kept: RangeSet,
+    kept_fin: bool,
     fin_sent: bool,
 }
 
@@ -36,6 +39,8 @@ impl SendBuffer {
             acked_fin: false,
             lost: RangeSet::new(),
             lost_fin: false,
+            kept: RangeSet::new(),
+            kept_fin: false,
             fin_sent: false,
         }
     }
@@ -118,10 +123,12 @@ impl SendBuffer {
         if start < stop {
             self.acked.insert(start, stop);
             self.lost.remove(start, stop);
+            self.kept.remove(start, stop);
         }
         if chunk.fin && self.final_size.is_some() {
             self.acked_fin = true;
             self.lost_fin = false;
+            self.kept_fin = false;
         }
         loop {
             match self.acked.first() {
@@ -160,6 +167,39 @@ impl SendBuffer {
         }
     }
 
+    fn swap_kept(&mut self) {
+        std::mem::swap(&mut self.lost, &mut self.kept);
+        std::mem::swap(&mut self.lost_fin, &mut self.kept_fin);
+    }
+
+    // As `lost`, for the path that takes the chunk over.
+    pub fn keep(&mut self, chunk: &Chunk) {
+        self.swap_kept();
+        self.lost(chunk);
+        self.swap_kept();
+    }
+
+    pub fn keeps(&self) -> bool {
+        !self.kept.is_empty() || self.kept_fin
+    }
+
+    // As `poll`, for that path. A limit of 0 leaves out what was never sent.
+    pub fn poll_kept(&mut self, max: usize) -> Option<Chunk> {
+        self.swap_kept();
+        let chunk = self.poll(max, 0);
+        self.swap_kept();
+        chunk
+    }
+
+    // Any path may send it now.
+    pub fn release(&mut self) {
+        while let Some((start, end)) = self.kept.first() {
+            self.kept.remove(start, end);
+            self.lost.insert(start, end);
+        }
+        self.lost_fin |= std::mem::replace(&mut self.kept_fin, false);
+    }
+
     pub fn pending(&self, limit: u64) -> bool {
         if !self.lost.is_empty() {
             return true;
@@ -181,10 +221,12 @@ impl SendBuffer {
     // Bytes that are still to be sent, for the first time or again.
     pub fn unsent(&self) -> u64 {
         let mut total = self.end() - self.sent;
-        let mut i = 0;
-        while let Some((start, end)) = self.lost.get(i) {
-            total += end - start;
-            i += 1;
+        for ranges in [&self.lost, &self.kept] {
+            let mut i = 0;
+            while let Some((start, end)) = ranges.get(i) {
+                total += end - start;
+                i += 1;
+            }
         }
         total
     }

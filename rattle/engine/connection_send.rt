@@ -293,9 +293,30 @@ impl<C: Crypto> Connection<C> {
         waiting >= faster
     }
 
+    // Whether a path can be counted on for data that another one has under way.
+    fn takes_over(&self, path: u32) -> bool {
+        self.paths
+            .get(&path)
+            .map_or(false, |p| p.usable() && p.space.pto_count == 0)
+            && self.carries_data(path)
+    }
+
+    // Whether the path has taken over data that it has not sent yet.
+    fn keeps_data(&self, path: u32) -> bool {
+        self.kept_by == path && self.streams.keeps()
+    }
+
     // A packet on a slow path can hold up a whole transfer while a faster one has nothing to
-    // send. That one then sends a copy of what would arrive sooner this way.
+    // send. That one then sends a copy of what would arrive sooner this way. The copy is kept for
+    // it: a slower path that has room while the pacer holds the fast one would send it again and
+    // again.
     fn take_over(&mut self, now: u64) {
+        if self.streams.keeps() {
+            if self.takes_over(self.kept_by) {
+                return;
+            }
+            self.streams.release_kept();
+        }
         if self.paths.len() < 2 || self.streams.pending() || !self.datagrams_out.is_empty() {
             return;
         }
@@ -304,9 +325,7 @@ impl<C: Crypto> Connection<C> {
         for (id, p) in &self.paths {
             let free = p.congestion.available();
             if free >= full
-                && p.usable()
-                && p.space.pto_count == 0
-                && self.carries_data(*id)
+                && self.takes_over(*id)
                 && best.map_or(true, |(rtt, _, _)| p.rtt.smoothed < rtt)
             {
                 best = Some((p.rtt.smoothed, *id, free));
@@ -334,7 +353,13 @@ impl<C: Crypto> Connection<C> {
                 room -= pkt.bytes;
             }
         }
-        self.requeue_records(&records);
+        self.kept_by = path;
+        for record in &records {
+            match record {
+                Record::Stream(r) => self.streams.keep(r),
+                _ => self.requeue_records(std::slice::from_ref(record)),
+            }
+        }
     }
 
     // Whether another path has to send the ACKs of this one.
@@ -370,6 +395,7 @@ impl<C: Crypto> Connection<C> {
             && (crypto
                 || self.handshake_done_due
                 || self.streams.control_pending()
+                || self.keeps_data(path)
                 || (!self.datagrams_out.is_empty() || self.streams.pending()) && self.takes_data(path)
                 || self.max_path_due
                 || self.pending.values().any(|u| u.local_ids.unsent() || u.remote_ids.retiring())
@@ -695,9 +721,14 @@ impl<C: Crypto> Connection<C> {
                 eliciting = true;
                 wrote = true;
             }
-            if out.len() < data_limit && self.streams.pending() {
+            let keeps = own.map_or(false, |path| self.keeps_data(path));
+            if out.len() < data_limit && (keeps || self.streams.pending()) {
                 let before = out.len();
                 self.fill_scratch.clear();
+                if keeps {
+                    self.streams
+                        .fill_kept(out, data_limit, &mut self.fill_scratch);
+                }
                 if content {
                     self.streams.fill(out, data_limit, &mut self.fill_scratch);
                 } else {

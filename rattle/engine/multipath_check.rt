@@ -27,7 +27,7 @@ use crate::connection::{
 use crate::connection_net::*;
 use crate::crypto::{Crypto, Level};
 use crate::fake_crypto::FakeCrypto;
-use crate::streams::{Dir, Read};
+use crate::streams::{Dir, Read, StreamRecord};
 
 fn mp_config(max_paths: u32) -> Config {
     let mut c = Config::new();
@@ -2156,6 +2156,76 @@ fn a_held_fast_path_takes_over_and_wakes() {
     }
 }
 
+// How often the byte of the streams that was sent most often is under way.
+fn most_copies(conn: &mut Connection<FakeCrypto>) -> usize {
+    let mut sent = std::collections::BTreeMap::new();
+    for p in conn.paths.values_mut() {
+        for pkt in p.space.sent.in_flight() {
+            for r in &pkt.payload.records {
+                if let Record::Stream(StreamRecord::Stream { id, chunk }) = r {
+                    for at in chunk.offset..chunk.offset + chunk.len as u64 {
+                        *sent.entry((*id, at)).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+    sent.into_values().max().unwrap_or(0)
+}
+
+// The round trips are nearly the same, so the slow path takes data whenever some waits, and the
+// pacer holds the fast one: what that one took over is not for the slow path to send again.
+fn what_was_taken_over_is_kept_for_the_fast_path() {
+    let held = || {
+        let (mut p, now) = one_slow_transfer();
+        p.client.paths.get_mut(&0).unwrap().rtt.smoothed = 10_100;
+        let fast = p.client.paths.get_mut(&1).unwrap();
+        fast.pacer
+            .on_sent(1 << 30, now, fast.congestion.window, fast.rtt.smoothed);
+        let again = full_packets(&mut p.client, now, 0);
+        let copies = most_copies(&mut p.client);
+        assert!(again == 0 && copies == 1, "{} packets, {} copies", again, copies);
+        assert!(under_way(&mut p.client, 0) == (3, 3));
+        assert!(p.client.streams().waiting() == 4_000);
+        (p, now)
+    };
+    // New data goes on the slow path all the same, and the fast one sends its own when it may.
+    let (mut p, now) = held();
+    assert!(p.client.streams().write(2, &[7; 3_000]) == Ok(3_000));
+    assert!(full_packets(&mut p.client, now, 0) >= 2);
+    assert!(most_copies(&mut p.client) == 1);
+    assert!(p.client.streams().waiting() == 4_000);
+    let ready = p.client.paths[&1].paced_until.unwrap();
+    assert!(full_packets(&mut p.client, ready, 1) >= 1);
+    assert!(most_copies(&mut p.client) == 2);
+
+    // A fast path that cannot be counted on any more gives it back.
+    let gone: [fn(&mut Connection<FakeCrypto>); 6] = [
+        |c| c.paths.get_mut(&1).unwrap().suspect = true,
+        |c| c.paths.get_mut(&1).unwrap().validated = false,
+        |c| c.paths.get_mut(&1).unwrap().local_backup = true,
+        |c| c.paths.get_mut(&1).unwrap().abandon_code = Some(0),
+        |c| c.paths.get_mut(&1).unwrap().space.pto_count = 1,
+        |c| {
+            c.paths.remove(&1);
+        },
+    ];
+    for (which, change) in gone.into_iter().enumerate() {
+        let (mut p, now) = held();
+        change(&mut p.client);
+        assert!(full_packets(&mut p.client, now, 0) >= 2, "{}", which);
+        assert!(p.client.streams().waiting() == 0, "{}", which);
+        assert!(most_copies(&mut p.client) == 2, "{}", which);
+    }
+
+    // Nothing is left of it when the stream is reset.
+    let (mut p, now) = held();
+    assert!(p.client.streams().reset(2, 0).is_ok());
+    assert!(p.client.streams().waiting() == 0);
+    let ready = p.client.paths[&1].paced_until.unwrap();
+    assert!(full_packets(&mut p.client, now.max(ready), 1) == 0);
+}
+
 // one-way delay in us, bytes per second, longest queue in us, losses per thousand
 type Way = (u64, u64, u64, u64);
 
@@ -2327,6 +2397,7 @@ fn main() {
     the_slow_path_takes_what_the_fast_one_would_not_bring_sooner();
     a_free_fast_path_takes_over_what_a_slow_one_brings_later();
     a_held_fast_path_takes_over_and_wakes();
+    what_was_taken_over_is_kept_for_the_fast_path();
     an_ack_for_a_path_never_used();
     control_frames_pass_a_transfer();
     closing_a_dead_path_is_no_delay();

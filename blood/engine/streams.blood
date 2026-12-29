@@ -187,6 +187,8 @@ pub struct Streams {
     streams: Vec<StreamEntry>
     ready: Vec<ReadyLevel>
     parked: Vec<u64>
+    // The streams with data that only the path which took it over may send.
+    kept: Vec<u64>
     control: Vec<Control>
     events: std.VecDeque<StreamEvent>
     writers: std.VecDeque<u64>
@@ -217,6 +219,25 @@ priv fn initiator_bit(side: quiqed.engine.crypto.Side) -> u64 {
 priv fn make_id(side_bit: u64, dir: Dir, seq: u64) -> u64 {
     let dir_bit: u64 = if dir == Dir.Uni { 2 } else { 0 }
     (seq << 2) | dir_bit | side_bit
+}
+
+// What a STREAM frame can carry in this room beside the type, the ID, the largest possible
+// offset and the length.
+priv fn chunk_room(id: u64, sent: u64, room: u64) -> Option<u64> {
+    let header = 1
+        + quiqed.engine.encode.varint_len(id)
+        + quiqed.engine.encode.varint_len(sent)
+        + quiqed.engine.encode.varint_len(room)
+    if room >= header { .Some(room - header) } else { .None }
+}
+
+priv fn write_chunk(mut out: Vec<u8>, limit: u64, id: u64, buffer: quiqed.engine.buffers.SendBuffer, chunk: quiqed.engine.buffers.Chunk) {
+    let fin_bit: u64 = if chunk.fin { 1 } else { 0 }
+    let values: [u64; 4] = [0x0e + fin_bit, id, chunk.offset, chunk.len]
+    quiqed.engine.encode.numbers(mut out, limit, values)
+    let bytes = Vec.filled(chunk.len, 0u8)
+    buffer.copy_to(chunk.offset, mut bytes)
+    out.push_bytes(bytes.view_of())
 }
 
 pub fn Streams.new(side: quiqed.engine.crypto.Side, local: quiqed.engine.params.Params, send_window: u64) -> Streams {
@@ -256,6 +277,7 @@ pub fn Streams.new(side: quiqed.engine.crypto.Side, local: quiqed.engine.params.
         streams: Vec.new(),
         ready: Vec.new(),
         parked: Vec.new(),
+        kept: Vec.new(),
         control: Vec.new(),
         events: std.VecDeque.new(),
         writers: std.VecDeque.new(),
@@ -798,6 +820,7 @@ priv fn Streams.reset_send(mut s: Streams, id: u64, code: u64) -> bool {
     }
     s.buffered = std.u64.saturating_sub(s.buffered, freed)
     s.unsent_bytes -= waited
+    s.kept_remove(id)
     s.control_insert(Control.Reset(id))
     s.wake_writers()
     true
@@ -1212,15 +1235,9 @@ pub fn Streams.fill(mut s: Streams, mut out: Vec<u8>, limit: u64, mut sent: Vec<
             }
             continue
         }
-        // Room for the type, the ID, the largest possible offset and the length.
-        let room = limit - out.len()
-        let header = 1
-            + quiqed.engine.encode.varint_len(id)
-            + quiqed.engine.encode.varint_len(before)
-            + quiqed.engine.encode.varint_len(room)
         let chunk_opt: Option<quiqed.engine.buffers.Chunk> = .None
-        if room >= header {
-            chunk_opt = s.streams[idx].send.buffer.poll(room - header, allowed)
+        if chunk_room(id, before, limit - out.len()) is .Some(max) {
+            chunk_opt = s.streams[idx].send.buffer.poll(max, allowed)
         }
         let chunk = match chunk_opt {
             .Some(value) => value,
@@ -1230,17 +1247,81 @@ pub fn Streams.fill(mut s: Streams, mut out: Vec<u8>, limit: u64, mut sent: Vec<
             }
         }
         let growth = s.streams[idx].send.buffer.sent() - before
-        let fin_bit: u64 = if chunk.fin { 1 } else { 0 }
-        let values: [u64; 4] = [0x0e + fin_bit, id, chunk.offset, chunk.len]
-        quiqed.engine.encode.numbers(mut out, limit, values)
-        let bytes = Vec.filled(chunk.len, 0u8)
-        s.streams[idx].send.buffer.copy_to(chunk.offset, mut bytes)
-        out.push_bytes(bytes.view_of())
+        write_chunk(mut out, limit, id, s.streams[idx].send.buffer, chunk)
         s.streams[idx].send.place = Place.Idle
         s.conn_sent += growth
         s.unsent_bytes -= chunk.len
         sent.push(StreamRecord.Stream { id, chunk })
         s.make_ready(id)
+    }
+}
+
+priv fn Streams.kept_remove(mut s: Streams, id: u64) {
+    s.kept.retain(|x| x != id)
+}
+
+// Hands back what one path takes over from another. Only `fill_kept` sends stream data of it,
+// until `release_kept`.
+pub fn Streams.keep(mut s: Streams, record: StreamRecord) {
+    let (id, chunk) = match record {
+        .Stream { id, chunk } => (id, chunk),
+        _ => {
+            s.lost(record)
+            return
+        }
+    }
+    let .Some(idx) = s.stream_index(id) else { return }
+    if !s.streams[idx].has_send || s.streams[idx].send.reset.is_some() {
+        return
+    }
+    let waited = s.streams[idx].send.buffer.unsent()
+    s.streams[idx].send.buffer.keep(chunk)
+    let again = s.streams[idx].send.buffer.unsent() - waited
+    s.unsent_bytes = std.u64.saturating_add(s.unsent_bytes, again)
+    if s.streams[idx].send.buffer.keeps() && !s.kept.contains(id) {
+        s.kept.push(id)
+    }
+}
+
+pub fn Streams.keeps(s: Streams) -> bool {
+    s.kept.len() > 0
+}
+
+// The same for every path again.
+pub fn Streams.release_kept(mut s: Streams) {
+    for id in std.mem.replace(mut s.kept, Vec.new()) {
+        if s.stream_index(id) is .Some(idx) {
+            s.streams[idx].send.buffer.release()
+        }
+        s.make_ready(id)
+    }
+}
+
+// For the path that took the data over, before `fill`.
+pub fn Streams.fill_kept(mut s: Streams, mut out: Vec<u8>, limit: u64, mut sent: Vec<StreamRecord>) {
+    s.emit_controls(mut out, limit, mut sent)
+    while out.len() < limit {
+        // The highest priority first, then what was taken over first.
+        let next: Option<(i32, u64)> = .None
+        for id in s.kept {
+            let .Some(at) = s.stream_index(id) else { continue }
+            let priority = s.streams[at].send.priority
+            let better = match next {
+                .Some((best, _)) => priority > best,
+                .None => true,
+            }
+            if better { next = .Some((priority, at)) }
+        }
+        let .Some((_, idx)) = next else { return }
+        let id = s.streams[idx].id
+        let .Some(max) = chunk_room(id, s.streams[idx].send.buffer.sent(), limit - out.len()) else { return }
+        let .Some(chunk) = s.streams[idx].send.buffer.poll_kept(max) else { return }
+        write_chunk(mut out, limit, id, s.streams[idx].send.buffer, chunk)
+        s.unsent_bytes -= chunk.len
+        sent.push(StreamRecord.Stream { id, chunk })
+        if !s.streams[idx].send.buffer.keeps() {
+            s.kept_remove(id)
+        }
     }
 }
 
@@ -1253,6 +1334,7 @@ pub fn Streams.acked(mut s: Streams, record: StreamRecord) {
             let removed = false
             let priority: i32 = 0
             let settled: u64 = 0
+            let keeps = false
             let found = s.stream_index(id)
             if found is .Some(idx) {
                 if s.streams[idx].has_send && s.streams[idx].send.reset.is_none() {
@@ -1263,6 +1345,7 @@ pub fn Streams.acked(mut s: Streams, record: StreamRecord) {
                     let waited = s.streams[idx].send.buffer.unsent()
                     s.streams[idx].send.buffer.acked(chunk)
                     settled = waited - s.streams[idx].send.buffer.unsent()
+                    keeps = s.streams[idx].send.buffer.keeps()
                     let after = s.streams[idx].send.buffer.buffered()
                     freed = std.u64.saturating_sub(before, after)
                     finished_now = !was_done && s.streams[idx].send.buffer.done()
@@ -1278,6 +1361,9 @@ pub fn Streams.acked(mut s: Streams, record: StreamRecord) {
             if live {
                 s.buffered = std.u64.saturating_sub(s.buffered, freed)
                 s.unsent_bytes -= settled
+                if !keeps {
+                    s.kept_remove(id)
+                }
                 if removed {
                     s.ready_remove(id, priority)
                 }

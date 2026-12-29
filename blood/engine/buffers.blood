@@ -28,6 +28,9 @@ pub struct SendBuffer {
     acked_fin: bool
     lost: quiqed.engine.ranges.RangeSet
     lost_fin: bool
+    // What only the path that took it over may send again: neither lost nor pending for the others.
+    kept: quiqed.engine.ranges.RangeSet
+    kept_fin: bool
     fin_sent: bool
 }
 
@@ -42,6 +45,8 @@ pub fn SendBuffer.new() -> SendBuffer {
         acked_fin: false,
         lost: quiqed.engine.ranges.RangeSet.new(),
         lost_fin: false,
+        kept: quiqed.engine.ranges.RangeSet.new(),
+        kept_fin: false,
         fin_sent: false,
     }
 }
@@ -123,10 +128,12 @@ pub fn SendBuffer.acked(mut s: SendBuffer, chunk: Chunk) {
     if start < stop {
         s.acked.insert(start, stop)
         s.lost.remove(start, stop)
+        s.kept.remove(start, stop)
     }
     if chunk.fin && s.final_size.is_some() {
         s.acked_fin = true
         s.lost_fin = false
+        s.kept_fin = false
     }
     let go = true
     while go {
@@ -179,6 +186,44 @@ pub fn SendBuffer.lost(mut s: SendBuffer, chunk: Chunk) {
     }
 }
 
+priv fn SendBuffer.swap_kept(mut s: SendBuffer) {
+    s.kept = std.mem.replace(mut s.lost, std.mem.replace(mut s.kept, quiqed.engine.ranges.RangeSet.new()))
+    let fin = s.lost_fin
+    s.lost_fin = s.kept_fin
+    s.kept_fin = fin
+}
+
+// As `lost`, for the path that takes the chunk over.
+pub fn SendBuffer.keep(mut s: SendBuffer, chunk: Chunk) {
+    s.swap_kept()
+    s.lost(chunk)
+    s.swap_kept()
+}
+
+pub fn SendBuffer.keeps(s: SendBuffer) -> bool {
+    !s.kept.is_empty() || s.kept_fin
+}
+
+// As `poll`, for that path. A limit of 0 leaves out what was never sent.
+pub fn SendBuffer.poll_kept(mut s: SendBuffer, max: u64) -> Option<Chunk> {
+    s.swap_kept()
+    let chunk = s.poll(max, 0)
+    s.swap_kept()
+    chunk
+}
+
+// Any path may send it now.
+pub fn SendBuffer.release(mut s: SendBuffer) {
+    while s.kept.first() is .Some((start, end)) {
+        s.kept.remove(start, end)
+        s.lost.insert(start, end)
+    }
+    if s.kept_fin {
+        s.lost_fin = true
+        s.kept_fin = false
+    }
+}
+
 pub fn SendBuffer.pending(s: SendBuffer, limit: u64) -> bool {
     if !s.lost.is_empty() {
         return true
@@ -202,6 +247,11 @@ pub fn SendBuffer.unsent(s: SendBuffer) -> u64 {
     let total = s.end() - s.sent
     let i = 0
     while s.lost.get(i) is .Some((start, end)) {
+        total = total + (end - start)
+        i = i + 1
+    }
+    i = 0
+    while s.kept.get(i) is .Some((start, end)) {
         total = total + (end - start)
         i = i + 1
     }

@@ -379,6 +379,76 @@ test "a held fast path takes over and wakes, and a late ACK leaves nothing to se
     }
 }
 
+// How often the byte of the stream that was sent most often is under way.
+fn most_copies(mut client: Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> u64 {
+    let sent: Vec<u64> = Vec.new()
+    let most: u64 = 0
+    for path in client.paths {
+        for i in 0..path.space.sent.packets.len() {
+            let .Some(pkt) = path.space.sent.packets.get(i) else { continue }
+            for r in pkt.payload.records {
+                if r is .Stream(sr) && sr is .Stream { id: _, chunk } {
+                    while sent.len() < chunk.offset + chunk.len { sent.push(0) }
+                    for at in chunk.offset..chunk.offset + chunk.len {
+                        sent[at] += 1
+                        if sent[at] > most { most = sent[at] }
+                    }
+                }
+            }
+        }
+    }
+    most
+}
+
+// The round trips are nearly the same, so the slow path takes data whenever some waits, and the
+// pacer holds the fast one.
+fn held_beside_a_like_path() -> (Connection<quiqed.engine.fake_crypto.FakeCrypto>, u64) {
+    let (client, _, now) = one_slow_transfer()
+    client.paths[0].rtt.smoothed = 10_100
+    hold_path_1(mut client, now)
+    assert full_packets(mut client, now, 0) == 0
+    assert most_copies(mut client) == 1
+    assert client.streams.waiting() == 3_000
+    (move client, now)
+}
+
+test "what was taken over is kept for the fast path" {
+    // New data goes on the slow path all the same, and the fast one sends its own when it may.
+    let (client, now) = held_beside_a_like_path()
+    let data: Vec<u8> = Vec.new()
+    data.resize_u8(3_000, 7)
+    try { let _ = client.streams.write(2, data.view_of())? } catch { _ => assert false }
+    assert full_packets(mut client, now, 0) >= 2
+    assert most_copies(mut client) == 1
+    assert client.streams.waiting() == 3_000
+    let .Some(ready) = client.paths[1].paced_until else { assert false; return }
+    assert full_packets(mut client, ready, 1) >= 1
+    assert most_copies(mut client) == 2
+
+    // A fast path that cannot be counted on any more gives it back.
+    for which in 0..6 {
+        let (client, now) = held_beside_a_like_path()
+        match which {
+            0 => { client.paths[1].suspect = true }
+            1 => { client.paths[1].validated = false }
+            2 => { client.paths[1].local_backup = true }
+            3 => { client.paths[1].abandon_code = .Some(0) }
+            4 => { client.paths[1].space.pto_count = 1 }
+            _ => { let _ = client.paths.try_remove(1) }
+        }
+        assert full_packets(mut client, now, 0) >= 2
+        assert client.streams.waiting() == 0
+        assert most_copies(mut client) == 2
+    }
+
+    // Nothing is left of it when the stream is reset.
+    let (reset, _) = held_beside_a_like_path()
+    try { reset.streams.reset(2, 0)? } catch { _ => assert false }
+    assert reset.streams.waiting() == 0
+    let .Some(then) = reset.paths[1].paced_until else { assert false; return }
+    assert full_packets(mut reset, then, 1) == 0
+}
+
 // A peer may ask for the IDs of a path that was never opened (RFC 9000 section 5.1.2). One that
 // renews them now and then would in the end be refused for the retirements that pile up.
 test "IDs of a path that was never opened are retired when the peer asks" {

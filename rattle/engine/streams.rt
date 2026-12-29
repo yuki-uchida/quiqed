@@ -178,6 +178,8 @@ pub struct Streams {
     streams: BTreeMap<u64, Stream>,
     ready: BTreeMap<Reverse<i32>, VecDeque<u64>>,
     parked: Vec<u64>,
+    // The streams with data that only the path which took it over may send.
+    kept: Vec<u64>,
     control: BTreeSet<Control>,
     events: VecDeque<StreamEvent>,
     writers: VecDeque<u64>,
@@ -207,6 +209,27 @@ fn initiator_bit(side: Side) -> u64 {
 
 fn make_id(side_bit: u64, dir: Dir, seq: u64) -> u64 {
     (seq << 2) | (if dir == Dir::Uni { 2 } else { 0 }) | side_bit
+}
+
+// What a STREAM frame can carry in this room beside the type, the ID, the largest possible
+// offset and the length.
+fn chunk_room(id: u64, sent: u64, room: usize) -> Option<usize> {
+    let header = 1
+        + encode::varint_len(id)
+        + encode::varint_len(sent)
+        + encode::varint_len(room as u64);
+    room.checked_sub(header)
+}
+
+fn write_chunk(out: &mut Vec<u8>, limit: usize, id: u64, buffer: &SendBuffer, chunk: &Chunk) {
+    encode::numbers(
+        out,
+        limit,
+        &[0x0e + chunk.fin as u64, id, chunk.offset, chunk.len as u64],
+    );
+    let start = out.len();
+    out.resize(start + chunk.len, 0);
+    buffer.copy(chunk.offset, &mut out[start..]);
 }
 
 impl Streams {
@@ -247,6 +270,7 @@ impl Streams {
             streams: BTreeMap::new(),
             ready: BTreeMap::new(),
             parked: Vec::new(),
+            kept: Vec::new(),
             control: BTreeSet::new(),
             events: VecDeque::new(),
             writers: VecDeque::new(),
@@ -664,6 +688,7 @@ impl Streams {
         }
         self.buffered -= buffer.buffered() as u64;
         self.waiting -= buffer.unsent();
+        self.kept.retain(|x| *x != id);
         self.control.insert(Control::Reset(id));
         self.wake_writers();
         true
@@ -1080,33 +1105,85 @@ impl Streams {
                 }
                 continue;
             }
-            // Room for the type, the ID, the largest possible offset and the length.
-            let room = limit - out.len();
-            let header = 1
-                + encode::varint_len(id)
-                + encode::varint_len(before)
-                + encode::varint_len(room as u64);
-            let Some(chunk) = room
-                .checked_sub(header)
+            let Some(chunk) = chunk_room(id, before, limit - out.len())
                 .and_then(|max| send.buffer.poll(max, allowed))
             else {
                 self.ready_push_front(id, priority);
                 return;
             };
             let growth = send.buffer.sent() - before;
-            encode::numbers(
-                out,
-                limit,
-                &[0x0e + chunk.fin as u64, id, chunk.offset, chunk.len as u64],
-            );
-            let start = out.len();
-            out.resize(start + chunk.len, 0);
-            send.buffer.copy(chunk.offset, &mut out[start..]);
+            write_chunk(out, limit, id, &send.buffer, &chunk);
             send.place = Place::Idle;
             self.conn_sent += growth;
             self.waiting -= chunk.len as u64;
             sent.push(StreamRecord::Stream { id, chunk });
             self.make_ready(id);
+        }
+    }
+
+    // Hands back what one path takes over from another. Only `fill_kept` sends stream data of it,
+    // until `release_kept`.
+    pub fn keep(&mut self, record: &StreamRecord) {
+        let StreamRecord::Stream { id, chunk } = *record else {
+            return self.lost(record);
+        };
+        let Some(send) = self.send_mut(id) else {
+            return;
+        };
+        if send.reset.is_some() {
+            return;
+        }
+        let waited = send.buffer.unsent();
+        send.buffer.keep(&chunk);
+        let again = send.buffer.unsent() - waited;
+        let keeps = send.buffer.keeps();
+        self.waiting = self.waiting.saturating_add(again);
+        if keeps && !self.kept.contains(&id) {
+            self.kept.push(id);
+        }
+    }
+
+    pub fn keeps(&self) -> bool {
+        !self.kept.is_empty()
+    }
+
+    // The same for every path again.
+    pub fn release_kept(&mut self) {
+        for id in std::mem::take(&mut self.kept) {
+            if let Some(send) = self.send_mut(id) {
+                send.buffer.release();
+            }
+            self.make_ready(id);
+        }
+    }
+
+    // For the path that took the data over, before `fill`.
+    pub fn fill_kept(&mut self, out: &mut Vec<u8>, limit: usize, sent: &mut Vec<StreamRecord>) {
+        self.emit_controls(out, limit, sent);
+        while out.len() < limit {
+            // The highest priority first, then what was taken over first.
+            let mut next: Option<(i32, u64)> = None;
+            for id in &self.kept {
+                let send = self.streams.get(id).and_then(|s| s.send.as_ref());
+                let priority = send.map_or(0, |s| s.priority);
+                if next.map_or(true, |(best, _)| priority > best) {
+                    next = Some((priority, *id));
+                }
+            }
+            let Some((_, id)) = next else { return };
+            let Some(send) = self.send_mut(id) else { return };
+            let Some(chunk) = chunk_room(id, send.buffer.sent(), limit - out.len())
+                .and_then(|max| send.buffer.poll_kept(max))
+            else {
+                return;
+            };
+            write_chunk(out, limit, id, &send.buffer, &chunk);
+            let done = !send.buffer.keeps();
+            self.waiting -= chunk.len as u64;
+            sent.push(StreamRecord::Stream { id, chunk });
+            if done {
+                self.kept.retain(|x| *x != id);
+            }
         }
     }
 
@@ -1119,6 +1196,7 @@ impl Streams {
                 let mut removed = false;
                 let mut priority = 0i32;
                 let mut settled = 0u64;
+                let mut keeps = false;
                 if let Some(send) = self.send_mut(id) {
                     if send.reset.is_none() {
                         live = true;
@@ -1128,6 +1206,7 @@ impl Streams {
                         let waited = send.buffer.unsent();
                         send.buffer.acked(&chunk);
                         settled = waited - send.buffer.unsent();
+                        keeps = send.buffer.keeps();
                         freed = before.saturating_sub(send.buffer.buffered()) as u64;
                         finished_now = !was_done && send.buffer.done();
                         if send.place == Place::Ready && !send.buffer.pending(send.limit) {
@@ -1140,6 +1219,9 @@ impl Streams {
                 if live {
                     self.buffered = self.buffered.saturating_sub(freed);
                     self.waiting -= settled;
+                    if !keeps {
+                        self.kept.retain(|x| *x != id);
+                    }
                     if removed {
                         self.ready_remove(id, priority);
                     }
