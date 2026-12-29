@@ -67,6 +67,6 @@ description: quiqedのRattle版とBlood版の速さを、Quinnなどほかのラ
 
 `.github/workflows/bench.yml`が、変更の前と後をGitHubのWindowsで測り、結果をその実行のページに出す。GitHubのPCは実行のたびに性能が違うので、この数字は`log.jsonl`にもREADMEにもグラフにも入れない。同じ実行の中の、変更前と変更後の差だけを見る。
 
-動かすのは`windows-2022`。`windows-latest`（2025）では、測定中にWindowsとDefenderの更新が走り、同じコードどうしを比べても最大28.5%の差が出た。`windows-2022`では、1回の実行で最大1.2%だった。更新はこちらでも走ることがあり（[GitHubへの報告](https://github.com/actions/runner-images/issues/15542)）、そのときは`measure`がその周を測り直す。
+動かすのは`windows-2022`。`windows-latest`（2025）では、測定中にWindowsとDefenderの更新が走り、同じコードどうしを比べても最大28.5%の差が出た。`windows-2022`では、2回の実行で最大1.8%だった。更新はこちらでも走ることがあり（[GitHubへの報告](https://github.com/actions/runner-images/issues/15542)）、そのときは`measure`がその周を測り直す。
 
-いまは手動で動かす。この形で1回うまく動いたら、`push`で動くようにする。
+コードか測り方の変更が`main`に入ると動く。手動でも動かせる。

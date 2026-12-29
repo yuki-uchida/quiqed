@@ -67,6 +67,6 @@ We also follow whether the others get faster from release to release. When you l
 
 `.github/workflows/bench.yml` measures before and after a change on GitHub's Windows computers and shows the result on the page of the run. GitHub's computers differ from run to run, so these numbers do not go into `log.jsonl`, the README or the charts. Look only at the difference between before and after in the same run.
 
-It runs on `windows-2022`. On `windows-latest` (2025), updates of Windows and Defender ran during the measurement, and the same code compared with itself differed by up to 28.5%. On `windows-2022` it was at most 1.2%, in one run. The updates can come there too ([report to GitHub](https://github.com/actions/runner-images/issues/15542)), and then `measure` repeats the rounds.
+It runs on `windows-2022`. On `windows-latest` (2025), updates of Windows and Defender ran during the measurement, and the same code compared with itself differed by up to 28.5%. On `windows-2022` it was at most 1.8%, in two runs. The updates can come there too ([report to GitHub](https://github.com/actions/runner-images/issues/15542)), and then `measure` repeats the rounds.
 
-It is started by hand. Once a run in this form has worked, let it run on `push`.
+It runs when a change of the code or of the measurement reaches `main`, and can be started by hand.
