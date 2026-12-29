@@ -2,7 +2,7 @@
 
 [日本語](README.ja.md)
 
-`bench.py` measures the Rattle and Blood versions beside Quinn, noq and s2n-quic. The results, and what was changed at that time, go into `log.jsonl` as one line each, and the charts and tables are made from it. Lines are never rewritten.
+`bench.py` measures the Rattle and Blood versions beside Quinn, noq and s2n-quic. The results, and what was changed at that time, go into `log.jsonl` as one line each, and the charts and tables are made from it. Lines are never rewritten. On a Mac the same commands, with `.tools/python/bin/python`, use `mac.jsonl` and `mac-releases.jsonl` instead, because only what one computer measured can be compared over time.
 
 ```powershell
 python bench/bench.py measure --before HEAD    # measures the working tree and the version of HEAD in turn with the other three
@@ -23,6 +23,7 @@ Every program is the `peer` of [docs/endpoint.md](../docs/endpoint.md), with the
 | New connections | Connect, receive 1,000 bytes, close. One after another, and the certificate is checked again each time |
 
 - The amount is chosen for each library so that one run takes about 0.6 seconds (the medians in the log are between 0.15 and 0.76 seconds). Each is measured 5 times, taking turns in changing order, and the median and the range are given.
+- On a Mac the amount is adjusted 4 times before the samples, not once, and the order of the programs is mixed in each round. A program there is slow at first: Quinn made 426 connections per second in runs of 20 connections, and 2,809 in runs of 2,400. It also matters which program ran before. Without these two rules a version compared with itself seemed to be 7.5% slower, and with only the first one 4.3% faster. With both, the largest difference was 1.4%, and all ranges overlapped.
 - "Effect" is written only if the ranges of the 5 runs before and the 5 runs after do not overlap. If they do, it says "No measurable difference".
 - In the chart over time, Quinn in the same rounds is 100%. This way results can be compared even if the computer or its load on that day was different.
 - The other libraries are built with `--release` and thin LTO and keep their default settings, except for the one in the next point. Every library makes its datagrams as large as the path allows.
@@ -31,6 +32,47 @@ Every program is the `peer` of [docs/endpoint.md](../docs/endpoint.md), with the
 - Each keeps its default cipher suite. A pair of Quinn or noq uses AES-256-GCM, a pair of s2n-quic AES-128-GCM, and the Rattle and Blood versions ChaCha20-Poly1305. The key exchange is X25519MLKEM768 for all. So the differences include those between the ciphers.
 - If other programs used more than 30% of the CPU in more than a quarter of the samples, the result cannot be added to the log. `--busy` adds it anyway.
 - This is not the speed over a real network. `rattle/path_times.py` shows how the library does on networks with delay and loss.
+
+## Windows and macOS
+
+The two systems do not give the same picture. Below is the newest measurement of each, with Quinn in the same rounds as 100%.
+
+![Bar charts of the speed of the five libraries on a Mac](mac-latest.svg)
+
+<!-- systems: python bench/bench.py draw -->
+| Median, and beside Quinn | System | Rattle | Blood | Quinn | noq | s2n-quic |
+|---|---|---:|---:|---:|---:|---:|
+| Large transfer (MiB/s) | Windows | 285<br>141% | 254<br>126% | 202<br>100% | 196<br>97% | 148<br>73% |
+|  | macOS | 347<br>88% | 356<br>90% | 395<br>100% | 382<br>97% | 345<br>87% |
+| Large transfer, efficiency (MiB per CPU second) | Windows | 173<br>185% | 149<br>159% | 93.4<br>100% | 93.1<br>100% | 64.0<br>69% |
+|  | macOS | 198<br>142% | 203<br>146% | 139<br>100% | 136<br>98% | 174<br>125% |
+| Small requests (per second, 1,000 bytes each) | Windows | 158,144<br>791% | 105,485<br>528% | 19,994<br>100% | 19,110<br>96% | 44,620<br>223% |
+|  | macOS | 195,267<br>526% | 185,379<br>499% | 37,136<br>100% | 32,202<br>87% | 84,558<br>228% |
+| New connections (per second, one after another) | Windows | 630<br>155% | 417<br>103% | 407<br>100% | 391<br>96% | 426<br>105% |
+|  | macOS | 1,161<br>43% | 821<br>30% | 2,710<br>100% | 2,596<br>96% | 3,254<br>120% |
+
+Measured on 2026-12-29, Intel Core i7-10700F. In three quarters of the samples other programs used 9% of the CPU or less.
+
+Measured on 2026-12-29, Apple M6. In three quarters of the samples other programs used 5% of the CPU or less.
+<!-- /systems -->
+
+What is the same:
+
+- **Small requests.** Rattle and Blood handle about five times as many as Quinn or more, and s2n-quic about twice as many.
+- **Efficiency.** Rattle and Blood need the least processor time for a large transfer.
+
+What is not:
+
+- **Large transfer: the lead of Rattle and Blood is gone.** Windows takes a run of datagrams with one call, which made Rattle 171% and Blood 76% faster (number 4 in the log). macOS has no public call for that, so every library sends its datagrams one by one. There, system calls take 75% of the processor time of Quinn, 81% of that of s2n-quic, and half of that of Rattle and Blood. A build of Quinn that uses a private call of Apple for several datagrams (`fast-apple-datapath`, off by default) went from 394 to 520 MiB/s.
+- **New connections: the order is reversed.** From the Windows computer to the Mac, the processor time for one connection fell to about a half with Rattle and Blood, but to between a sixth and an eighth with the other three. These use aws-lc, whose source turns on its fast assembly for X25519 and ML-KEM only on systems such as Linux and macOS, not on Windows. We did not test whether this is the whole reason.
+
+What to keep in mind:
+
+- On the Mac, rustc builds the Rattle version, without the vectors that stable Rust does not have. With them the large transfer went from 345 to 376 MiB/s, still behind Quinn. New connections stayed the same.
+- The Mac did more work in each run, because the amount follows the time. With exactly the amounts of the Windows run, Rattle / Blood came to 106% / 108% in the large transfer, 543% / 514% in small requests and 82% / 57% in new connections. The numbers move, but the picture is the same: about as fast as Quinn, far ahead, behind.
+- The two computers differ in more than the system. The ratios contain the processors too.
+
+So a change for speed has to be measured on both systems. The trials with other builds and amounts are not in the log.
 
 ## The other libraries, release by release
 
@@ -56,6 +98,10 @@ Every version is built as the same `peer` program with the same settings and mea
 Measured on 2026-12-29, Intel Core i7-10700F. In three quarters of the samples other programs used 13% of the CPU or less.
 <!-- /releases -->
 
+The same on the Mac. The order of the three in speed is the same as on Windows, but s2n-quic, which uses the most processor time for a large transfer there, uses the least here:
+
+![Bar charts of the speed of Quinn, noq and s2n-quic by release, on a Mac](mac-releases.svg)
+
 What else matters for the choice, checked on 2026-12-29 in the source of the newest version of each.
 
 | | Quinn 0.11.12 | noq 1.7.0 | s2n-quic 1.94.0 |
@@ -66,7 +112,7 @@ What else matters for the choice, checked on 2026-12-29 in the source of the new
 
 Seen while running them: after a server of Quinn 0.11.12 or noq 1.7.0 took early data and the first half of its `ServerHello` was lost, it may not send that part again, and the connection times out after 30 seconds. With a relay that dropped 3% of the datagrams, and 3 connections at a time on a busy computer, this happened in 6 of 180 tries with noq and in 1 of 80 with Quinn. s2n-quic was not tried.
 
-Do not decide by these numbers alone. Everything was measured inside one Windows computer, and how datagrams are sent and received in batches differs between systems. Compare again under conditions close to the system and network that you will use.
+Do not decide by these numbers alone. Everything was measured inside one computer for each system, and how datagrams are sent and received in batches differs between systems. Compare again under conditions close to the system and network that you will use.
 
 ## The log of changes
 

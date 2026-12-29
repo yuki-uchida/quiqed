@@ -7,14 +7,16 @@ python bench/bench.py releases [--keep]    the other libraries alone: the releas
 python bench/bench.py draw     draws the charts and writes the tables of README.md and bench/README.md, in both languages
 python bench/bench.py check    ends with 1 if what is drawn does not belong to the log
 
+A Mac has logs of its own, bench/mac.jsonl and bench/mac-releases.jsonl, because only what one computer measured can be
+compared over time.
 Every program is the `peer` of docs/endpoint.md: both ends are of the same library, talk over UDP on this
 computer, and the client compares every byte. How to use this for tuning is in .agents/skills/tune-performance.
 """
 import argparse
-import ctypes
 import hashlib
 import io
 import json
+import random
 import re
 import shutil
 import subprocess
@@ -29,14 +31,23 @@ BENCH = Path(__file__).resolve().parent
 sys.path[:0] = [str(BENCH.parent), str(BENCH.parent / "interop")]
 import chart
 from run import Server, certificates
-from toolchain import MACOS, RATTLE_BUILD, ROOT, WORK, build_blood
+from toolchain import EXE, MACOS, RATTLE_BUILD, ROOT, WORK, build_blood
 
+if MACOS:
+    from on_macos import ended_time, process_time, processor, system_time
+else:
+    from on_windows import ended_time, process_time, processor, system_time
+
+SYSTEM = "macOS" if MACOS else "Windows"
 LAST = WORK / "bench/last.json"
 OWN = ["rattle", "blood"]
 OTHERS = {"quinn": "quinn", "noq": "noq", "s2n-quic": "s2n"}
 # What a sample is about to take, in seconds, and the least and the first amount of each kind of work.
 SAMPLE = 0.6
 KINDS = {"bulk": 16 << 20, "requests": 1000, "connections": 20}
+# How many runs before the samples lead to the amount. A Mac needs a while to give a program its fast cores, so that the
+# small first amount says little. Windows keeps the one that its log was made with, or the points would not connect.
+TRIES = 4 if MACOS else 1
 SMALL = 1000
 TIMEOUT = 60
 # The most of the computer that others may have used in three quarters of the samples for a result to be kept.
@@ -62,6 +73,8 @@ def build_own(folder, names, revision=None):
         root = folder / "source"
         archive = subprocess.run(["git", "archive", revision, "rattle", "blood"], cwd=ROOT, capture_output=True, check=True)
         tarfile.open(fileobj=io.BytesIO(archive.stdout)).extractall(root)
+        if MACOS and not (root / "rattle/for_macos").exists():
+            sys.exit(f"{revision} is from before quiqed ran on macOS")
     programs = {}
     for name in names:
         exe = folder / f"{name}.exe"
@@ -78,7 +91,7 @@ def build_own(folder, names, revision=None):
 def build_others(names):
     for name in names:
         done(["cargo", "build", "--release", "--locked"], ROOT / "interop" / OTHERS[name])
-    return {name: ROOT / f"interop/{OTHERS[name]}/target/release/quiqed-peer-{OTHERS[name]}.exe" for name in names}
+    return {name: ROOT / f"interop/{OTHERS[name]}/target/release/quiqed-peer-{OTHERS[name]}{EXE}" for name in names}
 
 
 def locked(file):
@@ -111,7 +124,7 @@ def build_release(name, version, pinned):
                 sys.exit(f"bench/releases.json has to say which {package} belongs to {name} {version}; it would be {used}")
         target = WORK / "bench/releases/target"
         done(["cargo", "build", "--release", "--target-dir", target], folder)
-        shutil.copy(target / f"release/quiqed-peer-{OTHERS[name]}.exe", exe)
+        shutil.copy(target / f"release/quiqed-peer-{OTHERS[name]}{EXE}", exe)
     return exe
 
 
@@ -124,40 +137,12 @@ def versions():
     return found
 
 
-def processor():
-    import winreg
-    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
-        name = winreg.QueryValueEx(key, "ProcessorNameString")[0]
-    return name.replace("(R)", "").replace("(TM)", "").split(" CPU")[0].strip()
-
-
-def seconds(*times):
-    return sum(t.dwHighDateTime << 32 | t.dwLowDateTime for t in times) / 1e7
-
-
-def process_time(process):
-    """Seconds of processor time that a process has used on all its threads."""
-    from ctypes import wintypes
-    times = [wintypes.FILETIME() for _ in range(4)]
-    if not ctypes.windll.kernel32.GetProcessTimes(wintypes.HANDLE(int(process._handle)), *map(ctypes.byref, times)):
-        raise ctypes.WinError()
-    return seconds(*times[2:])
-
-
-def system_time():
-    """Seconds that the processors of this computer were busy, and had in all."""
-    from ctypes import wintypes
-    idle, kernel, user = times = [wintypes.FILETIME() for _ in range(3)]
-    ctypes.windll.kernel32.GetSystemTimes(*map(ctypes.byref, times))
-    return seconds(kernel, user) - seconds(idle), seconds(kernel, user)
-
-
 def sample(program, kind, amount, folder):
     """Seconds for the work, seconds of processor time of the server and of the client, and the share of the
     computer that other programs used meanwhile."""
     server = Server([str(program)], folder / "p256.der", folder / "p256.key.der")
     try:
-        before, (busy, total) = process_time(server.process), system_time()
+        before, ended, (busy, total) = process_time(server.process), ended_time(), system_time()
         command = [program, "client", server.address, "localhost", folder / "root.der", *arguments(kind, amount)]
         client = subprocess.Popen([str(c) for c in command], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
@@ -168,7 +153,7 @@ def sample(program, kind, amount, folder):
         size = amount if kind == "bulk" else amount * SMALL
         if client.returncode or out.split()[:2] != ["ok", str(size)]:
             raise RuntimeError(f"{out} {errors}".strip())
-        used = process_time(server.process) - before, process_time(client)
+        used = process_time(server.process) - before, ended_time(client) - ended
         busy, total = (after - at for after, at in zip(system_time(), (busy, total)))
         return int(out.split()[2]) / 1000, *used, max(0.0, busy - sum(used)) / total
     finally:
@@ -183,19 +168,22 @@ def compare(programs, folder, rounds):
         taken, amounts = samples.setdefault(kind, {}), {}
         for name, program in programs.items():
             # Not counted: it warms up, and tells how much work takes about as long as a sample should.
+            amount = least
             try:
-                first = sample(program, kind, least, folder)[0]
+                for _ in range(TRIES):
+                    amount = max(least, round(amount * SAMPLE / max(sample(program, kind, amount, folder)[0], 0.001)))
             except RuntimeError as error:
                 # Older versions of the program know fewer options.
                 if "wrong arguments" not in str(error):
                     raise
                 continue
-            taken[name], amounts[name] = [], max(least, round(least * SAMPLE / max(first, 0.001)))
+            taken[name], amounts[name] = [], amount
         # Each round starts with another program, so that none has a better place.
         order = list(taken)
         for round_ in range(rounds):
             at = round_ % max(1, len(order))
-            for name in order[at:] + order[:at]:
+            # On a Mac it also matters which program ran before: in a fixed order, the same program differed by 4% from itself.
+            for name in random.Random(round_).sample(order, len(order)) if MACOS else order[at:] + order[:at]:
                 *result, share = sample(programs[name], kind, amounts[name], folder)
                 taken[name].append([amounts[name], *(round(value, 4) for value in result)])
                 others.append(share)
@@ -206,14 +194,7 @@ def measured(options):
     return {"measured": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ"), "machine": options.machine or processor()}
 
 
-def refuse_macos():
-    """Processor times and the load of the computer are read from Windows."""
-    if MACOS:
-        sys.exit("bench.py measures on Windows only so far")
-
-
 def measure(options):
-    refuse_macos()
     names = options.only.split(",") if options.only else [*OTHERS, *OWN]
     own = [name for name in names if name in OWN]
     (WORK / "bench").mkdir(parents=True, exist_ok=True)
@@ -242,7 +223,6 @@ def measure(options):
 
 def releases(options):
     """Measures the releases of the other libraries. Their charts show the last run only, whose numbers all belong together."""
-    refuse_macos()
     wanted = json.loads((BENCH / "releases.json").read_text(encoding="utf-8"))
     programs = {f"{name} {version}": build_release(name, version, about.get("with", {}))
                 for name, known in wanted.items() for version, about in known.items()}
@@ -254,9 +234,9 @@ def releases(options):
     report(entry)
     if options.keep:
         refuse_busy(entry, options)
-        with open(BENCH / "releases.jsonl", "a", encoding="utf-8", newline="\n") as file:
+        with open(chart.RELEASES[SYSTEM], "a", encoding="utf-8", newline="\n") as file:
             file.write(json.dumps(entry) + "\n")
-        chart.draw(BENCH / "log.jsonl")
+        chart.draw(chart.LOGS[SYSTEM])
 
 
 def refuse_busy(entry, options):
@@ -298,7 +278,7 @@ def main():
     one.add_argument("--revision")
     one.add_argument("--only", metavar="NAME,...", help=f"of {', '.join([*OTHERS, *OWN])}")
     other = commands.add_parser("releases")
-    other.add_argument("--keep", action="store_true", help="add the result to bench/releases.jsonl and draw it")
+    other.add_argument("--keep", action="store_true", help="add the result to its log and draw it")
     for command in one, other:
         command.add_argument("--rounds", type=int, default=5)
         command.add_argument("--machine", help="its name in the log")
@@ -310,7 +290,7 @@ def main():
     for command in one, other:
         command.add_argument("--busy", action="store_true", help=f"keep it although others used more than {BUSY:.0%} of the computer")
     for command in one, commands.add_parser("draw"), commands.add_parser("check"):
-        command.add_argument("--log", type=Path, default=BENCH / "log.jsonl")
+        command.add_argument("--log", type=Path, default=chart.LOGS[SYSTEM], help="by default the one of this system")
     options = parser.parse_args()
     if options.command == "measure":
         measure(options)

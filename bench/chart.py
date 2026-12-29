@@ -2,7 +2,7 @@
 and of their Japanese versions.
 
 Every chart is drawn in English (log-latest.svg) and in Japanese (log-latest.ja.svg), as the pages that show them are named.
-Computers differ, so the history shows each library beside Quinn, measured in the same rounds.
+Computers differ, so the history shows each library beside Quinn, measured in the same rounds. A Mac has a log of its own.
 """
 import json
 import re
@@ -15,8 +15,12 @@ from typing import Callable
 BENCH = Path(__file__).resolve().parent
 NAMES = {"rattle": "Rattle", "blood": "Blood", "quinn": "Quinn", "noq": "noq", "s2n-quic": "s2n-quic"}
 OWN = ["rattle", "blood"]
+# The logs of the computers on which the libraries are developed, by system. The first one is what the README shows.
+LOGS = {"Windows": BENCH / "log.jsonl", "macOS": BENCH / "mac.jsonl"}
+RELEASES = {"Windows": BENCH / "releases.jsonl", "macOS": BENCH / "mac-releases.jsonl"}
 # A table stands between two of these, by the log that it is made from.
 MARKS = {"log": ("<!-- bench: python bench/bench.py draw -->", "<!-- /bench -->"),
+         "systems": ("<!-- systems: python bench/bench.py draw -->", "<!-- /systems -->"),
          "releases": ("<!-- releases: python bench/bench.py releases --keep -->", "<!-- /releases -->")}
 
 
@@ -85,6 +89,7 @@ class Words:
     # The heads of the tables in bench/README.md, before those of the panels, and what a version is called that has changes.
     history_columns: list
     releases_columns: list
+    systems_columns: list
     changed: str
 
 
@@ -102,6 +107,7 @@ ENGLISH = Words(
     releases="Speed of other QUIC libraries by release", median="Median and range",
     where="Measured on {date}, {machine}. In three quarters of the samples other programs used {load:.0%} of the CPU or less.",
     history_columns=["Number", "Measured", "Version", "Library", "Change", "Effect"], releases_columns=["Library", "Version", "Released"],
+    systems_columns=["Median, and beside Quinn", "System"],
     changed="{} with changes")
 JAPANESE = Words(
     mark=".ja", change="change",
@@ -117,6 +123,7 @@ JAPANESE = Words(
     releases="ほかのQUICライブラリの、版ごとの速さ", median="中央値と範囲",
     where="測った日 {date}、{machine}。ほかのプログラムが使ったCPUは、測った回の4分の3で{load:.0%}以下だった。",
     history_columns=["番号", "測った日", "版", "対象", "変更", "前との差"], releases_columns=["ライブラリ", "版", "公開日"],
+    systems_columns=["中央値と、Quinnとの比", "OS"],
     changed="{}から変更")
 
 STYLE = """
@@ -381,6 +388,17 @@ def releases_table(entry, words):
     return table([*words.releases_columns, *(title + words.about.format(unit) for title, _, unit in words.panels)], rows, range(3, 3 + len(PANELS)))
 
 
+def systems_table(entries, words):
+    """The newest measurement of each system. Computers differ, so what can be compared is the part beside Quinn."""
+    rows = []
+    for (kind, value), (title, _, unit) in zip(PANELS, words.panels):
+        for at, (system, entry) in enumerate(entries.items()):
+            row = ["" if at else title + words.about.format(unit), system]
+            row += [f"{shown(median(values(entry, kind, value, name)))}<br>{beside_quinn(entry, kind, value, name):.0f}%" for name in NAMES]
+            rows.append(row)
+    return table([*words.systems_columns, *NAMES.values()], rows, range(2, 2 + len(NAMES)))
+
+
 def lines(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
 
@@ -390,22 +408,30 @@ def where(entry, words):
 
 
 def files(log):
-    """Every drawn file and what belongs into it."""
-    entries, out, tables = lines(log), {}, {}
-    kept = [entry for entry in entries if entry["kept"]]
-    if kept:
-        for words in ENGLISH, JAPANESE:
-            out[log.with_name(f"{log.stem}-latest{words.mark}.svg")] = latest_chart(kept[-1], words)
-            out[log.with_name(f"{log.stem}-history{words.mark}.svg")] = history_chart(entries, words)
-            tables[BENCH.parent / f"README{words.mark}.md", "log"] = f"{latest_table(kept[-1], words)}\n\n{where(kept[-1], words)}"
-            tables[BENCH / f"README{words.mark}.md", "log"] = history_table(entries, words)
-    # Only what the computer measured on which the libraries are developed belongs into the text.
-    if log != BENCH / "log.jsonl":
+    """Every drawn file and what belongs into it. The logs of all systems are drawn together, because the text compares them."""
+    out, tables, newest = {}, {}, {}
+    ours = log in LOGS.values()
+    for system, path in (LOGS if ours else {"": log}).items():
+        entries = lines(path)
+        kept = [entry for entry in entries if entry["kept"]]
+        if kept:
+            newest[system] = kept[-1]
+            for words in ENGLISH, JAPANESE:
+                out[path.with_name(f"{path.stem}-latest{words.mark}.svg")] = latest_chart(kept[-1], words)
+                out[path.with_name(f"{path.stem}-history{words.mark}.svg")] = history_chart(entries, words)
+    # Only what the computers measured on which the libraries are developed belongs into the text.
+    if not ours:
         return out
-    for entry in lines(BENCH / "releases.jsonl")[-1:]:
-        for words in ENGLISH, JAPANESE:
-            out[BENCH / f"releases{words.mark}.svg"] = releases_chart(entry, words)
-            tables[BENCH / f"README{words.mark}.md", "releases"] = f"{releases_table(entry, words)}\n\n{where(entry, words)}"
+    for words in ENGLISH, JAPANESE:
+        page = BENCH / f"README{words.mark}.md"
+        tables[BENCH.parent / page.name, "log"] = f"{latest_table(newest['Windows'], words)}\n\n{where(newest['Windows'], words)}"
+        tables[page, "log"] = history_table(lines(LOGS["Windows"]), words)
+        tables[page, "systems"] = "\n\n".join([systems_table(newest, words), *(where(entry, words) for entry in newest.values())])
+        for system, path in RELEASES.items():
+            for entry in lines(path)[-1:]:
+                out[path.with_name(f"{path.stem}{words.mark}.svg")] = releases_chart(entry, words)
+                if system == "Windows":
+                    tables[page, "releases"] = f"{releases_table(entry, words)}\n\n{where(entry, words)}"
     for (path, name), made in tables.items():
         start, end = MARKS[name]
         page = out.get(path) or path.read_text(encoding="utf-8")

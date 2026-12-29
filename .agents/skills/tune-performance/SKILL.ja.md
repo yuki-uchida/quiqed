@@ -26,6 +26,7 @@ description: quiqedのRattle版とBlood版の速さを、Quinnなどほかのラ
 
 ## 数字を信じる条件
 
+- 記録はWindowsとmacOSで分かれていて（`bench/log.jsonl`と`bench/mac.jsonl`）、`log`は動かしたOSのほうに足す。片方だけで効く変更もある（[bench/README.ja.md](../../../bench/README.ja.md#windowsとmacos)の「WindowsとmacOS」）。どちらで測ったかを書き、片方の結果からもう片方を推し量らない。
 - `measure`の最初の行に出る「others used」が30%を超えたら、測り直す（`log`も断る）。自分が始めたビルドや証明は終わるまで待つ。ほかの人やほかのセッションのプロセスは止めない。
 - 別の日の絶対値と比べない。比べてよいのは、同じ回に測った変更前と変更後、同じ回のQuinnとの割合だけ。
 - 測り方（`KINDS`、`arguments`、`peer`の動き）を変えたら、そのあとの点は前とつながらない。変える前の版も新しい測り方で測り直し、「測り方を変えた」と1行足す。
@@ -33,7 +34,7 @@ description: quiqedのRattle版とBlood版の速さを、Quinnなどほかのラ
 
 ## 場所の調べ方
 
-- `python bench/hotspots.py {rattle|blood} [bulk|requests|connections]`で、サーバーとクライアントそれぞれの、時間を使っている関数を見られる。`blood profile --sample`はWindowsでは動かない。
+- `python bench/hotspots.py {rattle|blood} [bulk|requests|connections]`で、サーバーとクライアントそれぞれの、時間を使っている関数を見られる。`blood profile --sample`はWindowsでは動かない。`hotspots.py`が動くのはWindowsだけ。Macでは、`sample <プロセス> 1`で動いているプロセスの関数を見られる。
 - 1つの関数を速くするときは、それだけを何万回も呼ぶ小さなプログラムを`.work/`に作り、そこで速くしてからリポジトリに入れる。残すかどうかは、必ず`measure`で決める。
 - サーバーとクライアントのどちらが詰まっているかは、`measure`が出す「processor per GiB」で分かる。1秒の転送で片側がCPUを1秒使っていれば、そちらが上限になっている。
 
@@ -56,7 +57,7 @@ description: quiqedのRattle版とBlood版の速さを、Quinnなどほかのラ
 4. `python bench/bench.py measure`と`python bench/bench.py log quinn "Quinnを0.11.13に上げる" "Update Quinn to 0.11.13"`で、変更の記録にも足す。Quinnは100%の基準なので、上げるとRattleとBloodの割合も動く。その理由が記録に残るようにする。
 5. `bench/README.md`と`bench/README.ja.md`の、ライセンス、複数経路への対応、必要なRustの表を、新しい版のソースで確かめて直す。
 
-「速くなった」「遅くなった」と書けるのは、同じ回に測って範囲が重ならないときだけ。選ぶ相談を受けたら、速さだけで答えず、この表と、測ったのがWindowsの1台の中だけであることも伝える。
+「速くなった」「遅くなった」と書けるのは、同じ回に測って範囲が重ならないときだけ。選ぶ相談を受けたら、速さだけで答えず、この表と、測ったのがOSごとに1台のPCの中だけであることも伝える。ライブラリの間の差はWindowsとmacOSで違うので、どちらで使うのかを聞く。
 
 ## 比べる相手や、測る種類を増やす
 
