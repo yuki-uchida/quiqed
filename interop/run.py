@@ -91,13 +91,17 @@ def certificates(folder):
 class Relay:
     """Forwards datagrams between the clients and one server. Every client address is a line of its own."""
 
-    def __init__(self, server, loss=0.0, delay=0.0, jitter=0.0, cut_after=None, rate=None):
+    def __init__(self, server, loss=0.0, delay=0.0, jitter=0.0, cut_after=None, rate=None, mtu=None, mtu_after=0):
         self.server, self.loss, self.delay, self.jitter = server, loss, delay, jitter
         # Bytes a second that a line takes in each direction, and when its queue is empty again.
         self.rate, self.free = rate, {}
         # After so many bytes towards the clients, the busiest line is cut.
         self.cut_after = cut_after
         self.cut = None
+        # After so many bytes, datagrams longer than `mtu` are lost. How many those were, and how many of the
+        # others are longer than what fits everywhere.
+        self.mtu, self.mtu_after = mtu, mtu_after
+        self.too_long = self.long = 0
         self.bytes = Counter()
         self.lines = {}
         self.waiting = []
@@ -118,6 +122,11 @@ class Relay:
         return opened
 
     def forward(self, via, to, data):
+        if self.mtu and sum(self.bytes.values()) >= self.mtu_after:
+            if len(data) > self.mtu:
+                self.too_long += 1
+                return
+            self.long += len(data) > 1200
         if self.random.random() < self.loss:
             return
         now = time.perf_counter()
@@ -259,6 +268,16 @@ def refusal(**wrong):
     return run
 
 
+def narrow(again):
+    """The server looks for the longest datagrams that get through. `again` if that has to find some."""
+    def run(program, line, folder):
+        remark = works(client(program, line, size=10_000_000, folder=folder))
+        if not line.too_long or again and line.long < 1000:
+            raise RuntimeError(f"{line.too_long} datagrams were too long, {line.long} others longer than 1200 bytes")
+        return remark
+    return run
+
+
 def three_lines(program, line, folder):
     remark = works(client(program, line, "--local", "127.0.0.2:0", "--local", "127.0.0.3:0", size=6_000_000, folder=folder))
     if len(line.bytes) < 3 or min(line.bytes.values()) < 50_000:
@@ -273,6 +292,9 @@ CASES = {
     "many streams": plain(transfer(300, 10_000)),
     "empty": plain(transfer(3, 0)),
     "losses": plain(transfer(2, 200_000), relay=dict(loss=0.03, delay=0.005, jitter=0.005)),
+    "1300 bytes": plain(narrow(True), relay=dict(delay=0.002, mtu=1300)),
+    # Quinn looks again only a minute after a line has become narrower.
+    "narrower": plain(narrow(False), relay=dict(delay=0.002, mtu=1300, mtu_after=3_000_000)),
     "P-384": plain(transfer(1, SMALL), "p384"),
     "Ed25519": plain(transfer(1, SMALL), "ed25519"),
     "RSA": plain(transfer(1, SMALL), "rsa"),
