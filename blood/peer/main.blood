@@ -17,6 +17,14 @@ priv struct Failure {
     reason: str
 }
 
+// What --early and --early-refused ask for.
+@derive(Copy, Eq)
+priv enum EarlyData {
+    None
+    Take
+    Refuse
+}
+
 // Random bytes of the operating system (std.sys.Random), drawn ahead: the traits of TLS and of the
 // engine have no `needs`, so nothing can ask the system from inside a connection. Every turn of the
 // program stocks each connection again, long before it runs out.
@@ -163,7 +171,7 @@ priv fn wait_for_end_of_input(ended: std.sync.Atomic<bool>) needs { std.sys.Stdi
     ended.store(true, .Release)
 }
 
-priv fn server(listen: str, certificates: str, key: str, paths: u64, retry: bool) needs {
+priv fn server(listen: str, certificates: str, key: str, paths: u64, retry: bool, early: EarlyData) needs {
     std.sys.Net,
     quiqed.net.segments.Segments,
     std.sys.Poll,
@@ -199,6 +207,17 @@ priv fn server(listen: str, certificates: str, key: str, paths: u64, retry: bool
     let host = listen.split(":")[0].clone()
     std.sys.Stdio.write_out(std.bytes.of_str("listening $host:$port\n").view_of())?
 
+    // The clock of the tickets is never set back: the time at the start and what has passed since.
+    let started = (std.time.wall_ns() / 1_000_000).to_u64()
+    let began = std.sys.Clock.now()
+    // Early data is taken with tickets made since this endpoint was: it remembers no ClientHello
+    // from before. To refuse it, no ticket is new enough.
+    let early_from: Option<u64> = match early {
+        .None => .None,
+        .Take => .Some(started),
+        .Refuse => .Some(std.u64.MAX),
+    }
+
     let data = pattern()
     let buf: Vec<u8> = Vec.filled(CHUNK, 0u8)
     let connections: Vec<quiqed.net.endpoint.Handle> = Vec.new()
@@ -213,7 +232,8 @@ priv fn server(listen: str, certificates: str, key: str, paths: u64, retry: bool
                 // Without a key the attempt comes back at once.
                 let .Some(attempt) = driver.endpoint.retry(move first, driver.now()) else { continue }
                 let random = Stock { bytes: random_bytes(STOCK)? }
-                tls.tickets = .Some(quiqed.tls.session.Tickets { key: ticket_key, now: (std.time.wall_ns() / 1_000_000).to_u64(), early: .None })
+                let ticket_time = started + (std.sys.Clock.now() - began) / 1_000_000
+                tls.tickets = .Some(quiqed.tls.session.Tickets { key: ticket_key, now: ticket_time, early: early_from })
                 let session = quiqed.tls.session.Tls.server(tls, attempt.params.clone(), attempt.original.view_of(), move random)
                 let now = driver.now()
                 connections.push(driver.endpoint.accept(move attempt, move session, now))
@@ -276,6 +296,8 @@ priv struct Request {
     times: u64
     // From the second connection on, the ticket of the one before has to do for the certificate.
     resume: bool
+    // And the requests go as early data, which the server has to take or to refuse.
+    early: EarlyData
 }
 
 // Opens the streams that the server allows and reads what has arrived; true once all is there.
@@ -373,7 +395,7 @@ priv fn client(address: str, name: str, root: str, request: Request, locals: [st
         alpn: [std.bytes.of_str(ALPN)],
         now: (std.time.wall_ns() / 1_000_000_000).to_u64(),
         session: .None,
-        early: false,
+        early: request.early != .None,
     }
     let peer = quiqed.net.udp.from_socket(std.sys.SocketAddr.parse(address)?)
     let endpoint: quiqed.net.endpoint.Endpoint<quiqed.tls.session.Tls<Stock>> =
@@ -397,7 +419,9 @@ priv fn client(address: str, name: str, root: str, request: Request, locals: [st
         if request.resume {
             let .Some(kept) = session else { fail Failure { reason: "the server gave no ticket" } }
             // Counted from the start of the connection, so a little more than the ticket's real age.
-            tls.session = .Some((kept, (std.sys.Clock.now() - came) / 1_000_000))
+            // An hour more makes a server refuse the early data and resume all the same.
+            let wrong: u64 = if request.early == .Refuse { 3_600_000 } else { 0 }
+            tls.session = .Some((kept, (std.sys.Clock.now() - came) / 1_000_000 + wrong))
         }
     }
     let ms = (std.sys.Clock.now() - began) / 1_000_000
@@ -440,6 +464,21 @@ priv fn download(
     let fetches = Fetches { open: Vec.new(), asked: 0 }
     let connected = false
     let paths: u64 = 1
+    // Early data goes with the ClientHello, so the requests are written before anything is sent.
+    let early = tls.early && tls.session.is_some()
+    if early {
+        let written = driver.endpoint.connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Stock>>) -> Result<bool, Failure> =>
+            try {
+                if c.tls.early() != .Offered {
+                    fail Failure { reason: "the ticket allows no early data" }
+                }
+                fetch(mut c, request, mut fetches, data, mut buf)?
+            }
+        }
+        if written is .Some(result) {
+            let _ = result?
+        }
+    }
     loop {
         driver.step(std.u64.MAX)?
         while driver.endpoint.event() is .Some((from, event)) {
@@ -449,6 +488,13 @@ priv fn download(
             match event {
                 .Connected => connected = true,
                 .Closed(reason) => fail Failure { reason: why(reason) },
+                // Every stream is gone with the early data: begin again.
+                .EarlyRefused => {
+                    if request.early == .Take {
+                        fail Failure { reason: "the server did not take the early data" }
+                    }
+                    fetches = Fetches { open: Vec.new(), asked: 0 }
+                }
                 _ => {}
             }
         }
@@ -469,6 +515,12 @@ priv fn download(
             try {
                 if tls.session.is_some() && !c.tls.resumed() {
                     fail Failure { reason: "the server did not resume" }
+                }
+                if early && request.early == .Take && c.tls.early() != .Accepted {
+                    fail Failure { reason: "the server did not take the early data" }
+                }
+                if early && request.early == .Refuse && c.tls.early() != .Refused {
+                    fail Failure { reason: "the server did not refuse the early data" }
                 }
                 restock(mut c)?
                 fetch(mut c, request, mut fetches, data, mut buf)?
@@ -502,12 +554,32 @@ priv fn run(args: [str]) needs {
     std.sys.Stdio,
     std.tasks.Tasks,
 } fails { Failure, std.sys.IoError, std.Malformed } {
-    let retry = args.len() > 4 && args[0] == "server" && args[args.len() - 1] == "--retry"
-    let resume = args.len() > 6 && args[0] == "client" && args[args.len() - 1] == "--resume"
-    let args = if retry || resume { args[..args.len() - 1] } else { args }
+    // The flags that stand last, behind the arguments that each side must have.
+    let serves = args.len() > 0 && args[0] == "server"
+    let least: u64 = if serves { 4 } else { 6 }
+    let end = args.len()
+    let retry = false
+    let resume = false
+    let early: EarlyData = .None
+    while end > least {
+        let flag = args[end - 1]
+        if serves && flag == "--retry" && !retry {
+            retry = true
+        } else if flag == "--early" && early == .None && !resume {
+            early = .Take
+        } else if flag == "--early-refused" && early == .None && !resume {
+            early = .Refuse
+        } else if !serves && flag == "--resume" && early == .None && !resume {
+            resume = true
+        } else {
+            break
+        }
+        end -= 1
+    }
+    let args = args[..end]
     if args.len() >= 4 && args[0] == "server" && (args.len() == 4 || args.len() == 6 && args[4] == "--paths") {
         let paths = if args.len() == 6 { number(args[5])? } else { 1 }
-        server(args[1], args[2], args[3], paths, retry)?
+        server(args[1], args[2], args[3], paths, retry, early)?
     } else if args.len() >= 6 && args[0] == "client" && args.len() % 2 == 0 {
         let locals: Vec<str> = Vec.new()
         let times: u64 = 1
@@ -522,7 +594,7 @@ priv fn run(args: [str]) needs {
             }
             i += 2
         }
-        let request = Request { streams: number(args[4])?, size: number(args[5])?, times, resume }
+        let request = Request { streams: number(args[4])?, size: number(args[5])?, times, resume: resume || early != .None, early }
         client(args[1], args[2], args[3], request, locals.view_of())?
     } else {
         fail Failure { reason: "wrong arguments, see docs/endpoint.md" }
