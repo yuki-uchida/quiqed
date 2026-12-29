@@ -1,8 +1,12 @@
 namespace quiqed.net.segments
 
-// Sends several datagrams with one call, which the system then cuts, and lets a socket hold several such
-// runs.
+// Sends several datagrams with one call, which the system then cuts, lets a socket hold several such runs, and
+// keeps each datagram whole on its way.
 
+const IPPROTO_IP: i32 = 0
+const IPPROTO_IPV6: i32 = 41
+// The same number for both.
+const DONT_FRAGMENT: i32 = 14
 const IPPROTO_UDP: i32 = 17
 const UDP_SEND_MSG_SIZE: i32 = 2
 const SOL_SOCKET: i32 = 0xffff
@@ -19,6 +23,10 @@ pub service Segments default Segments.System {
     /// Makes room for runs that arrive before anyone reads them, and that leave more slowly than they are
     /// sent. False if the system cannot do that.
     fn widen(fd: std.os.Fd) -> bool
+
+    /// From now on a datagram that is too large for a link on its way is lost, not cut. False if the system
+    /// cannot promise that.
+    fn keep_whole(fd: std.os.Fd, v4: bool) -> bool
 }
 
 @repr(C)
@@ -45,6 +53,10 @@ pub layer Segments.System: Segments needs { Winsock } {
     fn widen(fd: std.os.Fd) -> bool {
         set(fd, SOL_SOCKET, SO_RCVBUF, ROOM) && set(fd, SOL_SOCKET, SO_SNDBUF, ROOM)
     }
+
+    fn keep_whole(fd: std.os.Fd, v4: bool) -> bool {
+        set(fd, if v4 { IPPROTO_IP } else { IPPROTO_IPV6 }, DONT_FRAGMENT, 1)
+    }
 }
 
 /// Every datagram is sent alone, as over the network of std.sim.
@@ -55,6 +67,10 @@ pub layer Segments.Never: Segments {
 
     fn widen(_fd: std.os.Fd) -> bool {
         false
+    }
+
+    fn keep_whole(_fd: std.os.Fd, _v4: bool) -> bool {
+        true
     }
 }
 
@@ -77,23 +93,28 @@ pub fn Cut.send(
     size: u64,
     to: std.sys.SocketAddr,
 ) needs { std.sys.Net, Segments } {
-    let all = datagrams.len()
     if c.size is .Some(now) {
         // One datagram alone must only not be cut.
-        let fits = size == now || all == size && (now == 0 || size < now)
+        let fits = size == now || datagrams.len() == size && (now == 0 || size < now)
         if !fits {
             c.size = if Segments.cut(fd, size.to_u32()) { .Some(size) } else { .None }
         }
     }
-    let each = if c.size.is_some() { all } else { size }
+    send_run(datagrams, size, c.size.is_some()) { part =>
+        try { let _ = std.sys.Net.send_to(fd, to, part)?; true } catch { _ => false }
+    }
+}
+
+/// Gives `send` the whole run if it may, or else each datagram. When the system refuses the run they also go
+/// one by one, so that one too large for the way out does not take the others with it.
+fn send_run(run: [u8], size: u64, at_once: bool, send: [u8] -> bool) {
+    if at_once && (send(run) || run.len() <= size) {
+        return
+    }
     let from: u64 = 0
-    while from < all {
-        let end = std.num.min(from + each, all)
-        try {
-            let _ = std.sys.Net.send_to(fd, to, datagrams[from..end])?
-        } catch {
-            _ => {}
-        }
+    while from < run.len() {
+        let end = std.num.min(from + size, run.len())
+        let _ = send(run[from..end])
         from = end
     }
 }

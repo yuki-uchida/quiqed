@@ -10,6 +10,8 @@ const DATAGRAM_MAX: u64 = 65536
 const LONG: u64 = 1200
 // The most that one call sends, which is what a UDP datagram could hold over IPv4.
 const RUN: u64 = 65507
+// The largest datagram that connections look for: what an Ethernet frame holds over IPv6.
+const LARGEST: u64 = 1452
 // Winsock codes for an earlier datagram that reached nobody.
 const WSAENETRESET: i32 = 10052
 const WSAECONNRESET: i32 = 10054
@@ -26,6 +28,8 @@ pub struct Driver<C> {
     sockets: Vec<std.os.Fd>
     // By socket number, as are `sockets`.
     bound: Vec<Bound>
+    // No socket lets a datagram be cut on its way.
+    whole: bool
     poller: std.sys.Poller
     ready: Vec<std.sys.PollEvent>
     incoming: std.bytes.Bytes
@@ -44,6 +48,7 @@ pub fn Driver.new<C: quiqed.engine.crypto.Crypto>(
         endpoint,
         sockets: Vec.new_linear(),
         bound: Vec.new(),
+        whole: true,
         poller,
         ready: Vec.new(),
         incoming: std.bytes.Bytes.new(),
@@ -64,6 +69,10 @@ pub fn Driver.bind<C: quiqed.engine.crypto.Crypto>(
     std.sys.Net.set_nonblocking(fd, true)?
     // Without the room it works too, only slower.
     let _ = quiqed.net.segments.Segments.widen(fd)
+    let v4 = addr is .V4 { .. }
+    // Only then may connections look for larger datagrams (RFC 9000 section 14).
+    if !quiqed.net.segments.Segments.keep_whole(fd, v4) { d.whole = false }
+    d.endpoint.max_mtu = if d.whole { LARGEST } else { 0 }
     let local = from_socket(addr)
     local.port = std.sys.Net.local_port(fd)?
     let number = d.sockets.len()
@@ -74,7 +83,7 @@ pub fn Driver.bind<C: quiqed.engine.crypto.Crypto>(
         std.sys.Interest.of(.Readable),
     )?
     d.sockets.push_linear(move fd)
-    d.bound.push(Bound { v4: addr is .V4 { .. }, address: local, cut: quiqed.net.segments.Cut.new() })
+    d.bound.push(Bound { v4, address: local, cut: quiqed.net.segments.Cut.new() })
     number.to_u32()
 }
 

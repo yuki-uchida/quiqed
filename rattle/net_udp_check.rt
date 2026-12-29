@@ -32,7 +32,7 @@ use crate::engine::crypto::Side;
 use crate::engine::fake_crypto::FakeCrypto;
 use crate::engine::streams::{Dir, Read, StreamEvent};
 use crate::net::endpoint::{Address, Endpoint, Handle};
-use crate::net::segments::{widen, Cut};
+use crate::net::segments::{keep_whole, send_run, widen, Cut};
 use crate::net::udp::Driver;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -392,6 +392,33 @@ fn runs_are_cut() {
     assert_eq!(cut.0, Some(1200));
 }
 
+// The rest of a run gets out although its first datagram is too large for the way out. Loopback takes any size,
+// so the system is made up.
+fn a_refused_run_goes_one_by_one() {
+    for (at_once, tries) in [(true, vec![2652, 1452, 1200]), (false, vec![1452, 1200])] {
+        let mut tried = Vec::new();
+        send_run(&[7; 2652], 1452, at_once, |part| {
+            tried.push(part.len());
+            part.len() <= 1400
+        });
+        assert_eq!(tried, tries);
+    }
+    // One alone is not tried again, and nor is what got out.
+    for (len, takes) in [(1452, false), (2652, true)] {
+        let mut tries = 0;
+        send_run(&[7; 2652][..len], 1452, true, |_| {
+            tries += 1;
+            takes
+        });
+        assert_eq!(tries, 1);
+    }
+}
+
+fn datagrams_stay_whole() {
+    assert!(keep_whole(&UdpSocket::bind("127.0.0.1:0").unwrap(), true));
+    assert!(keep_whole(&UdpSocket::bind("[::1]:0").unwrap(), false));
+}
+
 // Several runs wait until someone reads them.
 fn runs_wait() {
     let (from, to) = (UdpSocket::bind("127.0.0.1:0").unwrap(), UdpSocket::bind("127.0.0.1:0").unwrap());
@@ -428,6 +455,8 @@ fn random_bytes_differ() {
 fn main() {
     told_at_once();
     runs_are_cut();
+    a_refused_run_goes_one_by_one();
+    datagrams_stay_whole();
     runs_wait();
     let data = Arc::new(pattern(7, SIZE));
     let stop = Arc::new(AtomicBool::new(false));
@@ -443,6 +472,8 @@ fn main() {
     let mut client = Client::connect(&direct, 1);
     let took = fetch(&mut client, &direct, &data, None);
     println!("one path: {:.1} MB/s", SIZE as f64 / 1e6 / took);
+    let packets = client.driver.endpoint().connection(client.handle).unwrap().stats().received_packets as usize;
+    assert!(packets < SIZE / 1400 + 500, "{} packets are too many for large ones", packets);
     idle(&mut client, &direct, &data);
     close(&mut client);
     drop(client);

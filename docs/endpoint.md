@@ -40,6 +40,7 @@ impl<C: Crypto> Endpoint<C> {
     pub fn connection(&mut self, handle: Handle) -> Option<&mut Connection<C>>; // Drainedの後はNone
     pub fn open_path(&mut self, now: u64, handle: Handle, socket: u32, peer: Address) -> Result<u32, PathError>;
     pub fn len(&self) -> usize;                                  // 覚えている接続の数
+    pub max_mtu: usize,                                          // これから作る接続の`Config::max_mtu`を、少なくともこの値にする。最初は0
 }
 pub struct Start { pub params: Vec<u8>, pub original: Vec<u8>, /* ... */ }
 pub struct Attempt { pub params: Vec<u8>, pub original: Vec<u8>, pub peer: Address, /* ... */ }
@@ -88,6 +89,8 @@ impl<C: Crypto> Driver<C> {
 - Windowsでは、待ちが時計の刻み（15.6 ms）でしか終わらず、`until`や期限より平均12 ms遅れる（両言語で同じ。実測）。送る間隔はそれを見込んで20 ms分ずつまとめて送るようにしてあり（刻みより短いと、ウィンドウを使い切れない）、短い眠りを挟んで時間どおりに起きる書き方と比べても、100 Mbps・往復20 msの回線での速さに差はなかった。手間が増えるだけなので、このままにする。
 - `transmit`が続けて返した、同じソケットから同じ宛先への同じ大きさ（1200バイト以上）のデータグラムは、65,507バイトまでまとめて`segments`に渡す。最後の1つだけは短くてよい。順番は変えず、短い確認応答だけのデータグラムは待たせずに送る。
 - ソケットの送受信のバッファーは、それぞれ4 MiBにする。Windowsの既定の64 KiBでは、まとめて送られた1回分しか入らず、読む前に次が届くと捨てられる。
+- どのソケットでも、データグラムを途中で分割させない設定（DF）ができたら、`bind`が`max_mtu`を1452にし、接続は経路の運べる大きさを探す。1452は、イーサネットの1フレームにIPv6で入る大きさ。1つでもできなければ探さない。
+- まとめて渡したものをOSが断ったら、1つずつ送り直す。その回線に入らない大きさを尋ねるデータグラムが先頭にあると、続くものも一緒に断られるため。
 - 1つのソケットが失敗しても、`step`はほかのソケットの読み取り、期限の処理、送信を済ませてからエラーを返す。残りの経路で続けるなら、また`step`を呼べばよい。
 - 相手がいないポートへの送信の後にWindowsが返す`WSAECONNRESET`は、エラーとして扱わない。送れなかったデータグラムは、失われたものとして扱う。
 

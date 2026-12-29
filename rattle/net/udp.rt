@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::Instant;
 
 use super::endpoint::{Address, Endpoint};
-use super::segments::{widen, Cut};
+use super::segments::{keep_whole, widen, Cut};
 use super::wait::wait;
 use crate::engine::crypto::Crypto;
 
@@ -15,6 +15,8 @@ const BATCH: usize = 256;
 const LONG: usize = 1200;
 // The most that one call sends, which is what a UDP datagram could hold over IPv4.
 const RUN: usize = 65507;
+// The largest datagram that connections look for: what an Ethernet frame holds over IPv6.
+const LARGEST: usize = 1452;
 
 struct Socket {
     udp: UdpSocket,
@@ -25,6 +27,8 @@ struct Socket {
 pub struct Driver<C: Crypto> {
     endpoint: Endpoint<C>,
     sockets: Vec<Socket>,
+    // No socket lets a datagram be cut on its way.
+    whole: bool,
     start: Instant,
     incoming: Vec<u8>,
     out: Vec<u8>,
@@ -57,6 +61,7 @@ impl<C: Crypto> Driver<C> {
         Driver {
             endpoint,
             sockets: Vec::new(),
+            whole: true,
             start: Instant::now(),
             incoming: vec![0; 65536],
             out: Vec::new(),
@@ -70,6 +75,9 @@ impl<C: Crypto> Driver<C> {
         udp.set_nonblocking(true)?;
         // Without the room it works too, only slower.
         widen(&udp);
+        // Only then may connections look for larger datagrams (RFC 9000 section 14).
+        self.whole &= keep_whole(&udp, ipv4);
+        self.endpoint.max_mtu = if self.whole { LARGEST } else { 0 };
         let number = self.sockets.len() as u32;
         self.sockets.push(Socket {
             udp,

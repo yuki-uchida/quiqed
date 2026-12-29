@@ -1,9 +1,13 @@
-// Sends several datagrams with one call, which the system then cuts, and lets a socket hold several such
-// runs. This file is for Windows: Rattle has no conditions for the system, so another one needs a file of its
+// Sends several datagrams with one call, which the system then cuts, lets a socket hold several such runs, and
+// keeps each datagram whole on its way. This file is for Windows: Rattle has no conditions for the system, so another one needs a file of its
 // own in this place, where `set` may always return false.
 use std::net::{SocketAddr, UdpSocket};
 use std::os::windows::io::AsRawSocket;
 
+const IPPROTO_IP: i32 = 0;
+const IPPROTO_IPV6: i32 = 41;
+// The same number for both.
+const DONT_FRAGMENT: i32 = 14;
 const IPPROTO_UDP: i32 = 17;
 const UDP_SEND_MSG_SIZE: i32 = 2;
 const SOL_SOCKET: i32 = 0xffff;
@@ -28,6 +32,11 @@ pub fn widen(udp: &UdpSocket) -> bool {
     set(udp, SOL_SOCKET, SO_RCVBUF, ROOM) && set(udp, SOL_SOCKET, SO_SNDBUF, ROOM)
 }
 
+/// From now on a datagram that is too large for a link on its way is lost, not cut.
+pub fn keep_whole(udp: &UdpSocket, ipv4: bool) -> bool {
+    set(udp, if ipv4 { IPPROTO_IP } else { IPPROTO_IPV6 }, DONT_FRAGMENT, 1)
+}
+
 /// The size of the datagrams into which the system cuts all that a socket sends, where only the last may be
 /// shorter. 0 at first, `None` if it cannot.
 pub struct Cut(pub Option<usize>);
@@ -45,9 +54,17 @@ impl Cut {
         if self.0.is_some_and(|now| !fits(now)) {
             self.0 = set(udp, IPPROTO_UDP, UDP_SEND_MSG_SIZE, size as u32).then_some(size);
         }
-        let each = if self.0.is_some() { datagrams.len() } else { size };
-        for part in datagrams.chunks(each.max(1)) {
-            let _ = udp.send_to(part, to);
-        }
+        send_run(datagrams, size, self.0.is_some(), |part| udp.send_to(part, to).is_ok());
+    }
+}
+
+/// Gives `send` the whole run if it may, or else each datagram. When the system refuses the run they also go
+/// one by one, so that one too large for the way out does not take the others with it.
+pub fn send_run(run: &[u8], size: usize, at_once: bool, mut send: impl FnMut(&[u8]) -> bool) {
+    if at_once && (send(run) || run.len() <= size) {
+        return;
+    }
+    for one in run.chunks(size.max(1)) {
+        send(one);
     }
 }
