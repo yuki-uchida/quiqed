@@ -157,14 +157,23 @@ def nice(top):
 LISTED = 14
 
 
-def cut(value, width):
-    """The start of a text that is about so many pixels wide."""
-    out = 0
-    for at, letter in enumerate(value):
-        out += 13 if ord(letter) > 0x2000 else 7.2
+def folded(value, width):
+    """The text in lines of about so many pixels, broken behind punctuation or between words where it can be."""
+    lines = []
+    while value:
+        out, end = 0, 0
+        while end < len(value) and out <= width:
+            out += 13 if ord(value[end]) > 0x2000 else 7.2
+            end += 1
         if out > width:
-            return value[:at] + "…"
-    return value
+            end -= 1
+            ends = [at for at in range(end // 2, end + 1) if value[at - 1] in "、。）" or value[at] == " "]
+            while not ends and value[end - 1:end + 1].isascii() and value[end - 1:end + 1].isalnum():
+                end -= 1
+            end = ends[-1] if ends else end
+        lines.append(value[:end])
+        value = value[end:].lstrip()
+    return lines
 
 
 def history_chart(entries):
@@ -219,12 +228,14 @@ def history_chart(entries):
     top = 74 + 2 * 205 - 12
     first = max(0, len(entries) - LISTED)
     parts.append(text(10, top, "変更（番号は横軸）" if not first else f"変更（番号は横軸、新しい{LISTED}件）", "head"))
-    for row, entry in enumerate(entries[first:]):
-        y_ = top + 24 + row * 22
+    y_ = top + 24
+    for number, entry in enumerate(entries[first:], first + 1):
         effect = effects(entry) if entry["kept"] else f"やめた。{effects(entry)}"
-        parts += [text(28, y_, str(first + row + 1), "soft", "end"), text(40, y_, whose(entry), "soft"),
-                  text(90, y_, cut(entry["change"], 430)), text(530, y_, cut(effect, 320), "soft")]
-    return svg(top + 24 + len(entries[first:]) * 22, "QuinnにくらべたRattleとBloodの速さの移り変わりと、行った変更", parts)
+        parts += [text(28, y_, str(number), "soft", "end"), text(40, y_, whose(entry), "soft")]
+        columns = [(90, "", folded(entry["change"], 425)), (530, "soft", folded(effect, 320))]
+        parts += [text(x, y_ + at * 17, line, style) for x, style, lines in columns for at, line in enumerate(lines)]
+        y_ += 22 + 17 * (max(len(lines) for _, _, lines in columns) - 1)
+    return svg(y_, "QuinnにくらべたRattleとBloodの速さの移り変わりと、行った変更", parts)
 
 
 def in_order(entry):
