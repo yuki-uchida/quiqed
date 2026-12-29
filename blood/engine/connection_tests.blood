@@ -216,22 +216,30 @@ fn crafted(mut from: Connection<quiqed.engine.fake_crypto.FakeCrypto>, payload: 
 // Path 0 with a round trip of 50 ms has 3 000 bytes of stream data under way in three packets,
 // path 1 with 10 ms is free.
 fn one_slow_transfer() -> (Connection<quiqed.engine.fake_crypto.FakeCrypto>, Connection<quiqed.engine.fake_crypto.FakeCrypto>, u64) {
+    slow_transfer(2)
+}
+
+// The same with more paths like path 1.
+fn slow_transfer(paths: u32) -> (Connection<quiqed.engine.fake_crypto.FakeCrypto>, Connection<quiqed.engine.fake_crypto.FakeCrypto>, u64) {
     let config = Config.new()
-    config.max_paths = 2
+    config.max_paths = paths
     config.params.max_datagram_frame_size = 1500
     let (client, server) = pair(config, config, 0)
     let now: u64 = 0
     exchange(mut client, mut server, mut now, 200_000, 5_000, 5_000, 0)
-    try { let _ = client.open_path(now, 1)? } catch { _ => assert false }
-    exchange(mut client, mut server, mut now, 500_000, 5_000, 5_000, 0)
-    assert client.paths.len() == 2
-    client.paths[0].rtt.smoothed = 50_000
-    client.paths[1].rtt.smoothed = 10_000
-    client.paths[1].suspect = true
+    for path: u32 in 1..paths {
+        try { let _ = client.open_path(now, path)? } catch { _ => assert false }
+        exchange(mut client, mut server, mut now, 500_000, 5_000, 5_000, 0)
+    }
+    assert client.paths.len() == paths.to_u64()
+    for i in 0..client.paths.len() {
+        client.paths[i].rtt.smoothed = if i == 0 { 50_000 } else { 10_000 }
+        client.paths[i].suspect = i > 0
+    }
     write_stream(mut client, 3_000)
     let out: Vec<u8> = Vec.new()
     while client.transmit(now, mut out) is .Some(_) {}
-    client.paths[1].suspect = false
+    for i in 0..client.paths.len() { client.paths[i].suspect = false }
     assert client.streams.waiting() == 0
     (move client, move server, now)
 }
@@ -243,11 +251,12 @@ fn write_stream(mut client: Connection<quiqed.engine.fake_crypto.FakeCrypto>, wr
     try { let _ = client.streams.write(stream, data.view_of())? } catch { _ => assert false }
 }
 
-// Uses up what the pacer of path 1 allows.
-fn hold_path_1(mut client: Connection<quiqed.engine.fake_crypto.FakeCrypto>, now: u64) {
-    let window = client.paths[1].congestion.window
-    let rtt = client.paths[1].rtt.smoothed
-    client.paths[1].pacer.on_sent(1 << 30, now, window, rtt)
+// Uses up what the pacer of a path allows, but for so many bytes.
+fn leave_credit(mut client: Connection<quiqed.engine.fake_crypto.FakeCrypto>, now: u64, path: u64, bytes: u64) {
+    let spent = client.paths[path].credit(now) - bytes
+    let window = client.paths[path].congestion.window
+    let rtt = client.paths[path].rtt.smoothed
+    client.paths[path].pacer.on_sent(spent, now, window, rtt)
 }
 
 fn full_packets(mut client: Connection<quiqed.engine.fake_crypto.FakeCrypto>, now: u64, route: u32) -> u64 {
@@ -329,13 +338,47 @@ test "a free fast path takes over what a slow one brings later" {
         assert client.paths[0].space.sent.handed_back() == 1 - less
     }
     // Nor more than its pacer lets go now: the slow path would send the rest again.
-    let (paced, _, at) = one_slow_transfer()
-    paced.paths[0].rtt.smoothed = 10_100
-    let spent = paced.paths[1].credit(at) - paced.config.mtu - 100
-    let window = paced.paths[1].congestion.window
-    paced.paths[1].pacer.on_sent(spent, at, window, paced.paths[1].rtt.smoothed)
-    assert full_packets(mut paced, at, 0) == 0
-    assert paced.paths[0].space.sent.handed_back() == 1
+    for moved in [false, true] {
+        let (client, _, now) = one_slow_transfer()
+        client.paths[0].rtt.smoothed = 10_100
+        // What went on an old route counts 0 bytes, but has to be sent like the rest.
+        if moved { client.paths[0].space.sent.clear_bytes() }
+        leave_credit(mut client, now, 1, client.config.mtu + 100)
+        assert full_packets(mut client, now, 0) == 0
+        assert client.paths[0].space.sent.handed_back() == 1
+    }
+    // Data of a stream that was reset is not sent again, and leaves the room to what is.
+    let (reset, _, at_reset) = one_slow_transfer()
+    reset.paths[1].suspect = true
+    try { reset.streams.reset(2, 0)? } catch { _ => assert false }
+    write_stream(mut reset, 1_100)
+    let out: Vec<u8> = Vec.new()
+    while reset.transmit(at_reset, mut out) is .Some(_) {}
+    reset.paths[1].suspect = false
+    leave_credit(mut reset, at_reset, 1, reset.config.mtu + 100)
+    assert full_packets(mut reset, at_reset, 1) == 1
+}
+
+// A path beside a faster one gets no data that this one would bring sooner. So when the window of the
+// fastest is full, no other takes over what it then would not send.
+test "only the fastest path takes over" {
+    let (client, _, now) = slow_transfer(3)
+    client.paths[2].rtt.smoothed = 12_000
+    leave_credit(mut client, now, 2, client.config.mtu + 100)
+    let before = client.paths[1].congestion.in_flight
+    client.paths[1].congestion.in_flight = client.paths[1].congestion.window
+    let out: Vec<u8> = Vec.new()
+    assert client.transmit(now, mut out).is_none()
+    assert client.paths[0].space.sent.handed_back() == 0 && client.streams.waiting() == 0
+    client.paths[1].congestion.in_flight = before
+    assert full_packets(mut client, now, 1) >= 2
+
+    // Of two that are as fast, the one that can send now.
+    for held: u32 in [1u32, 2] {
+        let (client, _, now) = slow_transfer(3)
+        leave_credit(mut client, now, held.to_u64(), 0)
+        assert full_packets(mut client, now, 3 - held) >= 2
+    }
 }
 
 test "what a fast path does not take over" {
@@ -373,13 +416,19 @@ test "what a fast path does not take over" {
 test "a held fast path takes over and wakes, and a late ACK leaves nothing to send" {
     for late_ack in [false, true] {
         let (client, server, now) = one_slow_transfer()
-        hold_path_1(mut client, now)
+        leave_credit(mut client, now, 1, 0)
         let out: Vec<u8> = Vec.new()
         assert client.transmit(now, mut out).is_none()
         assert client.paths[0].space.sent.handed_back() == 0
         let .Some(ready) = client.paths[1].paced_until else { assert false; return }
         assert ready > now && client.timeout().unwrap_or(std.u64.MAX) <= ready
-        if late_ack { ack_path_0(mut client, mut server, now + 1, 2) }
+        if late_ack {
+            ack_path_0(mut client, mut server, now + 1, 2)
+            assert client.streams.waiting() == 0
+            // Nor is there anything to wake for.
+            assert client.transmit(now + 1, mut out).is_none()
+            assert client.paths[1].paced_until.is_none()
+        }
         assert (full_packets(mut client, ready, 1) == 0) == late_ack
     }
 }
@@ -387,10 +436,12 @@ test "a held fast path takes over and wakes, and a late ACK leaves nothing to se
 // The slow path would send at once what is handed back while the pacer holds the fast one, since
 // their round trips are nearly the same. That could then be taken over again, without an end.
 test "nothing goes twice while the fast path is held" {
-    for (data, control, moved) in [(true, false, false), (false, true, false), (true, true, false), (true, false, true)] {
+    for (data, control) in [(true, false), (false, true), (true, true)] {
         let (client, _, now) = one_slow_transfer()
         let out: Vec<u8> = Vec.new()
         if control {
+            // Small packets alone: the large ones before them were handed back.
+            let _ = client.paths[0].space.sent.requeue_payloads(std.u64.MAX, Vec.new())
             client.paths[1].suspect = true
             try { client.streams.reset(2, 0)? } catch { _ => assert false }
             if data { write_stream(mut client, 100) }
@@ -398,9 +449,8 @@ test "nothing goes twice while the fast path is held" {
             client.paths[1].suspect = false
         }
         client.paths[0].rtt.smoothed = 10_100
-        // What went on an old route no longer counts.
-        if moved { client.paths[0].space.sent.clear_bytes() }
-        hold_path_1(mut client, now)
+        // Too little for a full packet: the path sends nothing, however small.
+        leave_credit(mut client, now, 1, client.config.mtu - 100)
         assert client.transmit(now, mut out).is_none()
         assert client.paths[1].paced_until.is_some()
         // New data goes on the slow path meanwhile.
@@ -413,14 +463,14 @@ test "nothing goes twice while the fast path is held" {
 // may send it again while the fast one is still held.
 test "what is not taken over yet is sent again when lost" {
     let (client, server, now) = one_slow_transfer()
-    hold_path_1(mut client, now)
+    leave_credit(mut client, now, 1, 0)
     let out: Vec<u8> = Vec.new()
     assert client.transmit(now, mut out).is_none()
     ack_path_0(mut client, mut server, now + 1_000, 0)
     let then = now + 10_000_000
     client.detect_lost(.Path(0), then)
     assert client.streams.waiting() > 1_500
-    hold_path_1(mut client, then)
+    leave_credit(mut client, then, 1, 0)
     client.paths[0].rtt.smoothed = 10_100
     assert full_packets(mut client, then, 0) >= 1
 }

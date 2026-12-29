@@ -71,7 +71,7 @@ impl<C: Crypto> Connection<C> {
             }
         }
         if route.is_none() {
-            self.take_over(now);
+            while self.take_over(now) {}
             // The path with the lowest RTT first.
             let mut order: Vec<(u64, u32)> = Vec::new();
             for (id, p) in &self.paths {
@@ -293,31 +293,36 @@ impl<C: Crypto> Connection<C> {
         waiting >= faster
     }
 
-    // A packet on a slow path can hold up a whole transfer while a faster one has nothing to
-    // send. That one then sends a copy of what would arrive sooner this way, as much as it can send
-    // now. The rest stays where it is: any path sends what was handed back, so the slow one would
-    // send it again at once, have it taken over again, and so on.
-    fn take_over(&mut self, now: u64) {
+    // A packet on a slow path can hold up a whole transfer while the fastest has nothing to send.
+    // That one then sends a copy of what would arrive sooner this way, as much as it can send now.
+    // The rest stays where it is: any path sends what was handed back, so the slow one would send it
+    // again at once, have it taken over again, and so on. Returns whether anything was handed back,
+    // which may be nothing to send when its stream was reset.
+    fn take_over(&mut self, now: u64) -> bool {
         if self.paths.len() < 2 || self.streams.pending() || !self.datagrams_out.is_empty() {
-            return;
+            return false;
         }
         let full = self.config.mtu as u64;
-        let mut best: Option<(u64, u32, u64)> = None;
+        // Only the fastest: another would not send what `takes_data` leaves to that one.
+        let mut best: Option<((u64, bool), u32, u64)> = None;
         for (id, p) in &self.paths {
-            let free = p.congestion.available();
-            if free >= full
-                && p.usable()
-                && p.space.pto_count == 0
-                && self.carries_data(*id)
-                && best.map_or(true, |(rtt, _, _)| p.rtt.smoothed < rtt)
-            {
-                let credit = p.credit(now);
-                let room = if credit < full { 0 } else { free.min(credit) };
-                best = Some((p.rtt.smoothed, *id, room));
+            if !p.usable() || p.space.pto_count > 0 || !self.carries_data(*id) {
+                continue;
+            }
+            let room = p.congestion.available().min(p.credit(now));
+            let order = (p.rtt.smoothed, room < full);
+            if best.map_or(true, |(first, _, _)| order < first) {
+                best = Some((order, *id, room));
             }
         }
-        let Some((rtt, path, mut room)) = best else { return };
-        let held = room == 0;
+        let Some(((rtt, closed), path, mut room)) = best else { return false };
+        let held = self.held_by_pacer(&self.paths[&path], now);
+        if closed {
+            if !held {
+                return false;
+            }
+            room = 0;
+        }
         let mut waits = false;
         let mut records: Vec<Record> = Vec::new();
         for (id, p) in &mut self.paths {
@@ -331,15 +336,16 @@ impl<C: Crypto> Connection<C> {
                 if !later || !pkt.eliciting || pkt.payload.requeued || !stream {
                     continue;
                 }
-                // Those of an old route count 0 bytes.
-                if room < pkt.bytes.max(1) {
+                // Those of an old route count 0 bytes there.
+                let bytes = if pkt.bytes == 0 { full } else { pkt.bytes };
+                if room < bytes {
                     waits = true;
                     break;
                 }
                 // The packet stays tracked: its ACK still counts, its loss sends nothing again.
                 pkt.payload.requeued = true;
                 records.extend_from_slice(&pkt.payload.records);
-                room -= pkt.bytes;
+                room -= bytes;
             }
         }
         if held && waits {
@@ -348,6 +354,7 @@ impl<C: Crypto> Connection<C> {
             }
         }
         self.requeue_records(&records);
+        !records.is_empty()
     }
 
     // Whether another path has to send the ACKs of this one.

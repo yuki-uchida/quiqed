@@ -184,7 +184,7 @@ pub fn Connection.transmit<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>,
         }
     }
     if route is .None {
-        c.take_over(now)
+        while c.take_over(now) {}
         // The path with the lowest RTT first.
         let order: Vec<(u64, u32)> = Vec.new()
         for p in c.paths {
@@ -492,57 +492,61 @@ priv fn Connection.takes_data<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, 
     waiting >= faster
 }
 
-// A packet on a slow path can hold up a whole transfer while a faster one has nothing to
-// send. That one then sends a copy of what would arrive sooner this way, as much as it can send
-// now. The rest stays where it is: any path sends what was handed back, so the slow one would
-// send it again at once, have it taken over again, and so on.
-priv fn Connection.take_over<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, now: u64) {
+// A packet on a slow path can hold up a whole transfer while the fastest has nothing to send.
+// That one then sends a copy of what would arrive sooner this way, as much as it can send now.
+// The rest stays where it is: any path sends what was handed back, so the slow one would send it
+// again at once, have it taken over again, and so on. Returns whether anything was handed back,
+// which may be nothing to send when its stream was reset.
+priv fn Connection.take_over<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, now: u64) -> bool {
     if c.paths.len() < 2 || c.streams.pending() || c.datagrams_out.len() > 0 {
-        return
+        return false
     }
+    let full = c.config.mtu
     let found = false
     let best: u64 = 0
     let rtt: u64 = 0
     let room: u64 = 0
-    let i: u64 = 0
-    while i < c.paths.len() {
-        let free = c.paths[i].congestion.available()
-        if free >= c.config.mtu
-            && c.paths[i].usable()
-            && c.paths[i].space.pto_count == 0
-            && c.carries_data(c.paths[i].id)
-            && (!found || c.paths[i].rtt.smoothed < rtt)
-        {
+    // Only the fastest: another would not send what `takes_data` leaves to that one.
+    for i in 0..c.paths.len() {
+        if !c.paths[i].usable() || c.paths[i].space.pto_count > 0 || !c.carries_data(c.paths[i].id) {
+            continue
+        }
+        let own = c.paths[i].rtt.smoothed
+        let able = std.num.min(c.paths[i].congestion.available(), c.paths[i].credit(now))
+        if !found || own < rtt || own == rtt && able >= full && room < full {
             found = true
             best = i
-            rtt = c.paths[i].rtt.smoothed
-            let credit = c.paths[i].credit(now)
-            room = if credit < c.config.mtu { 0 } else { std.num.min(free, credit) }
+            rtt = own
+            room = able
         }
-        i += 1
     }
     if !found {
-        return
+        return false
     }
-    let held = room == 0
+    let held = c.held_by_pacer(c.paths[best], now)
+    if room < full {
+        if !held {
+            return false
+        }
+        room = 0
+    }
     let waits = false
     let records: Vec<Record> = Vec.new()
     let copy = std.u64.saturating_add(now, rtt)
-    i = 0
-    while i < c.paths.len() {
+    for i in 0..c.paths.len() {
         let other = c.paths[i].rtt.smoothed
         if i != best && other > rtt {
-            let (left, more) = c.paths[i].space.sent.requeue_late(other, copy, room, mut records)
+            let (left, more) = c.paths[i].space.sent.requeue_late(other, copy, room, full, mut records)
             room = left
             waits = waits || more
         }
-        i += 1
     }
     if held && waits {
         let window = c.paths[best].congestion.window
         c.paths[best].paced_until = .Some(c.paths[best].pacer.ready_at(window, rtt))
     }
     c.requeue_records(records.view_of())
+    records.len() > 0
 }
 
 // Whether another path has to send the ACKs of this one.
