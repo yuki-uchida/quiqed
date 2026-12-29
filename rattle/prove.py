@@ -3,6 +3,7 @@
 python rattle/prove.py            compare the derived files and prove the package
 python rattle/prove.py --write    write the derived files, then prove
 python rattle/prove.py --mutate   succeed only if the prover refuses every planted mistake
+python rattle/prove.py --mutate seen mtu   the same with the mistakes in these sources only
 
 Proofs run on Linux, in the WSL distribution `quiqed`. Exit status 3: there is no prover on this
 computer. A prover that is there and does not finish its work is a failure.
@@ -23,7 +24,7 @@ PACKAGE = HERE / "proved"
 DERIVED = {"src/core.rt": "engine/core.rt", "src/packet.rt": "engine/packet.rt",
            "src/ranges.rt": "engine/ranges.rt",
            "src/frames.rt": "engine/frames.rt", "src/path_frames.rt": "engine/path_frames.rt",
-           "src/stream.rt": "engine/stream.rt",
+           "src/stream.rt": "engine/stream.rt", "src/seen.rt": "engine/seen.rt",
            "src/mtu.rt": "engine/mtu.rt", "src/params.rt": "engine/params.rt", "src/der.rt": "tls/der.rt",
            "src/messages.rt": "tls/messages.rt",
            "src/field25519.rt": "crypto/field25519.rt"}
@@ -102,6 +103,13 @@ MUTATIONS = [
     ("src/ranges.rt", "known += overlap(a, b, start, end);", "known += overlap(a, b, start, start);"),
     ("src/ranges.rt", "end - start - known\n", "end - start - known.min(1)\n"),
     ("src/ranges.rt", "removed += overlap(a, b, start, end);", "removed += overlap(a, b, start, end).min(1);"),
+    ("src/seen.rt", "const KEPT: u64 = 21_000_000;", "const KEPT: u64 = 20_999_999;"),
+    ("src/seen.rt", "while parts.len() < PARTS {", "while parts.len() <= PARTS {"),
+    ("src/seen.rt", "self.parts[id[0] as usize]", "self.parts[id[1] as usize]"),
+    ("src/seen.rt", "if part[at].0 <= now {", "if part[at].0 < now {"),
+    ("src/seen.rt", "part.swap_remove(at);", "part.truncate(at);"),
+    ("src/seen.rt", "if part.len() >= MOST {", "if part.len() > MOST {"),
+    ("src/seen.rt", "if a[i] != b[i] {", "if a[i] > b[i] {"),
     ("src/field25519.rt", "else { 19 * b[j] };", "else { 18 * b[j] };"),
     ("src/field25519.rt", "wide[i + 1] += wide[i] >> 51;", "wide[i + 1] += wide[i] >> 52;"),
     ("src/field25519.rt", "a[0] += 19 * over;", "a[0] += 18 * over;"),
@@ -210,25 +218,30 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--write", action="store_true")
-    group.add_argument("--mutate", action="store_true")
+    group.add_argument("--mutate", nargs="*", metavar="NAME")
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding="utf-8")
-    same = args.mutate or compare(args.write)
-    if args.mutate:
-        for name, old, _ in MUTATIONS:
+    mutate = args.mutate is not None
+    planted = [m for m in MUTATIONS if mutate and (not args.mutate or Path(m[0]).stem in args.mutate)]
+    if mutate:
+        unknown = set(args.mutate) - {Path(m[0]).stem for m in MUTATIONS}
+        if unknown:
+            sys.exit(f"no mistakes for {', '.join(sorted(unknown))}")
+        for name, old, _ in planted:
             found = (PACKAGE / name).read_text(encoding="utf-8").count(old)
             if found != 1:
                 sys.exit(f"rattle/proved/{name} contains {found} times: {old}")
+    same = mutate or compare(args.write)
     absent = missing()
     if absent:
         print(f"{absent}\nNOT CHECKED: the proofs need the WSL distribution `{DISTRIBUTION}` with Rattle in {RATTLE}. "
               "Nothing was proved.")
         sys.exit(NOT_CHECKED if same else 1)
-    sys.exit(check(args.mutate) or not same)
+    sys.exit(check(planted) or not same)
 
 
-def check(mutate):
-    """Prove the package, and with `mutate` also that each mistake is refused. Return whether it failed."""
+def check(planted):
+    """Prove the package, and that each planted mistake is refused. Return whether it failed."""
     start = time.perf_counter()
     proved, out = prove()
     if not proved:
@@ -237,7 +250,7 @@ def check(mutate):
     print(f"proved rattle/proved in {time.perf_counter() - start:.0f} s", flush=True)
     missed = False
     # One at a time: several provers at once have stopped the WSL service.
-    for mutation in MUTATIONS if mutate else []:
+    for mutation in planted:
         name, old, new = mutation
         shown, out = refusal(mutation)
         missed |= shown is None

@@ -128,7 +128,7 @@ fn early_params(&self) -> Option<Vec<u8>>;              // クライアント: E
 ```rust
 pub struct Seen { .. }
 impl Seen {
-    pub fn first(&mut self, id: [u8; 32], now: u64) -> bool;   // 初めて見たなら覚えて真
+    pub fn first(&mut self, id: &[u8; 32], now: u64) -> bool;   // 初めて見たなら覚えて真
 }
 ```
 
@@ -139,7 +139,7 @@ impl Seen {
 
 | 何を | どこで |
 |---|---|
-| `Seen`が、21秒の間に同じ`id`に2度は真を返さないこと、1組の上限を超えないこと | Rattleの証明（`rattle/proved/src/seen.rt`） |
+| `Seen`が、21秒の間に同じ`id`に2度は真を返さないこと、1組の上限を超えないこと | Rattleの証明（`rattle/proved/src/seen.rt`、2回の間に何が来ても断ることは`claims.rt`の`taken_twice`） |
 | 受ける、断る、`HelloRetryRequest`、Retry、損失、順番の入れ替わり、送り直しのどの組でも、データが欠けず、2度渡らず、接続が必ず落ち着くこと | Bloodのモデル検査とシミュレーション |
 | 0-RTTの鍵 | RFC 8448 4の値（`spec/tls.py`） |
 | 拡張の組み合わせと、受ける条件の境目 | `spec/handshake.py`（2つの版に同じ質問） |

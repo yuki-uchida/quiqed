@@ -11,7 +11,8 @@ use crate::crypto::mlkem::{DecapsKey, Size};
 use crate::crypto::nist_curves::{ecdh, Curve};
 use crate::crypto::rsa;
 use crate::engine::connection::{Config, Connection, Event, Ids, Reason};
-use crate::engine::crypto::{Crypto, Level, Side};
+use crate::engine::crypto::{Crypto, Early, Level, Side};
+use crate::engine::early::remembered;
 use crate::engine::params;
 use crate::engine::retry;
 use crate::engine::streams::{Dir, Read};
@@ -302,9 +303,13 @@ impl Run {
     }
 
     fn with(client: &ClientConfig, server: &ServerConfig, of_client: &Choices, of_server: &Choices) -> Run {
+        Run::saying(client, server, of_client, of_server, SERVER_PARAMS)
+    }
+
+    fn saying(client: &ClientConfig, server: &ServerConfig, of_client: &Choices, of_server: &Choices, params: &[u8]) -> Run {
         let mut run = Run {
             client: Tls::client_with(client, of_client, CLIENT_PARAMS.to_vec(), &DCID, Rng::new(1)),
-            server: Tls::server_with(server, of_server, SERVER_PARAMS.to_vec(), &DCID, Rng::new(2)),
+            server: Tls::server_with(server, of_server, params.to_vec(), &DCID, Rng::new(2)),
             queue: VecDeque::new(),
             log: Vec::new(),
             error: None,
@@ -1998,6 +2003,103 @@ fn sessions_that_wait() {
     assert!(run.client.session().is_none() && !run.client.resumed());
 }
 
+/// A packet of early data from the client, and whether the server can read it. None without a key.
+fn early_packet(run: &mut Run, pn: u64) -> Option<bool> {
+    let mut packet = vec![0xd0, 1, 2, 3, 4, pn as u8];
+    let payload = [0x5a; 24];
+    packet.extend_from_slice(&payload);
+    if !run.client.seal(Level::ZeroRtt, None, pn, 5, &mut packet) {
+        return None;
+    }
+    // Its own key does not open it: the server sends nothing at this level.
+    assert!(run.client.open(Level::ZeroRtt, None, None, 5, &mut packet.clone()).is_none());
+    let opened = run.server.open(Level::ZeroRtt, None, None, 5, &mut packet);
+    Some(opened.map_or(false, |opened| opened.pn == pn && packet[opened.start..opened.end] == payload))
+}
+
+/// Early data at its keys: they are there from the first message on, and only for who may use them.
+fn early_data() {
+    let all = Choices::all();
+    let limits = |bytes: u64| {
+        let mut params = params::Params::new();
+        params.initial_max_data = bytes;
+        params::encode(&params)
+    };
+    let taking = |now: u64| {
+        let mut config = giving(Kind::P256, now);
+        config.tickets = Some(Tickets { key: TICKET_KEY, now, early: Some(0) });
+        config
+    };
+    let ours = limits(70_000);
+    for suite in [Suite::Aes128GcmSha256, Suite::Aes256GcmSha384, Suite::ChaCha20Poly1305Sha256] {
+        let of_server = only(suite, X25519MLKEM768);
+        let mut first = Run::saying(&client_config(Kind::P256), &taking(1_000), &all, &of_server, &ours);
+        assert!(early_packet(&mut first, 0).is_none() && first.client.early() == Early::None);
+        first.finish();
+        assert!(first.error.is_none() && first.done() && first.server.early() == Early::None);
+        let session = first.client.session().expect("a ticket");
+        assert!(session.early.as_ref().map(|early| &early.params) == remembered(&ours).as_ref());
+        let back = |wanted: bool, params: &[u8], of_server: &Choices| {
+            let mut config = back_with(session.clone(), 500);
+            config.early = wanted;
+            Run::saying(&config, &taking(1_500), &all, of_server, params)
+        };
+
+        let mut ids = Vec::new();
+        for taken in [true, false] {
+            let mut run = back(true, &ours, &of_server);
+            assert!(run.client.early() == Early::Offered && run.client.early_params() == remembered(&ours));
+            assert!(run.server.early_params().is_none() && run.server.decide_early(true) == Ok(()));
+            assert!(early_packet(&mut run, 0) == Some(false));
+            run.take(1);
+            let Early::Asked(id) = run.server.early() else { panic!("the server has to ask") };
+            ids.push(id);
+            // Until it has its answer the server says nothing and reads nothing.
+            assert!(run.queue.is_empty() && early_packet(&mut run, 1) == Some(false));
+            assert!(run.server.decide_early(taken) == Ok(()));
+            run.collect();
+            let outcome = if taken { Early::Accepted } else { Early::Refused };
+            assert!(run.server.early() == outcome && run.server.decide_early(!taken) == Ok(()) && run.server.early() == outcome);
+            assert!(early_packet(&mut run, 2) == Some(taken));
+            // The client learns it from the EncryptedExtensions and not before.
+            run.take(1);
+            assert!(run.client.early() == Early::Offered);
+            run.take(1);
+            assert!(run.client.early() == outcome && early_packet(&mut run, 3) == taken.then(|| true));
+            run.finish();
+            assert!(run.error.is_none() && run.done() && run.client.resumed() && run.server.resumed());
+            assert!(run.client.early() == outcome && run.server.early() == outcome);
+            for level in [Level::Handshake, Level::OneRtt] {
+                exchange(&mut run.client, &mut run.server, level, 7);
+                exchange(&mut run.server, &mut run.client, level, 7);
+            }
+            // A key that was let go is gone.
+            run.client.discard(Level::ZeroRtt);
+            assert!(early_packet(&mut run, 4).is_none());
+            // The next ticket is as good as the last.
+            assert!(run.client.session().and_then(|next| next.early).map(|early| early.params) == remembered(&ours));
+        }
+        // The same ClientHello has the same name wherever it comes.
+        assert!(ids[0] == ids[1]);
+
+        // Nothing goes early that the application did not ask for, or after a HelloRetryRequest, or if the server
+        // promises something else by now.
+        let mut run = back(false, &ours, &of_server);
+        assert!(run.client.early() == Early::None && early_packet(&mut run, 0).is_none());
+        run.finish();
+        assert!(run.done() && run.client.resumed() && run.client.early() == Early::None && run.server.early() == Early::None);
+        for (params, of_server) in [(&ours, only(suite, SECP256R1)), (&limits(70_001), of_server.clone())] {
+            let mut run = back(true, params, &of_server);
+            assert!(early_packet(&mut run, 0) == Some(false));
+            run.take(1);
+            assert!(early_packet(&mut run, 1) == Some(false));
+            run.finish();
+            assert!(run.error.is_none() && run.done() && run.client.resumed() && run.client.early() == Early::Refused);
+            assert!(!matches!(run.server.early(), Early::Asked(_) | Early::Accepted) && early_packet(&mut run, 2).is_none());
+        }
+    }
+}
+
 /// A handshake that has ended lets go of what it needed to go on.
 fn let_go() {
     let (mut client, mut random, hello) = offering();
@@ -2058,6 +2160,7 @@ fn main() {
     unusable_sessions();
     server_rules_of_the_offer();
     client_rules_of_the_answer();
+    early_data();
     sessions_that_wait();
     connections();
     adversary();

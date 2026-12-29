@@ -1,0 +1,76 @@
+// The memory of a server that takes early data (RFC 8446 section 8.2): what came once is refused from then on.
+
+// Microseconds. A ClientHello passes for new for 20 seconds, see docs/early-data.md.
+const KEPT: u64 = 21_000_000;
+// IDs are hashes, so their first byte spreads them evenly.
+const PARTS: usize = 256;
+const MOST: usize = 512;
+
+pub struct Seen {
+    // Each ID stands in the part of its first byte, with the time until which it is remembered.
+    parts: Vec<Vec<(u64, [u8; 32])>>,
+}
+
+impl Seen {
+    #[total]
+    pub fn new() -> Seen
+        ensures sound { specs.Few result.parts }
+        ensures empty { (id : List ℕ) → (t : ℕ) → specs.Known result.parts id t → ⊥ }
+    {
+        let mut parts = Vec::new();
+        while parts.len() < PARTS {
+            parts.push(Vec::new());
+        }
+        Seen { parts }
+    }
+
+    // Whether this ID is new, which it is only once. With no room to remember it, it does not count as new.
+    #[total]
+    pub fn first(&mut self, id: &[u8; 32], now: u64) -> bool
+        requires sound { specs.Few self.old.parts }
+        ensures sound { specs.Few self.new.parts }
+        ensures once { specs.Known self.old.parts id.now now → result ≡ false }
+        ensures otherwise { result ≡ false → specs.Known self.old.parts id.now now ⊎ specs.Full self.new.parts id.now now }
+        ensures remembered {
+            (t : ℕ) → result ≡ true → t < now + 21000000 → t < 18446744073709551615
+                → specs.Known self.new.parts id.now t
+        }
+        ensures kept {
+            (other : List ℕ) → (t : ℕ) → now ≤ t → specs.Known self.old.parts other t
+                → specs.Known self.new.parts other t
+        }
+    {
+        let part = &mut self.parts[id[0] as usize];
+        let mut at = 0;
+        while at < part.len() {
+            if part[at].0 <= now {
+                part.swap_remove(at);
+            } else if same(&part[at].1, id) {
+                return false;
+            } else {
+                at += 1;
+            }
+        }
+        if part.len() >= MOST {
+            return false;
+        }
+        part.push((now.saturating_add(KEPT), *id));
+        true
+    }
+}
+
+// What `==` says of arrays, in words that the prover reads.
+#[total]
+fn same(a: &[u8; 32], b: &[u8; 32]) -> bool
+    ensures equal { result ≡ true → a.now ≡ b.now }
+    ensures other { result ≡ false → a.now ≡ b.now → ⊥ }
+{
+    let mut i = 0;
+    while i < 32 {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
