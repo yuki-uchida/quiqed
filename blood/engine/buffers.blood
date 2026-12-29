@@ -224,6 +224,8 @@ pub fn SendBuffer.done(s: SendBuffer) -> bool {
 // Received bytes from the read offset on, in any order and more than once.
 pub struct RecvBuffer {
     data: Vec<u8>
+    // Offset of data[0]. What lies below `read_pos` has been read and is dropped later.
+    start: u64
     read_pos: u64
     // Every byte before this offset has arrived.
     whole: u64
@@ -239,6 +241,7 @@ pub struct RecvBuffer {
 pub fn RecvBuffer.new() -> RecvBuffer {
     RecvBuffer {
         data: Vec.new(),
+        start: 0,
         read_pos: 0,
         whole: 0,
         beyond: Vec.new(),
@@ -276,11 +279,11 @@ pub fn RecvBuffer.insert(
     }
     let start = mx(offset, r.read_pos)
     if start < end {
-        let stop = end - r.read_pos
+        let stop = end - r.start
         if r.data.len() < stop {
             r.data.resize_u8(stop, 0)
         }
-        r.data.copy_from_slice(start - r.read_pos, data, start - offset, end - start)
+        r.data.copy_from_slice(start - r.start, data, start - offset, end - start)
         r.note(start, end)
     }
     r.high - old_high
@@ -307,9 +310,14 @@ pub fn RecvBuffer.reset(mut r: RecvBuffer, final_size: u64) -> u64 fails { quiqe
 
 pub fn RecvBuffer.read(mut r: RecvBuffer, mut out: [u8]) -> u64 {
     let n = mn(r.readable(), out.len())
-    let _ = std.slice.copy_bytes(mut out[0..n], r.data.view_of()[0..n])
-    r.data.drop_front(n)
+    let at = r.read_pos - r.start
+    let _ = std.slice.copy_bytes(mut out[0..n], r.data.view_of()[at..at + n])
     r.read_pos += n
+    // Shifting on every read would move all that waits behind it once per read.
+    if (r.read_pos - r.start) * 2 >= r.data.len() {
+        r.data.drop_front(r.read_pos - r.start)
+        r.start = r.read_pos
+    }
     n
 }
 
