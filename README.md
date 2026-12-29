@@ -11,7 +11,7 @@ quiqed (QUIC + Q.E.D.) is a pair of QUIC libraries with the same features, one i
 
 ## Highlights
 
-- **Multipath QUIC** ([RFC 10069](https://www.rfc-editor.org/rfc/rfc10069.html)): one connection uses several networks at once and goes on when one of them fails.
+- **Multipath QUIC** ([RFC 10069](https://www.rfc-editor.org/rfc/rfc10069.html)): one connection uses several networks at once and can go on when one of them fails. [Two cases](docs/verification.md#model-checking-and-simulation) right after a path was closed are the exception.
 - **Pure implementations, no dependencies**: each library uses only the standard library of its language. To reach Windows directly, Rattle needs three small files and Blood one. Other QUIC libraries are used only to test and measure against.
 - **Sans-I/O**: the connection, TLS and cryptography own no socket, no clock and no source of random numbers. The caller passes these in. A small UDP driver is included.
 - **Proofs in Rattle**: contracts on running code are proved by the compiler, and models of the protocol are proved in AnTT.
@@ -41,15 +41,15 @@ Both libraries exchange data with each other and with [Quinn](https://github.com
 
 What the proofs cover, and what they do not:
 
-- Proved on the running Rattle code: reading and writing integers, packet numbers, range sets, headers, frames, TLS messages and DER; the search for the datagram size; the memory that stops replayed 0-RTT; field arithmetic of Curve25519.
-- Proved on models in AnTT, which are then compared with the code on the same inputs: receiving, sending, flow control, congestion accounting, and that no nonce is used twice.
+- Proved on the running Rattle code, for every input: variable-length integers, packet numbers and range sets do what their definitions say. Reading packet headers, frames, transport parameters, TLS messages and DER never crashes or leaves the input. The search for the datagram size keeps to its limits. A copy of a ClientHello brings no 0-RTT data a second time. The field arithmetic of Curve25519 is right.
+- Proved on models in AnTT: receiving, sending, flow control, congestion accounting, and that no nonce is used twice. The proofs are about the models. A copy of their rules in Python, written by hand, is compared with the code on the same inputs.
 - **Not proved**: the connection as a whole, timers, the TLS handshake and most of the cryptography. Tests, simulation and model checking cover these.
 
 [docs/verification.md](docs/verification.md) lists every property and its limits.
 
 ## Performance
 
-Every change that is about speed is measured in the same rounds as Quinn, noq and s2n-quic, and kept in a [log](bench/log.jsonl), including changes that did not help.
+Changes made for speed are measured in the same rounds as Quinn, noq and s2n-quic, and the results are kept in a [log](bench/log.jsonl).
 
 ![Bar charts of the speed of five libraries, with the values of the table below](bench/log-latest.svg)
 
@@ -76,7 +76,7 @@ quiqed is not for production, so the same measurements also follow the releases 
 
 ## Try it
 
-You need Windows x86-64, Python 3.10 or newer, and Rust (MSVC) for the tests against other libraries.
+You need Windows x86-64 and Python 3.10 or newer. The tests also need Rust (MSVC) and `openssl` on the PATH. The one that comes with Git for Windows, in `Git\usr\bin`, will do.
 
 ```powershell
 .\setup.ps1                                                  # puts Rattle, AnTT and Blood into .tools, changes no PATH
@@ -101,7 +101,7 @@ bench/     speed beside other QUIC libraries, with its log and charts
 docs/      plan and design
 ```
 
-[decisions.tsv](decisions.tsv) (Japanese) is the log of the decisions made on the way.
+[decisions.tsv](decisions.tsv) is the log of the decisions made on the way.
 
 ## How it was made
 

@@ -1,7 +1,9 @@
-"""python docs/check.py: every document is there in English (X.md) and Japanese (X.ja.md), in the same shape, and its links work."""
+"""python docs/check.py: every document is there in English (X.md) and Japanese (X.ja.md), in the same shape, and its links work.
+The log of decisions has the same rows in both languages."""
 import re
 import subprocess
 import sys
+from itertools import zip_longest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -35,7 +37,16 @@ def anchors(text):
     return {re.sub(r"[^\w\- ]", "", head.lower()).replace(" ", "-") for head in heads}
 
 
+def rows(name):
+    """The time of every decision and how many columns its row has."""
+    return [(row.split("\t")[0], row.count("\t")) for row in (ROOT / name).read_text(encoding="utf-8").splitlines()]
+
+
 def wrong():
+    for number, (english, japanese) in enumerate(zip_longest(rows("decisions.tsv"), rows("decisions.ja.tsv")), 1):
+        if english != japanese:
+            yield f"decisions.tsv:{number} is {english}, but decisions.ja.tsv:{number} is {japanese}"
+            break
     listed = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "*.md"], cwd=ROOT, capture_output=True, text=True, check=True)
     pages = {name: (ROOT / name).read_text(encoding="utf-8") for name in listed.stdout.split() if (ROOT / name).exists()}
     for name, text in pages.items():
