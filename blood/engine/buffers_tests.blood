@@ -263,7 +263,8 @@ priv fn Receiving.agrees(m: Receiving, r: RecvBuffer) -> bool {
         && r.finished() == (m.last == .Some(m.read_to) && m.highest == m.read_to)
 }
 
-priv const STREAM: u64 = 64
+// Longer than several words of 64 bits.
+priv const STREAM: u64 = 300
 
 priv fn inserted(mut r: RecvBuffer, offset: u64, data: [u8], fin: bool) -> Result<u64, quiqed.engine.stream.StreamError> {
     try {
@@ -292,7 +293,7 @@ test "a receive buffer reads the stream in order and keeps the final size" {
             match t.pick(6) {
                 0 | 1 | 2 => {
                     let offset = t.pick(STREAM + 1)
-                    let len = t.pick(std.num.min(STREAM - offset, 20) + 1)
+                    let len = t.pick(std.num.min(STREAM - offset, if t.bool() { 150 } else { 20 }) + 1)
                     let fin = t.pick(5) == 4
                     let data: Vec<u8> = []
                     for i in offset..offset + len {
@@ -340,7 +341,7 @@ test "a receive buffer reads the stream in order and keeps the final size" {
                     }
                 }
                 _ => {
-                    let room = t.pick(24)
+                    let room = t.pick(120)
                     let out: Vec<u8> = Vec.filled(room, 0u8)
                     let expected = std.num.min(m.readable(), room)
                     t.show("read", room)
@@ -361,6 +362,27 @@ test "a receive buffer reads the stream in order and keeps the final size" {
         }
         true
     }
+}
+
+// RFC 9000 section 21.7: a peer that leaves a gap after every byte of a whole window, the last byte
+// first. With a list of the pieces this took minutes.
+test "gaps cost a receive buffer nothing" {
+    let len: u64 = 1 << 20
+    let r = RecvBuffer.new()
+    let at = len / 2
+    while at > 0 {
+        at -= 1
+        assert inserted(mut r, 2 * at + 1, [byte_of(2 * at + 1)], at == len / 2 - 1).is_ok()
+    }
+    assert r.readable() == 0 && r.highest() == len
+    while at < len / 2 {
+        assert inserted(mut r, 2 * at, [byte_of(2 * at)], false) == .Ok(0)
+        assert r.readable() == 2 * at + 2
+        at += 1
+    }
+    let out: Vec<u8> = Vec.filled(len, 0u8)
+    assert r.read(mut out) == len && r.finished()
+    for i in 0..len { assert out[i] == byte_of(i) }
 }
 
 test "no offset past the last byte of a stream is taken" {

@@ -202,12 +202,15 @@ impl SendBuffer {
     }
 }
 
-// Received bytes from the read offset on. `present` holds the filled offsets that
-// were not read yet, so data can arrive in any order and more than once.
+// Received bytes from the read offset on, in any order and more than once.
 pub struct RecvBuffer {
     data: VecDeque<u8>,
-    present: RangeSet,
     read: u64,
+    // Every byte before this offset has arrived.
+    whole: u64,
+    // Which bytes after it have, one bit each, beginning with the word that `whole` lies in. A list
+    // of pieces instead would grow with every gap that a peer leaves, and each insertion with it.
+    beyond: VecDeque<u64>,
     high: u64,
     final_size: Option<u64>,
 }
@@ -216,8 +219,9 @@ impl RecvBuffer {
     pub fn new() -> Self {
         Self {
             data: VecDeque::new(),
-            present: RangeSet::new(),
             read: 0,
+            whole: 0,
+            beyond: VecDeque::new(),
             high: 0,
             final_size: None,
         }
@@ -256,7 +260,7 @@ impl RecvBuffer {
                 self.data.resize(stop, 0);
             }
             copy_in(&mut self.data, (start - self.read) as usize, &data[(start - offset) as usize..]);
-            self.present.insert(start, end);
+            self.note(start, end);
         }
         Ok(self.high - old_high)
     }
@@ -284,16 +288,47 @@ impl RecvBuffer {
         let n = self.readable().min(out.len());
         copy_out(&self.data, 0, &mut out[..n]);
         self.data.drain(..n);
-        self.present.remove(self.read, self.read + n as u64);
         self.read += n as u64;
         n
     }
 
-    pub fn readable(&self) -> usize {
-        match self.present.first() {
-            Some((start, end)) if start == self.read => (end - start) as usize,
-            _ => 0,
+    // [start, end) has arrived.
+    fn note(&mut self, start: u64, end: u64) {
+        let mut at = start.max(self.whole);
+        if at >= end {
+            return;
         }
+        if at == self.whole && self.beyond.is_empty() {
+            self.whole = end;
+            return;
+        }
+        let base = self.whole / 64;
+        let words = ((end - 1) / 64 - base + 1) as usize;
+        if self.beyond.len() < words {
+            self.beyond.resize(words, 0);
+        }
+        while at < end {
+            let bit = at % 64;
+            let count = (64 - bit).min(end - at);
+            self.beyond[(at / 64 - base) as usize] |= (u64::MAX >> (64 - count)) << bit;
+            at += count;
+        }
+        while let Some(word) = self.beyond.front() {
+            let bit = self.whole % 64;
+            let run = (!(word >> bit)).trailing_zeros() as u64;
+            self.whole += run;
+            if bit + run < 64 {
+                break;
+            }
+            self.beyond.pop_front();
+        }
+        if self.whole == self.high {
+            self.beyond.clear();
+        }
+    }
+
+    pub fn readable(&self) -> usize {
+        (self.whole - self.read) as usize
     }
 
     pub fn offset(&self) -> u64 {

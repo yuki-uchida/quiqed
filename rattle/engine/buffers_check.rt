@@ -739,7 +739,53 @@ fn random_network() {
     assert!(bare_fin > 0);
 }
 
+// RFC 9000 section 21.7: a peer that leaves a gap after every byte of a whole window, the last byte
+// first. With a list of the pieces this took minutes.
+fn gaps_cost_nothing() {
+    let len = 1u64 << 20;
+    let mut r = RecvBuffer::new();
+    for at in (0..len / 2).rev() {
+        assert!(r.insert(2 * at + 1, &[at as u8], at == len / 2 - 1).is_ok());
+    }
+    assert!(r.readable() == 0 && r.highest() == len);
+    for at in 0..len / 2 {
+        assert!(r.insert(2 * at, &[!(at as u8)], false) == Ok(0));
+        assert!(r.readable() as u64 == 2 * at + 2);
+    }
+    let mut out = vec![0u8; len as usize];
+    assert!(r.read(&mut out) as u64 == len && r.finished());
+    assert!(out.chunks(2).enumerate().all(|(at, pair)| pair == [!(at as u8), at as u8]));
+}
+
+// Pieces of any length at any place against a plain list of what is there.
+fn pieces_against_a_list() {
+    let mut seed = 77u64;
+    for _ in 0..400 {
+        let len = 700u64;
+        let mut here = vec![false; len as usize];
+        let mut r = RecvBuffer::new();
+        let mut read = 0usize;
+        for _ in 0..60 {
+            let start = rnd(&mut seed, len);
+            let longest = [2, 70, 300][rnd(&mut seed, 3) as usize];
+            let end = (start + 1 + rnd(&mut seed, longest)).min(len);
+            let piece: Vec<u8> = (start..end).map(|at| (at % 251) as u8).collect();
+            assert!(r.insert(start, &piece, false).is_ok());
+            here[start as usize..end as usize].fill(true);
+            let ready = here[read..].iter().take_while(|h| **h).count();
+            assert!(r.readable() == ready, "{} to {}", start, end);
+            let mut out = vec![0u8; rnd(&mut seed, 100) as usize];
+            let n = r.read(&mut out);
+            assert!(n == ready.min(out.len()));
+            assert!((0..n).all(|i| out[i] == ((read + i) % 251) as u8));
+            read += n;
+        }
+    }
+}
+
 fn main() {
+    gaps_cost_nothing();
+    pieces_against_a_list();
     send_directed();
     recv_directed();
     random_network();

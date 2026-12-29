@@ -220,12 +220,17 @@ pub fn SendBuffer.done(s: SendBuffer) -> bool {
     s.final_size.is_some() && s.acked_fin && s.base == s.end()
 }
 
-// Received bytes from the read offset on. `present` holds the filled offsets
-// that were not read yet, so data can arrive in any order and more than once.
+// Received bytes from the read offset on, in any order and more than once.
 pub struct RecvBuffer {
     data: Vec<u8>
-    present: quiqed.engine.ranges.RangeSet
     read_pos: u64
+    // Every byte before this offset has arrived.
+    whole: u64
+    // Which bytes after it have, one bit each. A list of pieces instead would grow with every gap
+    // that a peer leaves, and each insertion with it.
+    beyond: Vec<u64>
+    // Offset of the first bit of `beyond`, divided by 64.
+    first_word: u64
     high: u64
     final_size: Option<u64>
 }
@@ -233,8 +238,10 @@ pub struct RecvBuffer {
 pub fn RecvBuffer.new() -> RecvBuffer {
     RecvBuffer {
         data: Vec.new(),
-        present: quiqed.engine.ranges.RangeSet.new(),
         read_pos: 0,
+        whole: 0,
+        beyond: Vec.new(),
+        first_word: 0,
         high: 0,
         final_size: .None,
     }
@@ -280,7 +287,7 @@ pub fn RecvBuffer.insert(
             r.data[at + i] = data[from + i]
             i += 1
         }
-        r.present.insert(start, end)
+        r.note(start, end)
     }
     r.high - old_high
 }
@@ -312,23 +319,55 @@ pub fn RecvBuffer.read(mut r: RecvBuffer, mut out: [u8]) -> u64 {
         i += 1
     }
     r.data.drop_front(n)
-    r.present.remove(r.read_pos, r.read_pos + n)
     r.read_pos += n
     n
 }
 
-pub fn RecvBuffer.readable(r: RecvBuffer) -> u64 {
-    let first = r.present.first()
-    match first {
-        .Some(seg) => {
-            if seg.0 == r.read_pos {
-                seg.1 - seg.0
-            } else {
-                0
-            }
-        }
-        .None => 0,
+// The bytes from `start` to before `end` have arrived.
+priv fn RecvBuffer.note(mut r: RecvBuffer, start: u64, end: u64) {
+    let at = mx(start, r.whole)
+    if at >= end {
+        return
     }
+    if r.beyond.len() == 0 {
+        if at == r.whole {
+            r.whole = end
+            return
+        }
+        r.first_word = r.whole / 64
+    }
+    let words = (end - 1) / 64 - r.first_word + 1
+    while r.beyond.len() < words {
+        r.beyond.push(0)
+    }
+    while at < end {
+        let bit = at % 64
+        let count = mn(64 - bit, end - at)
+        r.beyond[at / 64 - r.first_word] |= (std.u64.MAX >> (64 - count)) << bit
+        at += count
+    }
+    while r.whole / 64 - r.first_word < r.beyond.len() {
+        let bit = r.whole % 64
+        let run = std.u64.trailing_zeros(~(r.beyond[r.whole / 64 - r.first_word] >> bit))
+        r.whole += run
+        if bit + run < 64 {
+            break
+        }
+    }
+    if r.whole == r.high {
+        r.beyond.clear()
+        return
+    }
+    // Words that are done go once they are half of all, so that moving the rest stays cheap.
+    let done = r.whole / 64 - r.first_word
+    if 2 * done >= r.beyond.len() {
+        r.beyond.drop_front(done)
+        r.first_word += done
+    }
+}
+
+pub fn RecvBuffer.readable(r: RecvBuffer) -> u64 {
+    r.whole - r.read_pos
 }
 
 pub fn RecvBuffer.offset(r: RecvBuffer) -> u64 {
