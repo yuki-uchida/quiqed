@@ -131,6 +131,8 @@ pub struct Endpoint<C> {
     replies: std.VecDeque<Received>
     events: std.VecDeque<(Handle, quiqed.engine.connection.Event)>
     next: u64
+    // The ClientHellos whose early data was taken, by all connections of this endpoint.
+    seen: quiqed.engine.seen.Seen
     // The `max_mtu` of new connections, unless theirs is larger. A driver raises it once its sockets promise
     // that no datagram is cut on its way.
     pub max_mtu: u64
@@ -153,6 +155,7 @@ pub fn Endpoint.new<C: quiqed.engine.crypto.Crypto>(move server: Option<quiqed.e
         replies: std.VecDeque.new(),
         events: std.VecDeque.new(),
         next: 0,
+        seen: quiqed.engine.seen.Seen.new(),
         max_mtu: 0,
         token_key: .None,
     }
@@ -643,8 +646,18 @@ priv fn Endpoint.deliver<C: quiqed.engine.crypto.Crypto>(
 ) {
     let route = e.route(at, socket, peer)
     e.slots[at].conn.receive(now, route, mut datagram)
+    e.answer_early(at, now)
     e.mark(at)
     e.settle(at)
+}
+
+// The connection asks whether its ClientHello with early data has been here before. No other
+// connection of this endpoint may take the same one.
+priv fn Endpoint.answer_early<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, at: u64, now: u64) {
+    if e.slots[at].conn.tls.early() is .Asked(id) {
+        let first = e.seen.first(id, now)
+        e.slots[at].conn.answer_early(now, first)
+    }
 }
 
 // A datagram that was kept until the connection was accepted.
@@ -652,6 +665,7 @@ priv fn Endpoint.feed<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, at: u6
     let route = e.route(at, d.socket, d.peer)
     let data = move d.data
     e.slots[at].conn.receive(now, route, mut data.slice_mut(0, data.len()))
+    e.answer_early(at, now)
 }
 
 priv fn Endpoint.mark<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, at: u64) {

@@ -19,6 +19,11 @@ const TYPE_TICKET: u8 = 5
 const LEVEL_INITIAL: u64 = 0
 const LEVEL_HANDSHAKE: u64 = 1
 const LEVEL_ONE_RTT: u64 = 2
+const LEVEL_ZERO_RTT: u64 = 3
+
+// Behind the parameters of a ClientHello, a client that offers early data says so with this
+// byte; behind those of the server's flight, a server that takes it.
+const EARLY_MARK: u8 = 1
 
 const INITIAL_DOMAIN: u64 = 0x494E495449414C01
 const RAND_DOMAIN: u64 = 0x52414E444F4D0002
@@ -115,7 +120,13 @@ priv fn padded(move body: Vec<u8>, min_total: u64) -> Vec<u8> {
     body
 }
 
-priv fn make_client_hello(random: [u8], params: [u8]) -> Vec<u8> {
+// Whether the mark stands behind the parameters that begin at `at`.
+priv fn marked(body: [u8], at: u64, params: [u8]) -> bool {
+    let end = at + params.len()
+    end < body.len() && body[end] == EARLY_MARK
+}
+
+priv fn make_client_hello(random: [u8], params: [u8], early: bool) -> Vec<u8> {
     let body: Vec<u8> = Vec.new()
     body.push_bytes(random)
     let n = params.len()
@@ -124,6 +135,9 @@ priv fn make_client_hello(random: [u8], params: [u8]) -> Vec<u8> {
     body.push(((n >> 8) & 0xff).to_u8())
     body.push((n & 0xff).to_u8())
     body.push_bytes(params)
+    if early {
+        body.push(EARLY_MARK)
+    }
     message(TYPE_CLIENT_HELLO, padded(move body, 300).view_of())
 }
 
@@ -133,7 +147,7 @@ priv fn make_server_hello(random: [u8], min_total: u64) -> Vec<u8> {
     message(TYPE_SERVER_HELLO, padded(move body, min_total).view_of())
 }
 
-priv fn make_server_flight(params: [u8]) -> Vec<u8> {
+priv fn make_server_flight(params: [u8], early: bool) -> Vec<u8> {
     let body: Vec<u8> = Vec.new()
     let n = params.len()
     body.push(((n >> 24) & 0xff).to_u8())
@@ -141,6 +155,9 @@ priv fn make_server_flight(params: [u8]) -> Vec<u8> {
     body.push(((n >> 8) & 0xff).to_u8())
     body.push((n & 0xff).to_u8())
     body.push_bytes(params)
+    if early {
+        body.push(EARLY_MARK)
+    }
     message(TYPE_SERVER_FLIGHT, padded(move body, 3000).view_of())
 }
 
@@ -258,6 +275,12 @@ pub struct FakeCrypto {
     pub wiped: bool
     // Makes the ServerHello as long as one with a large key share.
     pub server_hello_len: u64
+    // Whether a server asks about early data that is offered, to take it; else it refuses it.
+    pub takes_early: bool
+    early: quiqed.engine.crypto.Early
+    early_params: Option<Vec<u8>>
+    // The key of early data, the client's for both sides.
+    zero_rtt: Option<u64>
     pending: std.VecDeque<PendingMsg>
     buf_initial: Vec<u8>
     buf_handshake: Vec<u8>
@@ -306,7 +329,7 @@ pub fn FakeCrypto.new(
     if side == quiqed.engine.crypto.Side.Client {
         pending.push_back(PendingMsg {
             level: .Initial,
-            data: make_client_hello(own_random.view_of(), params.view_of()),
+            data: make_client_hello(own_random.view_of(), params.view_of(), false),
         })
     }
     FakeCrypto {
@@ -325,6 +348,10 @@ pub fn FakeCrypto.new(
         fail_next: false,
         wiped: false,
         server_hello_len: 0,
+        takes_early: false,
+        early: .None,
+        early_params: .None,
+        zero_rtt: .None,
         pending,
         buf_initial: Vec.new(),
         buf_handshake: Vec.new(),
@@ -334,6 +361,36 @@ pub fn FakeCrypto.new(
 
 pub fn FakeCrypto.fail_handshake(mut c: FakeCrypto) {
     c.fail_next = true
+}
+
+// What a client with a session does: it offers early data by these remembered parameters. Call
+// before the ClientHello is taken with `write`.
+pub fn FakeCrypto.offer_early(mut c: FakeCrypto, move params: Vec<u8>) {
+    if c.side != quiqed.engine.crypto.Side.Client {
+        return
+    }
+    c.early = .Offered
+    c.early_params = .Some(params)
+    c.make_early_key()
+    let _ = c.pending.pop_front()
+    c.pending.push_back(PendingMsg {
+        level: .Initial,
+        data: make_client_hello(c.client_random.view_of(), c.params.view_of(), true),
+    })
+}
+
+priv fn FakeCrypto.make_early_key(mut c: FakeCrypto) {
+    let seed = hash_bytes(c.client_random.view_of(), RAND_DOMAIN)
+    c.zero_rtt = .Some(derive_key(seed, LEVEL_ZERO_RTT, dir_of(.Client), 0))
+}
+
+// The server's ServerHello and flight.
+priv fn FakeCrypto.answer(mut c: FakeCrypto) {
+    c.derive_hello()
+    let hello = make_server_hello(c.server_random.view_of(), c.server_hello_len)
+    c.pending.push_back(PendingMsg { level: .Initial, data: hello })
+    let flight = make_server_flight(c.params.view_of(), c.early == .Accepted)
+    c.pending.push_back(PendingMsg { level: .Handshake, data: flight })
 }
 priv fn FakeCrypto.derive_hello(mut c: FakeCrypto) {
     let cr = hash_bytes(c.client_random.view_of(), RAND_DOMAIN)
@@ -425,7 +482,17 @@ priv fn FakeCrypto.accept(
                         Vec.new()
                     }
                 }
+                let taken = !bad && marked(body, 4, params.view_of())
+                if taken && c.early != .Offered {
+                    bad = true
+                }
                 if !bad {
+                    if taken {
+                        c.early = .Accepted
+                    } else if c.early == .Offered {
+                        c.early = .Refused
+                        c.zero_rtt = .None
+                    }
                     c.peer_params = .Some(params)
                     c.install_one_rtt()
                     c.handshaking = false
@@ -454,12 +521,20 @@ priv fn FakeCrypto.accept(
                 if pair is .Some(p) {
                     c.client_random = p.0.clone()
                     c.peer_params = .Some(p.1.clone())
-                    c.derive_hello()
-                    let hello = make_server_hello(c.server_random.view_of(), c.server_hello_len)
-                    c.pending.push_back(PendingMsg { level: .Initial, data: hello })
-                    let flight = make_server_flight(c.params.view_of())
-                    c.pending.push_back(PendingMsg { level: .Handshake, data: flight })
                     c.stage = 1
+                    let offered = marked(body, 36, p.1.view_of())
+                    if offered && c.takes_early {
+                        let id = [0u8; 32]
+                        for i in 0..32 {
+                            id[i] = p.0[i]
+                        }
+                        c.early = .Asked(id)
+                    } else {
+                        if offered {
+                            c.early = .Refused
+                        }
+                        c.answer()
+                    }
                 } else {
                     bad = true
                 }
@@ -588,8 +663,13 @@ impl quiqed.engine.crypto.Crypto for FakeCrypto {
             s.fail_next = false
             fail quiqed.engine.crypto.CryptoError { code: ALERT_FAILURE }
         }
+        // Early data carries no handshake bytes.
+        if level == .ZeroRtt && !data.is_empty() {
+            fail quiqed.engine.crypto.CryptoError { code: ALERT_UNEXPECTED }
+        }
         let buf: Vec<u8> = match level {
             .Initial => s.buf_initial.clone(),
+            .ZeroRtt => Vec.new(),
             .Handshake => s.buf_handshake.clone(),
             .OneRtt => s.buf_one_rtt.clone(),
         }
@@ -622,7 +702,7 @@ impl quiqed.engine.crypto.Crypto for FakeCrypto {
             s.buf_initial = move buf
         } else if level == .Handshake {
             s.buf_handshake = move buf
-        } else {
+        } else if level == .OneRtt {
             s.buf_one_rtt = move buf
         }
         if err != 0 {
@@ -654,9 +734,31 @@ impl quiqed.engine.crypto.Crypto for FakeCrypto {
         s.peer_params.clone()
     }
 
+    fn early(s: Self) -> quiqed.engine.crypto.Early {
+        s.early
+    }
+
+    fn decide_early(mut s: Self, first: bool) -> () fails { quiqed.engine.crypto.CryptoError } {
+        if !(s.early is .Asked(_)) {
+            return
+        }
+        if first {
+            s.early = .Accepted
+            s.make_early_key()
+        } else {
+            s.early = .Refused
+        }
+        s.answer()
+    }
+
+    fn early_params(s: Self) -> Option<Vec<u8>> {
+        s.early_params.clone()
+    }
+
     fn ready(s: Self, level: quiqed.engine.crypto.Level) -> bool {
         match level {
             .Initial => s.initial.is_some(),
+            .ZeroRtt => s.zero_rtt.is_some(),
             .Handshake => s.handshake.is_some(),
             .OneRtt => s.one_rtt.is_some(),
         }
@@ -692,6 +794,7 @@ impl quiqed.engine.crypto.Crypto for FakeCrypto {
     fn discard(mut s: Self, level: quiqed.engine.crypto.Level) {
         match level {
             .Initial => s.initial = .None,
+            .ZeroRtt => s.zero_rtt = .None,
             .Handshake => s.handshake = .None,
             .OneRtt => s.one_rtt = .None,
         }
@@ -730,6 +833,10 @@ impl quiqed.engine.crypto.Crypto for FakeCrypto {
             .Initial => match s.initial {
                 .Some(k) => k.local,
                 .None => return false,
+            },
+            .ZeroRtt => match s.zero_rtt {
+                .Some(k) if s.side == quiqed.engine.crypto.Side.Client => k,
+                _ => return false,
             },
             .Handshake => match s.handshake {
                 .Some(k) => k.local,
@@ -774,8 +881,9 @@ impl quiqed.engine.crypto.Crypto for FakeCrypto {
             return false
         }
         let id: u64 = match path {
-            .Some(p) => p.to_u64(),
-            .None => 0,
+            // Early data goes on path 0 (docs/early-data.md).
+            .Some(p) if level != .ZeroRtt => p.to_u64(),
+            _ => 0,
         }
         let base = stream_base(key, id, pn)
         let payload_end = packet.len()
@@ -815,6 +923,11 @@ impl quiqed.engine.crypto.Crypto for FakeCrypto {
         match level {
             .Initial => {
                 if s.initial.is_none() {
+                    return .None
+                }
+            }
+            .ZeroRtt => {
+                if s.zero_rtt.is_none() || s.side != quiqed.engine.crypto.Side.Server {
                     return .None
                 }
             }
@@ -864,6 +977,13 @@ impl quiqed.engine.crypto.Crypto for FakeCrypto {
                     .None => return .None,
                 }
                 try_open(key, path, pn, header_end, first, mut packet)
+            }
+            .ZeroRtt => {
+                let key = match s.zero_rtt {
+                    .Some(k) => k,
+                    .None => return .None,
+                }
+                try_open(key, .None, pn, header_end, first, mut packet)
             }
             .Handshake => {
                 let key = match s.handshake {

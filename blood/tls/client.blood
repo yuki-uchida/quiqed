@@ -29,6 +29,12 @@ priv struct Offered {
     private: quiqed.tls.messages.Private
 }
 
+// The suite of the session with which early data was offered, and what it says of the server.
+priv struct Relied {
+    suite: quiqed.tls.schedule.Suite
+    session: quiqed.tls.session.EarlySession
+}
+
 pub struct Client {
     trust: quiqed.tls.x509.Trust
     name: quiqed.tls.x509.Name
@@ -55,6 +61,9 @@ pub struct Client {
     psk: Vec<quiqed.tls.session.Session>
     /// Its obfuscated_ticket_age.
     age: u32
+    pub early: quiqed.engine.crypto.Early
+    /// What the early data was written for, once any was offered.
+    relied: Vec<Relied>
     /// The certificates that proved the server: those received, or those of the session resumed.
     chain: Vec<Vec<u8>>
     pub resumed: bool
@@ -79,6 +88,14 @@ pub fn Client.new(
         age = ((kept.1 + kept.0.age_add.to_u64()) & 0xffff_ffff).to_u32()
         psk.push(kept.0.clone())
     }
+    // Early data needs the very suite of the session and its protocol (docs/early-data.md).
+    let relied: Vec<Relied> = []
+    if config.early && !psk.is_empty() && choices.suites.contains(psk[0].suite) {
+        if psk[0].early is .Some(session) && config.alpn.contains(session.alpn) {
+            relied.push(Relied { suite: psk[0].suite, session: session.clone() })
+        }
+    }
+    let early: quiqed.engine.crypto.Early = if relied.is_empty() { .None } else { .Offered }
     Client {
         trust: config.trust.clone(),
         name: config.name.clone(),
@@ -105,6 +122,8 @@ pub fn Client.new(
         server_key: .None,
         psk,
         age,
+        early,
+        relied,
         chain: [],
         resumed: false,
         resumption: empty,
@@ -209,7 +228,20 @@ priv fn Client.send_hello(mut c: Client, mut out: Vec<quiqed.tls.messages.Output
         c.bind(mut message)
     }
     c.transcript.add(message)
+    if c.early == .Offered {
+        c.make_early(mut out)
+    }
     out.push(.Send(.Initial, message))
+}
+
+// The keys of early data, from the session and the whole ClientHello, its binder too.
+priv fn Client.make_early(c: Client, mut out: Vec<quiqed.tls.messages.Output>) {
+    let suite = c.psk[0].suite
+    let schedule = quiqed.tls.schedule.Schedule.resuming(suite.hash(), c.psk[0].secret.as_slice())
+    defer schedule.wipe()
+    let secret = schedule.early(c.transcript.hash(suite.hash()))
+    defer secret.wipe()
+    out.push(.Install(.ZeroRtt, suite, Box.new(quiqed.tls.schedule.Secrets { client: secret, server: secret })))
 }
 
 // Writes the binder of the session into the ClientHello. It covers the message up to the list of
@@ -265,6 +297,9 @@ pub fn Client.start<R: quiqed.tls.signature.Random>(
     extensions.push(extension(quiqed.tls.messages.QUIC_TRANSPORT_PARAMETERS, c.params.clone()))
     // Sent without a session, too: a server gives no ticket without it.
     extensions.push(extension(quiqed.tls.messages.PSK_KEY_EXCHANGE_MODES, quiqed.tls.resumption.encode_modes()))
+    if c.early == .Offered {
+        extensions.push(extension(quiqed.tls.messages.EARLY_DATA, []))
+    }
     // The offer is the last extension (RFC 8446, 4.2.11).
     if !c.psk.is_empty() {
         let binder = c.psk[0].suite.hash().len()
@@ -296,6 +331,11 @@ pub fn Client.expects(c: Client, kind: u8) -> () fails { quiqed.engine.crypto.Cr
     }
 }
 
+/// The server's parameters that early data is written for, when any was offered.
+pub fn Client.early_params(c: Client) -> Option<Vec<u8>> {
+    if c.relied.is_empty() { .None } else { .Some(c.relied[0].session.params.clone()) }
+}
+
 /// Takes one whole message, with its header.
 pub fn Client.receive<R: quiqed.tls.signature.Random>(
     mut c: Client,
@@ -309,7 +349,7 @@ pub fn Client.receive<R: quiqed.tls.signature.Random>(
     match c.state {
         .ServerHello => c.server_hello(message, mut random, mut out)?,
         .EncryptedExtensions => {
-            c.encrypted_extensions(body)?
+            c.encrypted_extensions(body, mut out)?
             c.transcript.add(message)
             // A resumed server has proved itself already: no certificate comes (RFC 8446, 4.3.2).
             c.state = if c.resumed { .Finished } else { .CertificateRequest }
@@ -465,6 +505,12 @@ priv fn Client.hello_retry<R: quiqed.tls.signature.Random>(
     if !c.psk.is_empty() && c.psk[0].suite.hash() != suite.hash() {
         c.wipe_psk()
     }
+    // A retry refuses early data: the second ClientHello offers none (RFC 8446, 4.2.10).
+    if c.early == .Offered {
+        c.early = .Refused
+        out.push(.Discard(.ZeroRtt))
+        c.hello.extensions.retain { e => e.kind != quiqed.tls.messages.EARLY_DATA }
+    }
     // The offer stands aside, so that the cookie goes before it.
     let offer = quiqed.tls.messages.find(c.hello.extensions, quiqed.tls.messages.PRE_SHARED_KEY)
     c.hello.extensions.retain { e => e.kind != quiqed.tls.messages.PRE_SHARED_KEY }
@@ -492,10 +538,15 @@ priv fn Client.hello_retry<R: quiqed.tls.signature.Random>(
     c.send_hello(mut out)
 }
 
-priv fn Client.encrypted_extensions(mut c: Client, body: [u8]) -> () fails { quiqed.engine.crypto.CryptoError } {
+priv fn Client.encrypted_extensions(
+    mut c: Client,
+    body: [u8],
+    mut out: Vec<quiqed.tls.messages.Output>,
+) -> () fails { quiqed.engine.crypto.CryptoError } {
     let extensions = quiqed.tls.messages.decode_encrypted_extensions(body)?
     let selected: Option<Vec<u8>> = .None
     let params: Option<Vec<u8>> = .None
+    let taken = false
     for e in extensions {
         if e.kind == quiqed.tls.messages.ALPN {
             let .Some(names) = quiqed.tls.messages.decode_protocols(e.data) else { fail quiqed.tls.messages.alert(quiqed.tls.messages.DECODE_ERROR) }
@@ -520,6 +571,11 @@ priv fn Client.encrypted_extensions(mut c: Client, body: [u8]) -> () fails { qui
             if !e.data.is_empty() {
                 refuse(quiqed.tls.messages.DECODE_ERROR)?
             }
+        } else if e.kind == quiqed.tls.messages.EARLY_DATA && c.early == .Offered {
+            if !e.data.is_empty() {
+                refuse(quiqed.tls.messages.DECODE_ERROR)?
+            }
+            taken = true
         } else {
             refuse(quiqed.tls.messages.UNSUPPORTED_EXTENSION)?
         }
@@ -529,6 +585,16 @@ priv fn Client.encrypted_extensions(mut c: Client, body: [u8]) -> () fails { qui
     }
     if params.is_none() {
         refuse(quiqed.tls.messages.MISSING_EXTENSION)?
+    }
+    if taken {
+        // The early data was written for the suite and the protocol of the session.
+        if !c.resumed || c.suite != c.relied[0].suite || selected != .Some(c.relied[0].session.alpn.clone()) {
+            refuse(quiqed.tls.messages.ILLEGAL_PARAMETER)?
+        }
+        c.early = .Accepted
+    } else if c.early == .Offered {
+        c.early = .Refused
+        out.push(.Discard(.ZeroRtt))
     }
     c.selected = selected
     c.peer_params = params
@@ -646,6 +712,15 @@ priv fn Client.ticket(mut c: Client, body: [u8]) -> () fails { quiqed.engine.cry
     if ticket.lifetime == 0 || ticket.ticket.len() > quiqed.tls.resumption.MAX_TICKET {
         return
     }
+    let early: Option<quiqed.tls.session.EarlySession> = .None
+    if quiqed.tls.messages.find(ticket.extensions, quiqed.tls.messages.EARLY_DATA).is_some() {
+        if c.selected is .Some(alpn) && c.peer_params is .Some(params) {
+            // Parameters that cannot be read leave nothing to rely on.
+            if quiqed.engine.early.remembered(params) is .Some(kept) {
+                early = .Some(quiqed.tls.session.EarlySession { alpn: alpn.clone(), params: kept })
+            }
+        }
+    }
     c.sessions.push(quiqed.tls.session.Session {
         suite: c.suite,
         secret: quiqed.tls.schedule.ticket_secret(c.suite.hash(), c.resumption, ticket.nonce),
@@ -653,6 +728,7 @@ priv fn Client.ticket(mut c: Client, body: [u8]) -> () fails { quiqed.engine.cry
         age_add: ticket.age_add,
         lifetime: ticket.lifetime,
         chain: c.chain.clone(),
+        early,
     })
     if c.sessions.len() > SESSIONS {
         let _ = c.next_session()

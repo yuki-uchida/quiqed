@@ -119,6 +119,11 @@ pub enum Event {
     Stream(quiqed.engine.streams.StreamEvent)
     DatagramReceived
     DatagramsUnblocked
+    /// On a server: early data is taken and may arrive, before `Connected`.
+    Early
+    /// On a client: the server took no early data. The streams opened so far are gone with all
+    /// that was written; the application starts again. Comes before `Connected`.
+    EarlyRefused
     CidIssued(Vec<u8>)
     CidRetired(Vec<u8>)
     PathAvailable
@@ -478,6 +483,14 @@ priv struct CidOwner {
     path: u32
 }
 
+// What was left of the datagram at which a server stopped to ask about early data.
+priv struct Held {
+    route: u32
+    rest: Vec<u8>
+    // Bytes of the whole datagram.
+    size: u64
+}
+
 pub struct Connection<C> {
     pub side: quiqed.engine.crypto.Side
     pub tls: C
@@ -491,6 +504,14 @@ pub struct Connection<C> {
     pub refusal: Option<u64>
     pub peer_scid: Option<Vec<u8>>
     pub peer_params: Option<quiqed.engine.params.Params>
+    // What a client with early data goes by until `peer_params` is known.
+    pub remembered: Option<quiqed.engine.params.Params>
+    // None or one.
+    held: Vec<Held>
+    // A client that was refused sent the packet numbers below this one as early data.
+    pub refused_below: u64
+    // How many streams of each direction early data has opened on a server.
+    pub early_streams: [u64; 2]
     pub state: State
     pub initial: PacketSpace
     pub has_initial: bool
@@ -548,8 +569,9 @@ pub fn queued_size(datagram: [u8]) -> u64 {
 pub fn level_index(level: quiqed.engine.crypto.Level) -> u64 {
     match level {
         .Initial => 0
+        // Early data carries no handshake bytes.
+        .ZeroRtt | .OneRtt => 2
         .Handshake => 1
-        .OneRtt => 2
     }
 }
 
@@ -561,6 +583,8 @@ pub struct Built {
     pub off_route: bool
     // Asks whether the path carries its size.
     pub asks: bool
+    // Sent as early data, which counts nothing of a key phase.
+    pub early: bool
     pub records: Vec<Record>
 }
 
@@ -813,6 +837,10 @@ priv fn new_connection<C: quiqed.engine.crypto.Crypto>(
         refusal: .None,
         peer_scid,
         peer_params: .None,
+        remembered: .None,
+        held: Vec.new(),
+        refused_below: 0,
+        early_streams: [0, 0],
         state: .Handshaking,
         initial: move initial_space,
         has_initial: true,
@@ -882,7 +910,21 @@ priv fn new_connection<C: quiqed.engine.crypto.Crypto>(
             }
         }
     }
+    // Early data goes by what the server said on the connection before.
+    if side == .Client && c.tls.early() == .Offered {
+        if c.tls.early_params() is .Some(encoded) {
+            if quiqed.engine.early.params(encoded.view_of()) is .Some(old) {
+                c.streams.set_peer(old)
+                c.remembered = .Some(old)
+            }
+        }
+    }
     c
+}
+
+// Whether the stream arrived in early data, which an attacker may have sent before.
+pub fn Connection.replayable<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, id: u64) -> bool {
+    c.side == .Server && id & 1 == 0 && (id >> 2) < c.early_streams[(id >> 1) & 1]
 }
 
 // The end of a connection: nothing is sent or received any more, and no key is needed.

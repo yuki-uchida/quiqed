@@ -16,6 +16,8 @@ priv fn of_the_hash(kind: str) -> (u64, Vec<u64>) {
         (1, [2, 3])
     } else if kind == "tls-ticket-secret" {
         (1, [2])
+    } else if kind == "tls-early" {
+        (1, [2, 3])
     } else if kind == "quic-keys" || kind == "quic-seal" || kind == "quic-open" {
         (2, [3])
     } else {
@@ -73,6 +75,17 @@ pub fn answer(words: Vec<str>) -> quiqed.answer.Answer {
             return .No
         }
         .Bytes(quiqed.tls.schedule.ticket_secret(alg, digest(words[2]), nonce).as_slice().to_vec())
+    } else if kind == "tls-early" {
+        let .Some(alg) = hash_alg(words[1]) else { return .Unknown }
+        let schedule = quiqed.tls.schedule.Schedule.resuming(alg, quiqed.answer.hex(words[2]))
+        .Bytes(schedule.early(digest(words[3])).as_slice().to_vec())
+    } else if kind == "tls-early-params" {
+        quiqed.answer.value(quiqed.engine.early.remembered(quiqed.answer.hex(words[1]).view_of()))
+    } else if kind == "tls-early-terms" {
+        match quiqed.engine.early.remembered(quiqed.answer.hex(words[2]).view_of()) {
+            .Some(kept) => .Bytes(quiqed.tls.resumption.terms(quiqed.answer.hex(words[1]), kept).as_slice().to_vec()),
+            .None => .No,
+        }
     } else if kind == "ticket-seal" {
         seal_ticket(words)
     } else if kind == "ticket-open" {
@@ -108,7 +121,7 @@ pub fn key32(bytes: [u8]) -> [u8; 32] {
     out
 }
 
-// key, salt, suite, time, ticket_age_add, PSK
+// key, salt, suite, time, ticket_age_add, PSK and, of a ticket that allows early data, its terms
 priv fn seal_ticket(words: Vec<str>) -> quiqed.answer.Answer {
     let key = quiqed.answer.hex(words[1])
     let random = quiqed.answer.hex(words[2])
@@ -127,11 +140,20 @@ priv fn seal_ticket(words: Vec<str>) -> quiqed.answer.Answer {
     for i in 0..16 {
         salt[i] = random[i]
     }
+    let terms: Option<quiqed.crypto.hash.Digest> = .None
+    if words.len() > 7 {
+        let bytes = quiqed.answer.hex(words[7])
+        if bytes.len() != 32 {
+            return .No
+        }
+        terms = .Some(quiqed.tls.schedule.digest_of(bytes))
+    }
     let ticket = quiqed.tls.resumption.Ticket {
         suite,
         created: number(words[4]),
         age_add: age_add.to_u32(),
         psk: quiqed.tls.schedule.digest_of(psk),
+        terms,
     }
     .Bytes(quiqed.tls.resumption.seal(key32(key), salt, ticket))
 }
@@ -151,6 +173,12 @@ priv fn open_ticket(words: Vec<str>) -> quiqed.answer.Answer {
     text.push_str(" ${ticket.created} ${ticket.age_add} ")
     for byte in ticket.psk.as_slice() {
         push_hex(mut text, byte)
+    }
+    if ticket.terms is .Some(terms) {
+        text.push_str(" ")
+        for byte in terms.as_slice() {
+            push_hex(mut text, byte)
+        }
     }
     .Text(std.bytes.Bytes.into_vec(move text))
 }
