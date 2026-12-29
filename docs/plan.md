@@ -41,3 +41,25 @@
 | 3 | Blood: 両端のシミュレーション、残りのモデル | 完了条件4 |
 | 3 | Rattle: 契約の証明を広げる | 完了条件5 |
 
+## いまの状態
+
+2026-12-29の時点で、完了条件はすべて満たしている。どれも`python verify.py`に入っていて、変更のたびに確かめ直す。
+
+| 条件 | 確かめ方 |
+|---|---|
+| 1、2 | `python interop/run.py`。9通りの組み合わせと、転送中に経路を切る試験。`--mutate`は、成功したふりをするプログラムを見破れるかを試す |
+| 3 | `python spec/check.py rattle blood`。同じでたらめな入力に対する2つの版の答えも比べる |
+| 4 | `blood test --release`（`blood/`で）。モデルは`blood/model/`、両端のシミュレーションは`blood/simulation/`。どのモデルにも、規則を1つ抜いた版で壊れる例が見つかることを確かめる試験がある。`python interop/compare_engines.py`は、2つの版の接続の処理が1行ずつ同じ動きをするかを比べる |
+| 5 | `python rattle/prove.py`と`antt check proof`。わざと誤らせる`python rattle/prove.py --mutate`は1時間ほどかかるので`verify.py`に入れず、`rattle/proved/`か証明を変えたときに動かす。2026-12-29は65個すべてを断った |
+
+複数経路の仕様は、2026年11月に[RFC 10069](https://www.rfc-editor.org/rfc/rfc10069.html)になった。実装の元にしたdraft-21と比べ、フレームとエラーの番号、フレームの形、nonceの作り方、上限に違いはなかった。draftのIANAの章だけは読めていない。節の番号も同じなので、ソースのdraft-21という注釈はRFCの節として読める。
+
+## この先の作業
+
+上から順に進める。
+
+1. 速さ。手順は[スキル](../.agents/skills/tune-performance/SKILL.md)、記録は[bench/](../bench/README.md)。
+2. 複数経路の相互接続を、別の人が書いた実装とも行う。いまは2つの版どうしだけで、仕様を同じように読み違えていても気付けない。相手はnoqが候補（RFC 10069と同じ番号を使う）。
+3. まだない機能: MTU探索、ECN、Retry、0-RTT。
+4. Windows x86-64以外での確認。OSに頼るのは`rattle/net/`の`random`、`segments`、`wait`と、`blood/net/segments`だけ。
+5. 暗号の専門家による監査。それまでは本番に使わない。

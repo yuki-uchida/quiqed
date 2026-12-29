@@ -181,7 +181,7 @@ impl<C: Crypto> Connection<C> {
 
 経路は`PathId: u32`で識別し、4-tupleは呼び出し側が割り当てた番号`Route: u32`で受け渡す。経路ごとにパケット番号、受信済み番号、`SentPackets`、`Rtt`、`NewReno`、接続IDを持つ。ストリームとDATAGRAMは経路に属さない。失われたストリームデータは`SendBuffer`に戻り、空いている経路から再送される。経路を切ったときも同じ処理になる。
 
-draft-21が実装に任せている点は、次のように決めた。
+元にしたdraft-21は、番号も形も規則も変わらずに[RFC 10069](https://www.rfc-editor.org/rfc/rfc10069.html)になった。仕様が実装に任せている点は、次のように決めた。
 
 | 項目 | 規則 |
 |---|---|
