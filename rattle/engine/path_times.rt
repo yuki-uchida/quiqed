@@ -1,0 +1,171 @@
+#![dialect(Rust)]
+// Times with several paths on random networks, for rattle/path_times.py.
+// Usage: path_times FIRST LAST, the numbers of the networks.
+mod acks;
+mod buffers;
+mod cids;
+mod connection;
+mod connection_net;
+mod connection_receive;
+mod connection_send;
+mod core;
+mod crypto;
+mod encode;
+mod fake_crypto;
+mod frames;
+mod packet;
+mod params;
+mod path_frames;
+mod ranges;
+mod recovery;
+mod stream;
+mod streams;
+
+use crate::connection::Config;
+use crate::connection_net::*;
+
+// one-way delay ms, rate kB/s, longest queue ms, losses per thousand
+type Way = (u64, u64, u64, u64);
+
+// Two or three ways. Every doubling of a number between its bounds is as likely as the others.
+fn network(number: u64) -> Vec<Way> {
+    let mut r = Rng::new(number * 7919 + 13);
+    let mut spread = |r: &mut Rng, low: f64, high: f64| {
+        (low * (high / low).powf(r.range(10_001) as f64 / 10_000.0)) as u64
+    };
+    let mut ways = Vec::new();
+    for _ in 0..2 + r.range(2) {
+        let loss = if r.range(4) == 0 { spread(&mut r, 1.0, 30.0) } else { 0 };
+        let delay = spread(&mut r, 1.0, 200.0);
+        let rate = spread(&mut r, 200.0, 20_000.0);
+        ways.push((delay, rate, spread(&mut r, 10.0, 200.0), loss));
+    }
+    ways
+}
+
+struct Run {
+    pair: Pair,
+    net: Net,
+    now: u64,
+    app: BulkApp,
+}
+
+// A connection with all its paths open, at rest. None if one cannot be opened.
+fn start(ways: &[Way], seed: u64) -> Option<Run> {
+    let mut config = Config::new();
+    config.max_paths = ways.len().max(2) as u32;
+    config.mtu = 1200;
+    config.params.max_idle_timeout = 30_000;
+    let mut pair = pair_with(config.clone(), config, seed);
+    let mut net = Net::new(seed);
+    for (route, way) in ways.iter().enumerate() {
+        let mut link = Link::new(way.0 * 1000, way.1 * 1000);
+        link.queue = way.2 * 1000;
+        link.loss = way.3;
+        net.links.insert(route as u32, link);
+    }
+    let mut now = 0u64;
+    let mut app = BulkApp::new(0, 0, seed);
+    app.client_stream = Some(u64::MAX);
+    app.server_stream = Some(u64::MAX);
+    run_net(&mut pair, &mut net, &mut now, 1_000_000, &mut app);
+    for route in 1..ways.len() {
+        if pair.client.open_path(now, route as u32).is_err() {
+            return None;
+        }
+    }
+    let until = now + 1_000_000;
+    run_net(&mut pair, &mut net, &mut now, until, &mut app);
+    Some(Run { pair, net, now, app })
+}
+
+fn sent(run: &Run) -> u64 {
+    run.pair.server.paths().iter().map(|p| p.bytes_sent).sum()
+}
+
+// How long the server takes to send `size` bytes, in ms. The path `cut` goes silent so many ms
+// after the start.
+fn download(ways: &[Way], size: usize, seed: u64, cut: Option<(u32, u64)>) -> u64 {
+    let Some(mut run) = start(ways, seed) else { return 0 };
+    run.app = BulkApp::new(0, size, seed);
+    run.app.client_stream = Some(u64::MAX);
+    let start = run.now;
+    while !run.app.client_done {
+        if let Some((route, at)) = cut {
+            if run.now >= start + at * 1000 {
+                run.net.links.get_mut(&route).unwrap().on(false);
+            }
+        }
+        let until = run.now + 2_000;
+        run_net(&mut run.pair, &mut run.net, &mut run.now, until, &mut run.app);
+        assert!(run.now - start < 120_000_000, "stuck with {:?}, {} bytes", ways, size);
+    }
+    assert!(run.app.client_got == run.app.server_data, "content");
+    (run.now - start) / 1000
+}
+
+const FRAMES: usize = 90;
+
+// The server writes a frame of `frame` bytes every 33 ms. Returns how long each takes to arrive,
+// in ms and ascending, and the bytes sent.
+fn frames(ways: &[Way], frame: usize) -> Option<(Vec<u64>, u64)> {
+    let mut run = start(ways, 1)?;
+    let before = sent(&run);
+    run.app = BulkApp::new(0, 0, 1);
+    run.app.client_stream = Some(u64::MAX);
+    run.app.server_fin = true;
+    let start = run.now;
+    let mut delays = Vec::new();
+    for step in 0..6_000u64 {
+        if step % 33 == 0 && step < 33 * FRAMES as u64 {
+            run.app.server_data.extend(vec![step as u8; frame]);
+        }
+        let until = start + (step + 1) * 1_000;
+        run_net(&mut run.pair, &mut run.net, &mut run.now, until, &mut run.app);
+        while delays.len() < FRAMES && run.app.client_got.len() >= (delays.len() + 1) * frame {
+            delays.push(step + 1 - delays.len() as u64 * 33);
+        }
+        if delays.len() == FRAMES {
+            break;
+        }
+    }
+    delays.resize(FRAMES, 6_000);
+    delays.sort_unstable();
+    Some((delays, sent(&run) - before))
+}
+
+fn main() {
+    let args: Vec<u64> = std::env::args().skip(1).map(|a| a.parse().unwrap()).collect();
+    for number in args[0]..args[1] {
+        let ways = network(number);
+        // T size time best: a transfer, with three seeds, beside the best way alone.
+        // C size time best: the same while one path goes silent, each path in turn.
+        for size in [20_000, 200_000, 2_000_000] {
+            let best = ways
+                .iter()
+                .map(|way| (1..4).map(|seed| download(&[*way], size, seed, None)).sum::<u64>())
+                .min()
+                .unwrap();
+            let all: u64 = (1..4).map(|seed| download(&ways, size, seed, None)).sum();
+            println!("T {} {} {}", size, all, best);
+            if size > 20_000 {
+                // The cut comes when the best way alone would have sent half.
+                let cut: u64 = (0..ways.len() as u32)
+                    .map(|route| download(&ways, size, 1, Some((route, best / 6))))
+                    .sum();
+                println!("C {} {} {}", size, cut * 3 / ways.len() as u64, best);
+            }
+        }
+        // F load mean 95% sent: frames at 40 % and 80 % of the widest way and 80 % of all.
+        let widest = ways.iter().map(|way| way.1).max().unwrap();
+        let sum: u64 = ways.iter().map(|way| way.1).sum();
+        for (load, rate) in [widest * 4 / 10, widest * 8 / 10, sum * 8 / 10].into_iter().enumerate() {
+            let frame = (rate * 33) as usize;
+            if let Some((delays, bytes)) = frames(&ways, frame) {
+                let mean = delays.iter().sum::<u64>() / FRAMES as u64;
+                let share = bytes * 100 / (frame * FRAMES) as u64;
+                println!("F {} {} {} {}", load, mean, delays[FRAMES * 95 / 100], share);
+            }
+        }
+    }
+}

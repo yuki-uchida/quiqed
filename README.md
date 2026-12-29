@@ -77,7 +77,7 @@ Rattle版だけのプログラム（[peer.rt](rattle/peer.rt)）、Blood版だ�
 
 ## 2つの版の比較
 
-Blood版の接続の処理は、`rattle/engine/`を移植したもの。同じ接続を両方に通し、送受信、タイマー、イベントの記録が1行も違わないことを`interop/compare_engines.py`が確かめる。相手が正しい接続が56通り、相手が規則を破る接続が600通りあり、破ってはいけない規則ごとに、仕様書の決めたエラーで閉じることも見る。
+Blood版の接続の処理は、`rattle/engine/`を移植したもの。同じ接続を両方に通し、送受信、タイマー、イベントの記録が1行も違わないことを`interop/compare_engines.py`が確かめる。相手が正しい接続が64通り、相手が規則を破る接続が600通りあり、破ってはいけない規則ごとに、仕様書の決めたエラーで閉じることも見る。
 
 編集してから実行ファイルができるまでの時間（ms、5回の中央値、`interop/bench_engines.py`）は次のとおり。どちらも約17,000行ある。
 
@@ -99,5 +99,6 @@ Windows x86-64、Python 3.10以上、Rust（MSVC）を使う。
 python verify.py                                  # すべての検査。ほかの作業と同時で約3分
 python rattle/check.py connection                 # Rattleの1モジュールだけ
 python rattle/prove.py                            # Rattleの契約の証明
+python rattle/path_times.py                       # 経路が複数のときの転送時間とフレームの遅れ
 python spec/check.py rattle                       # 仕様の問題
 ```
