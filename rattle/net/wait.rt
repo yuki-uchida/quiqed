@@ -1,0 +1,42 @@
+// Waits for several sockets at once, which the standard library cannot. This file is for Windows: Rattle has
+// no conditions for the system, so another one needs a file of its own in this place.
+use std::io;
+use std::net::UdpSocket;
+use std::os::windows::io::AsRawSocket;
+use std::time::Duration;
+
+const POLLRDNORM: i16 = 0x100;
+
+// WSAPOLLFD
+#[repr(C)]
+struct Watched {
+    socket: usize,
+    events: i16,
+    happened: i16,
+}
+
+#[link(name = "ws2_32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn WSAPoll(watched: *mut Watched, count: u32, milliseconds: i32) -> i32;
+}
+
+/// Until something arrives at one of the sockets, or so many microseconds have passed. It may end earlier.
+pub fn wait<'a>(sockets: impl Iterator<Item = &'a UdpSocket>, microseconds: u64) -> io::Result<()> {
+    let mut watched: Vec<Watched> = sockets
+        .map(|udp| Watched {
+            socket: udp.as_raw_socket() as usize,
+            events: POLLRDNORM,
+            happened: 0,
+        })
+        .collect();
+    // An hour at most.
+    let milliseconds = microseconds.div_ceil(1000).min(3_600_000);
+    if watched.is_empty() {
+        std::thread::sleep(Duration::from_millis(milliseconds));
+        return Ok(());
+    }
+    match unsafe { WSAPoll(watched.as_mut_ptr(), watched.len() as u32, milliseconds as i32) } {
+        -1 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}

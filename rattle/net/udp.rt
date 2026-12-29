@@ -1,44 +1,31 @@
-// Sockets and the clock for an endpoint. One thread per socket only waits for datagrams and
-// hands them over; all connections run in the thread that calls `step`. See docs/endpoint.md.
+// Sockets and the clock for an endpoint. All connections run in the thread that calls `step`. See
+// docs/endpoint.md.
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::Arc;
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::endpoint::{Address, Endpoint};
 use super::segments::Cut;
+use super::wait::wait;
 use crate::engine::crypto::Crypto;
 
-// Datagrams under way between the reading threads and `step`.
-const QUEUE: usize = 1024;
-// Most datagrams that one step takes, and sends, so that neither direction holds up the other.
+// Most datagrams that one step takes from a socket, and sends, so that neither direction holds up the other.
 const BATCH: usize = 256;
 // Datagrams from this size on are sent several at once. Shorter ones seldom follow each other.
 const LONG: usize = 1200;
 // The most that one call sends, which is what a UDP datagram could hold over IPv4.
 const RUN: usize = 65507;
-// How long a reading thread takes at most to notice that its driver is gone.
-const NOTICE: Duration = Duration::from_millis(100);
-
-type Arrival = io::Result<(u32, SocketAddr, Vec<u8>)>;
-
 struct Socket {
     udp: UdpSocket,
     ipv4: bool,
-    reader: Option<JoinHandle<()>>,
     cut: Cut,
 }
 
 pub struct Driver<C: Crypto> {
     endpoint: Endpoint<C>,
     sockets: Vec<Socket>,
-    deliver: SyncSender<Arrival>,
-    arrivals: Receiver<Arrival>,
-    stop: Arc<AtomicBool>,
     start: Instant,
+    incoming: Vec<u8>,
     out: Vec<u8>,
     // Datagrams that go out together, all from one socket to one address.
     run: Vec<u8>,
@@ -64,46 +51,13 @@ fn socket_address(to: Address, ipv4: bool) -> SocketAddr {
     }
 }
 
-fn read(udp: UdpSocket, socket: u32, deliver: SyncSender<Arrival>, stop: Arc<AtomicBool>) {
-    let mut buffer = vec![0u8; 65536];
-    while !stop.load(Ordering::SeqCst) {
-        let arrival = match udp.recv_from(&mut buffer) {
-            Ok((n, from)) => Ok((socket, from, buffer[..n].to_vec())),
-            // Nothing yet, or Windows telling what became of an earlier datagram: a closed port
-            // (WSAECONNRESET) or an expired TTL (WSAENETRESET).
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::Interrupted
-                ) || e.raw_os_error() == Some(10052) =>
-            {
-                continue
-            }
-            Err(e) => {
-                // An error that stays must not keep the processor busy.
-                thread::sleep(NOTICE);
-                Err(e)
-            }
-        };
-        if deliver.send(arrival).is_err() {
-            break;
-        }
-    }
-}
-
 impl<C: Crypto> Driver<C> {
     pub fn new(endpoint: Endpoint<C>) -> Driver<C> {
-        let (deliver, arrivals) = sync_channel(QUEUE);
         Driver {
             endpoint,
             sockets: Vec::new(),
-            deliver,
-            arrivals,
-            stop: Arc::new(AtomicBool::new(false)),
             start: Instant::now(),
+            incoming: vec![0; 65536],
             out: Vec::new(),
             run: Vec::new(),
         }
@@ -112,16 +66,11 @@ impl<C: Crypto> Driver<C> {
     pub fn bind(&mut self, address: &str) -> io::Result<u32> {
         let udp = UdpSocket::bind(address)?;
         let ipv4 = udp.local_addr()?.is_ipv4();
-        udp.set_read_timeout(Some(NOTICE))?;
-        let reading = udp.try_clone()?;
+        udp.set_nonblocking(true)?;
         let number = self.sockets.len() as u32;
-        let deliver = self.deliver.clone();
-        let stop = self.stop.clone();
-        let reader = thread::spawn(move || read(reading, number, deliver, stop));
         self.sockets.push(Socket {
             udp,
             ipv4,
-            reader: Some(reader),
             cut: Cut::new(),
         });
         Ok(number)
@@ -148,41 +97,47 @@ impl<C: Crypto> Driver<C> {
     // arrived and sends what there is to send. It does not wait while the application has events
     // to read.
     pub fn step(&mut self, until: u64) -> io::Result<()> {
-        self.send();
+        let more = self.send();
         let deadline = self.endpoint.timeout().map_or(until, |at| at.min(until));
-        let wait = deadline.saturating_sub(self.now());
-        let mut next = if wait == 0 || self.endpoint.has_events() {
-            self.arrivals.try_recv().ok()
-        } else {
-            self.arrivals
-                .recv_timeout(Duration::from_micros(wait.min(3_600_000_000)))
-                .ok()
-        };
-        let mut taken = 0;
-        let mut failed = Ok(());
-        while let Some(arrival) = next {
-            match arrival {
-                Ok((socket, from, mut datagram)) => {
-                    let now = self.now();
-                    self.endpoint
-                        .receive(now, socket, address(from), &mut datagram);
-                }
-                Err(e) => failed = Err(e),
+        // Asking the system what arrived costs more than reading, so it is asked only when it has to wait.
+        if !self.receive()? && !more && !self.endpoint.has_events() {
+            let left = deadline.saturating_sub(self.now());
+            if left > 0 {
+                wait(self.sockets.iter().map(|socket| &socket.udp), left)?;
+                self.receive()?;
             }
-            taken += 1;
-            next = if taken < BATCH {
-                self.arrivals.try_recv().ok()
-            } else {
-                None
-            };
         }
         let now = self.now();
         self.endpoint.on_timeout(now);
         self.send();
-        failed
+        Ok(())
     }
 
-    fn send(&mut self) {
+    // Hands the endpoint what arrived; true when there was anything.
+    fn receive(&mut self) -> io::Result<bool> {
+        let mut any = false;
+        for number in 0..self.sockets.len() {
+            for _ in 0..BATCH {
+                match self.sockets[number].udp.recv_from(&mut self.incoming) {
+                    Ok((n, from)) => {
+                        any = true;
+                        let now = self.now();
+                        self.endpoint
+                            .receive(now, number as u32, address(from), &mut self.incoming[..n]);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    // Windows tells what became of an earlier datagram: a closed port (WSAECONNRESET)
+                    // or an expired TTL (WSAENETRESET).
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset || e.raw_os_error() == Some(10052) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(any)
+    }
+
+    // True when there may be more.
+    fn send(&mut self) -> bool {
         // Where the run goes, and the size of all its datagrams but the last.
         let mut goes = None;
         let mut size = 0;
@@ -201,11 +156,12 @@ impl<C: Crypto> Driver<C> {
             }
             goes = next;
             if next.is_none() {
-                return;
+                return false;
             }
             self.run.extend_from_slice(&self.out);
         }
         self.send_run(goes, size);
+        true
     }
 
     fn send_run(&mut self, goes: Option<(u32, Address)>, size: usize) {
@@ -216,18 +172,5 @@ impl<C: Crypto> Driver<C> {
             }
         }
         self.run.clear();
-    }
-}
-
-impl<C: Crypto> Drop for Driver<C> {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        // Frees a reading thread that waits for room in the queue.
-        self.arrivals = sync_channel(1).1;
-        for socket in &mut self.sockets {
-            if let Some(reader) = socket.reader.take() {
-                let _ = reader.join();
-            }
-        }
     }
 }

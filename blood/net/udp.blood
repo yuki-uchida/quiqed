@@ -102,16 +102,13 @@ pub fn Driver.step<C: quiqed.engine.crypto.Crypto>(
         .Some(t) => std.num.min(t, until),
         .None => until,
     }
-    let wait: Option<u64> = if more || d.endpoint.events.len() > 0 || wake <= now {
-        .Some(0)
-    } else if wake == std.u64.MAX {
-        .None
-    } else {
-        .Some((wake - now).saturating_mul(1000))
+    // Asking the system what arrived costs more than reading, so it is asked only when it has to wait.
+    if !d.drain()? && !more && d.endpoint.events.len() == 0 && wake > now {
+        let wait: Option<u64> = if wake == std.u64.MAX { .None } else { .Some((wake - now).saturating_mul(1000)) }
+        // Which socket woke it does not matter: every socket is read, and an empty one says so.
+        let _ = std.sys.Poll.wait(mut d.poller, mut d.ready, wait)?
+        let _ = d.drain()?
     }
-    // Which socket woke it does not matter: every socket is read, and an empty one says so.
-    let _ = std.sys.Poll.wait(mut d.poller, mut d.ready, wait)?
-    d.drain()?
     let after = d.now()
     if d.endpoint.timeout() is .Some(t) {
         if t <= after {
@@ -189,10 +186,11 @@ priv fn Driver.send<C: quiqed.engine.crypto.Crypto>(
     d.bound[at].cut = cut
 }
 
-// Hands the endpoint up to a burst of datagrams from each socket.
+// Hands the endpoint up to a burst of datagrams from each socket; true when there were any.
 priv fn Driver.drain<C: quiqed.engine.crypto.Crypto>(
     mut d: Driver<C>,
-) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let any = false
     let number: u32 = 0
     for fd in d.sockets {
         let taken: u64 = 0
@@ -202,6 +200,7 @@ priv fn Driver.drain<C: quiqed.engine.crypto.Crypto>(
             let got = try std.sys.Net.recv_from(fd, mut d.incoming, DATAGRAM_MAX)
             match got {
                 .Ok(info) => {
+                    any = true
                     let now = d.now()
                     d.endpoint.receive(now, number, from_socket(info.addr), mut d.incoming.slice_mut(0, info.len))
                 }
@@ -217,6 +216,7 @@ priv fn Driver.drain<C: quiqed.engine.crypto.Crypto>(
         }
         number += 1
     }
+    any
 }
 
 // Windows can report on a later read that a datagram of ours reached nobody.
