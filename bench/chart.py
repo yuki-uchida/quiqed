@@ -306,7 +306,7 @@ def lines(path):
 
 
 def where(entry):
-    return f"測った日 {entry['measured'][:10]}、{entry['machine']}。測っている間、ほかのプログラムがCPUの{entry['others_load']:.0%}を使っていた。"
+    return f"測った日 {entry['measured'][:10]}、{entry['machine']}。ほかのプログラムが使ったCPUは、測った回の4分の3で{entry['others_load']:.0%}以下だった。"
 
 
 def files(log):

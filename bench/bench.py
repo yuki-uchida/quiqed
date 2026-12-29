@@ -24,7 +24,7 @@ import tempfile
 import winreg
 from datetime import datetime, timezone
 from pathlib import Path
-from statistics import median
+from statistics import median, quantiles
 
 BENCH = Path(__file__).resolve().parent
 sys.path[:0] = [str(BENCH.parent), str(BENCH.parent / "interop")]
@@ -40,7 +40,7 @@ SAMPLE = 0.6
 KINDS = {"bulk": 16 << 20, "requests": 1000, "connections": 20}
 SMALL = 1000
 TIMEOUT = 60
-# The most of the computer that others may have used for a result to be kept.
+# The most of the computer that others may have used in three quarters of the samples for a result to be kept.
 BUSY = 0.3
 
 
@@ -176,7 +176,8 @@ def sample(program, kind, amount, folder):
 
 
 def compare(programs, folder, rounds):
-    """The samples of every program for each kind of work, and the share of the computer that others used."""
+    """The samples of every program for each kind of work, and the share of the computer that others used: in a
+    quarter of the samples it was more."""
     samples, others = {}, []
     for kind, least in KINDS.items():
         taken, amounts = samples.setdefault(kind, {}), {}
@@ -198,7 +199,7 @@ def compare(programs, folder, rounds):
                 *result, share = sample(programs[name], kind, amounts[name], folder)
                 taken[name].append([amounts[name], *(round(value, 4) for value in result)])
                 others.append(share)
-    return samples, round(median(others), 2)
+    return samples, round(quantiles(others)[2], 2)
 
 
 def measured(options):
@@ -252,11 +253,11 @@ def releases(options):
 
 def refuse_busy(entry, options):
     if entry["others_load"] > BUSY and not options.busy:
-        sys.exit(f"not kept: others used {entry['others_load']:.0%} of the computer. Measure again, or keep it with --busy")
+        sys.exit(f"not kept: others used {entry['others_load']:.0%} of the computer or more in a quarter of the samples. Measure again, or keep it with --busy")
 
 
 def report(entry):
-    print(f"{entry['machine']}, others used {entry['others_load']:.0%} of the computer")
+    print(f"{entry['machine']}, others used up to {entry['others_load']:.0%} of the computer in three quarters of the samples")
     for kind, taken in entry["samples"].items():
         print(f"\n{chart.KINDS[kind].title} ({chart.KINDS[kind].unit})")
         for name, runs in taken.items():
