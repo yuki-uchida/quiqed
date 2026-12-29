@@ -1,14 +1,16 @@
 // Receiving side of the connection engine: open packets, handle frames, feed
 // loss recovery and the handshake.
 use super::connection::*;
+use super::connection_send::reset_route;
 use super::crypto::{Crypto, Level, Side};
 use super::frames::{self, Frame};
 use super::mtu::Mtu;
-use super::packet::{self, PacketType};
+use super::packet::{self, PacketType, RETRY_TAG_LEN};
 use super::params::{self};
 use super::path_frames::{self, PathFrame};
 use super::ranges::RangeSet;
 use super::recovery::{persistent_congestion, Rtt};
+use super::retry::{self, MAX_TOKEN};
 
 // RFC 9000 section 10.3: no datagram shorter than this is a stateless reset.
 const MIN_RESET_LEN: usize = 21;
@@ -76,6 +78,12 @@ impl<C: Crypto> Connection<C> {
                 PacketType::VersionNegotiation if pstart == 0 => {
                     let versions = 7 + header.dcid.len() + header.scid.len();
                     self.on_version_negotiation(header.dcid, header.scid, &datagram[versions..]);
+                    break;
+                }
+                PacketType::Retry if pstart == 0 => {
+                    if header.dcid == self.ids.local.as_slice() {
+                        self.on_retry(now, header.scid, header.token, datagram);
+                    }
                     break;
                 }
                 _ => {
@@ -179,6 +187,7 @@ impl<C: Crypto> Connection<C> {
     fn on_version_negotiation(&mut self, dcid: &[u8], scid: &[u8], versions: &[u8]) {
         if self.side != Side::Client
             || self.stats.received_packets > 0
+            || self.ids.retry.is_some()
             || dcid != self.ids.local.as_slice()
             || scid != self.ids.original.as_slice()
             || versions.is_empty()
@@ -190,6 +199,50 @@ impl<C: Crypto> Connection<C> {
         self.events
             .push_back(Event::Closed(Reason::VersionMismatch));
         self.events.push_back(Event::Drained);
+    }
+
+    // RFC 9000 section 17.2.5.2: the server wants to see that we get what it sends to our address. Only the first
+    // Retry counts, and none after a packet of the server. Whoever saw our first Initial can forge this, too.
+    fn on_retry(&mut self, now: u64, scid: &[u8], token: &[u8], packet: &[u8]) {
+        if self.side != Side::Client
+            || self.stats.received_packets > 0
+            || self.ids.retry.is_some()
+            || scid == self.ids.original.as_slice()
+            || token.is_empty()
+            || token.len() > MAX_TOKEN
+        {
+            return;
+        }
+        let (packet, tag) = packet.split_at(packet.len() - RETRY_TAG_LEN);
+        // Neither the packet nor its tag is a secret, so the comparison may take any time.
+        let right = C::retry_tag(&retry::signed(&self.ids.original, packet));
+        if right.map_or(true, |right| right != tag) {
+            return;
+        }
+        self.tls.restart(scid);
+        self.ids.retry = Some(scid.to_vec());
+        self.token = token.to_vec();
+        self.last_activity = now;
+        self.sent_since_recv = false;
+        // The server has forgotten what we sent. It all goes out again, in packets with new numbers.
+        let mut sent = Vec::new();
+        let mut repeated = false;
+        if let Some(space) = &mut self.initial {
+            sent = space.sent.take_all();
+            repeated = space.pto_count > 0;
+            space.pto_count = 0;
+        }
+        if let Some(p) = self.paths.get_mut(&0) {
+            let route = p.route;
+            reset_route(p, route, &self.config);
+            // RFC 9002 section 6.2.2. Nothing tells which of several packets was answered.
+            if let (Some(first), false) = (sent.first(), repeated) {
+                p.rtt.update(now.saturating_sub(first.time), 0);
+            }
+        }
+        for packet in sent {
+            self.requeue_records(&packet.payload.records);
+        }
     }
 
     // Checks that a header belongs to this connection without changing any
@@ -210,7 +263,7 @@ impl<C: Crypto> Connection<C> {
         }
         if level == Level::Initial
             && self.side == Side::Server
-            && dcid == self.ids.original.as_slice()
+            && dcid == self.ids.retry.as_ref().unwrap_or(&self.ids.original).as_slice()
         {
             return Some(0);
         }
@@ -1056,7 +1109,7 @@ impl<C: Crypto> Connection<C> {
                 .original_dcid
                 .as_ref()
                 .ok_or(TRANSPORT_PARAMETER_ERROR)?;
-            if original != &self.ids.original || peer.retry_source_cid.is_some() {
+            if original != &self.ids.original || peer.retry_source_cid != self.ids.retry {
                 return Err(TRANSPORT_PARAMETER_ERROR);
             }
         }

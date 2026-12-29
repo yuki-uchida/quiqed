@@ -9,8 +9,8 @@ fn id(seed: u8) -> Vec<u8> {
 }
 
 fn pair(client_config: Config, server_config: Config, server_hello_len: u64) -> (Connection<quiqed.engine.fake_crypto.FakeCrypto>, Connection<quiqed.engine.fake_crypto.FakeCrypto>) {
-    let client_ids = Ids { local: id(1), original: id(2), peer: .None }
-    let server_ids = Ids { local: id(3), original: id(2), peer: .Some(id(1)) }
+    let client_ids = Ids { local: id(1), original: id(2), retry: .None, peer: .None }
+    let server_ids = Ids { local: id(3), original: id(2), retry: .None, peer: .Some(id(1)) }
     let cp = quiqed.engine.params.encode(client_config.params_for(.Client, client_ids))
     let sp = quiqed.engine.params.encode(server_config.params_for(.Server, server_ids))
     let cc = quiqed.engine.fake_crypto.FakeCrypto.new(.Client, move cp, client_ids.original.view_of(), 7)
@@ -60,6 +60,51 @@ test "a long ServerHello costs no packet" {
     exchange(mut client, mut server, mut now, 1_000_000, 5_000, 5_000, 0)
     assert client.handshake_complete && server.handshake_complete
     assert server.stats().lost_packets == 0
+}
+
+// RFC 9000 section 7.3: the server repeats in its parameters which connection IDs led to it. So a client
+// notices a Retry that somebody else sent, and one that somebody kept from it.
+test "a Retry that the server does not confirm ends the handshake" {
+    let cases: [(bool, u8, u8, bool); 6] = [
+        (true, 2, 6, true),
+        (true, 2, 0, false),
+        (true, 2, 7, false),
+        (true, 6, 6, false),
+        (false, 2, 0, true),
+        (false, 2, 6, false),
+    ]
+    for (asked, original, retry, fine) in cases {
+        let (client, _) = pair(Config.new(), Config.new(), 0)
+        let out: Vec<u8> = Vec.new()
+        if asked {
+            assert client.transmit(0, mut out).is_some()
+            for (dcid, taken) in [(8u8, false), (1u8, true)] {
+                let packet = quiqed.engine.retry.write(id(2), id(dcid), id(6), b"token", { d => quiqed.engine.fake_crypto.FakeCrypto.retry_tag(d) })
+                client.receive(0, 0, mut packet)
+                assert client.ids.retry.is_some() == taken
+            }
+        }
+        let claimed = Ids {
+            local: id(3),
+            original: id(original),
+            retry: if retry == 0 { .None } else { .Some(id(retry)) },
+            peer: .Some(id(1)),
+        }
+        let params = quiqed.engine.params.encode(Config.new().params_for(.Server, claimed))
+        let to = if asked { id(6) } else { id(2) }
+        let crypto = quiqed.engine.fake_crypto.FakeCrypto.new(.Server, move params, to.view_of(), 7)
+        let ids = Ids { local: id(3), original: id(2), retry: if asked { .Some(id(6)) } else { .None }, peer: .Some(id(1)) }
+        let server = Connection.server(Config.new(), move crypto, move ids, 0, 0)
+        assert client.transmit(0, mut out).is_some()
+        server.receive(0, 0, mut out)
+        while server.transmit(0, mut out).is_some() { client.receive(0, 0, mut out) }
+        assert client.handshake_complete == fine
+        let code: Option<u64> = .None
+        while client.event() is .Some(event) {
+            if event is .Closed(.Local(close)) { code = .Some(close.code) }
+        }
+        assert code == (if fine { Option<u64>.None } else { .Some(0x8) })
+    }
 }
 
 // With large datagrams, three times the client's first one may be less than one of the server's.

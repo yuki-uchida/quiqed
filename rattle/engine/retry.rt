@@ -1,0 +1,89 @@
+// Retry packets and what a server puts into their tokens (RFC 9000 sections 8.1.2 and 17.2.5).
+use super::packet::{self, RETRY_TAG_LEN};
+
+// A longer token leaves too little of an Initial packet for the handshake.
+pub const MAX_TOKEN: usize = 1000;
+const MAC_LEN: usize = 32;
+const FIXED: usize = 8 + 16 + 2;
+
+// What the server has to know again when the client comes back. The client knows all of it, so it is not
+// hidden, only protected against changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Token {
+    // The connection ID that the client chose for its first packet.
+    pub original: Vec<u8>,
+    pub ip: [u8; 16],
+    pub port: u16,
+    pub expires: u64,
+}
+
+// A token is worth something only together with the connection ID of its Retry packet.
+fn bound(scid: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut out = vec![scid.len() as u8];
+    out.extend_from_slice(scid);
+    out.extend_from_slice(body);
+    out
+}
+
+// The bytes of a token. `mac` is a hash with a key that only the server has, and `scid` the connection ID that
+// the client has to use from now on.
+pub fn seal(token: &Token, scid: &[u8], mac: impl Fn(&[u8]) -> [u8; MAC_LEN]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&token.expires.to_be_bytes());
+    out.extend_from_slice(&token.ip);
+    out.extend_from_slice(&token.port.to_be_bytes());
+    out.extend_from_slice(&token.original);
+    let mac = mac(&bound(scid, &out));
+    out.extend_from_slice(&mac);
+    out
+}
+
+// What `seal` was given for an Initial packet to `dcid`, or None if these bytes did not come from it.
+pub fn open(bytes: &[u8], dcid: &[u8], mac: impl Fn(&[u8]) -> [u8; MAC_LEN]) -> Option<Token> {
+    let end = bytes.len().checked_sub(MAC_LEN)?;
+    let (body, given) = bytes.split_at(end);
+    if body.len() < FIXED || body.len() > FIXED + packet::MAX_CID_LEN {
+        return None;
+    }
+    // Compared without an early exit, so that timing tells nothing about the right one.
+    let mut difference = 0;
+    for (a, b) in mac(&bound(dcid, body)).iter().zip(given) {
+        difference |= a ^ b;
+    }
+    if difference != 0 {
+        return None;
+    }
+    let mut expires = [0u8; 8];
+    let mut ip = [0u8; 16];
+    expires.copy_from_slice(&body[..8]);
+    ip.copy_from_slice(&body[8..24]);
+    Some(Token {
+        original: body[FIXED..].to_vec(),
+        ip,
+        port: (body[24] as u16) << 8 | body[25] as u16,
+        expires: u64::from_be_bytes(expires),
+    })
+}
+
+// The Retry Pseudo-Packet of RFC 9001 section 5.8, which the tag protects: a Retry packet without its tag,
+// behind the connection ID that it answers.
+pub fn signed(original: &[u8], packet: &[u8]) -> Vec<u8> {
+    bound(original, packet)
+}
+
+// A whole Retry packet to a client that calls itself `dcid` and sent its first packet to `original`. `tag`
+// computes the Retry Integrity Tag.
+pub fn write(
+    original: &[u8],
+    dcid: &[u8],
+    scid: &[u8],
+    token: &[u8],
+    tag: impl Fn(&[u8]) -> Option<[u8; RETRY_TAG_LEN]>,
+) -> Option<Vec<u8>> {
+    let mut out = vec![0; 7 + dcid.len() + scid.len() + token.len() + RETRY_TAG_LEN];
+    packet::write_retry(&mut out, dcid, scid, token, &[0; RETRY_TAG_LEN]).ok()?;
+    let end = out.len() - RETRY_TAG_LEN;
+    let tag = tag(&signed(original, &out[..end]))?;
+    out[end..].copy_from_slice(&tag);
+    Some(out)
+}

@@ -30,6 +30,7 @@ const MASK_DOMAIN: u64 = 0x4D41_534B_444F_0007;
 const PATH_DOMAIN: u64 = 0x5041_5448_444F_0008;
 const PN_DOMAIN: u64 = 0x504E00_444F_4D00_09;
 const RNG_DOMAIN: u64 = 0x524E_4744_4F4D_000A;
+const RETRY_DOMAIN: u64 = 0x5245_5452_5900_000B;
 const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
 
 fn mix(x: u64) -> u64 {
@@ -233,6 +234,15 @@ pub struct FakeCrypto {
     buf_one_rtt: Vec<u8>,
 }
 
+fn initial_keys(side: Side, dcid: &[u8]) -> DirKeys {
+    let local_dir = dir_of(side);
+    let seed = hash_bytes(dcid, INITIAL_DOMAIN);
+    DirKeys {
+        local: derive_key(seed, LEVEL_INITIAL, local_dir, 0),
+        remote: derive_key(seed, LEVEL_INITIAL, 1 - local_dir, 0),
+    }
+}
+
 impl FakeCrypto {
     pub fn new(side: Side, params: Vec<u8>, initial_dcid: &[u8], seed: u64) -> Self {
         let side_tag = match side {
@@ -251,13 +261,6 @@ impl FakeCrypto {
             }
             blocks += 1;
         }
-        let local_dir = dir_of(side);
-        let remote_dir = 1 - local_dir;
-        let initial_seed = hash_bytes(initial_dcid, INITIAL_DOMAIN);
-        let initial = DirKeys {
-            local: derive_key(initial_seed, LEVEL_INITIAL, local_dir, 0),
-            remote: derive_key(initial_seed, LEVEL_INITIAL, remote_dir, 0),
-        };
         let (client_random, server_random) = match side {
             Side::Client => (own_random.clone(), Vec::new()),
             Side::Server => (Vec::new(), own_random.clone()),
@@ -277,7 +280,7 @@ impl FakeCrypto {
             server_random,
             hello_seed: 0,
             peer_params: None,
-            initial: Some(initial),
+            initial: Some(initial_keys(side, initial_dcid)),
             handshake: None,
             one_rtt: None,
             stage: 0,
@@ -590,6 +593,30 @@ impl Crypto for FakeCrypto {
             Level::Handshake => self.handshake.is_some(),
             Level::OneRtt => self.one_rtt.is_some(),
         }
+    }
+
+    // Anyone can compute it, as with the fixed key of RFC 9001 section 5.8.
+    fn retry_tag(signed: &[u8]) -> Option<[u8; 16]> {
+        let first = hash_bytes(signed, RETRY_DOMAIN);
+        let mut out = [0; 16];
+        out[..8].copy_from_slice(&first.to_le_bytes());
+        out[8..].copy_from_slice(&mix(first).to_le_bytes());
+        Some(out)
+    }
+
+    // Not hard to forge, but nobody does so by chance.
+    fn token_mac(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
+        let mut hash = hash_bytes(data, hash_bytes(key, RETRY_DOMAIN));
+        let mut out = [0; 32];
+        for part in out.chunks_mut(8) {
+            part.copy_from_slice(&hash.to_le_bytes());
+            hash = mix(hash);
+        }
+        out
+    }
+
+    fn restart(&mut self, dcid: &[u8]) {
+        self.initial = Some(initial_keys(self.side, dcid));
     }
 
     fn discard(&mut self, level: Level) {

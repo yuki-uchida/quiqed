@@ -30,6 +30,7 @@ const MASK_DOMAIN: u64 = 0x4D41534B444F0007
 const PATH_DOMAIN: u64 = 0x50415448444F0008
 const PN_DOMAIN: u64 = 0x504E00444F4D0009
 const RNG_DOMAIN: u64 = 0x524E47444F4D000A
+const RETRY_DOMAIN: u64 = 0x524554525900000B
 const GOLDEN: u64 = 0x9E3779B97F4A7C15
 
 priv fn mix(x: u64) -> u64 {
@@ -263,6 +264,15 @@ pub struct FakeCrypto {
     buf_one_rtt: Vec<u8>
 }
 
+priv fn initial_keys(side: quiqed.engine.crypto.Side, dcid: [u8]) -> DirKeys {
+    let local_dir = dir_of(side)
+    let seed = hash_bytes(dcid, INITIAL_DOMAIN)
+    DirKeys {
+        local: derive_key(seed, LEVEL_INITIAL, local_dir, 0),
+        remote: derive_key(seed, LEVEL_INITIAL, 1 - local_dir, 0),
+    }
+}
+
 pub fn FakeCrypto.new(
     side: quiqed.engine.crypto.Side,
     move params: Vec<u8>,
@@ -284,13 +294,6 @@ pub fn FakeCrypto.new(
             k += 1
         }
         blocks += 1
-    }
-    let local_dir = dir_of(side)
-    let remote_dir = 1 - local_dir
-    let initial_seed = hash_bytes(initial_dcid, INITIAL_DOMAIN)
-    let initial = DirKeys {
-        local: derive_key(initial_seed, LEVEL_INITIAL, local_dir, 0),
-        remote: derive_key(initial_seed, LEVEL_INITIAL, remote_dir, 0),
     }
     let client_random: Vec<u8> = Vec.new()
     let server_random: Vec<u8> = Vec.new()
@@ -314,7 +317,7 @@ pub fn FakeCrypto.new(
         server_random,
         hello_seed: 0,
         peer_params: .None,
-        initial: .Some(initial),
+        initial: .Some(initial_keys(side, initial_dcid)),
         handshake: .None,
         one_rtt: .None,
         stage: 0,
@@ -657,6 +660,33 @@ impl quiqed.engine.crypto.Crypto for FakeCrypto {
             .Handshake => s.handshake.is_some(),
             .OneRtt => s.one_rtt.is_some(),
         }
+    }
+
+    // Anyone can compute it, as with the fixed key of RFC 9001 section 5.8.
+    fn retry_tag(signed: [u8]) -> [u8; 16] {
+        let first = hash_bytes(signed, RETRY_DOMAIN)
+        let second = mix(first)
+        let out = [0u8; 16]
+        for i: u64 in 0..8 {
+            out[i] = (first >> (8 * i)).to_u8()
+            out[8 + i] = (second >> (8 * i)).to_u8()
+        }
+        out
+    }
+
+    // Not hard to forge, but nobody does so by chance.
+    fn token_mac(key: [u8; 32], data: [u8]) -> [u8; 32] {
+        let hash = hash_bytes(data, hash_bytes(key[..], RETRY_DOMAIN))
+        let out = [0u8; 32]
+        for part: u64 in 0..4 {
+            for i: u64 in 0..8 { out[8 * part + i] = (hash >> (8 * i)).to_u8() }
+            hash = mix(hash)
+        }
+        out
+    }
+
+    fn restart(mut s: Self, dcid: [u8]) {
+        s.initial = .Some(initial_keys(s.side, dcid))
     }
 
     fn discard(mut s: Self, level: quiqed.engine.crypto.Level) {

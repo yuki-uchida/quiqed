@@ -2,9 +2,10 @@
 // same seeded LCG as the other trace groups. Ported line for line to
 // blood/trace/connection.blood.
 use super::connection::{Close, Config, Connection, DatagramError, Event, Ids, PathStats, Reason, Stats};
-use super::crypto::Side;
+use super::crypto::{Crypto, Side};
 use super::fake_crypto::FakeCrypto;
 use super::params;
+use super::retry;
 use super::streams::{self, StreamEvent};
 use super::Lcg;
 use super::{put_bool, put_hex, put_opt_u64, put_u64};
@@ -425,6 +426,8 @@ struct RunSpec {
     limit0: u64,
     limit1: u64,
     shrink: Option<(u64, u64)>,
+    // When a Retry packet arrives, before the server knows the client. 0 for none.
+    retry_at: u64,
 }
 
 fn spec_for(index: u64) -> RunSpec {
@@ -491,6 +494,7 @@ fn spec_for(index: u64) -> RunSpec {
         limit0: 0,
         limit1: 0,
         shrink: None,
+        retry_at: 0,
     };
     if kind == 0 {
         s.window = if round % 2 == 0 { 1024 } else { 1 << 20 };
@@ -767,6 +771,17 @@ fn spec_for(index: u64) -> RunSpec {
         s.bw1 = 1_000_000;
         s.late = Some((600_000, 900_000, 60_000));
         s.until = 2_000_000;
+    } else if kind >= 39 {
+        // The server asks for a proof of the address first, before or after the client has repeated itself.
+        s.retry_at = if kind == 39 { 40_000 } else { 700_000 };
+        s.max_paths = 2;
+        s.loss0 = 15;
+        s.jitter0 = 5_000;
+        s.app_interval = 40_000;
+        s.write_chunk = 10_000;
+        s.bidi_len = 100_000;
+        s.uni_len = 50_000;
+        s.until = 3_000_000;
     } else if kind >= 31 {
         // Links that carry datagrams of some sizes only. Both sides look for the largest, and every other
         // DATAGRAM frame fills one.
@@ -1809,14 +1824,17 @@ fn run_one(out: &mut String, lcg: &mut Lcg, index: u64) {
     put_u64(out, spec.packet_threshold);
     out.push('\n');
     let seed = lcg.full();
+    let renamed = if spec.retry_at > 0 { Some(cid_of(4, 8)) } else { None };
     let client_ids = Ids {
         local: cid_of(1, 8),
         original: cid_of(2, 8),
+        retry: None,
         peer: None,
     };
     let server_ids = Ids {
         local: cid_of(3, 8),
         original: cid_of(2, 8),
+        retry: renamed.clone(),
         peer: Some(cid_of(1, 8)),
     };
     let client_config = make_config(&spec);
@@ -1824,7 +1842,7 @@ fn run_one(out: &mut String, lcg: &mut Lcg, index: u64) {
     let cp = client_config.params_for(Side::Client, &client_ids);
     let sp = server_config.params_for(Side::Server, &server_ids);
     let cc = FakeCrypto::new(Side::Client, params::encode(&cp), &client_ids.original, seed);
-    let sc = FakeCrypto::new(Side::Server, params::encode(&sp), &server_ids.original, seed);
+    let sc = FakeCrypto::new(Side::Server, params::encode(&sp), renamed.as_ref().unwrap_or(&server_ids.original), seed);
     let mut client = Connection::client(client_config, cc, client_ids, 0, 0);
     let mut server = Connection::server(server_config, sc, server_ids, 0, 0);
     let mut net = Net::new(&spec);
@@ -1835,6 +1853,20 @@ fn run_one(out: &mut String, lcg: &mut Lcg, index: u64) {
     let mut now = 0u64;
     log_timeout(out, now, false, &client, &mut c_log);
     log_timeout(out, now, true, &server, &mut s_log);
+    if let Some(scid) = renamed {
+        let mut lost = Vec::new();
+        while client.transmit(now, &mut lost).is_some() {}
+        now = spec.retry_at;
+        if client.timeout().map_or(false, |at| at <= now) {
+            client.on_timeout(now);
+            while client.transmit(now, &mut lost).is_some() {}
+        }
+        let tag = FakeCrypto::retry_tag;
+        let mut packet = retry::write(&cid_of(2, 8), &cid_of(1, 8), &scid, &[7; 90], tag).unwrap_or(Vec::new());
+        recv_print(out, now, false, 0, &packet);
+        client.receive(now, 0, &mut packet);
+        log_timeout(out, now, false, &client, &mut c_log);
+    }
     let mut next_app = 1u64;
     let mut choice = Choice { held: 0, took: 0 };
     let mut guard = 0u64;
@@ -2010,7 +2042,7 @@ fn run_one(out: &mut String, lcg: &mut Lcg, index: u64) {
 
 pub fn trace_connection(out: &mut String, lcg: &mut Lcg) {
     let mut index = 0u64;
-    while index < 72 {
+    while index < 74 {
         run_one(out, lcg, index);
         index += 1;
     }

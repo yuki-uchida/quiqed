@@ -94,7 +94,7 @@ fn initial() -> Result<Suite> {
     Ok(suite.tls13().and_then(|s| s.quic_suite()).ok_or("no QUIC in rustls")?)
 }
 
-async fn server(provider: Arc<CryptoProvider>, listen: SocketAddr, certificates: &str, key: &str, paths: u32) -> Result<()> {
+async fn server(provider: Arc<CryptoProvider>, listen: SocketAddr, certificates: &str, key: &str, paths: u32, retry: bool) -> Result<()> {
     let chain = certificates.split(',').map(|path| Ok(CertificateDer::from(std::fs::read(path)?))).collect::<Result<Vec<_>>>()?;
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -112,6 +112,12 @@ async fn server(provider: Arc<CryptoProvider>, listen: SocketAddr, certificates:
     let block = Arc::new(pattern());
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
+            if retry && incoming.may_retry() {
+                if let Err(error) = incoming.retry() {
+                    eprintln!("retry: {error}");
+                }
+                continue;
+            }
             let block = block.clone();
             tokio::spawn(async move {
                 let connection = match incoming.await {
@@ -217,9 +223,11 @@ async fn run(mut args: Vec<String>) -> Result<()> {
     while args.iter().any(|arg| arg == "--local") {
         locals.push(option(&mut args, "--local").parse::<SocketAddr>()?);
     }
+    let retry = args.iter().any(|arg| arg == "--retry");
+    args.retain(|arg| arg != "--retry");
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
-        ["server", listen, certificates, key] => server(provider, listen.parse()?, certificates, key, paths).await,
+        ["server", listen, certificates, key] => server(provider, listen.parse()?, certificates, key, paths, retry).await,
         ["client", address, name, root, streams, size] => {
             client(provider, address.parse()?, name, root, streams.parse()?, size.parse()?, times, &locals).await
         }

@@ -477,6 +477,8 @@ priv struct ConnRunSpec {
     limit0: u64
     limit1: u64
     shrink: Option<(u64, u64)>
+    // When a Retry packet arrives, before the server knows the client. 0 for none.
+    retry_at: u64
 }
 
 priv fn conn_spec_for(index: u64) -> ConnRunSpec {
@@ -543,6 +545,7 @@ priv fn conn_spec_for(index: u64) -> ConnRunSpec {
         limit0: 0,
         limit1: 0,
         shrink: .None,
+        retry_at: 0,
     }
     if kind == 0 {
         s.window = if round % 2 == 0 { 1024 } else { 1 << 20 }
@@ -819,6 +822,17 @@ priv fn conn_spec_for(index: u64) -> ConnRunSpec {
         s.bw1 = 1_000_000
         s.late = .Some((600_000, 900_000, 60_000))
         s.until = 2_000_000
+    } else if kind >= 39 {
+        // The server asks for a proof of the address first, before or after the client has repeated itself.
+        s.retry_at = if kind == 39 { 40_000 } else { 700_000 }
+        s.max_paths = 2
+        s.loss0 = 15
+        s.jitter0 = 5_000
+        s.app_interval = 40_000
+        s.write_chunk = 10_000
+        s.bidi_len = 100_000
+        s.uni_len = 50_000
+        s.until = 3_000_000
     } else if kind >= 31 {
         // Links that carry datagrams of some sizes only. Both sides look for the largest, and every other
         // DATAGRAM frame fills one.
@@ -1977,11 +1991,13 @@ priv fn conn_run_one(mut t: Trace, index: u64) {
     let client_ids = quiqed.engine.connection.Ids {
         local: conn_cid_of(1, 8),
         original: conn_cid_of(2, 8),
+        retry: .None,
         peer: .None,
     }
     let server_ids = quiqed.engine.connection.Ids {
         local: conn_cid_of(3, 8),
         original: conn_cid_of(2, 8),
+        retry: if spec.retry_at > 0 { .Some(conn_cid_of(4, 8)) } else { .None },
         peer: .Some(conn_cid_of(1, 8)),
     }
     let client_config = conn_make_config(spec)
@@ -1991,7 +2007,8 @@ priv fn conn_run_one(mut t: Trace, index: u64) {
     let cp_wire = quiqed.engine.params.encode(cp)
     let sp_wire = quiqed.engine.params.encode(sp)
     let cc = quiqed.engine.fake_crypto.FakeCrypto.new(.Client, move cp_wire, client_ids.original.view_of(), seed)
-    let sc = quiqed.engine.fake_crypto.FakeCrypto.new(.Server, move sp_wire, server_ids.original.view_of(), seed)
+    let first = conn_cid_of(if spec.retry_at > 0 { 4 } else { 2 }, 8)
+    let sc = quiqed.engine.fake_crypto.FakeCrypto.new(.Server, move sp_wire, first.view_of(), seed)
     let client = quiqed.engine.connection.Connection.client(move client_config, move cc, move client_ids, 0, 0)
     let server = quiqed.engine.connection.Connection.server(move server_config, move sc, move server_ids, 0, 0)
     let net = conn_net_new(spec)
@@ -2002,6 +2019,24 @@ priv fn conn_run_one(mut t: Trace, index: u64) {
     let now = 0u64
     conn_log_timeout(mut t, now, false, client, mut c_log)
     conn_log_timeout(mut t, now, true, server, mut s_log)
+    if spec.retry_at > 0 {
+        let lost: Vec<u8> = Vec.new()
+        while client.transmit(now, mut lost).is_some() {}
+        now = spec.retry_at
+        let late = match client.timeout() {
+            .Some(at) => at <= now,
+            .None => false,
+        }
+        if late {
+            client.on_timeout(now)
+            while client.transmit(now, mut lost).is_some() {}
+        }
+        let token: Vec<u8> = Vec.filled(90, 7u8)
+        let packet = quiqed.engine.retry.write(conn_cid_of(2, 8).view_of(), conn_cid_of(1, 8).view_of(), first.view_of(), token.view_of(), { d => quiqed.engine.fake_crypto.FakeCrypto.retry_tag(d) })
+        conn_print_recv(mut t, now, false, 0, packet.len(), conn_fnv_update(conn_fnv_init(), packet.view_of()))
+        client.receive(now, 0, mut packet)
+        conn_log_timeout(mut t, now, false, client, mut c_log)
+    }
     let next_app = 1u64
     let choice = ConnChoice { held: 0, took: 0 }
     let guard: u64 = 0
@@ -2182,7 +2217,7 @@ priv fn conn_run_one(mut t: Trace, index: u64) {
 
 pub fn Trace.trace_connection(mut t: Trace) {
     let index: u64 = 0
-    while index < 72 {
+    while index < 74 {
         conn_run_one(mut t, index)
         index += 1
     }

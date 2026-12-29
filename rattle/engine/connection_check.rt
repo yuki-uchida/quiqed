@@ -17,6 +17,7 @@ mod params;
 mod path_frames;
 mod ranges;
 mod recovery;
+mod retry;
 mod stream;
 mod streams;
 
@@ -2569,6 +2570,50 @@ fn tokens_from_a_server_are_ignored() {
     assert!(p.client.stats().received_packets == 0);
 }
 
+// RFC 9000 section 7.3: the server repeats in its parameters which connection IDs led to it. So a client
+// notices a Retry that somebody else sent, and one that somebody kept from it.
+fn a_retry_that_the_server_does_not_confirm() {
+    let cases = [
+        (true, 2, Some(6), true),
+        (true, 2, None, false),
+        (true, 2, Some(7), false),
+        (true, 6, Some(6), false),
+        (false, 2, None, true),
+        (false, 2, Some(6), false),
+    ];
+    for (asked, original, retry, fine) in cases {
+        let mut p = pair(535);
+        let mut out = Vec::new();
+        if asked {
+            assert!(p.client.transmit(0, &mut out).is_some());
+            for (dcid, taken) in [(9, false), (1, true)] {
+                let mut packet = retry::write(&cid(2, 8), &cid(dcid, 8), &cid(6, 8), b"token", FakeCrypto::retry_tag).unwrap();
+                p.client.receive(0, 0, &mut packet);
+                assert!(p.client.ids.retry.is_some() == taken);
+            }
+        }
+        let to = if asked { cid(6, 8) } else { cid(2, 8) };
+        let mut ids = connection::Ids {
+            local: cid(3, 8),
+            original: cid(original, 8),
+            retry: retry.map(|seed| cid(seed, 8)),
+            peer: Some(cid(1, 8)),
+        };
+        let claimed = params::encode(&config(535).params_for(crypto::Side::Server, &ids));
+        let crypto = FakeCrypto::new(crypto::Side::Server, claimed, &to, 535);
+        ids.original = cid(2, 8);
+        ids.retry = if asked { Some(to) } else { None };
+        p.server = Connection::server(config(535), crypto, ids, 0, 0);
+        assert!(p.client.transmit(0, &mut out).is_some());
+        p.server.receive(0, 0, &mut out);
+        while p.server.transmit(0, &mut out).is_some() {
+            p.client.receive(0, 0, &mut out);
+        }
+        assert!(p.client.handshake_complete == fine);
+        assert!(local_close(&mut p.client) == if fine { None } else { Some(0x8) });
+    }
+}
+
 // Type 0x30 has no length field, so the largest frame holds more data.
 fn largest_datagram_frame() {
     for (len, refused) in [(99, false), (100, true)] {
@@ -2814,6 +2859,7 @@ fn main() {
     a_level_that_was_left_has_no_more_bytes();
     discarding_keys_ends_the_backoff();
     tokens_from_a_server_are_ignored();
+    a_retry_that_the_server_does_not_confirm();
     largest_datagram_frame();
     datagram_that_no_longer_fits();
     path_response_follows_the_challenge();

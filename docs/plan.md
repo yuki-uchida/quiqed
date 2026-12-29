@@ -59,6 +59,6 @@
 上から順に進める。
 
 1. 速さ。手順は[スキル](../.agents/skills/tune-performance/SKILL.md)、記録は[bench/](../bench/README.md)。
-2. まだない機能: ECN、Retry、0-RTT。
+2. まだない機能: ECN、0-RTT。
 3. Windows x86-64以外での確認。OSに頼るのは`rattle/net/`の`random`、`segments`、`wait`と、`blood/net/segments`だけ。
 4. 暗号の専門家による監査。それまでは本番に使わない。

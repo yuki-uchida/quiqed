@@ -22,6 +22,7 @@ mod engine {
     pub mod path_frames;
     pub mod ranges;
     pub mod recovery;
+    pub mod retry;
     pub mod stream;
     pub mod streams;
 }
@@ -30,11 +31,14 @@ mod net;
 use crate::engine::cids::LocalIds;
 use crate::engine::connection::{Close, Config, Event, PathError, Reason};
 use crate::engine::connection_net::{pattern, Rng};
-use crate::engine::crypto::Side;
+use crate::engine::crypto::{Crypto, Side};
 use crate::engine::fake_crypto::FakeCrypto;
+use crate::engine::packet;
+use crate::engine::retry;
 use crate::engine::streams::{Dir, Read, StreamEvent};
 use crate::net::endpoint::{
-    Address, Endpoint, Handle, MAX_ATTEMPTS, MAX_ATTEMPT_BYTES, MAX_ATTEMPT_DATAGRAMS, MAX_REPLIES,
+    Address, Attempt, Endpoint, Handle, MAX_ATTEMPTS, MAX_ATTEMPT_BYTES, MAX_ATTEMPT_DATAGRAMS,
+    MAX_REPLIES,
 };
 use std::collections::BTreeMap;
 
@@ -47,6 +51,12 @@ fn config() -> Config {
     c.max_paths = 4;
     c.params.max_idle_timeout = 30_000;
     c
+}
+
+fn server_endpoint() -> Endpoint<FakeCrypto> {
+    let mut server = Endpoint::new(Some(config()));
+    server.token_key = Some([7; 32]);
+    server
 }
 
 fn address(node: usize, socket: u32) -> Address {
@@ -118,6 +128,8 @@ impl Talk {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Policy {
     Accept,
+    // Only clients that have shown their address.
+    Retry,
     Refuse,
     Ignore,
 }
@@ -186,7 +198,7 @@ impl Sim {
     }
 
     fn add(&mut self, server: bool, streams: usize, size: usize) -> usize {
-        let endpoint = Endpoint::new(if server { Some(config()) } else { None });
+        let endpoint = if server { server_endpoint() } else { Endpoint::new(None) };
         self.nodes.push(Node {
             endpoint,
             server,
@@ -235,11 +247,17 @@ impl Sim {
                 self.seeds += 1;
                 let seed = self.seeds;
                 let n = &mut self.nodes[node];
-                let attempt = match n.endpoint.incoming(local) {
+                let mut attempt = match n.endpoint.incoming(local) {
                     Some(attempt) => attempt,
                     None => break,
                 };
                 n.attempts += 1;
+                if n.policy == Policy::Retry {
+                    attempt = match n.endpoint.retry(attempt, now) {
+                        Some(attempt) => attempt,
+                        None => continue,
+                    };
+                }
                 if n.policy == Policy::Ignore {
                     continue;
                 }
@@ -1223,6 +1241,250 @@ fn damaged() {
     sim.finish();
 }
 
+// A client that is asked to come back does so and gets everything, while the server keeps nothing of it.
+fn retried() {
+    for (seed, loss) in [(16, 0), (17, 200), (18, 200), (19, 200)] {
+        let mut sim = Sim::new(seed);
+        sim.nodes[SERVER].policy = Policy::Retry;
+        sim.loss = loss;
+        let client = sim.add(false, 2, 50_000);
+        let handle = sim.connect(client);
+        while sim.nodes[SERVER].attempts == 0 {
+            sim.step(100 * SECOND);
+        }
+        assert!(sim.nodes[SERVER].endpoint.table_sizes() == [0; 10]);
+        assert!(sim.run(60, Sim::transferred), "seed {}", seed);
+        assert!(loss > 0 || sim.nodes[SERVER].attempts == 2);
+        let conn = sim.nodes[client].endpoint.connection(handle).unwrap();
+        assert!(conn.ids.retry.is_some());
+        sim.check_routes();
+        sim.finish();
+    }
+}
+
+struct Asked {
+    client: Endpoint<FakeCrypto>,
+    handle: Handle,
+    // The connection ID of its first packet.
+    original: Vec<u8>,
+    local: Vec<u8>,
+}
+
+// A client that has sent its first datagrams, and the first of them.
+fn asked() -> (Asked, Vec<u8>) {
+    let start = Endpoint::<FakeCrypto>::prepare(&config(), vec![1; 8], vec![4; 8]);
+    let crypto = FakeCrypto::new(Side::Client, start.params.clone(), &start.original, 1);
+    let mut client: Endpoint<FakeCrypto> = Endpoint::new(None);
+    let handle = client.connect(config(), start, crypto, 0, address(SERVER, 0), 0);
+    let mut first = Vec::new();
+    assert!(client.transmit(0, &mut first).is_some());
+    (Asked { client, handle, original: vec![4; 8], local: vec![1; 8] }, first)
+}
+
+fn retry_packet(asked: &Asked, dcid: &[u8], scid: &[u8], token: &[u8]) -> Vec<u8> {
+    retry::write(&asked.original, dcid, scid, token, FakeCrypto::retry_tag).unwrap()
+}
+
+fn accept(server: &mut Endpoint<FakeCrypto>, attempt: Attempt, now: u64) -> Handle {
+    let crypto = FakeCrypto::new(Side::Server, attempt.params.clone(), &attempt.original, 2);
+    server.accept(attempt, crypto, now)
+}
+
+// Probes that got no answer say nothing about the server that answers now, nor is it known which packet it
+// answers.
+fn retry_after_probes() {
+    let from = address(SERVER, 0);
+    let (mut c, _) = asked();
+    let mut out = Vec::new();
+    for _ in 0..3 {
+        let due = c.client.timeout().unwrap();
+        c.client.on_timeout(due);
+        while c.client.transmit(due, &mut out).is_some() {}
+    }
+    let now = c.client.timeout().unwrap() - 1;
+    let mut answer = retry_packet(&c, &c.local, &[6; 5], b"token");
+    c.client.receive(now, 0, from, &mut answer);
+    let mut sent = 0;
+    while c.client.transmit(now, &mut out).is_some() {
+        sent += out.len() as u64;
+    }
+    // Three times the RTT that is assumed at first.
+    assert_eq!(c.client.timeout(), Some(now + 999_000));
+    // What went before does not take room any more.
+    let in_flight = c.client.connection(c.handle).unwrap().paths[&0].congestion.in_flight;
+    assert!(sent > 0 && in_flight == sent);
+}
+
+fn retry_at_the_client() {
+    let from = address(SERVER, 0);
+    for token in [vec![5; 1], vec![5; 63], vec![5; 64], vec![5; retry::MAX_TOKEN]] {
+        let (mut c, first) = asked();
+        let right = retry_packet(&c, &c.local, &[6; 5], &token);
+        let mut damaged = right.clone();
+        damaged[20] ^= 1;
+        let mut tag = right.clone();
+        *tag.last_mut().unwrap() ^= 1;
+        let ignored = [
+            (from, damaged),
+            (from, tag),
+            (from, right[..right.len() - 1].to_vec()),
+            (from, retry_packet(&c, &[2; 8], &[6; 5], &token)),
+            (from, retry_packet(&c, &c.local, &c.original, &token)),
+            (from, retry_packet(&c, &c.local, &[6; 5], &[])),
+            (from, retry_packet(&c, &c.local, &[6; 5], &[5; retry::MAX_TOKEN + 1])),
+            (address(99, 0), right.clone()),
+        ];
+        let mut out = Vec::new();
+        for (from, mut datagram) in ignored {
+            c.client.receive(1000, 0, from, &mut datagram);
+            assert!(c.client.transmit(1000, &mut out).is_none() && c.client.event().is_none());
+        }
+        // Only the first counts.
+        for (scid, token) in [(vec![6; 5], token.clone()), (vec![7; 5], vec![8; 9])] {
+            let mut again = retry_packet(&c, &c.local, &scid, &token);
+            c.client.receive(40_000, 0, from, &mut again);
+        }
+        assert!(c.client.transmit(50_000, &mut out) == Some((0, from)));
+        let (old, new) = (packet::parse(&first, 0, 0).unwrap(), packet::parse(&out, 0, 0).unwrap());
+        assert!(out.len() == 1200 && new.dcid == [6; 5] && new.scid == old.scid && new.token == token.as_slice());
+        // The RTT of the Retry packet, which nothing was lost to blur.
+        // The idle time counts from the first packet after it.
+        let conn = c.client.connection(c.handle).unwrap();
+        assert!(conn.stats().rtt == 40_000 && conn.last_activity == 50_000);
+        // Probes carry the token, too.
+        let now = SECOND;
+        c.client.on_timeout(now);
+        assert!(c.client.transmit(now, &mut out).is_some());
+        let header = packet::parse(&out, 0, 0).unwrap();
+        assert!(header.token == token.as_slice() && header.dcid == [6; 5]);
+        // Whatever speaks another version now comes too late.
+        let other = negotiation(&c.local, &c.original, &[1, 2, 3, 4]);
+        c.client.receive(now, 0, from, &mut other.clone());
+        assert!(c.client.event().is_none());
+    }
+}
+
+// A server asks back once and takes only tokens of its own, in time and from the same address.
+fn retry_at_the_server() {
+    let peer = address(1, 0);
+    let answered = |server: &mut Endpoint<FakeCrypto>, now: u64| {
+        let (mut c, mut first) = asked();
+        server.receive(now, 3, peer, &mut first);
+        let attempt = server.incoming(vec![6; 5]).unwrap();
+        assert!(!attempt.validated);
+        assert!(server.retry(attempt, now).is_none());
+        let mut out = Vec::new();
+        assert!(server.transmit(now, &mut out) == Some((3, peer)));
+        assert!(server.table_sizes() == [0; 10]);
+        c.client.receive(now, 0, address(SERVER, 0), &mut out);
+        assert!(c.client.transmit(now, &mut out).is_some());
+        (c, out)
+    };
+    let mut server = server_endpoint();
+    let (mut c, second) = answered(&mut server, 0);
+    server.receive(100, 3, peer, &mut second.clone());
+    let attempt = server.incoming(vec![9; 5]).unwrap();
+    assert!(attempt.validated && attempt.original == [6; 5]);
+    let attempt = server.retry(attempt, 100).expect("a second Retry");
+    let handle = accept(&mut server, attempt, 100);
+    let ids = server.connection(handle).unwrap().ids.clone();
+    assert!(ids.original == c.original && ids.retry == Some(vec![6; 5]));
+    let mut out = Vec::new();
+    while server.transmit(100, &mut out).is_some() {
+        c.client.receive(200, 0, address(SERVER, 0), &mut out);
+    }
+    assert!(matches!(c.client.event(), Some((_, Event::Connected))));
+
+    // Too late, and from elsewhere: the client is told to start anew.
+    for (now, from) in [(15 * SECOND, peer), (100, address(1, 1)), (100, address(2, 0))] {
+        let mut server = server_endpoint();
+        let (mut c, mut second) = answered(&mut server, 0);
+        server.receive(now, 3, from, &mut second);
+        let attempt = server.incoming(vec![9; 5]).unwrap();
+        assert!(!attempt.validated);
+        let attempt = server.retry(attempt, now).expect("a second Retry");
+        accept(&mut server, attempt, now);
+        assert!(server.transmit(now, &mut out) == Some((3, from)));
+        c.client.receive(now, 0, address(SERVER, 0), &mut out);
+        match c.client.event() {
+            Some((_, Event::Closed(Reason::Peer(close)))) => assert!(!close.application && close.code == 0xb),
+            _ => panic!("the client is not told"),
+        }
+        assert!(server.transmit(now, &mut out).is_none());
+    }
+
+    // Not our token: changed anywhere, of another key, or with another connection ID.
+    let mut server = server_endpoint();
+    let (_, second) = answered(&mut server, 0);
+    let end = 6 + 5 + 1 + 8 + 2 + 26 + 8 + 32;
+    for at in (6..11).chain(22..end) {
+        let mut bad = second.clone();
+        bad[at] ^= 0x40;
+        server.receive(100, 3, peer, &mut bad);
+        assert!(server.table_sizes()[7] == 0, "an ID of 5 bytes that is not ours, byte {}", at);
+    }
+    let mut other = server_endpoint();
+    other.token_key.as_mut().unwrap()[31] ^= 1;
+    other.receive(100, 3, peer, &mut second.clone());
+    assert!(other.table_sizes()[7] == 0);
+
+    // Without `token_key` there is none, and the attempt can still be accepted.
+    let mut server: Endpoint<FakeCrypto> = Endpoint::new(Some(config()));
+    let (_, mut first) = asked();
+    server.receive(0, 3, peer, &mut first);
+    let attempt = server.incoming(vec![9; 5]).unwrap();
+    let attempt = server.retry(attempt, 0).unwrap();
+    accept(&mut server, attempt, 0);
+    assert!(server.len() == 1);
+}
+
+// Whoever sees the first packet of a client can send it a Retry packet. The handshake shows that the server
+// did not.
+fn forged_retry() {
+    let (mut c, _) = asked();
+    let mut out = retry_packet(&c, &c.local, &[6; 8], b"token");
+    c.client.receive(100, 0, address(SERVER, 0), &mut out);
+    let mut server = server_endpoint();
+    assert!(c.client.transmit(100, &mut out).is_some());
+    server.receive(100, 0, address(1, 0), &mut out);
+    let attempt = server.incoming(vec![9; 8]).unwrap();
+    assert!(!attempt.validated);
+    accept(&mut server, attempt, 100);
+    while server.transmit(100, &mut out).is_some() {
+        c.client.receive(200, 0, address(SERVER, 0), &mut out);
+    }
+    match c.client.event() {
+        Some((_, Event::Closed(Reason::Local(close)))) => assert!(close.code == 0x8),
+        _ => panic!("the client does not notice"),
+    }
+}
+
+// A client that has shown its address gets the whole first flight of the server at once.
+fn long_first_flight() {
+    for retried in [false, true] {
+        let peer = address(1, 0);
+        let mut server = server_endpoint();
+        let (mut c, mut out) = asked();
+        server.receive(0, 0, peer, &mut out);
+        if retried {
+            let attempt = server.incoming(vec![6; 8]).unwrap();
+            assert!(server.retry(attempt, 0).is_none() && server.transmit(0, &mut out).is_some());
+            c.client.receive(0, 0, address(SERVER, 0), &mut out);
+            assert!(c.client.transmit(0, &mut out).is_some());
+            server.receive(0, 0, peer, &mut out);
+        }
+        let attempt = server.incoming(vec![9; 8]).unwrap();
+        let mut crypto = FakeCrypto::new(Side::Server, attempt.params.clone(), &attempt.original, 2);
+        crypto.server_hello_len = 8000;
+        server.accept(attempt, crypto, 0);
+        let mut sent = 0;
+        while server.transmit(0, &mut out).is_some() {
+            sent += out.len();
+        }
+        assert!(if retried { sent > 8000 } else { sent <= 3600 }, "{} bytes", sent);
+    }
+}
+
 // An application that runs the timers of a connection itself leaves no timer behind.
 fn own_timers() {
     let mut sim = Sim::new(11);
@@ -1246,6 +1508,9 @@ fn own_timers() {
 fn anything(seed: u64) {
     let mut sim = Sim::new(seed);
     let mut r = Rng::new(seed ^ 0x5555);
+    if seed % 3 == 0 {
+        sim.nodes[SERVER].policy = Policy::Retry;
+    }
     sim.delay = 1 + r.range(40_000);
     sim.jitter = r.range(20_000);
     sim.loss = r.range(150);
@@ -1344,6 +1609,12 @@ fn main() {
     stateless_reset();
     retired_tokens();
     version_mismatch();
+    retry_at_the_client();
+    retry_after_probes();
+    retry_at_the_server();
+    forged_retry();
+    long_first_flight();
+    retried();
     damaged();
     own_timers();
     for seed in 1..=SEEDS {

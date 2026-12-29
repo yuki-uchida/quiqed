@@ -63,11 +63,11 @@ priv fn peer_config(s: PeerSetup) -> quiqed.engine.connection.Config {
 }
 
 priv fn peer_client_ids(s: PeerSetup) -> quiqed.engine.connection.Ids {
-    quiqed.engine.connection.Ids { local: peer_cid(1, s.client_cid_len), original: peer_cid(2, 8), peer: .None }
+    quiqed.engine.connection.Ids { local: peer_cid(1, s.client_cid_len), original: peer_cid(2, 8), retry: .None, peer: .None }
 }
 
 priv fn peer_server_ids(s: PeerSetup) -> quiqed.engine.connection.Ids {
-    quiqed.engine.connection.Ids { local: peer_cid(3, s.server_cid_len), original: peer_cid(2, 8), peer: .Some(peer_cid(1, s.client_cid_len)) }
+    quiqed.engine.connection.Ids { local: peer_cid(3, s.server_cid_len), original: peer_cid(2, 8), retry: .None, peer: .Some(peer_cid(1, s.client_cid_len)) }
 }
 
 priv fn peer_honest_client(s: PeerSetup) -> quiqed.engine.params.Params {
@@ -1451,6 +1451,249 @@ priv fn peer_param_rules(mut t: Trace) {
     peer_tp_more(mut t, "preferred-address-from-empty-id", false, empty, 0x0d, peer_preferred_address(8, 0).view_of(), 0x08)
 }
 
+// ---------------------------------------------------------------------------
+// Retry (RFC 9000 sections 8.1.2 and 17.2.5, RFC 9001 section 5.8)
+// ---------------------------------------------------------------------------
+
+// What a server calls itself in its Retry packet.
+priv fn peer_renamed() -> Vec<u8> {
+    peer_cid(4, 8)
+}
+
+// A Retry packet that answers a client whose first packet went to `original`.
+priv fn peer_retry_packet(original: u64, scid: [u8], token_len: u64) -> Vec<u8> {
+    let first = peer_cid(original, 8)
+    let dcid = peer_cid(1, 8)
+    let token: Vec<u8> = Vec.filled(token_len, 7u8)
+    quiqed.engine.retry.write(first.view_of(), dcid.view_of(), scid, token.view_of(), { d => quiqed.engine.fake_crypto.FakeCrypto.retry_tag(d) })
+}
+
+priv fn peer_same_id(a: Option<Vec<u8>>, b: Option<Vec<u8>>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x.view_of() == y.view_of(),
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+// Hands a Retry packet to a side that takes it or leaves everything as it was.
+priv fn peer_retry_one(mut t: Trace, mut p: PeerPair, name: str, to_server: bool, move packet: Vec<u8>, taken: bool) {
+    t.text("peer retry name=")
+    t.text(name)
+    t.text(" to=")
+    t.text(conn_side_name(to_server))
+    t.text(" packet=")
+    t.hex(packet.view_of())
+    t.nl()
+    p.now += 30_000
+    let now = p.now
+    let before = if to_server { p.server.ids.retry.clone() } else { p.client.ids.retry.clone() }
+    if to_server {
+        p.server.receive(now, 0, mut packet)
+    } else {
+        p.client.receive(now, 0, mut packet)
+    }
+    let changed = if to_server { !peer_same_id(before, p.server.ids.retry) } else { !peer_same_id(before, p.client.ids.retry) }
+    peer_expect(mut t, p, "retry-taken", changed == taken, to_server)
+    let code = peer_report(mut t, mut p, to_server, false)
+    peer_verdict(mut t, name, code, PEER_NONE, PEER_NONE)
+    p.now += 1_000_000
+    peer_serve_timer(mut t, mut p, to_server, false)
+    peer_check_closed(mut t, mut p)
+}
+
+priv fn peer_retry_fresh(mut t: Trace, name: str, move packet: Vec<u8>, taken: bool) {
+    let p = peer_at(mut t, FRESH)
+    peer_retry_one(mut t, mut p, name, false, move packet, taken)
+}
+
+priv fn peer_returned_ids(s: PeerSetup) -> quiqed.engine.connection.Ids {
+    let ids = peer_server_ids(s)
+    ids.retry = .Some(peer_renamed())
+    ids
+}
+
+// The handshake after a Retry packet, with a server that sends these parameters.
+priv fn peer_retry_params(mut t: Trace, name: str, value: quiqed.engine.params.Params, want: u64, alt: u64) {
+    let s = peer_setup(1)
+    let p = peer_at(mut t, FRESH)
+    let scid = peer_renamed()
+    let packet = peer_retry_packet(2, scid.view_of(), 40)
+    let now = p.now
+    p.client.receive(now, 0, mut packet)
+    let wire = quiqed.engine.params.encode(value)
+    let crypto = quiqed.engine.fake_crypto.FakeCrypto.new(.Server, move wire, scid.view_of(), s.seed)
+    p.server = quiqed.engine.connection.Connection.server(peer_config(s), move crypto, peer_returned_ids(s), 0, 0)
+    peer_flush(mut p, false, true)
+    peer_flush(mut p, true, true)
+    let code = peer_report(mut t, mut p, false, true)
+    peer_verdict(mut t, name, code, want, alt)
+    peer_steps(mut t, mut p, 3)
+    peer_put_state(mut t, p, false)
+    peer_put_state(mut t, p, true)
+}
+
+priv fn peer_retry_rules(mut t: Trace) {
+    let scid = peer_renamed()
+    let longest = quiqed.engine.retry.MAX_TOKEN
+    peer_retry_fresh(mut t, "retry", peer_retry_packet(2, scid.view_of(), 40), true)
+    peer_retry_fresh(mut t, "retry-short-token", peer_retry_packet(2, scid.view_of(), 1), true)
+    peer_retry_fresh(mut t, "retry-longest-token", peer_retry_packet(2, scid.view_of(), longest), true)
+    peer_retry_fresh(mut t, "retry-token-too-long", peer_retry_packet(2, scid.view_of(), longest + 1), false)
+    peer_retry_fresh(mut t, "retry-without-token", peer_retry_packet(2, scid.view_of(), 0), false)
+    peer_retry_fresh(mut t, "retry-same-id", peer_retry_packet(2, peer_cid(2, 8).view_of(), 40), false)
+    peer_retry_fresh(mut t, "retry-empty-id", peer_retry_packet(2, peer_cid(4, 0).view_of(), 40), true)
+    peer_retry_fresh(mut t, "retry-longest-id", peer_retry_packet(2, peer_cid(4, 20).view_of(), 40), true)
+    peer_retry_fresh(mut t, "retry-to-another", peer_retry_packet(3, scid.view_of(), 40), false)
+    let packet = peer_retry_packet(2, scid.view_of(), 40)
+    let i: u64 = 0
+    while i < packet.len() {
+        let changed = std.slice.to_vec(packet.view_of())
+        changed[i] ^= 1
+        // The last four bits of the first byte mean nothing, but the tag covers them.
+        peer_retry_fresh(mut t, "retry-changed", move changed, false)
+        i += 9
+    }
+    let cut = std.slice.to_vec(packet.view_of())
+    cut.truncate(packet.len() - 1)
+    peer_retry_fresh(mut t, "retry-cut-off", move cut, false)
+    let longer = std.slice.to_vec(packet.view_of())
+    longer.push(0)
+    peer_retry_fresh(mut t, "retry-with-tail", move longer, false)
+    let twice = peer_at(mut t, FRESH)
+    peer_retry_one(mut t, mut twice, "first-retry", false, peer_retry_packet(2, scid.view_of(), 40), true)
+    peer_retry_one(mut t, mut twice, "second-retry", false, peer_retry_packet(2, peer_cid(5, 8).view_of(), 40), false)
+    let answered = peer_at(mut t, HS)
+    peer_retry_one(mut t, mut answered, "retry-after-answer", false, peer_retry_packet(2, scid.view_of(), 40), false)
+    peer_retry_one(mut t, mut answered, "retry-to-server", true, peer_retry_packet(2, scid.view_of(), 40), false)
+    let late = peer_at(mut t, FRESH)
+    late.now += 1_000_000
+    peer_serve_timer(mut t, mut late, false, false)
+    peer_retry_one(mut t, mut late, "retry-after-timeout", false, peer_retry_packet(2, scid.view_of(), 40), true)
+    // The time that the client waits for the server starts again with the Retry packet.
+    let silent = peer_at(mut t, FRESH)
+    silent.now += 5_000_000
+    let arrived = silent.now
+    let answer = peer_retry_packet(2, scid.view_of(), 40)
+    silent.client.receive(arrived, 0, mut answer)
+    while !peer_ended(silent.client) {
+        peer_flush(mut silent, false, false)
+        let next = silent.client.timeout() ?? silent.now
+        silent.now = next
+        silent.client.on_timeout(next)
+    }
+    peer_put_state(mut t, silent, false)
+    let s = peer_setup(1)
+    let ids = peer_returned_ids(s)
+    let v = peer_config(s).params_for(.Server, ids)
+    peer_retry_params(mut t, "right-retry-id", v, PEER_NONE, PEER_NONE)
+    v = peer_config(s).params_for(.Server, ids)
+    v.retry_source_cid = .Some(peer_cid(9, 8))
+    peer_retry_params(mut t, "wrong-retry-id", v, 0x08, 0x0a)
+    v = peer_config(s).params_for(.Server, ids)
+    v.retry_source_cid = .None
+    peer_retry_params(mut t, "no-retry-id", v, 0x08, 0x08)
+    v = peer_config(s).params_for(.Server, ids)
+    v.original_dcid = .Some(peer_renamed())
+    peer_retry_params(mut t, "original-id-from-retry", v, 0x08, 0x0a)
+}
+
+// RFC 9000 sections 6.2 and 17.2.1: a Version Negotiation packet ends the connection, or changes nothing.
+priv fn peer_versions_one(mut t: Trace, mut p: PeerPair, name: str, to_server: bool, dcid: u64, scid: u64, versions: [u8], ends: bool) {
+    let packet: Vec<u8> = Vec.new()
+    packet.push_bytes([0x80, 0, 0, 0, 0, 8])
+    packet.push_bytes(peer_cid(dcid, 8).view_of())
+    packet.push(8)
+    packet.push_bytes(peer_cid(scid, 8).view_of())
+    packet.push_bytes(versions)
+    t.text("peer versions name=")
+    t.text(name)
+    t.text(" to=")
+    t.text(conn_side_name(to_server))
+    t.text(" packet=")
+    t.hex(packet.view_of())
+    t.nl()
+    let now = p.now
+    if to_server {
+        p.server.receive(now, 0, mut packet)
+    } else {
+        p.client.receive(now, 0, mut packet)
+    }
+    let ended = if to_server { peer_ended(p.server) } else { peer_ended(p.client) }
+    peer_expect(mut t, p, "versions", ended == ends, to_server)
+    let code = peer_report(mut t, mut p, to_server, false)
+    let ignored = code
+}
+
+priv fn peer_versions_rules(mut t: Trace) {
+    let other: [u8; 8] = [0, 0, 0, 2, 0x6b, 0x33, 0x43, 0xcf]
+    let ours: [u8; 8] = [0, 0, 0, 2, 0, 0, 0, 1]
+    let p = peer_at(mut t, FRESH)
+    peer_versions_one(mut t, mut p, "versions-with-ours", false, 1, 2, ours[..], false)
+    peer_versions_one(mut t, mut p, "versions-without-any", false, 1, 2, ours[..0], false)
+    peer_versions_one(mut t, mut p, "versions-to-another", false, 5, 2, other[..], false)
+    peer_versions_one(mut t, mut p, "versions-from-another", false, 1, 5, other[..], false)
+    peer_versions_one(mut t, mut p, "versions", false, 1, 2, other[..], true)
+    let retried = peer_at(mut t, FRESH)
+    let packet = peer_retry_packet(2, peer_renamed().view_of(), 40)
+    let now = retried.now
+    retried.client.receive(now, 0, mut packet)
+    peer_versions_one(mut t, mut retried, "versions-after-retry", false, 1, 2, other[..], false)
+    peer_versions_one(mut t, mut retried, "versions-after-retry-from-it", false, 1, 4, other[..], false)
+    let answered = peer_at(mut t, HS)
+    peer_versions_one(mut t, mut answered, "versions-after-answer", false, 1, 2, other[..], false)
+    peer_versions_one(mut t, mut answered, "versions-to-server", true, 3, 2, other[..], false)
+}
+
+priv fn peer_token_one(mut t: Trace, name: str, bytes: [u8], dcid: [u8], good: bool) {
+    t.text("peer token name=")
+    t.text(name)
+    t.text(" bytes=")
+    t.hex(bytes)
+    let found = false
+    match quiqed.engine.retry.open(bytes, dcid, { d => quiqed.engine.fake_crypto.FakeCrypto.token_mac([9u8; 32], d) }) {
+        .Some(token) => {
+            found = true
+            t.text(" original=")
+            t.hex(token.original.view_of())
+            t.text(" ip=")
+            t.hex(token.ip[..])
+            t.text(" port=")
+            t.num(token.port.to_u64())
+            t.text(" expires=")
+            t.num(token.expires)
+        }
+        .None => t.text(" refused"),
+    }
+    t.text(if found == good { " ok" } else { " WRONG" })
+    t.nl()
+}
+
+priv fn peer_token_rules(mut t: Trace) {
+    let scid = peer_renamed()
+    let other = peer_cid(5, 8)
+    let len: u64 = 0
+    while len < 21 {
+        let ip = [0u8; 16]
+        ip[len % 16] = 0xfe
+        let turned = 8 * (len % 8)
+        let base: u64 = 0x0102030405060708
+        let expires = if turned == 0 { base } else { (base << turned) | (base >> (64 - turned)) }
+        let token = quiqed.engine.retry.Token { original: peer_cid(2, len), ip, port: (0xfe01 + len).to_u16(), expires }
+        let bytes = quiqed.engine.retry.seal(token, scid.view_of(), { d => quiqed.engine.fake_crypto.FakeCrypto.token_mac([9u8; 32], d) })
+        peer_token_one(mut t, "token", bytes.view_of(), scid.view_of(), true)
+        peer_token_one(mut t, "token-other-id", bytes.view_of(), other.view_of(), false)
+        peer_token_one(mut t, "token-cut-off", bytes[..bytes.len() - 1], scid.view_of(), false)
+        let changed = std.slice.to_vec(bytes.view_of())
+        changed[len * 2] ^= 0x80
+        peer_token_one(mut t, "token-changed", changed.view_of(), scid.view_of(), false)
+        // A byte moved from the token to the connection ID, or back.
+        peer_token_one(mut t, "token-shifted", bytes.view_of(), scid[..7], false)
+        len += 1
+    }
+    peer_token_one(mut t, "token-empty", peer_cid(0, 0).view_of(), scid.view_of(), false)
+}
+
 priv fn peer_table(mut t: Trace) {
     peer_stream_rules(mut t)
     peer_credit_rules(mut t)
@@ -1462,6 +1705,9 @@ priv fn peer_table(mut t: Trace) {
     peer_path_effects(mut t)
     peer_param_rules(mut t)
     peer_preferred_id_rules(mut t)
+    peer_retry_rules(mut t)
+    peer_versions_rules(mut t)
+    peer_token_rules(mut t)
 }
 
 // ---------------------------------------------------------------------------

@@ -45,6 +45,8 @@ priv struct Client {
 @derive(Copy)
 priv enum Verdict {
     Accept
+    // Only once the client has shown its address.
+    Retry
     Refuse
     Ignore
 }
@@ -54,6 +56,8 @@ priv struct World {
     ends: Vec<Endpoint<quiqed.engine.fake_crypto.FakeCrypto>>
     clients: Vec<Client>
     served: Vec<Peer>
+    // How many the server has seen.
+    attempts: u64
     verdicts: Vec<Verdict>
     wire: Vec<Datagram>
     // Addresses that are cut off, in both directions.
@@ -105,13 +109,20 @@ priv fn fresh_id(mut seed: u64) -> Vec<u8> {
     out
 }
 
+priv fn server_endpoint(multipath: bool) -> Endpoint<quiqed.engine.fake_crypto.FakeCrypto> {
+    let server: Endpoint<quiqed.engine.fake_crypto.FakeCrypto> = Endpoint.new(.Some(config(multipath)))
+    server.token_key = .Some([7u8; 32])
+    server
+}
+
 priv fn World.new(multipath: bool) -> World {
     let ends: Vec<Endpoint<quiqed.engine.fake_crypto.FakeCrypto>> = Vec.new()
-    ends.push(Endpoint.new(.Some(config(multipath))))
+    ends.push(server_endpoint(multipath))
     World {
         ends,
         clients: Vec.new(),
         served: Vec.new(),
+        attempts: 0,
         verdicts: Vec.new(),
         wire: Vec.new(),
         cut: Vec.new(),
@@ -372,12 +383,20 @@ priv fn ask(
     good
 }
 
-priv fn World.apps(mut w: World, mut t: std.Tape) {
+// What the server does with the clients that have come.
+priv fn World.answer(mut w: World) {
     loop {
         let local = fresh_id(mut w.seed)
-        let .Some(attempt) = w.ends[0].incoming(move local) else { break }
-        let node = attempt.peer.ip[14].to_u64()
+        let .Some(first) = w.ends[0].incoming(move local) else { break }
+        w.attempts += 1
+        let node = first.peer.ip[14].to_u64()
         let verdict = if node >= 1 && node <= w.verdicts.len() { w.verdicts[node - 1] } else { Verdict.Accept }
+        let attempt = if verdict is .Retry {
+            let .Some(validated) = w.ends[0].retry(move first, w.now) else { continue }
+            validated
+        } else {
+            first
+        }
         w.seed += 1
         let crypto = quiqed.engine.fake_crypto.FakeCrypto.new(
             .Server,
@@ -386,7 +405,7 @@ priv fn World.apps(mut w: World, mut t: std.Tape) {
             w.seed,
         )
         match verdict {
-            .Accept => {
+            .Accept | .Retry => {
                 let handle = w.ends[0].accept(move attempt, move crypto, w.now)
                 w.served.push(Peer { handle, flows: Vec.new(), connected: false })
             }
@@ -394,6 +413,15 @@ priv fn World.apps(mut w: World, mut t: std.Tape) {
             .Ignore => {}
         }
     }
+}
+
+priv fn World.apps(mut w: World, mut t: std.Tape) {
+    w.answer()
+    w.serve(mut t)
+    w.ask(mut t)
+}
+
+priv fn World.serve(mut w: World, mut t: std.Tape) {
     while w.ends[0].event() is .Some((handle, event)) {
         if event is .Connected {
             for i in 0..w.served.len() {
@@ -421,6 +449,9 @@ priv fn World.apps(mut w: World, mut t: std.Tape) {
         }
         i += 1
     }
+}
+
+priv fn World.ask(mut w: World, mut t: std.Tape) {
     let k: u64 = 0
     while k < w.clients.len() {
         let node = k + 1
@@ -500,7 +531,7 @@ pub fn empty<C: quiqed.engine.crypto.Crypto>(e: Endpoint<C>) -> bool {
         && e.addresses.len() == 0
 }
 
-// Every ID in the table is one that its connection accepts, or the first one of the client.
+// Every ID in the table is one that its connection accepts, or the one of the client's first packets.
 pub fn consistent<C: quiqed.engine.crypto.Crypto>(e: Endpoint<C>) -> bool {
     let ids: u64 = 0
     let routes: u64 = 0
@@ -512,7 +543,7 @@ pub fn consistent<C: quiqed.engine.crypto.Crypto>(e: Endpoint<C>) -> bool {
         }
         for key in e.slots[i].ids {
             let id = key.bytes[..key.len.to_u64()]
-            let original = std.slice.eq(e.slots[i].conn.ids.original.view_of(), id)
+            let original = std.slice.eq(e.slots[i].conn.first_dcid().view_of(), id)
             if e.cids.get_cloned(key) != .Some((e.slots[i].handle, !original)) || !(original || e.slots[i].conn.cid_owner(id).is_some()) {
                 return false
             }
@@ -578,7 +609,7 @@ priv fn mixed_trial(mut t: std.Tape, junk: u64, lossy: bool) -> bool {
     w.response = t.uint_span(1, 30_000)
     w.push = t.uint_span(0, 8_000)
     for _ in 0..t.uint_span(1, 4) {
-        w.client(.Accept, false)
+        w.client(if t.pick(3) == 2 { .Retry } else { .Accept }, false)
     }
     if !w.run(mut t) {
         return false
@@ -951,6 +982,275 @@ test "once the server is heard, and at a server, a negotiation changes nothing" 
         let at_server = offer(server.view_of(), original.view_of(), [0u8, 0, 0, 2])
         w.ends[0].receive(w.now, 0, address(1, 0), mut at_server.slice_mut(0, at_server.len()))
         w.run(mut t) && w.all_done()
+    }
+}
+
+test "a client that is asked for its address comes back and gets everything" {
+    verify.property(.{ seed: 16, trials: 40 }) { mut t =>
+        let w = World.new(false)
+        w.loss = [0u64, 200][t.pick(2)]
+        w.request = t.uint_span(1, 5000)
+        w.response = t.uint_span(1, 20_000)
+        w.client(.Retry, false)
+        while w.now < LIMIT && w.served.is_empty() { w.turn(mut t) }
+        let handle = w.clients[0].peer.handle
+        let retried = w.ends[1].connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> bool =>
+            c.ids.retry.is_some()
+        } ?? false
+        retried && w.run(mut t) && w.all_done() && (w.loss > 0 || w.attempts == 2)
+    }
+}
+
+// A client that has sent its first datagrams.
+priv struct Asked {
+    end: Endpoint<quiqed.engine.fake_crypto.FakeCrypto>
+    handle: Handle
+    original: Vec<u8>
+    local: Vec<u8>
+    first: Vec<u8>
+}
+
+priv fn asked() -> Asked {
+    let end: Endpoint<quiqed.engine.fake_crypto.FakeCrypto> = Endpoint.new(.None)
+    let start = Endpoint.prepare(config(false), Vec.filled(8, 1u8), Vec.filled(8, 4u8))
+    let crypto = quiqed.engine.fake_crypto.FakeCrypto.new(.Client, start.params.clone(), start.original.view_of(), 1)
+    let handle = end.connect(config(false), move start, move crypto, 0, address(0, 0), 0)
+    let first: Vec<u8> = Vec.new()
+    assert end.transmit(0, mut first).is_some()
+    Asked { end, handle, original: Vec.filled(8, 4u8), local: Vec.filled(8, 1u8), first }
+}
+
+priv fn Asked.answer(a: Asked, dcid: [u8], scid: [u8], token: [u8]) -> Vec<u8> {
+    quiqed.engine.retry.write(a.original, dcid, scid, token, { d => quiqed.engine.fake_crypto.FakeCrypto.retry_tag(d) })
+}
+
+priv fn Asked.hears(mut a: Asked, now: u64, from: Address, datagram: [u8]) {
+    let copy = std.slice.to_vec(datagram)
+    a.end.receive(now, 0, from, mut copy.slice_mut(0, copy.len()))
+}
+
+// The IDs and the token of an Initial packet: destination, source, token.
+priv fn initial_fields(datagram: [u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    try {
+        let header = quiqed.engine.packet.parse(datagram, 0, 0)?
+        assert header.kind == quiqed.engine.packet.PacketType.Initial
+        (std.slice.to_vec(header.dcid), std.slice.to_vec(header.scid), std.slice.to_vec(header.token))
+    } catch {
+        _ => assert false
+    }
+}
+
+test "a client takes one Retry packet and only a genuine one" {
+    let server = address(0, 0)
+    let six = [6u8, 6, 6, 6, 6]
+    for size in [1u64, 63, 64, quiqed.engine.retry.MAX_TOKEN] {
+        let a = asked()
+        let token = Vec.filled(size, 5u8)
+        let right = a.answer(a.local, six, token)
+        let damaged = right.clone()
+        damaged[20] ^= 1
+        let tag = right.clone()
+        tag[tag.len() - 1] ^= 1
+        let ignored: Vec<Vec<u8>> = Vec.new()
+        ignored.push(damaged)
+        ignored.push(tag)
+        ignored.push(std.slice.to_vec(right.view_of()[..right.len() - 1]))
+        ignored.push(a.answer(six, six, token))
+        ignored.push(a.answer(a.local, a.original, token))
+        ignored.push(a.answer(a.local, six, b""))
+        ignored.push(a.answer(a.local, six, Vec.filled(quiqed.engine.retry.MAX_TOKEN + 1, 5u8)))
+        let out: Vec<u8> = Vec.new()
+        for datagram in ignored {
+            a.hears(1000, server, datagram)
+            assert a.end.transmit(1000, mut out).is_none() && a.end.event().is_none()
+        }
+        a.hears(1000, address(99, 0), right)
+        assert a.end.transmit(1000, mut out).is_none()
+        // Only the first counts.
+        a.hears(40_000, server, right)
+        let again = a.answer(a.local, [7u8, 7, 7, 7, 7], [8u8, 8])
+        a.hears(40_000, server, again)
+        assert a.end.transmit(50_000, mut out) == .Some((0, server))
+        let (_, scid, _) = initial_fields(a.first)
+        assert out.len() == 1200 && initial_fields(out) == (std.slice.to_vec(six), scid.clone(), token.clone())
+        // The RTT of the Retry packet, which nothing was lost to blur.
+        // The idle time counts from the first packet after it.
+        let seen = a.end.connection(a.handle) { (mut c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> (u64, u64) => (c.stats().rtt, c.last_activity) }
+        assert seen == .Some((40_000, 50_000))
+        // Probes carry the token, too.
+        let now = 1000 * MS
+        a.end.on_timeout(now)
+        assert a.end.transmit(now, mut out).is_some()
+        assert initial_fields(out) == (std.slice.to_vec(six), scid, token)
+        // Whatever speaks another version now comes too late.
+        let other = offer(a.local, a.original, [1u8, 2, 3, 4])
+        a.hears(now, server, other)
+        assert a.end.event().is_none()
+    }
+}
+
+// Probes that got no answer say nothing about the server that answers now, nor is it known which packet it
+// answers.
+test "a Retry after probes starts the timers anew" {
+    let a = asked()
+    let out: Vec<u8> = Vec.new()
+    for _ in 0..3 {
+        let due = a.end.timeout() ?? 0
+        a.end.on_timeout(due)
+        while a.end.transmit(due, mut out).is_some() {}
+    }
+    let now = (a.end.timeout() ?? 1) - 1
+    let right = a.answer(a.local, [6u8, 6, 6, 6, 6], b"token")
+    a.hears(now, address(0, 0), right)
+    let sent: u64 = 0
+    while a.end.transmit(now, mut out).is_some() { sent += out.len() }
+    // Three times the RTT that is assumed at first.
+    assert a.end.timeout() == .Some(now + 300 * MS)
+    // What went before does not take room any more.
+    let in_flight = a.end.connection(a.handle) { (mut c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> u64 => c.paths[0].congestion.in_flight }
+    assert sent > 0 && in_flight == .Some(sent)
+}
+
+priv fn accept_as(mut e: Endpoint<quiqed.engine.fake_crypto.FakeCrypto>, move attempt: Attempt, now: u64) -> Handle {
+    let crypto = quiqed.engine.fake_crypto.FakeCrypto.new(.Server, attempt.params.clone(), attempt.original.view_of(), 2)
+    e.accept(move attempt, move crypto, now)
+}
+
+// Lets the server ask a new client for its address at time 0. The second datagram is what the client says then.
+priv fn answered(mut server: Endpoint<quiqed.engine.fake_crypto.FakeCrypto>) -> (Asked, Vec<u8>) {
+    let a = asked()
+    let peer = address(1, 0)
+    let copy = a.first.clone()
+    server.receive(0, 3, peer, mut copy.slice_mut(0, copy.len()))
+    let .Some(attempt) = server.incoming(Vec.filled(5, 6u8)) else { assert false }
+    assert !attempt.validated
+    assert server.retry(move attempt, 0).is_none()
+    let out: Vec<u8> = Vec.new()
+    assert server.transmit(0, mut out) == .Some((3, peer))
+    assert empty(server)
+    a.hears(0, address(0, 0), out)
+    assert a.end.transmit(0, mut out).is_some()
+    (a, out)
+}
+
+test "a server asks once for the address and then knows the first ID again" {
+    let server = server_endpoint(false)
+    let (a, second) = answered(mut server)
+    server.receive(100, 3, address(1, 0), mut second.slice_mut(0, second.len()))
+    let .Some(attempt) = server.incoming(Vec.filled(5, 9u8)) else { assert false }
+    assert attempt.validated && attempt.original == Vec.filled(5, 6u8)
+    let .Some(attempt) = server.retry(move attempt, 100) else { assert false }
+    let _ = accept_as(mut server, move attempt, 100)
+    assert server.slots[0].conn.ids.original == a.original && server.slots[0].conn.ids.retry == .Some(Vec.filled(5, 6u8))
+    let out: Vec<u8> = Vec.new()
+    while server.transmit(100, mut out).is_some() { a.hears(200, address(0, 0), out) }
+    let connected = match a.end.event() {
+        .Some((_, event)) => event is .Connected,
+        .None => false,
+    }
+    assert connected
+}
+
+test "a token that is too old or from elsewhere ends the attempt, and the client is told" {
+    let elsewhere = address(1, 0)
+    elsewhere.port += 1
+    for (now, from) in [(TOKEN_LIFE, address(1, 0)), (100, elsewhere), (100, address(2, 0))] {
+        let server = server_endpoint(false)
+        let (a, second) = answered(mut server)
+        server.receive(now, 3, from, mut second.slice_mut(0, second.len()))
+        let .Some(attempt) = server.incoming(Vec.filled(5, 9u8)) else { assert false }
+        assert !attempt.validated
+        let .Some(attempt) = server.retry(move attempt, now) else { assert false }
+        let _ = accept_as(mut server, move attempt, now)
+        let out: Vec<u8> = Vec.new()
+        assert server.transmit(now, mut out) == .Some((3, from))
+        a.hears(now, address(0, 0), out)
+        let code: Option<u64> = .None
+        while a.end.event() is .Some((_, event)) {
+            if event is .Closed(.Peer(close)) { if !close.application { code = .Some(close.code) } }
+        }
+        assert code == .Some(INVALID_TOKEN)
+        assert server.transmit(now, mut out).is_none()
+    }
+    // A moment earlier it is still good.
+    let server = server_endpoint(false)
+    let (_, second) = answered(mut server)
+    server.receive(TOKEN_LIFE - 1, 3, address(1, 0), mut second.slice_mut(0, second.len()))
+    let .Some(attempt) = server.incoming(Vec.filled(5, 9u8)) else { assert false }
+    assert attempt.validated
+}
+
+test "a token that is not the server's own opens nothing" {
+    let server = server_endpoint(false)
+    let (_, second) = answered(mut server)
+    // The connection ID and the token: an ID of 5 bytes that is not ours cannot open a connection.
+    let end: u64 = 6 + 5 + 1 + 8 + 2 + 26 + 8 + 32
+    for at in 6..end {
+        if at >= 11 && at < 22 { continue }
+        let bad = second.clone()
+        bad[at] ^= 0x40
+        server.receive(100, 3, address(1, 0), mut bad.slice_mut(0, bad.len()))
+        assert server.waiting.is_empty()
+    }
+    let other = server_endpoint(false)
+    let key = [7u8; 32]
+    key[31] ^= 1
+    other.token_key = .Some(key)
+    let copy = second.clone()
+    other.receive(100, 3, address(1, 0), mut copy.slice_mut(0, copy.len()))
+    assert other.waiting.is_empty()
+}
+
+test "without a key a server asks nobody for the address" {
+    let server = server_endpoint(false)
+    server.token_key = .None
+    let a = asked()
+    server.receive(0, 3, address(1, 0), mut a.first.slice_mut(0, a.first.len()))
+    let .Some(attempt) = server.incoming(Vec.filled(5, 9u8)) else { assert false }
+    let .Some(attempt) = server.retry(move attempt, 0) else { assert false }
+    let _ = accept_as(mut server, move attempt, 0)
+    assert server.len() == 1
+}
+
+// Whoever sees the first packet of a client can send it a Retry packet. The handshake shows that the server
+// did not.
+test "a client notices that somebody else asked for its address" {
+    let a = asked()
+    let forged = a.answer(a.local, Vec.filled(8, 6u8), b"token")
+    a.hears(100, address(0, 0), forged)
+    let out: Vec<u8> = Vec.new()
+    assert a.end.transmit(100, mut out).is_some()
+    let server = server_endpoint(false)
+    server.receive(100, 0, address(1, 0), mut out.slice_mut(0, out.len()))
+    let .Some(attempt) = server.incoming(Vec.filled(8, 9u8)) else { assert false }
+    assert !attempt.validated
+    let _ = accept_as(mut server, move attempt, 100)
+    while server.transmit(100, mut out).is_some() { a.hears(200, address(0, 0), out) }
+    let code: Option<u64> = .None
+    while a.end.event() is .Some((_, event)) {
+        if event is .Closed(.Local(close)) { code = .Some(close.code) }
+    }
+    assert code == .Some(0x8)
+}
+
+test "a client that has shown its address gets the whole first flight at once" {
+    for retried in [false, true] {
+        let server = server_endpoint(false)
+        let datagram = if retried {
+            let (_, second) = answered(mut server)
+            second
+        } else {
+            asked().first
+        }
+        server.receive(0, 3, address(1, 0), mut datagram.slice_mut(0, datagram.len()))
+        let .Some(attempt) = server.incoming(Vec.filled(8, 9u8)) else { assert false }
+        let crypto = quiqed.engine.fake_crypto.FakeCrypto.new(.Server, attempt.params.clone(), attempt.original.view_of(), 2)
+        crypto.server_hello_len = 8000
+        let _ = server.accept(move attempt, move crypto, 0)
+        let sent: u64 = 0
+        let out: Vec<u8> = Vec.new()
+        while server.transmit(0, mut out).is_some() { sent += out.len() }
+        assert if retried { sent > 8000 } else { sent <= 3600 }
     }
 }
 

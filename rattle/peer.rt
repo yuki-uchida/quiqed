@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 // The program of docs/endpoint.md that the interoperability runner starts: the whole library over UDP.
 //
-//   peer server 127.0.0.1:0 CERTIFICATE.der[,ISSUER.der...] KEY.der [--paths N]
+//   peer server 127.0.0.1:0 CERTIFICATE.der[,ISSUER.der...] KEY.der [--paths N] [--retry]
 //   peer client 127.0.0.1:PORT NAME ROOT.der STREAMS SIZE [--local ADDRESS]... [--times N]
 
 mod crypto;
@@ -136,7 +136,7 @@ impl Answer {
     }
 }
 
-fn server(listen: &str, certificates: &str, key: &str, paths: u32) -> Result<(), String> {
+fn server(listen: &str, certificates: &str, key: &str, paths: u32, retry: bool) -> Result<(), String> {
     let chain = certificates
         .split(',')
         .map(read_file)
@@ -150,6 +150,11 @@ fn server(listen: &str, certificates: &str, key: &str, paths: u32) -> Result<(),
     let mut config = Config::new();
     config.max_paths = paths;
     let mut driver: Driver<Tls<OsRandom>> = Driver::new(Endpoint::new(Some(config)));
+    if retry {
+        let mut key = [0; 32];
+        random::fill(&mut key);
+        driver.endpoint().token_key = Some(key);
+    }
     let socket = bind(&mut driver, listen)?;
     let port = driver.local_address(socket).map_err(|e| e.to_string())?.port;
     println!("listening {}", SocketAddr::new(socket_address(listen)?.ip(), port));
@@ -167,6 +172,11 @@ fn server(listen: &str, certificates: &str, key: &str, paths: u32) -> Result<(),
         let now = driver.now();
         let endpoint = driver.endpoint();
         while let Some(attempt) = endpoint.incoming(connection_id()) {
+            // Without a key the attempt comes back at once.
+            let attempt = match endpoint.retry(attempt, now) {
+                Some(attempt) => attempt,
+                None => continue,
+            };
             let session = Tls::server(&tls, attempt.params.clone(), &attempt.original, OsRandom);
             endpoint.accept(attempt, session, now);
         }
@@ -340,12 +350,16 @@ fn run(args: &[&str]) -> Result<(), String> {
     let usage = || "wrong arguments, see docs/endpoint.md".to_string();
     match args {
         ["server", listen, certificates, key, options @ ..] => {
+            let (retry, options) = match options {
+                [options @ .., "--retry"] => (true, options),
+                _ => (false, options),
+            };
             let paths = match options {
                 [] => 1,
                 ["--paths", n] => number(n)? as u32,
                 _ => return Err(usage()),
             };
-            server(listen, certificates, key, paths)
+            server(listen, certificates, key, paths, retry)
         }
         ["client", address, name, root, streams, size, options @ ..] => {
             let mut locals = Vec::new();

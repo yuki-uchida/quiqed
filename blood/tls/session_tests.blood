@@ -328,7 +328,7 @@ test "a configuration that cannot be sent stops the client before it sends" {
 test "the application hears at once that a configuration cannot be sent, and the server nothing" {
     let config = client_config()
     config.alpn = [Vec.filled(256, 7u8)]
-    let ids = quiqed.engine.connection.Ids { local: Vec.filled(8, 1u8), original: Vec.filled(8, 2u8), peer: .None }
+    let ids = quiqed.engine.connection.Ids { local: Vec.filled(8, 1u8), original: Vec.filled(8, 2u8), retry: .None, peer: .None }
     let original = ids.original.clone()
     let session = Tls.client(config, [], original.view_of(), Dice.new(1))
     let c = quiqed.engine.connection.Connection.client(quiqed.engine.connection.Config.new(), move session, move ids, 0, 0)
@@ -359,7 +359,7 @@ test "a connection that has ended holds no keys, whether it was closed or timed 
     for closed in [false, true] {
         let config = quiqed.engine.connection.Config.new()
         config.params.max_idle_timeout = 1000
-        let ids = quiqed.engine.connection.Ids { local: Vec.filled(8, 1u8), original: Vec.filled(8, 2u8), peer: .None }
+        let ids = quiqed.engine.connection.Ids { local: Vec.filled(8, 1u8), original: Vec.filled(8, 2u8), retry: .None, peer: .None }
         let original = ids.original.clone()
         let params = quiqed.engine.params.encode(config.params_for(.Client, ids))
         let session = Tls.client(client_config(), move params, original.view_of(), Dice.new(1))
@@ -505,7 +505,7 @@ priv struct Link {
     server: quiqed.net.udp.Driver<Tls<Dice>>
     connection: quiqed.net.endpoint.Handle
     accepted: Option<quiqed.net.endpoint.Handle>
-    /// The server takes P-384 only, so that there is a HelloRetryRequest.
+    /// The server first asks for a token, and then takes P-384 only, so that there is a HelloRetryRequest.
     retry: bool
     seed: u64
     size: u64
@@ -513,6 +513,8 @@ priv struct Link {
     answering: Option<u64>
     written: u64
     received: u64
+    /// The client came back with a token.
+    validated: bool
     connected: bool
     finished: bool
     wrong: bool
@@ -532,6 +534,7 @@ priv fn pattern(at: u64) -> u8 {
 
 priv fn Link.start(seed: u64, size: u64, paths: u32, retry: bool) -> Link needs { std.sys.Net, std.sys.Poll, std.sys.Clock, quiqed.net.segments.Segments } fails { std.sys.IoError, std.Malformed } {
     let end: quiqed.net.endpoint.Endpoint<Tls<Dice>> = quiqed.net.endpoint.Endpoint.new(.Some(settings(paths)))
+    if retry { end.token_key = .Some([7u8; 32]) }
     let server = quiqed.net.udp.Driver.new(move end)?
     errdefer quiqed.net.udp.Driver.close(move server)
     let _ = server.bind("127.0.0.1:0")?
@@ -549,7 +552,7 @@ priv fn Link.start(seed: u64, size: u64, paths: u32, retry: bool) -> Link needs 
     let connection = client.endpoint.connect(move config, move start, move tls, 0, to, now)
     Link {
         client, server, connection, accepted: .None, retry, seed, size, asked: .None, answering: .None,
-        written: 0, received: 0, connected: false, finished: false, wrong: false,
+        written: 0, received: 0, validated: false, connected: false, finished: false, wrong: false,
     }
 }
 
@@ -559,15 +562,24 @@ priv fn Link.close(move t: Link) needs { std.sys.Net, std.sys.Poll } {
     quiqed.net.udp.Driver.close(move server)
 }
 
+priv fn Link.accept(mut t: Link) needs { std.sys.Clock } {
+    let now = t.server.now()
+    let .Some(first) = t.server.endpoint.incoming(Vec.filled(8, 3u8)) else { return }
+    let attempt = if t.retry && !first.validated {
+        let .Some(back) = t.server.endpoint.retry(move first, now) else { return }
+        back
+    } else {
+        first
+    }
+    if attempt.validated { t.validated = true }
+    let choices = if t.retry { only(quiqed.tls.messages.SECP384R1) } else { quiqed.tls.messages.Choices.all() }
+    let tls = Tls.server_with(server_config(0), choices, attempt.params.clone(), attempt.original, Dice.new(t.seed + 1))
+    t.accepted = .Some(t.server.endpoint.accept(move attempt, move tls, now))
+}
+
 // The server accepts, the client asks, the server answers with `size` bytes.
 priv fn Link.apps(mut t: Link) needs { std.sys.Clock } {
-    if t.server.endpoint.incoming(Vec.filled(8, 3u8)) is .Some(attempt) {
-        let params = attempt.params.clone()
-        let choices = if t.retry { only(quiqed.tls.messages.SECP384R1) } else { quiqed.tls.messages.Choices.all() }
-        let tls = Tls.server_with(server_config(0), choices, params, attempt.original, Dice.new(t.seed + 1))
-        let now = t.server.now()
-        t.accepted = .Some(t.server.endpoint.accept(move attempt, move tls, now))
-    }
+    t.accept()
     while t.server.endpoint.event() is .Some(_) {}
     while t.client.endpoint.event() is .Some((_, event)) {
         if event is .Connected {
@@ -718,7 +730,7 @@ priv fn download(seed: u64, size: u64, paths: u32, retry: bool, drop_one_in: u64
     let after = t.path_bytes()
     let updates = t.client.endpoint.connection(t.connection) { (mut c: quiqed.engine.connection.Connection<Tls<Dice>>) -> u64 => c.stats.key_updates } ?? 0
     let out = Outcome {
-        ok: t.finished && !t.wrong && t.received == size && parted == (paths == 2),
+        ok: t.finished && !t.wrong && t.received == size && parted == (paths == 2) && t.validated == retry,
         key_updates: updates,
         before_cut,
         last_path: if after.is_empty() { 0 } else { after[after.len() - 1] },
@@ -738,7 +750,7 @@ test "connections with real TLS over a lossy link, with key updates" {
         std.sim.SimClock
     } {
         for seed in 1u64..7 {
-            // Every second seed goes through a HelloRetryRequest, and one packet in 8 to 80 is lost.
+            // Every second seed goes through a Retry packet and a HelloRetryRequest, and one packet in 8 to 80 is lost.
             let drop = if seed % 3 == 0 { 8u64 } else { 80 }
             let out = download(seed, 150_000, 1, seed % 2 == 0, drop)?
             assert out.ok

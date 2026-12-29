@@ -39,6 +39,8 @@ priv struct Call {
     request: u64
     response: u64
     original: Vec<u8>
+    // The IDs that the server gave this client in Retry packets.
+    asked: Vec<Vec<u8>>
     // The client's side.
     handle: Option<quiqed.net.endpoint.Handle>
     connected: bool
@@ -82,6 +84,8 @@ priv struct World {
     jitter: u64
     seed: u64
     multipath: bool
+    // The server wants every client to show its address first.
+    asks: bool
     sent: u64
     failure: Option<str>
 }
@@ -146,10 +150,12 @@ priv fn World.new(mut t: std.Tape) -> World {
         jitter: t.pick(30) * MS,
         seed: t.pick(1_000_000),
         multipath,
+        asks: t.bool(),
         sent: 0,
         failure: .None,
     }
     w.ends.push(quiqed.net.endpoint.Endpoint.new(.Some(w.config(false))))
+    w.ends[0].token_key = .Some([5u8; 32])
     w.ports.push(0)
     w.cut_until.push(0)
     let clients = 2 + t.pick(2)
@@ -172,6 +178,7 @@ priv fn World.new(mut t: std.Tape) -> World {
             request: t.pick(2_000),
             response: t.pick(6_000),
             original: w.fresh_id(),
+            asked: [],
             handle: .None,
             connected: false,
             closed: .None,
@@ -320,10 +327,16 @@ priv fn answer(mut c: quiqed.engine.connection.Connection<quiqed.simulation.tls.
     good
 }
 
+// The call whose client sends to this ID, its own choice or the one of a Retry packet.
 priv fn World.call_of(w: World, original: [u8]) -> Option<u64> {
     for i in 0..w.calls.len() {
         if std.slice.eq(w.calls[i].original.view_of(), original) {
             return .Some(i)
+        }
+        for id in w.calls[i].asked {
+            if std.slice.eq(id.view_of(), original) {
+                return .Some(i)
+            }
         }
     }
     .None
@@ -337,10 +350,22 @@ priv fn World.apps(mut w: World) {
     }
     loop {
         let local = w.fresh_id()
-        let .Some(attempt) = w.ends[0].incoming(move local) else { break }
-        let .Some(i) = w.call_of(attempt.original.view_of()) else {
+        let .Some(first) = w.ends[0].incoming(local.clone()) else { break }
+        let .Some(i) = w.call_of(first.original.view_of()) else {
             w.fail("an attempt that no client made")
             break
+        }
+        if first.validated == std.slice.eq(w.calls[i].original.view_of(), first.original.view_of()) {
+            w.fail("call ${i} is taken for one that has a token, or the other way round")
+        }
+        let attempt = if w.asks {
+            let .Some(back) = w.ends[0].retry(move first, w.now) else {
+                w.calls[i].asked.push(local)
+                continue
+            }
+            back
+        } else {
+            first
         }
         w.seed += 1
         let crypto = quiqed.simulation.tls.Either.new(true, .Server, attempt.params.clone(), attempt.original.view_of(), w.seed)

@@ -9,6 +9,9 @@ pub const MAX_ATTEMPT_BYTES: u64 = 65536
 // Answers that belong to no connection and wait to be sent.
 pub const MAX_REPLIES: u64 = 64
 pub const CONNECTION_REFUSED: u64 = 0x2
+pub const INVALID_TOKEN: u64 = 0xb
+// How long a client may take to answer a Retry packet.
+pub const TOKEN_LIFE: u64 = 15_000_000
 // RFC 9000 section 14.1: smaller datagrams cannot open a connection.
 const MIN_OPENING: u64 = 1200
 // RFC 9000 section 7.2: the first destination connection ID of a client.
@@ -40,9 +43,21 @@ pub struct Attempt {
     pub params: Vec<u8>
     pub original: Vec<u8>
     pub peer: Address
+    // The client has shown with a token that it gets what is sent to its address.
+    pub validated: bool
     socket: u32
     local: Vec<u8>
     scid: Vec<u8>
+    proof: Proof
+}
+
+// What the token of an Initial packet shows.
+priv enum Proof {
+    None
+    // It came with our Retry packet, which answered a packet to this connection ID.
+    Retry(Vec<u8>)
+    // The same, but too long ago or for another address.
+    Stale(Vec<u8>)
 }
 
 @derive(Copy, Eq, Ord)
@@ -88,6 +103,7 @@ priv struct Received {
 priv struct Waiting {
     original: Vec<u8>
     scid: Vec<u8>
+    proof: Proof
     datagrams: Vec<Received>
     bytes: u64
     deadline: u64
@@ -118,6 +134,9 @@ pub struct Endpoint<C> {
     // The `max_mtu` of new connections, unless theirs is larger. A driver raises it once its sockets promise
     // that no datagram is cut on its way.
     pub max_mtu: u64
+    // A random key, by which a server knows the tokens of its Retry packets again. Without it, `retry` does
+    // nothing and tokens mean nothing.
+    pub token_key: Option<[u8; 32]>
 }
 
 pub fn Endpoint.new<C: quiqed.engine.crypto.Crypto>(move server: Option<quiqed.engine.connection.Config>) -> Endpoint<C> {
@@ -135,6 +154,7 @@ pub fn Endpoint.new<C: quiqed.engine.crypto.Crypto>(move server: Option<quiqed.e
         events: std.VecDeque.new(),
         next: 0,
         max_mtu: 0,
+        token_key: .None,
     }
 }
 
@@ -144,7 +164,7 @@ pub fn Endpoint.prepare(
     move local: Vec<u8>,
     move original: Vec<u8>,
 ) -> Start requires local.len() >= 1 && local.len() <= MAX_CID && original.len() >= MIN_ORIGINAL && original.len() <= MAX_CID {
-    let ids = quiqed.engine.connection.Ids { local: local.clone(), original: original.clone(), peer: .None }
+    let ids = quiqed.engine.connection.Ids { local: local.clone(), original: original.clone(), retry: .None, peer: .None }
     let params = quiqed.engine.params.encode(config.params_for(quiqed.engine.crypto.Side.Client, ids))
     Start { params, original, local }
 }
@@ -159,7 +179,7 @@ pub fn Endpoint.connect<C: quiqed.engine.crypto.Crypto>(
     now: u64,
 ) -> Handle {
     let local = start.local.clone()
-    let ids = quiqed.engine.connection.Ids { local: start.local.clone(), original: start.original.clone(), peer: .None }
+    let ids = quiqed.engine.connection.Ids { local: start.local.clone(), original: start.original.clone(), retry: .None, peer: .None }
     config.max_mtu = std.num.max(config.max_mtu, e.max_mtu)
     let conn = quiqed.engine.connection.Connection.client(move config, move crypto, move ids, 0, now)
     let at = e.add(move conn, Route { socket, peer })
@@ -183,17 +203,14 @@ pub fn Endpoint.incoming<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, mov
     let scid = e.waiting[i].scid.clone()
     let peer = e.waiting[i].datagrams[0].peer
     let socket = e.waiting[i].datagrams[0].socket
-    let ids = quiqed.engine.connection.Ids {
-        local: local.clone(),
-        original: original.clone(),
-        peer: .Some(scid.clone()),
-    }
+    let proof = e.waiting[i].proof.clone()
+    let ids = server_ids(local, original, proof, scid)
     let params = match e.server {
         .Some(c) => quiqed.engine.params.encode(c.params_for(quiqed.engine.crypto.Side.Server, ids)),
         .None => return .None,
     }
     e.waiting[i].taken = true
-    .Some(Attempt { params, original, peer, socket, local, scid })
+    .Some(Attempt { params, original, peer, validated: proof is .Retry(_), socket, local, scid, proof })
 }
 
 pub fn Endpoint.accept<C: quiqed.engine.crypto.Crypto>(
@@ -216,6 +233,10 @@ pub fn Endpoint.accept<C: quiqed.engine.crypto.Crypto>(
     if e.slots[at].conn.stats().received_packets == 0 && e.slots[at].conn.state is .Handshaking {
         e.abandon(at)
     } else {
+        // RFC 9000 section 8.1.2: the client takes no second Retry, so it has to start anew.
+        if attempt.proof is .Stale(_) {
+            give_up(mut e.slots[at].conn, now, INVALID_TOKEN)
+        }
         e.mark(at)
         e.settle(at)
     }
@@ -237,21 +258,32 @@ pub fn Endpoint.refuse<C: quiqed.engine.crypto.Crypto>(
         conn.receive(now, 0, mut data.slice_mut(0, data.len()))
     }
     if conn.stats().received_packets > 0 {
-        match conn.state {
-            .Handshaking | .Connected => conn.begin_close(now, quiqed.engine.connection.Close {
-                application: false,
-                code: CONNECTION_REFUSED,
-                frame_type: .Some(0),
-                reason: Vec.new(),
-            }),
-            _ => {}
-        }
+        give_up(mut conn, now, CONNECTION_REFUSED)
         let out: Vec<u8> = Vec.new()
         if conn.transmit(now, mut out) is .Some(_) {
             e.reply(Received { socket: attempt.socket, peer: attempt.peer, data: out })
         }
     }
     conn.tls.wipe()
+}
+
+// Asks the client to come back with a token, which shows that it is where it says it is, and remembers
+// nothing (RFC 9000 section 8.1.2). Gives the attempt back when that is not possible: it has come with a
+// token already, or the endpoint has no `token_key`.
+pub fn Endpoint.retry<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, move attempt: Attempt, now: u64) -> Option<Attempt> {
+    if !(attempt.proof is .None) { return .Some(attempt) }
+    let .Some(key) = e.token_key else { return .Some(attempt) }
+    let token = quiqed.engine.retry.Token {
+        original: attempt.original.clone(),
+        ip: attempt.peer.ip,
+        port: attempt.peer.port,
+        expires: now.saturating_add(TOKEN_LIFE),
+    }
+    let bytes = quiqed.engine.retry.seal(token, attempt.local, { data => C.token_mac(key, data) })
+    let packet = quiqed.engine.retry.write(attempt.original, attempt.scid, attempt.local, bytes, { data => C.retry_tag(data) })
+    let _ = e.take_waiting(attempt.original.view_of())
+    e.reply(Received { socket: attempt.socket, peer: attempt.peer, data: packet })
+    .None
 }
 
 // Overwrites the keys of every connection, for a program that ends without closing them first.
@@ -283,11 +315,7 @@ priv fn Endpoint.server_connection<C: quiqed.engine.crypto.Crypto>(
         .None => quiqed.engine.connection.Config.new(),
     }
     config.max_mtu = std.num.max(config.max_mtu, e.max_mtu)
-    let ids = quiqed.engine.connection.Ids {
-        local: attempt.local.clone(),
-        original: attempt.original.clone(),
-        peer: .Some(attempt.scid.clone()),
-    }
+    let ids = server_ids(attempt.local, attempt.original, attempt.proof, attempt.scid)
     quiqed.engine.connection.Connection.server(move config, move crypto, move ids, 0, now)
 }
 
@@ -353,10 +381,13 @@ pub fn Endpoint.receive<C: quiqed.engine.crypto.Crypto>(
         }
         i += 1
     }
-    if n < MIN_OPENING || dcid.len() < MIN_ORIGINAL || dcid.len() > MAX_CID || scid.len() > MAX_CID {
+    if n < MIN_OPENING || dcid.len() > MAX_CID || scid.len() > MAX_CID || e.waiting.len() >= MAX_ATTEMPTS {
         return
     }
-    if e.waiting.len() >= MAX_ATTEMPTS || !initial(datagram) {
+    let .Some(token) = initial_token(datagram) else { return }
+    let proof = e.proof(token, dcid, peer, now)
+    // The ID after a Retry packet is our choice.
+    if dcid.len() < MIN_ORIGINAL && proof is .None {
         return
     }
     let datagrams: Vec<Received> = Vec.new()
@@ -364,6 +395,7 @@ pub fn Endpoint.receive<C: quiqed.engine.crypto.Crypto>(
     e.waiting.push(Waiting {
         original: std.slice.to_vec(dcid),
         scid: std.slice.to_vec(scid),
+        proof,
         datagrams,
         bytes: n,
         deadline: now.saturating_add(e.attempt_lifetime()),
@@ -748,12 +780,52 @@ priv fn be32(b: [u8]) -> u32 {
     (b[0].to_u32() << 24) | (b[1].to_u32() << 16) | (b[2].to_u32() << 8) | b[3].to_u32()
 }
 
-priv fn initial(datagram: [u8]) -> bool {
+// The token of an Initial packet, empty for most. None if it is another packet.
+priv fn initial_token(datagram: [u8]) -> Option<Vec<u8>> {
     try {
         let header = quiqed.engine.packet.parse(datagram, 0, 0)?
-        header.kind == quiqed.engine.packet.PacketType.Initial
+        if header.kind == quiqed.engine.packet.PacketType.Initial { .Some(std.slice.to_vec(header.token)) } else { .None }
     } catch {
-        _ => false
+        _ => .None
+    }
+}
+
+priv fn Endpoint.proof<C: quiqed.engine.crypto.Crypto>(e: Endpoint<C>, token: [u8], dcid: [u8], peer: Address, now: u64) -> Proof {
+    let .Some(key) = e.token_key else { return .None }
+    match quiqed.engine.retry.open(token, dcid, { data => C.token_mac(key, data) }) {
+        .Some(t) => {
+            let fresh = now < t.expires && Address { ip: t.ip, port: t.port } == peer
+            if fresh { .Retry(t.original) } else { .Stale(t.original) }
+        }
+        .None => .None,
+    }
+}
+
+// The connection IDs of a server's connection. `original` is where the client sends now.
+priv fn server_ids(local: [u8], original: [u8], proof: Proof, peer: [u8]) -> quiqed.engine.connection.Ids {
+    let ids = quiqed.engine.connection.Ids {
+        local: std.slice.to_vec(local),
+        original: std.slice.to_vec(original),
+        retry: .None,
+        peer: .Some(std.slice.to_vec(peer)),
+    }
+    match proof {
+        .None => {}
+        .Retry(first) | .Stale(first) => ids.retry = .Some(std.mem.replace(mut ids.original, first.clone())),
+    }
+    ids
+}
+
+// Closes a connection that is not over yet with an error of QUIC's own.
+priv fn give_up<C: quiqed.engine.crypto.Crypto>(mut conn: quiqed.engine.connection.Connection<C>, now: u64, code: u64) {
+    match conn.state {
+        .Handshaking | .Connected => conn.begin_close(now, quiqed.engine.connection.Close {
+            application: false,
+            code,
+            frame_type: .Some(0),
+            reason: Vec.new(),
+        }),
+        _ => {}
     }
 }
 

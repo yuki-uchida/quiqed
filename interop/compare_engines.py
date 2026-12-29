@@ -1,8 +1,8 @@
 """Build rattle/engine/trace.rt and blood/trace, run both and compare every line.
 
 python interop/compare_engines.py            compare the two traces
-python interop/compare_engines.py --mutate   plant each of MISTAKES in a copy of the Blood library and
-                                   require that the comparison reports a difference
+python interop/compare_engines.py --mutate [TEXT]   plant each of MISTAKES, or those with TEXT in their name, in
+                                   a copy of the Blood library and require that the comparison reports a difference
 """
 import concurrent.futures
 import re
@@ -107,6 +107,26 @@ MISTAKES = [
     ("a lost question is congestion", "engine/connection_receive.blood", "            if asked { continue }\n", ""),
     ("silence says nothing about sizes", "engine/connection_send.blood", "c.paths[pi].mtu.start_over()", "c.paths[pi].resized()"),
     ("the middle rounded down", "engine/mtu.blood", "(bound - m.size + 1) / 2", "(bound - m.size) / 2"),
+    ("a second Retry", "engine/connection_receive.blood",
+     "        || c.ids.retry.is_some()\n        || std.slice.eq(scid", "        || std.slice.eq(scid"),
+    ("Retry after an answer", "engine/connection_receive.blood",
+     "        || c.stats.received_packets > 0\n        || c.ids.retry.is_some()\n        || std.slice.eq(scid",
+     "        || c.ids.retry.is_some()\n        || std.slice.eq(scid"),
+    ("versions after a Retry", "engine/connection_receive.blood",
+     "        || c.ids.retry.is_some()\n        || !std.slice.eq(dcid", "        || !std.slice.eq(dcid"),
+    ("versions after an answer", "engine/connection_receive.blood", "        || c.stats.received_packets > 0\n", ""),
+    ("Retry with the ID that the client chose", "engine/connection_receive.blood",
+     "        || std.slice.eq(scid, c.ids.original.view_of())\n", ""),
+    ("any Retry tag", "engine/connection_receive.blood", "if !std.slice.eq(right[..], packet[end..]) {", "if false {"),
+    ("round trip to one of several packets", "engine/connection_receive.blood",
+     "if sent.len() > 0 && !repeated {", "if sent.len() > 0 {"),
+    ("silence before Retry counts", "engine/connection_receive.blood",
+     "    c.initial.pto_count = 0\n    if c.path_index(0) is", "    if c.path_index(0) is"),
+    ("Retry does not count as heard", "engine/connection_receive.blood",
+     "    c.last_activity = now\n    c.sent_since_recv = false\n    // The server has forgotten",
+     "    // The server has forgotten"),
+    ("Retry ID not compared", "engine/connection_receive.blood", " || peer.retry_source_cid != c.ids.retry {", " {"),
+    ("ID and token run together", "engine/retry.blood", "    out.push(scid.len().to_u8())\n", ""),
 ]
 
 
@@ -269,7 +289,11 @@ def main():
             print(f"blood port matches {len(rattle.result())} lines")
             return 0
         build_blood(ROOT / "blood", Path(folder) / "blood.exe", cache)
-        traces = [(mistake[0], pool.submit(with_mistake, folder, mistake)) for mistake in MISTAKES]
+        text = sys.argv[sys.argv.index("--mutate") + 1:]
+        planted = [mistake for mistake in MISTAKES if not text or text[0] in mistake[0]]
+        if not planted:
+            raise RuntimeError(f"no mistake has {text[0]!r} in its name")
+        traces = [(mistake[0], pool.submit(with_mistake, folder, mistake)) for mistake in planted]
         missed = 0
         for name, trace in traces:
             difference = compare(rattle.result(), trace.result())

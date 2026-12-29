@@ -156,7 +156,7 @@ priv fn wait_for_end_of_input(ended: std.sync.Atomic<bool>) needs { std.sys.Stdi
     ended.store(true, .Release)
 }
 
-priv fn server(listen: str, certificates: str, key: str, paths: u64) needs {
+priv fn server(listen: str, certificates: str, key: str, paths: u64, retry: bool) needs {
     std.sys.Net,
     quiqed.net.segments.Segments,
     std.sys.Poll,
@@ -176,6 +176,12 @@ priv fn server(listen: str, certificates: str, key: str, paths: u64) needs {
     let tls = quiqed.tls.session.ServerConfig { chain, key: signing, alpn: [std.bytes.of_str(ALPN)] }
     let endpoint: quiqed.net.endpoint.Endpoint<quiqed.tls.session.Tls<Stock>> =
         quiqed.net.endpoint.Endpoint.new(.Some(config(paths)))
+    if retry {
+        let bytes = random_bytes(32)?
+        let key = [0u8; 32]
+        for i: u64 in 0..32 { key[i] = bytes[i] }
+        endpoint.token_key = .Some(key)
+    }
     let driver = quiqed.net.udp.Driver.new(move endpoint)?
     defer quiqed.net.udp.Driver.close(move driver)
     let socket = driver.bind(listen)?
@@ -193,7 +199,9 @@ priv fn server(listen: str, certificates: str, key: str, paths: u64) needs {
         defer std.tasks.Task.join_ok(move reader)
         while !ended.load(.Acquire) {
             driver.step(driver.now() + INPUT_CHECK)?
-            while driver.endpoint.incoming(random_bytes(CID_LEN)?) is .Some(attempt) {
+            while driver.endpoint.incoming(random_bytes(CID_LEN)?) is .Some(first) {
+                // Without a key the attempt comes back at once.
+                let .Some(attempt) = driver.endpoint.retry(move first, driver.now()) else { continue }
                 let random = Stock { bytes: random_bytes(STOCK)? }
                 let session = quiqed.tls.session.Tls.server(tls, attempt.params.clone(), attempt.original.view_of(), move random)
                 let now = driver.now()
@@ -465,9 +473,11 @@ priv fn run(args: [str]) needs {
     std.sys.Stdio,
     std.tasks.Tasks,
 } fails { Failure, std.sys.IoError, std.Malformed } {
+    let retry = args.len() > 4 && args[0] == "server" && args[args.len() - 1] == "--retry"
+    let args = if retry { args[..args.len() - 1] } else { args }
     if args.len() >= 4 && args[0] == "server" && (args.len() == 4 || args.len() == 6 && args[4] == "--paths") {
         let paths = if args.len() == 6 { number(args[5])? } else { 1 }
-        server(args[1], args[2], args[3], paths)?
+        server(args[1], args[2], args[3], paths, retry)?
     } else if args.len() >= 6 && args[0] == "client" && args.len() % 2 == 0 {
         let locals: Vec<str> = Vec.new()
         let times: u64 = 1

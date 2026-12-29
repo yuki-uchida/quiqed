@@ -105,6 +105,7 @@ class Relay:
         self.mtu, self.mtu_after = mtu, mtu_after
         self.too_long = self.long = 0
         self.bytes = Counter()
+        self.retries = 0
         self.lines = {}
         self.waiting = []
         self.random = random.Random(1)
@@ -159,6 +160,8 @@ class Relay:
             if client == self.cut:
                 continue
             self.bytes[client] += len(data)
+            # The long header of a Retry packet of version 1 (RFC 9000, section 17.2.5).
+            self.retries += data[0] >> 4 == 0xf and data[1:5] == b"\0\0\0\1"
             self.forward(self.front, client, data)
             if self.cut is None and self.cut_after and sum(self.bytes.values()) >= self.cut_after:
                 self.cut = self.bytes.most_common(1)[0][0]
@@ -280,6 +283,14 @@ def narrow(again):
     return run
 
 
+def asked_back(program, line, folder):
+    """The server accepts only clients that have come back with the token of its Retry packet."""
+    remark = works(client(program, line, folder=folder))
+    if not line.retries:
+        raise RuntimeError("the server sent no Retry packet")
+    return remark
+
+
 def three_lines(program, line, folder):
     remark = works(client(program, line, "--local", "127.0.0.2:0", "--local", "127.0.0.3:0", size=6_000_000, folder=folder))
     if len(line.bytes) < 3 or min(line.bytes.values()) < 50_000:
@@ -297,6 +308,8 @@ CASES = {
     "1300 bytes": plain(narrow(True), relay=dict(delay=0.002, mtu=1300)),
     # Quinn looks again only a minute after a line has become narrower.
     "narrower": plain(narrow(False), relay=dict(delay=0.002, mtu=1300, mtu_after=3_000_000)),
+    "Retry": plain(asked_back, server_args=["--retry"]),
+    "Retry and losses": plain(asked_back, relay=dict(loss=0.03, delay=0.005, jitter=0.005), server_args=["--retry"]),
     "P-384": plain(transfer(1, SMALL), "p384"),
     "Ed25519": plain(transfer(1, SMALL), "ed25519"),
     "RSA": plain(transfer(1, SMALL), "rsa"),
@@ -338,6 +351,7 @@ def pretend(folder):
     # What a lie is, the cases that find it out, and why they have to.
     lies = [("nothing", list(both), "but the server sent 0"),
             ("handshake", [name for name in CASES if name != "empty"], "but the server sent"),
+            ("one-line", ["Retry"], "sent no Retry packet"),
             ("one-line", ["three paths"], "not all lines were used"),
             ("one-line", ["a path cut"], "but the server sent"),
             ("crash", ["wrong name", "wrong root"], "instead of refusing")]

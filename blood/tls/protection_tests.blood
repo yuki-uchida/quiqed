@@ -66,6 +66,37 @@ test "the short header packet of RFC 9001, appendix A.5" {
     assert packet[0..5].to_vec() == hex("4200bff401")
 }
 
+test "the Retry packet of RFC 9001, appendix A.4" {
+    let packet = hex("ff000000010008f067a5502a4262b5746f6b656e04a265ba2eff4d829058fb3f0f2496ba")
+    let end = packet.len() - 16
+    let original = hex("8394c8f03e515708")
+    let written = quiqed.engine.retry.write(original, b"", hex("f067a5502a4262b5"), b"token", { d => quiqed.tls.retry.tag(d) })
+    // The four bits that say nothing are ones there.
+    assert written[0] == 0xf0 && written[1..end].to_vec() == packet[1..end].to_vec()
+    let tag = quiqed.tls.retry.tag(quiqed.engine.retry.signed(original, packet[..end]))
+    assert tag.to_vec() == packet[end..].to_vec()
+}
+
+test "the hash of a token depends on the key and on the data" {
+    let right = quiqed.tls.retry.mac([0x0b; 32], b"token")
+    assert quiqed.tls.retry.mac([0x0b; 32], b"tokem") != right && quiqed.tls.retry.mac([0x0c; 32], b"token") != right
+}
+
+test "the Initial keys of another connection ID go on with the packet numbers" {
+    let (client, server) = (Protection.new(.Client, b"original"), Protection.new(.Server, b"from the Retry"))
+    let first = plain(false, 4, 20)
+    assert client.seal(.Initial, .None, 4, CID_END, mut first)
+    client.restart(b"from the Retry")
+    let again = plain(false, 4, 20)
+    assert !client.seal(.Initial, .None, 4, CID_END, mut again)
+    let next = plain(false, 5, 20)
+    assert client.seal(.Initial, .None, 5, CID_END, mut next)
+    assert server.open(.Initial, .None, .None, CID_END, mut first).is_none()
+    assert server.open(.Initial, .None, .None, CID_END, mut next).is_some()
+    client.discard(.Initial)
+    assert !client.ready(.Initial)
+}
+
 test "every level and suite carries a packet from one side to the other" {
     let suites: [quiqed.tls.schedule.Suite; 3] = [.Aes128GcmSha256, .Aes256GcmSha384, .ChaCha20Poly1305Sha256]
     let levels: [quiqed.engine.crypto.Level; 3] = [.Initial, .Handshake, .OneRtt]

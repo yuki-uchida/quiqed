@@ -605,7 +605,7 @@ impl<C: Crypto> Connection<C> {
             let dcid: &[u8] = if level == Level::Initial {
                 match self.paths.get(&0).and_then(|p| p.remote_ids.current()) {
                     Some(cid) => cid,
-                    None => self.ids.original.as_slice(),
+                    None => self.ids.retry.as_ref().unwrap_or(&self.ids.original).as_slice(),
                 }
             } else {
                 match self.path_of(id).and_then(|p| p.remote_ids.current()) {
@@ -620,6 +620,7 @@ impl<C: Crypto> Connection<C> {
                 pn_len,
                 dcid,
                 &self.ids.local,
+                &self.token,
                 length_width,
                 key_phase,
             )
@@ -1122,7 +1123,8 @@ impl<C: Crypto> Connection<C> {
 
     // Less room starts no packet, and a server that has less left for an address that is not
     // validated waits for the peer. An ACK that is due has to fit into it: otherwise nothing could
-    // be sent while its timer stays due.
+    // be sent while its timer stays due. A token does not count: only clients send one, and all their
+    // Initial packets have a whole datagram.
     fn least_room(&self, id: SpaceId) -> usize {
         let peer = self.path_of(id).and_then(|p| p.remote_ids.current());
         let dcid = peer.map_or(MAX_CID_LEN, |id| id.len());
@@ -1845,7 +1847,7 @@ impl<C: Crypto> Connection<C> {
 
 // Moves a path to another route, whose congestion control and RTT start afresh. Packets
 // already sent on the old route no longer count (RFC 9000 section 9.4).
-fn reset_route(p: &mut Path, route: u32, config: &Config) {
+pub fn reset_route(p: &mut Path, route: u32, config: &Config) {
     p.route = route;
     p.bytes_received = 0;
     p.bytes_sent = 0;
@@ -1890,7 +1892,7 @@ fn pn_len_for(pn: u64, largest: Option<u64>) -> usize {
 
 // Appends an unprotected header to `out` and returns
 // (header length, packet number offset, Length field offset), relative to
-// the start of the packet. Long headers carry no token and a fixed-width Length.
+// the start of the packet. Long headers carry a fixed-width Length, and Initial ones `token`.
 fn cut_header(
     out: &mut Vec<u8>,
     level: Level,
@@ -1898,6 +1900,7 @@ fn cut_header(
     pn_len: usize,
     dcid: &[u8],
     scid: &[u8],
+    token: &[u8],
     length_width: usize,
     key_phase: bool,
 ) -> Option<(usize, usize, usize)> {
@@ -1916,14 +1919,20 @@ fn cut_header(
         out[start] = first;
         out[start + 1..start + 1 + dcid.len()].copy_from_slice(dcid);
     } else {
-        let token = level == Level::Initial;
+        let token_width = match (level, token.len()) {
+            (Level::Initial, 0..=63) => 1,
+            (Level::Initial, _) => 2,
+            _ => 0,
+        };
+        let token = if token_width == 0 { &[] } else { token };
         header_len = 1
             + 4
             + 1
             + dcid.len()
             + 1
             + scid.len()
-            + if token { 1 } else { 0 }
+            + token_width
+            + token.len()
             + length_width
             + pn_len;
         out.resize(start + header_len, 0);
@@ -1945,9 +1954,11 @@ fn cut_header(
         at += 1;
         out[at..at + scid.len()].copy_from_slice(scid);
         at += scid.len();
-        if token {
-            out[at] = 0;
-            at += 1;
+        if token_width > 0 {
+            put_fixed(out, at, token.len() as u64, token_width);
+            at += token_width;
+            out[at..at + token.len()].copy_from_slice(token);
+            at += token.len();
         }
         len_at = at - start;
     }

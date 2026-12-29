@@ -112,6 +112,12 @@ pub fn Connection.receive<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, 
                 }
                 break
             }
+            .Retry if pstart == 0 => {
+                if std.slice.eq(header.dcid, c.ids.local.view_of()) {
+                    c.on_retry(now, header.scid, header.token, datagram)
+                }
+                break
+            }
             _ => {
                 if end_abs <= pstart || end_abs > datagram.len() {
                     break
@@ -231,6 +237,7 @@ priv fn Connection.on_reset_token<C: quiqed.engine.crypto.Crypto>(mut c: Connect
 priv fn Connection.on_version_negotiation<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, dcid: [u8], scid: [u8], versions: [u8]) {
     if c.side != .Client
         || c.stats.received_packets > 0
+        || c.ids.retry.is_some()
         || !std.slice.eq(dcid, c.ids.local.view_of())
         || !std.slice.eq(scid, c.ids.original.view_of())
         || versions.len() == 0 {
@@ -245,6 +252,51 @@ priv fn Connection.on_version_negotiation<C: quiqed.engine.crypto.Crypto>(mut c:
     }
     c.events.push_back(Event.Closed(Reason.VersionMismatch))
     c.finish()
+}
+
+// RFC 9000 section 17.2.5.2: the server wants to see that we get what it sends to our address. Only the first
+// Retry counts, and none after a packet of the server. Whoever saw our first Initial can forge this, too.
+priv fn Connection.on_retry<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, now: u64, scid: [u8], token: [u8], packet: [u8]) {
+    if c.side != .Client
+        || c.stats.received_packets > 0
+        || c.ids.retry.is_some()
+        || std.slice.eq(scid, c.ids.original.view_of())
+        || token.len() == 0
+        || token.len() > quiqed.engine.retry.MAX_TOKEN {
+        return
+    }
+    let end = packet.len() - quiqed.engine.packet.RETRY_TAG_LEN
+    let signed = quiqed.engine.retry.signed(c.ids.original.view_of(), packet[..end])
+    // Neither the packet nor its tag is a secret, so the comparison may take any time.
+    let right = C.retry_tag(signed.view_of())
+    if !std.slice.eq(right[..], packet[end..]) {
+        return
+    }
+    c.tls.restart(scid)
+    c.ids.retry = .Some(std.slice.to_vec(scid))
+    c.token = std.slice.to_vec(token)
+    c.last_activity = now
+    c.sent_since_recv = false
+    // The server has forgotten what we sent. It all goes out again, in packets with new numbers.
+    let sent = c.initial.sent.take_all()
+    let repeated = c.initial.pto_count > 0
+    c.initial.pto_count = 0
+    if c.path_index(0) is .Some(i) {
+        let route = c.paths[i].route
+        c.paths[i].reset_route(route, c.config)
+        // RFC 9002 section 6.2.2. Nothing tells which of several packets was answered.
+        if sent.len() > 0 && !repeated {
+            c.paths[i].rtt.update(now.saturating_sub(sent[0].time), 0)
+        }
+    }
+    for pkt in sent {
+        c.requeue_records(pkt.payload.records.view_of())
+    }
+}
+
+// The connection ID to which a client sends its first packets.
+fn Connection.first_dcid<C: quiqed.engine.crypto.Crypto>(c: Connection<C>) -> Vec<u8> {
+    c.ids.retry.clone() ?? c.ids.original.clone()
 }
 
 // Checks that a header belongs to this connection without changing any
@@ -274,7 +326,7 @@ priv fn Connection.header_path<C: quiqed.engine.crypto.Crypto>(
         .Some(0) => return .Some(0),
         _ => {}
     }
-    if level == .Initial && c.side == .Server && std.slice.eq(dcid, c.ids.original.view_of()) {
+    if level == .Initial && c.side == .Server && std.slice.eq(dcid, c.first_dcid().view_of()) {
         return .Some(0)
     }
     .None
@@ -1269,7 +1321,7 @@ priv fn Connection.apply_peer_params<C: quiqed.engine.crypto.Crypto>(mut c: Conn
             .Some(v) => v,
             .None => fail TransportError { code: TRANSPORT_PARAMETER_ERROR },
         }
-        if !std.slice.eq(orig.view_of(), c.ids.original.view_of()) || peer.retry_source_cid.is_some() {
+        if !std.slice.eq(orig.view_of(), c.ids.original.view_of()) || peer.retry_source_cid != c.ids.retry {
             fail TransportError { code: TRANSPORT_PARAMETER_ERROR }
         }
     }

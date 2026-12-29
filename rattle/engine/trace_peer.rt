@@ -7,6 +7,7 @@ use super::fake_crypto::FakeCrypto;
 use super::frames;
 use super::packet::{self, PacketType};
 use super::params::{self, Params};
+use super::retry::{self, Token};
 use super::streams::{Dir, Read};
 use super::trace_connection::{fnv_init, fnv_update, put_event, put_stats, side_name};
 use super::Lcg;
@@ -71,11 +72,11 @@ fn config(s: Setup) -> Config {
 }
 
 fn client_ids(s: Setup) -> Ids {
-    Ids { local: cid(1, s.client_cid_len), original: cid(2, 8), peer: None }
+    Ids { local: cid(1, s.client_cid_len), original: cid(2, 8), retry: None, peer: None }
 }
 
 fn server_ids(s: Setup) -> Ids {
-    Ids { local: cid(3, s.server_cid_len), original: cid(2, 8), peer: Some(cid(1, s.client_cid_len)) }
+    Ids { local: cid(3, s.server_cid_len), original: cid(2, 8), retry: None, peer: Some(cid(1, s.client_cid_len)) }
 }
 
 fn honest_client(s: Setup) -> Params {
@@ -1290,6 +1291,212 @@ fn param_rules(out: &mut String) {
     tp_more(out, "preferred-address-from-empty-id", false, empty, 0x0d, &preferred_address(8, 0), 0x08);
 }
 
+// ---------------------------------------------------------------------------
+// Retry (RFC 9000 sections 8.1.2 and 17.2.5, RFC 9001 section 5.8)
+// ---------------------------------------------------------------------------
+
+// What a server calls itself in its Retry packet.
+fn renamed() -> Vec<u8> {
+    cid(4, 8)
+}
+
+// A Retry packet that answers a client whose first packet went to `original`.
+fn retry_packet(original: u64, scid: &[u8], token: &[u8]) -> Vec<u8> {
+    retry::write(&cid(original, 8), &cid(1, 8), scid, token, FakeCrypto::retry_tag).unwrap_or(Vec::new())
+}
+
+// Hands a Retry packet to a side that takes it or leaves everything as it was.
+fn retry_one(out: &mut String, p: &mut Pair, name: &str, to_server: bool, mut packet: Vec<u8>, taken: bool) {
+    out.push_str("peer retry name=");
+    out.push_str(name);
+    out.push_str(" to=");
+    out.push_str(side_name(to_server));
+    out.push_str(" packet=");
+    put_hex(out, &packet);
+    out.push('\n');
+    p.now += 30_000;
+    let side = if to_server { &mut p.server } else { &mut p.client };
+    let before = side.ids.retry.clone();
+    side.receive(p.now, 0, &mut packet);
+    let changed = side.ids.retry != before;
+    expect(out, p, "retry-taken", changed == taken, to_server);
+    let code = report(out, p, to_server, false);
+    verdict(out, name, code, NONE, NONE);
+    p.now += 1_000_000;
+    serve_timer(out, p, to_server, false);
+    check_closed(out, p);
+}
+
+fn retry_fresh(out: &mut String, name: &str, packet: Vec<u8>, taken: bool) {
+    let mut p = at(out, FRESH);
+    retry_one(out, &mut p, name, false, packet, taken);
+}
+
+// The handshake after a Retry packet, with a server that sends these parameters.
+fn retry_params(out: &mut String, name: &str, value: Params, want: u64, alt: u64) {
+    let s = setup(1);
+    let mut p = at(out, FRESH);
+    let mut packet = retry_packet(2, &renamed(), &[7; 40]);
+    p.client.receive(p.now, 0, &mut packet);
+    let mut ids = server_ids(s);
+    ids.retry = Some(renamed());
+    let crypto = FakeCrypto::new(Side::Server, params::encode(&value), &renamed(), s.seed);
+    p.server = Connection::server(config(s), crypto, ids, 0, 0);
+    flush(&mut p, false, true);
+    flush(&mut p, true, true);
+    let code = report(out, &mut p, false, true);
+    verdict(out, name, code, want, alt);
+    steps(out, &mut p, 3);
+    put_state(out, &p, false);
+    put_state(out, &p, true);
+}
+
+fn retry_rules(out: &mut String) {
+    let scid = renamed();
+    retry_fresh(out, "retry", retry_packet(2, &scid, &[7; 40]), true);
+    retry_fresh(out, "retry-short-token", retry_packet(2, &scid, &[7]), true);
+    retry_fresh(out, "retry-longest-token", retry_packet(2, &scid, &[7; retry::MAX_TOKEN]), true);
+    retry_fresh(out, "retry-token-too-long", retry_packet(2, &scid, &[7; retry::MAX_TOKEN + 1]), false);
+    retry_fresh(out, "retry-without-token", retry_packet(2, &scid, &[]), false);
+    retry_fresh(out, "retry-same-id", retry_packet(2, &cid(2, 8), &[7; 40]), false);
+    retry_fresh(out, "retry-empty-id", retry_packet(2, &[], &[7; 40]), true);
+    retry_fresh(out, "retry-longest-id", retry_packet(2, &cid(4, 20), &[7; 40]), true);
+    retry_fresh(out, "retry-to-another", retry_packet(3, &scid, &[7; 40]), false);
+    let packet = retry_packet(2, &scid, &[7; 40]);
+    let mut i = 0;
+    while i < packet.len() {
+        let mut changed = packet.clone();
+        changed[i] ^= 1;
+        // The last four bits of the first byte mean nothing, but the tag covers them.
+        retry_fresh(out, "retry-changed", changed, false);
+        i += 9;
+    }
+    let mut cut = packet.clone();
+    cut.truncate(packet.len() - 1);
+    retry_fresh(out, "retry-cut-off", cut, false);
+    let mut longer = packet.clone();
+    longer.push(0);
+    retry_fresh(out, "retry-with-tail", longer, false);
+    let mut p = at(out, FRESH);
+    retry_one(out, &mut p, "first-retry", false, retry_packet(2, &scid, &[7; 40]), true);
+    retry_one(out, &mut p, "second-retry", false, retry_packet(2, &cid(5, 8), &[7; 40]), false);
+    let mut p = at(out, HS);
+    retry_one(out, &mut p, "retry-after-answer", false, retry_packet(2, &scid, &[7; 40]), false);
+    retry_one(out, &mut p, "retry-to-server", true, retry_packet(2, &scid, &[7; 40]), false);
+    let mut p = at(out, FRESH);
+    p.now += 1_000_000;
+    serve_timer(out, &mut p, false, false);
+    retry_one(out, &mut p, "retry-after-timeout", false, retry_packet(2, &scid, &[7; 40]), true);
+    // The time that the client waits for the server starts again with the Retry packet.
+    let mut p = at(out, FRESH);
+    p.now += 5_000_000;
+    let mut packet = retry_packet(2, &scid, &[7; 40]);
+    p.client.receive(p.now, 0, &mut packet);
+    while !ended(&p.client) {
+        flush(&mut p, false, false);
+        p.now = p.client.timeout().unwrap_or(p.now);
+        p.client.on_timeout(p.now);
+    }
+    put_state(out, &p, false);
+    let s = setup(1);
+    let mut ids = server_ids(s);
+    ids.retry = Some(renamed());
+    let honest = config(s).params_for(Side::Server, &ids);
+    retry_params(out, "right-retry-id", honest.clone(), NONE, NONE);
+    let mut v = honest.clone();
+    v.retry_source_cid = Some(cid(9, 8));
+    retry_params(out, "wrong-retry-id", v, 0x08, 0x0a);
+    let mut v = honest.clone();
+    v.retry_source_cid = None;
+    retry_params(out, "no-retry-id", v, 0x08, 0x08);
+    let mut v = honest;
+    v.original_dcid = Some(renamed());
+    retry_params(out, "original-id-from-retry", v, 0x08, 0x0a);
+}
+
+// RFC 9000 sections 6.2 and 17.2.1: a Version Negotiation packet ends the connection, or changes nothing.
+fn versions_one(out: &mut String, p: &mut Pair, name: &str, to_server: bool, dcid: u64, scid: u64, versions: &[u8], ends: bool) {
+    let mut packet = vec![0x80, 0, 0, 0, 0, 8];
+    packet.extend_from_slice(&cid(dcid, 8));
+    packet.push(8);
+    packet.extend_from_slice(&cid(scid, 8));
+    packet.extend_from_slice(versions);
+    out.push_str("peer versions name=");
+    out.push_str(name);
+    out.push_str(" to=");
+    out.push_str(side_name(to_server));
+    out.push_str(" packet=");
+    put_hex(out, &packet);
+    out.push('\n');
+    let side = if to_server { &mut p.server } else { &mut p.client };
+    side.receive(p.now, 0, &mut packet);
+    let ended = ended(side);
+    expect(out, p, "versions", ended == ends, to_server);
+    report(out, p, to_server, false);
+}
+
+fn versions_rules(out: &mut String) {
+    let other = [0, 0, 0, 2, 0x6b, 0x33, 0x43, 0xcf];
+    let ours = [0, 0, 0, 2, 0, 0, 0, 1];
+    let mut p = at(out, FRESH);
+    versions_one(out, &mut p, "versions-with-ours", false, 1, 2, &ours, false);
+    versions_one(out, &mut p, "versions-without-any", false, 1, 2, &[], false);
+    versions_one(out, &mut p, "versions-to-another", false, 5, 2, &other, false);
+    versions_one(out, &mut p, "versions-from-another", false, 1, 5, &other, false);
+    versions_one(out, &mut p, "versions", false, 1, 2, &other, true);
+    let mut p = at(out, FRESH);
+    let mut packet = retry_packet(2, &renamed(), &[7; 40]);
+    p.client.receive(p.now, 0, &mut packet);
+    versions_one(out, &mut p, "versions-after-retry", false, 1, 2, &other, false);
+    versions_one(out, &mut p, "versions-after-retry-from-it", false, 1, 4, &other, false);
+    let mut p = at(out, HS);
+    versions_one(out, &mut p, "versions-after-answer", false, 1, 2, &other, false);
+    versions_one(out, &mut p, "versions-to-server", true, 3, 2, &other, false);
+}
+
+fn token_one(out: &mut String, name: &str, bytes: &[u8], dcid: &[u8], good: bool) {
+    let mac = |data: &[u8]| FakeCrypto::token_mac(&[9; 32], data);
+    out.push_str("peer token name=");
+    out.push_str(name);
+    out.push_str(" bytes=");
+    put_hex(out, bytes);
+    let token = retry::open(bytes, dcid, mac);
+    match &token {
+        Some(token) => {
+            out.push_str(" original=");
+            put_hex(out, &token.original);
+            out.push_str(" ip=");
+            put_hex(out, &token.ip);
+            out.push_str(" port=");
+            put_u64(out, token.port as u64);
+            out.push_str(" expires=");
+            put_u64(out, token.expires);
+        }
+        None => out.push_str(" refused"),
+    }
+    out.push_str(if token.is_some() == good { " ok\n" } else { " WRONG\n" });
+}
+
+fn token_rules(out: &mut String) {
+    let mac = |data: &[u8]| FakeCrypto::token_mac(&[9; 32], data);
+    for len in 0..21 {
+        let mut ip = [0u8; 16];
+        ip[len % 16] = 0xfe;
+        let expires = 0x0102_0304_0506_0708u64.rotate_left(8 * len as u32);
+        let token = Token { original: cid(2, len), ip, port: 0xfe01 + len as u16, expires };
+        let bytes = retry::seal(&token, &renamed(), mac);
+        token_one(out, "token", &bytes, &renamed(), true);
+        token_one(out, "token-other-id", &bytes, &cid(5, 8), false);
+        token_one(out, "token-cut-off", &bytes[..bytes.len() - 1], &renamed(), false);
+        let mut changed = bytes.clone();
+        changed[len * 2] ^= 0x80;
+        token_one(out, "token-changed", &changed, &renamed(), false);
+        // A byte moved from the token to the connection ID, or back.
+        token_one(out, "token-shifted", &bytes, &renamed()[..7], false);
+    }
+    token_one(out, "token-empty", &[], &renamed(), false);
+}
+
 fn table(out: &mut String) {
     stream_rules(out);
     credit_rules(out);
@@ -1301,6 +1508,9 @@ fn table(out: &mut String) {
     path_effects(out);
     param_rules(out);
     preferred_id_rules(out);
+    retry_rules(out);
+    versions_rules(out);
+    token_rules(out);
 }
 
 // ---------------------------------------------------------------------------

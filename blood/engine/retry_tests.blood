@@ -1,0 +1,87 @@
+namespace quiqed.engine.retry
+
+// Properties of the tokens and of the Retry packets that carry them.
+
+priv fn hash(data: [u8]) -> [u8; 32] {
+    quiqed.engine.fake_crypto.FakeCrypto.token_mac([9u8; 32], data)
+}
+
+priv fn drawn(mut t: std.Tape) -> (Token, Vec<u8>) {
+    let ip = [0u8; 16]
+    for i: u64 in 0..16 { ip[i] = t.pick(256).to_u8() }
+    let len = t.pick(21)
+    let original = quiqed.engine.gen.filled(mut t, len)
+    let len = t.pick(21)
+    let scid = quiqed.engine.gen.filled(mut t, len)
+    (Token { original, ip, port: t.pick(65536).to_u16(), expires: quiqed.engine.gen.number(mut t) }, scid)
+}
+
+test "a token gives back what was put in, and only for its connection ID" {
+    verify.property(.{ seed: 41, trials: 500 }) { mut t =>
+        let (token, scid) = drawn(mut t)
+        let bytes = seal(token, scid, { d => hash(d) })
+        let other = scid.clone()
+        if other.is_empty() || t.bool() {
+            other.push(0)
+        } else {
+            let at = t.pick(other.len())
+            other[at] ^= (1 << t.pick(8).to_u32()).to_u8()
+        }
+        let back = open(bytes, scid, { d => hash(d) })
+        back == .Some(token) && open(bytes, other, { d => hash(d) }).is_none() && bytes.len() <= MAX_TOKEN
+    }
+}
+
+test "a token that was changed anywhere is none" {
+    verify.property(.{ seed: 42, trials: 500 }) { mut t =>
+        let (token, scid) = drawn(mut t)
+        let bytes = seal(token, scid, { d => hash(d) })
+        match t.pick(3) {
+            0 => {
+                let at = t.pick(bytes.len())
+                bytes[at] ^= (1 << t.pick(8).to_u32()).to_u8()
+            }
+            1 => bytes.truncate(t.pick(bytes.len())),
+            _ => bytes.push(t.pick(256).to_u8()),
+        }
+        open(bytes, scid, { d => hash(d) }).is_none()
+    }
+}
+
+// Whoever writes to a server chooses the token, the length of which says nothing about its content.
+test "no bytes make a token trap, not even with a right hash" {
+    verify.property(.{ seed: 43, trials: 500 }) { mut t =>
+        let len = t.pick(120)
+        let body = quiqed.engine.gen.filled(mut t, len)
+        let bytes = body.clone()
+        let protected = hash(bound(b"", body))
+        bytes.push_bytes(protected[..])
+        let whole = len >= FIXED && len <= FIXED + 20
+        open(body, b"", { d => hash(d) }).is_none() && open(bytes, b"", { d => hash(d) }).is_some() == whole
+    }
+}
+
+test "a client reads the Retry packet that a server writes" {
+    verify.property(.{ seed: 44, trials: 300 }) { mut t =>
+        let ids: Vec<Vec<u8>> = Vec.new()
+        for _ in 0..3 {
+            let len = t.pick(21)
+            ids.push(quiqed.engine.gen.filled(mut t, len))
+        }
+        let len = 1 + t.pick(MAX_TOKEN)
+        let token = quiqed.engine.gen.filled(mut t, len)
+        let packet = write(ids[0], ids[1], ids[2], token, { d => quiqed.engine.fake_crypto.FakeCrypto.retry_tag(d) })
+        let end = packet.len() - 16
+        let right = quiqed.engine.fake_crypto.FakeCrypto.retry_tag(signed(ids[0], packet[..end]))
+        let read = try {
+            let header = quiqed.engine.packet.parse(packet, 0, 0)?
+            header.kind == quiqed.engine.packet.PacketType.Retry
+                && std.slice.eq(header.dcid, ids[1])
+                && std.slice.eq(header.scid, ids[2])
+                && std.slice.eq(header.token, token)
+        } catch {
+            _ => false
+        }
+        read && std.slice.eq(right[..], packet[end..])
+    }
+}

@@ -13,6 +13,7 @@ use crate::crypto::rsa;
 use crate::engine::connection::{Config, Connection, Event, Ids, Reason};
 use crate::engine::crypto::{Crypto, Level, Side};
 use crate::engine::params;
+use crate::engine::retry;
 use crate::engine::streams::{Dir, Read};
 use crate::tls::client::*;
 use crate::tls::der::{single, Reader, OCTET_STRING, SEQUENCE};
@@ -830,7 +831,7 @@ fn unsendable() {
     // The application hears of it at once, and nothing goes to the server.
     let mut config = client_config(Kind::P256);
     config.alpn = vec![vec![7; 256]];
-    let ids = Ids { local: vec![1; 8], original: vec![2; 8], peer: None };
+    let ids = Ids { local: vec![1; 8], original: vec![2; 8], retry: None, peer: None };
     let tls = Tls::client(&config, Vec::new(), &ids.original, Rng::new(1));
     let mut client = Connection::client(Config::new(), tls, ids, 0, 0);
     match client.event() {
@@ -1611,20 +1612,27 @@ impl End {
     }
 }
 
-/// A connection with two paths and many key updates over links that lose `loss` of 1000 datagrams.
-fn connection(loss: u64, seed: u64, choices: &Choices) {
+/// A connection with two paths and many key updates over links that lose `loss` of 1000 datagrams. With `asked`
+/// the server first wants to see the address of the client.
+fn connection(loss: u64, seed: u64, choices: &Choices, asked: bool) {
     let mut config = Config::new();
     config.max_paths = 2;
     config.key_update_after = 30;
     let cid = |n: u8| vec![n; 8];
-    let client_ids = Ids { local: cid(1), original: cid(2), peer: None };
-    let server_ids = Ids { local: cid(3), original: cid(2), peer: Some(cid(1)) };
+    let client_ids = Ids { local: cid(1), original: cid(2), retry: None, peer: None };
+    let server_ids = Ids { local: cid(3), original: cid(2), retry: asked.then(|| cid(6)), peer: Some(cid(1)) };
     let client_params = params::encode(&config.params_for(Side::Client, &client_ids));
     let server_params = params::encode(&config.params_for(Side::Server, &server_ids));
     let client_tls = Tls::client(&client_config(Kind::P256), client_params, &client_ids.original, Rng::new(seed));
-    let server_tls =
-        Tls::server_with(&server_config(Kind::P256), choices, server_params, &server_ids.original, Rng::new(seed + 1));
+    let first = server_ids.retry.as_ref().unwrap_or(&server_ids.original);
+    let server_tls = Tls::server_with(&server_config(Kind::P256), choices, server_params, first, Rng::new(seed + 1));
     let mut client = End::new(Connection::client(config.clone(), client_tls, client_ids, 0, 0));
+    if asked {
+        assert!(client.conn.transmit(0, &mut Vec::new()).is_some());
+        let mut packet = retry::write(&cid(2), &cid(1), &cid(6), b"token", tls::retry::tag).unwrap();
+        client.conn.receive(0, 0, &mut packet);
+        assert!(client.conn.ids.retry == server_ids.retry);
+    }
     let mut server = End::new(Connection::server(config, server_tls, server_ids, 0, 0));
 
     let request = pattern(1, 200_000);
@@ -1706,9 +1714,9 @@ fn connection(loss: u64, seed: u64, choices: &Choices) {
 }
 
 fn connections() {
-    connection(0, 11, &Choices::all());
-    connection(50, 22, &Choices::all());
-    connection(200, 33, &groups(&[SECP256R1]));
+    connection(0, 11, &Choices::all(), false);
+    connection(50, 22, &Choices::all(), true);
+    connection(200, 33, &groups(&[SECP256R1]), false);
 }
 
 /// Does not compile for a type that is Clone: then both impls fit, and neither is chosen.

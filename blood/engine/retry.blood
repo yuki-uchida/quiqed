@@ -1,0 +1,86 @@
+namespace quiqed.engine.retry
+
+// Retry packets and what a server puts into their tokens (RFC 9000 sections 8.1.2 and 17.2.5).
+
+// A longer token leaves too little of an Initial packet for the handshake.
+pub const MAX_TOKEN: u64 = 1000
+const MAC_LEN: u64 = 32
+const FIXED: u64 = 8 + 16 + 2
+
+// What the server has to know again when the client comes back. The client knows all of it, so it is not
+// hidden, only protected against changes.
+@derive(Eq, Show)
+pub struct Token {
+    // The connection ID that the client chose for its first packet.
+    pub original: Vec<u8>
+    pub ip: [u8; 16]
+    pub port: u16
+    pub expires: u64
+}
+
+// A token is worth something only together with the connection ID of its Retry packet.
+priv fn bound(scid: [u8], body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push(scid.len().to_u8())
+    out.push_bytes(scid)
+    out.push_bytes(body)
+    out
+}
+
+// The bytes of a token. `mac` is a hash with a key that only the server has, and `scid` the connection ID that
+// the client has to use from now on.
+pub fn seal(token: Token, scid: [u8], mac: [u8] -> [u8; 32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i: u64 in 0..8 { out.push((token.expires >> (56 - 8 * i)).to_u8()) }
+    out.push_bytes(token.ip[..])
+    out.push((token.port >> 8).to_u8())
+    out.push((token.port & 0xff).to_u8())
+    out.push_bytes(token.original.view_of())
+    let protected = mac(bound(scid, out.view_of()).view_of())
+    out.push_bytes(protected[..])
+    out
+}
+
+// What `seal` was given for an Initial packet to `dcid`, or None if these bytes did not come from it.
+pub fn open(bytes: [u8], dcid: [u8], mac: [u8] -> [u8; 32]) -> Option<Token> {
+    if bytes.len() < FIXED + MAC_LEN || bytes.len() > FIXED + quiqed.engine.packet.MAX_CID_LEN + MAC_LEN {
+        return .None
+    }
+    let end = bytes.len() - MAC_LEN
+    let body = bytes[..end]
+    let right = mac(bound(dcid, body).view_of())
+    // Compared without an early exit, so that timing tells nothing about the right one.
+    let difference: u8 = 0
+    for i: u64 in 0..MAC_LEN { difference |= right[i] ^ bytes[end + i] }
+    if difference != 0 { return .None }
+    let expires: u64 = 0
+    for i: u64 in 0..8 { expires = (expires << 8) | body[i].to_u64() }
+    let ip = [0u8; 16]
+    for i: u64 in 0..16 { ip[i] = body[8 + i] }
+    let port = (body[24].to_u16() << 8) | body[25].to_u16()
+    .Some(Token { original: std.slice.to_vec(body[FIXED..]), ip, port, expires })
+}
+
+// The Retry Pseudo-Packet of RFC 9001 section 5.8, which the tag protects: a Retry packet without its tag,
+// behind the connection ID that it answers.
+pub fn signed(original: [u8], packet: [u8]) -> Vec<u8> {
+    bound(original, packet)
+}
+
+// A whole Retry packet to a client that calls itself `dcid` and sent its first packet to `original`. `tag`
+// computes the Retry Integrity Tag.
+pub fn write(
+    original: [u8],
+    dcid: [u8],
+    scid: [u8],
+    token: [u8],
+    tag: [u8] -> [u8; 16],
+) -> Vec<u8> requires dcid.len() <= quiqed.engine.packet.MAX_CID_LEN && scid.len() <= quiqed.engine.packet.MAX_CID_LEN {
+    let out: Vec<u8> = Vec.filled(7 + dcid.len() + scid.len() + token.len() + 16, 0u8)
+    let none = [0u8; 16]
+    try { let _ = quiqed.engine.packet.write_retry(mut out, dcid, scid, token, none[..])? } catch { _ => assert false }
+    out.truncate(out.len() - 16)
+    let right = tag(signed(original, out.view_of()).view_of())
+    out.push_bytes(right[..])
+    out
+}

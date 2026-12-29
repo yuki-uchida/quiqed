@@ -7,6 +7,7 @@ use crate::engine::connection::{Close, Config, Connection, Event, Ids, PathError
 use crate::engine::crypto::{Crypto, Side};
 use crate::engine::packet::{self, PacketType, MAX_CID_LEN, VERSION_1};
 use crate::engine::params;
+use crate::engine::retry::{self, Token};
 
 // Attempts that are not accepted yet, and what is kept for each of them.
 pub const MAX_ATTEMPTS: usize = 1024;
@@ -18,6 +19,9 @@ const MIN_INITIAL: usize = 1200;
 // RFC 9000 section 7.2.
 const MIN_ORIGINAL_LEN: usize = 8;
 const CONNECTION_REFUSED: u64 = 0x2;
+const INVALID_TOKEN: u64 = 0xb;
+// How long a client may take to answer a Retry packet.
+const TOKEN_LIFE: u64 = 15_000_000;
 
 // An IPv4 address has the form ::ffff:a.b.c.d.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,9 +45,22 @@ pub struct Attempt {
     pub params: Vec<u8>,
     pub original: Vec<u8>,
     pub peer: Address,
+    // The client has shown with a token that it gets what is sent to its address.
+    pub validated: bool,
     socket: u32,
     local: Vec<u8>,
     peer_scid: Vec<u8>,
+    proof: Proof,
+}
+
+// What the token of an Initial packet shows.
+#[derive(Clone)]
+enum Proof {
+    None,
+    // It came with our Retry packet, which answered a packet to this connection ID.
+    Retry(Vec<u8>),
+    // The same, but too long ago or for another address.
+    Stale(Vec<u8>),
 }
 
 struct Datagram {
@@ -55,6 +72,7 @@ struct Datagram {
 struct Pending {
     original: Vec<u8>,
     peer_scid: Vec<u8>,
+    proof: Proof,
     datagrams: Vec<Datagram>,
     bytes: usize,
     // Forgotten then, so that an attempt which the application ignores does not stay for ever.
@@ -155,6 +173,28 @@ impl Table {
     }
 }
 
+// Closes a connection that is not over yet with an error of QUIC's own.
+fn give_up<C: Crypto>(conn: &mut Connection<C>, now: u64, code: u64) {
+    if matches!(conn.state, State::Handshaking | State::Connected) {
+        let close = Close { application: false, code, frame_type: None, reason: Vec::new() };
+        conn.begin_close(now, close);
+    }
+}
+
+// The connection IDs of a server's connection. `original` is where the client sends now.
+fn server_ids(local: Vec<u8>, original: &[u8], proof: &Proof, peer: &[u8]) -> Ids {
+    let (original, retry) = match proof {
+        Proof::None => (original, None),
+        Proof::Retry(first) | Proof::Stale(first) => (first.as_slice(), Some(original.to_vec())),
+    };
+    Ids {
+        local,
+        original: original.to_vec(),
+        retry,
+        peer: Some(peer.to_vec()),
+    }
+}
+
 // The fields of a long header that every version of QUIC has (RFC 8999 section 5.1):
 // version, destination and source connection ID.
 fn invariants(datagram: &[u8]) -> Option<(u32, &[u8], &[u8])> {
@@ -193,6 +233,9 @@ pub struct Endpoint<C: Crypto> {
     // The `max_mtu` of new connections, unless theirs is larger. A driver raises it once its sockets promise
     // that no datagram is cut on its way.
     pub max_mtu: usize,
+    // A random key, by which a server knows the tokens of its Retry packets again. Without it, `retry` does
+    // nothing and tokens mean nothing.
+    pub token_key: Option<[u8; 32]>,
 }
 
 impl<C: Crypto> Endpoint<C> {
@@ -216,6 +259,7 @@ impl<C: Crypto> Endpoint<C> {
             next_attempt: 0,
             handed_out: 0,
             max_mtu: 0,
+            token_key: None,
         }
     }
 
@@ -229,6 +273,7 @@ impl<C: Crypto> Endpoint<C> {
         let ids = Ids {
             local,
             original,
+            retry: None,
             peer: None,
         };
         Start {
@@ -250,6 +295,7 @@ impl<C: Crypto> Endpoint<C> {
         let ids = Ids {
             local: start.local,
             original: start.original,
+            retry: None,
             peer: None,
         };
         let local = ids.local.clone();
@@ -266,18 +312,16 @@ impl<C: Crypto> Endpoint<C> {
         let (number, pending) = self.attempts.range(self.handed_out..).next()?;
         self.handed_out = *number + 1;
         let first = &pending.datagrams[0];
-        let ids = Ids {
-            local,
-            original: pending.original.clone(),
-            peer: Some(pending.peer_scid.clone()),
-        };
+        let ids = server_ids(local, &pending.original, &pending.proof, &pending.peer_scid);
         Some(Attempt {
             params: params::encode(&config.params_for(Side::Server, &ids)),
-            original: ids.original,
+            original: pending.original.clone(),
             peer: first.peer,
+            validated: matches!(pending.proof, Proof::Retry(_)),
             socket: first.socket,
             local: ids.local,
             peer_scid: pending.peer_scid.clone(),
+            proof: pending.proof.clone(),
         })
     }
 
@@ -286,6 +330,7 @@ impl<C: Crypto> Endpoint<C> {
         let local = attempt.local.clone();
         let original = attempt.original.clone();
         let (socket, peer) = (attempt.socket, attempt.peer);
+        let stale = matches!(attempt.proof, Proof::Stale(_));
         let conn = self.server_connection(attempt, crypto, now);
         let handle = self.insert(conn, local, socket, peer);
         // The client goes on sending to its own choice until it has heard from us.
@@ -306,8 +351,13 @@ impl<C: Crypto> Endpoint<C> {
         // A damaged or forged copy may have come first and named the wrong peer. Without one
         // authentic packet there is no connection, and the client's next datagram starts anew.
         let unheard = self.connections.get_mut(&handle).map_or(false, |entry| {
-            entry.conn.stats().received_packets == 0
-                && matches!(entry.conn.state, State::Handshaking)
+            let unheard = entry.conn.stats().received_packets == 0
+                && matches!(entry.conn.state, State::Handshaking);
+            // RFC 9000 section 8.1.2: the client takes no second Retry, so it has to start anew.
+            if stale && !unheard {
+                give_up(&mut entry.conn, now, INVALID_TOKEN);
+            }
+            unheard
         });
         if unheard {
             self.abandon(handle);
@@ -329,21 +379,34 @@ impl<C: Crypto> Endpoint<C> {
         if conn.stats().received_packets == 0 {
             return;
         }
-        if matches!(conn.state, State::Handshaking | State::Connected) {
-            conn.begin_close(
-                now,
-                Close {
-                    application: false,
-                    code: CONNECTION_REFUSED,
-                    frame_type: None,
-                    reason: Vec::new(),
-                },
-            );
-        }
+        give_up(&mut conn, now, CONNECTION_REFUSED);
         let mut data = Vec::new();
         if conn.transmit(now, &mut data).is_some() {
             self.reply(socket, peer, data);
         }
+    }
+
+    // Asks the client to come back with a token, which shows that it is where it says it is, and remembers
+    // nothing (RFC 9000 section 8.1.2). Gives the attempt back when that is not possible: it has come with a
+    // token already, or the endpoint has no `token_key`.
+    pub fn retry(&mut self, attempt: Attempt, now: u64) -> Option<Attempt> {
+        let key = match (&self.token_key, &attempt.proof) {
+            (Some(key), Proof::None) => key,
+            _ => return Some(attempt),
+        };
+        let token = Token {
+            original: attempt.original.clone(),
+            ip: attempt.peer.ip,
+            port: attempt.peer.port,
+            expires: now.saturating_add(TOKEN_LIFE),
+        };
+        let token = retry::seal(&token, &attempt.local, |data| C::token_mac(key, data));
+        let packet = retry::write(&attempt.original, &attempt.peer_scid, &attempt.local, &token, C::retry_tag);
+        self.take_attempt(&attempt.original);
+        if let Some(packet) = packet {
+            self.reply(attempt.socket, attempt.peer, packet);
+        }
+        None
     }
 
     pub fn receive(&mut self, now: u64, socket: u32, peer: Address, datagram: &mut [u8]) {
@@ -497,11 +560,7 @@ impl<C: Crypto> Endpoint<C> {
             .clone()
             .expect("only a server endpoint gives attempts");
         config.max_mtu = config.max_mtu.max(self.max_mtu);
-        let ids = Ids {
-            local: attempt.local,
-            original: attempt.original,
-            peer: Some(attempt.peer_scid),
-        };
+        let ids = server_ids(attempt.local, &attempt.original, &attempt.proof, &attempt.peer_scid);
         Connection::server(config, crypto, ids, 0, now)
     }
 
@@ -595,12 +654,19 @@ impl<C: Crypto> Endpoint<C> {
             }
             return;
         }
-        let initial =
-            packet::parse(datagram, 0, 0).map_or(false, |h| h.kind == PacketType::Initial);
-        if !initial
-            || datagram.len() < MIN_INITIAL
+        let token = match packet::parse(datagram, 0, 0) {
+            Ok(header) if header.kind == PacketType::Initial => header.token,
+            _ => return,
+        };
+        let proof = self.token_key.as_ref().and_then(|key| {
+            let token = retry::open(token, dcid, |data| C::token_mac(key, data))?;
+            let fresh = now < token.expires && Address { ip: token.ip, port: token.port } == peer;
+            Some(if fresh { Proof::Retry(token.original) } else { Proof::Stale(token.original) })
+        });
+        // The ID after a Retry packet is our choice.
+        if datagram.len() < MIN_INITIAL
             || datagram.len() > MAX_ATTEMPT_BYTES
-            || dcid.len() < MIN_ORIGINAL_LEN
+            || (proof.is_none() && dcid.len() < MIN_ORIGINAL_LEN)
             || self.attempts.len() >= MAX_ATTEMPTS
         {
             return;
@@ -617,6 +683,7 @@ impl<C: Crypto> Endpoint<C> {
             Pending {
                 original: dcid.to_vec(),
                 peer_scid: scid.to_vec(),
+                proof: proof.unwrap_or(Proof::None),
                 datagrams: vec![copy],
                 bytes: datagram.len(),
                 deadline: now.saturating_add(idle.saturating_mul(1000)),

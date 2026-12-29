@@ -79,7 +79,10 @@ pub fn Config.params_for(c: Config, side: quiqed.engine.crypto.Side, ids: Ids) -
         .Server => .Some(ids.original.clone()),
     }
     p.initial_source_cid = .Some(ids.local.clone())
-    p.retry_source_cid = .None
+    p.retry_source_cid = match side {
+        .Client => .None,
+        .Server => ids.retry.clone(),
+    }
     // draft-21 section 2.1: not with zero-length connection IDs.
     // One path ID more than the paths in use: see Connection.path_limit.
     p.initial_max_path_id = if c.max_paths >= 2 && ids.local.len() > 0 {
@@ -95,6 +98,9 @@ pub struct Ids {
     pub local: Vec<u8>
     // The destination CID the client chose for its first Initial packets.
     pub original: Vec<u8>
+    // The source CID of the server's Retry packet, to which the client sends after it. On a server it says
+    // that the client has proved its address with the token of that packet.
+    pub retry: Option<Vec<u8>>
     // The peer's source connection ID when already known (always on a server).
     pub peer: Option<Vec<u8>>
 }
@@ -478,6 +484,8 @@ pub struct Connection<C> {
     pub config: Config
     pub local_params: quiqed.engine.params.Params
     pub ids: Ids
+    // From a Retry packet, for all Initial packets that follow it.
+    pub token: Vec<u8>
     pub peer_scid: Option<Vec<u8>>
     pub peer_params: Option<quiqed.engine.params.Params>
     pub state: State
@@ -780,7 +788,7 @@ priv fn new_connection<C: quiqed.engine.crypto.Crypto>(
     local_ids.set_limit(local_params.active_connection_id_limit)
     let remote_ids = quiqed.engine.cids.RemoteIds.new(move first_remote, local_params.active_connection_id_limit)
     let path = Path.new(0, route, UnusedPath.new(local_ids, remote_ids), now, config)
-    path.validated = side == .Client
+    path.validated = side == .Client || ids.retry.is_some()
     path.opened = true
     let paths: Vec<Path> = Vec.new()
     paths.push(move path)
@@ -798,6 +806,7 @@ priv fn new_connection<C: quiqed.engine.crypto.Crypto>(
         config,
         local_params: local_params.clone(),
         ids,
+        token: Vec.new(),
         peer_scid,
         peer_params: .None,
         state: .Handshaking,

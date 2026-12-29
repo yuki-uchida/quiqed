@@ -7,7 +7,9 @@ mod tls;
 
 use crate::crypto::hash::{digest, Alg};
 use crate::engine::crypto::{Level, Opened, Side};
+use crate::engine::retry::{signed, write};
 use crate::tls::protection::{Keys, Protection, AES_GCM_LIMIT};
+use crate::tls::retry;
 use crate::tls::schedule::{self, Secret, Secrets, Suite};
 
 const SERVER_FRAMES: &str = concat!(
@@ -120,6 +122,14 @@ fn published() {
     let opened = client.open(Level::Initial, None, None, 18, &mut packet).unwrap();
     assert!(opened == Opened { pn: 1, first: 0xc1, start: 20, end: plain.len() });
     assert!(packet[..opened.end] == plain[..]);
+
+    // A.4.
+    let packet = hex("ff000000010008f067a5502a4262b5746f6b656e04a265ba2eff4d829058fb3f0f2496ba");
+    let written = write(&DCID, &[], &hex("f067a5502a4262b5"), b"token", retry::tag).unwrap();
+    // The four bits that say nothing are ones there.
+    assert!(written[0] == 0xf0 && written[1..packet.len() - 16] == packet[1..packet.len() - 16]);
+    let (body, tag) = packet.split_at(packet.len() - 16);
+    assert!(retry::tag(&signed(&DCID, body)).unwrap() == tag);
 
     // A.5, with a short header and ChaCha20.
     let secret = hex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b");
@@ -534,6 +544,13 @@ trait NotClone<A> {
 impl<T> NotClone<()> for T {}
 impl<T: Clone> NotClone<u8> for T {}
 
+/// The hash of a token depends on both the key and the data. HMAC itself is checked with the hashes.
+fn token_mac() {
+    let key = [0x0b; 32];
+    let right = retry::mac(&key, b"token");
+    assert!(retry::mac(&key, b"tokem") != right && retry::mac(&[0x0c; 32], b"token") != right);
+}
+
 /// Keys are not copied by accident, and what they are made of reads as zeros once wiped.
 fn wiped() {
     let _ = <Keys as NotClone<_>>::holds;
@@ -548,6 +565,7 @@ fn wiped() {
 fn main() {
     wiped();
     published();
+    token_mac();
     levels();
     numbers();
     masked_bits();
