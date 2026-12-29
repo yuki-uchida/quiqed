@@ -2,14 +2,14 @@
 
 `rattle/tls/`と`blood/tls/`の共通の設計。型と関数の名前をここで決め、中身は、互いのソースを見ずに仕様書から別々に書く。片方の読み違いが、もう片方との通信か共通の問題で見つかるようにするため。
 
-QUICの上のTLS 1.3だけを扱う。レコード層、TLS 1.2、0-RTT、セッションの再開、クライアント証明書は持たない。
+QUICの上のTLS 1.3だけを扱う。レコード層、TLS 1.2、0-RTT、クライアント証明書は持たない。
 
 | 項目 | 対応するもの |
 |---|---|
 | 暗号スイート | `TLS_AES_128_GCM_SHA256`、`TLS_AES_256_GCM_SHA384`、`TLS_CHACHA20_POLY1305_SHA256` |
 | 鍵交換 | `X25519MLKEM768`、`x25519`、`secp256r1`、`secp384r1`。クライアントは最初の2つの鍵を最初から送る。残りは`HelloRetryRequest`で頼まれたら送る |
 | 署名 | `ecdsa_secp256r1_sha256`、`ecdsa_secp384r1_sha384`、`ed25519`、`rsa_pss_rsae_sha256/384/512`。証明書の中だけ`rsa_pkcs1_sha256/384/512`も |
-| 拡張 | `server_name`、`supported_groups`、`signature_algorithms`、`application_layer_protocol_negotiation`、`supported_versions`、`key_share`、`cookie`、`quic_transport_parameters`。クライアントは`signature_algorithms_cert`も送り、証明書の中だけの署名はそちらにだけ書く。サーバーは持っている証明書の列を1つしか選べないので、読むだけで使わない |
+| 拡張 | `server_name`、`supported_groups`、`signature_algorithms`、`application_layer_protocol_negotiation`、`supported_versions`、`key_share`、`cookie`、`quic_transport_parameters`。クライアントは`signature_algorithms_cert`も送り、証明書の中だけの署名はそちらにだけ書く。サーバーは持っている証明書の列を1つしか選べないので、読むだけで使わない。[再開](#セッションの再開)には`psk_key_exchange_modes`と`pre_shared_key` |
 | 証明書 | 信頼する証明書までの列をたどる方法と、本人の証明書のSHA-256を指定する方法（WebTransportの`serverCertificateHashes`と同じ条件） |
 
 ## 分け方
@@ -20,6 +20,7 @@ QUICの上のTLS 1.3だけを扱う。レコード層、TLS 1.2、0-RTT、セッ
 |---|---|
 | `session` | ハンドシェイクと保護をまとめ、`engine/crypto`のトレイト`Crypto`を実装する |
 | `client`、`server` | ハンドシェイクの手順。メッセージを受け取り、返すメッセージと新しい秘密を出す |
+| `resumption` | チケットの封と、`pre_shared_key`の読み書き |
 | `messages` | ハンドシェイクのメッセージの読み書き |
 | `protection` | パケットとヘッダーの保護、鍵の更新、経路ごとのnonce |
 | `schedule` | 秘密の導出 |
@@ -61,7 +62,12 @@ impl Schedule {
     pub fn new(alg: Alg) -> Schedule;
     pub fn handshake(&mut self, shared: &[u8], transcript: &Digest) -> Secrets;
     pub fn application(&mut self, transcript: &Digest) -> Secrets;
+    // 再開
+    pub fn resuming(alg: Alg, psk: &[u8]) -> Schedule;
+    pub fn binder(&self, transcript: &Digest) -> Digest;        // resumingの直後だけ。"res binder"のfinished
+    pub fn resumption(&self, transcript: &Digest) -> Secret;    // applicationの後だけ。"res master"
 }
+pub fn ticket_secret(alg: Alg, resumption: &Secret, nonce: &[u8]) -> Secret; // "resumption"
 pub fn finished(alg: Alg, secret: &Secret, transcript: &Digest) -> Digest;
 pub fn next(alg: Alg, secret: &Secret) -> Secret;               // "quic ku"
 
@@ -79,21 +85,68 @@ impl Protection {
 }
 
 // session
-pub struct ClientConfig { pub trust: Trust, pub name: Name, pub alpn: Vec<Vec<u8>>, pub now: u64 }
-pub struct ServerConfig { pub chain: Vec<Vec<u8>>, pub key: SigningKey, pub alpn: Vec<Vec<u8>> }
+pub struct ClientConfig { pub trust: Trust, pub name: Name, pub alpn: Vec<Vec<u8>>, pub now: u64,
+    pub session: Option<(Session, u64)> }                       // 前の接続のものと、届いてからのミリ秒
+pub struct ServerConfig { pub chain: Vec<Vec<u8>>, pub key: SigningKey, pub alpn: Vec<Vec<u8>>,
+    pub tickets: Option<Tickets> }                              // なければ再開を受けず、チケットも出さない
+pub struct Session { pub suite: Suite, pub secret: Secret, pub ticket: Vec<u8>, pub age_add: u32, pub lifetime: u32, pub chain: Vec<Vec<u8>> }
+pub struct Tickets { pub key: [u8; 32], pub now: u64 }          // チケットを封じる鍵と、1970年からのミリ秒
 impl<R: Random> Tls<R> {                                        // Cryptoを実装する
     pub fn client(config: &ClientConfig, params: Vec<u8>, dcid: &[u8], random: R) -> Tls<R>;
     pub fn server(config: &ServerConfig, params: Vec<u8>, dcid: &[u8], random: R) -> Tls<R>;
     // client_withとserver_withは、使う暗号スイートと鍵交換をChoicesで絞る
     pub fn alpn(&self) -> Option<&[u8]>;                        // 決まったもの
     pub fn server_name(&self) -> Option<&[u8]>;                 // サーバー側: 相手が求めた名前
+    pub fn resumed(&self) -> bool;                              // 証明書の代わりに前の接続の鍵で確かめたか
+    pub fn session(&mut self) -> Option<Session>;               // クライアント側: 届いたもの。古い順に1つずつ
 }
 ```
+
+## セッションの再開
+
+2回目からの接続で、証明書と署名を送らずに、前の接続から作った鍵（PSK）で互いを確かめる（RFC 8446 2.2、4.2.9〜4.2.11、4.6.1）。鍵交換は再開のときも必ずするので（`psk_dhe_ke`だけ）、チケットの鍵が漏れても、過去の通信の中身は読めない。
+
+**クライアント**
+
+- `psk_key_exchange_modes`（`psk_dhe_ke`だけ）は、`Session`がなくても必ず送る。送らないと、サーバーはチケットをくれない。
+- `Session`は、次をすべて満たすときだけ差し出す。1つでも欠ければ、何も言わずに普通のハンドシェイクをする。
+  - 届いてからの時間が`lifetime`秒以下で、7日以下。
+  - 並べる暗号スイートの中に、`suite`と同じハッシュのものがある。
+  - `chain`が、いまの`trust`、`name`、`now`で`verify_server`を通る。証明書の期限が切れたり、信頼する相手や名前を変えたりしたら、再開もできなくなるようにするため。
+- 差し出すのは1つだけ。`pre_shared_key`は最後の拡張で、`obfuscated_ticket_age`は、届いてからのミリ秒に`age_add`を足した値（2^32で折り返す）。
+- `HelloRetryRequest`が選んだスイートのハッシュが違えば、2つ目の`ClientHello`から`pre_shared_key`を外す。同じなら残し、時間は変えず、binderだけ計算し直す（4.1.2）。頼まれたcookieは`pre_shared_key`の前に置く。
+- `ServerHello`の`pre_shared_key`は、差し出していなければ`unsupported_extension`、2バイトでなければ`decode_error`、番号が0でないか、スイートのハッシュが`suite`と違えば`illegal_parameter`。`key_share`はこのときも要る（なければ`missing_extension`）。
+- 再開したら、`EncryptedExtensions`の次は`Finished`だけ。`CertificateRequest`も`Certificate`も`unexpected_message`（4.3.2）。
+- チケットが届くたびに`Session`を作る。`chain`はこの接続で確かめたもの、再開した接続なら差し出したものを引き継ぐ。`lifetime`が0なら作らない。読まれないまま4つを超えたら、古いものから捨てる。
+- 同じ`Session`は1度しか使わないほうがよい。見ている人に、同じ相手だと分かるため（C.4）。守るのは利用者。
+
+**サーバー**
+
+- 差し出されたものは、`tickets`がなくても形を確かめる: `psk_key_exchange_modes`がなければ`missing_extension`、名前とbinderの数が違えば`illegal_parameter`。
+- 使うのは、`psk_dhe_ke`を許す相手の、最初の4つの名前のうち、次をすべて満たす最初のもの: 自分の鍵で開く、作ってから1日を過ぎていない、選んだスイートと同じハッシュ。なければ普通のハンドシェイクをする。スイート、鍵交換、ALPNの選び方は、再開でも変わらない。
+- binderは、`ServerHello`を返す直前に確かめる。合わなければ`decrypt_error`（4.2.11）。`HelloRetryRequest`を返すときは確かめない。
+- `pre_shared_key`があるときの`signature_algorithms`は、再開するなら要らない（9.2）。再開しないことになってから、なければ`missing_extension`、合うものがなければ`handshake_failure`にする。
+- 再開したら、`EncryptedExtensions`の次に`Finished`を送る。証明書は送らない。
+- クライアントの`Finished`が合ったら、`psk_dhe_ke`を許す相手に、`NewSessionTicket`を1つ、1-RTTで送る。再開した接続でも送る。`ticket_lifetime`は86,400秒、`ticket_nonce`は1バイトの0、拡張はない。乱数は、`salt`の16バイト、`ticket_age_add`の4バイト（ビッグエンディアン）の順に、2回に分けて引く。
+
+**チケット**は、2つの版で同じ形にする。鍵を分け合えば、違う版のサーバーが並んでいても再開できる。
+
+```text
+チケット = salt（16バイトの乱数） || ChaCha20-Poly1305(key, nonce, 追加データなし, 中身)
+secret = HKDF-Extract(SHA-256, salt, Ticketsのkey)
+key    = HKDF-Expand-Label(secret, "ticket key", "", 32)
+nonce  = HKDF-Expand-Label(secret, "ticket iv", "", 12)
+中身   = 1（形の版、1バイト） || スイートの番号（2） || 作った時刻（8、Ticketsのnow） || ticket_age_add（4） || PSK（ハッシュの長さ）
+```
+
+- チケットごとに鍵を作るので、1つの鍵で出せる数に実際上の限りはない。
+- `Tickets`の`key`を知る人は、チケットからPSKを取り出し、サーバーのふりをできる。証明書の秘密鍵と同じように守り、ときどき替える。替えると、それまでのチケットは普通のハンドシェイクになる。
+- 時刻が戻って、作った時刻が未来に見えるチケットは、できたばかりとして扱う。
 
 ## 決めたこと
 
 - 失敗は、QUICのエラー番号`0x100 + アラート`で返す。RFC 9001が`PROTOCOL_VIOLATION`（0x0a）と決めているものだけは、その番号で返す: 空でない`legacy_session_id`（8.4）、鍵が次の段階に進んだときに前の段階のデータが余っていること（4.1.3）、ハンドシェイクの後の`CertificateRequest`（4.4）、`early_data`が`0xffffffff`でない`NewSessionTicket`（4.6.1）。どの検査に落ちたかは、相手にも利用者にもアラートより詳しくは伝えない。
-- こちらは事前共有鍵（PSK）を使わないが、出してきたものの形は確かめる。`psk_key_exchange_modes`のない`pre_shared_key`は`missing_extension`（RFC 8446 4.2.9。アラートの種類はRFCが決めていない）。`legacy_version`が0x0300以下のhelloは`protocol_version`（同 D.5）。
+- `psk_key_exchange_modes`のない`pre_shared_key`の`missing_extension`は、RFC 8446 4.2.9がアラートの種類を決めていないので、ここで決めた。`legacy_version`が0x0300以下のhelloは`protocol_version`（同 D.5）。
 - 失敗した後は、ハンドシェイク中として扱う（`handshaking()`が真）。ALPN、相手のパラメーター、名前も返さない。失敗した相手について何も成り立っていないため。
 - `server_name`のホスト名は、目に見えるASCII（0x21〜0x7e）だけでなければ`illegal_parameter`。知らない種類の名前は読み飛ばし、同じ種類が2つあれば`illegal_parameter`（RFC 6066 3）。
 - ALPNは必ず使う。合うものがなければ`no_application_protocol`（RFC 9001 8.1）。
@@ -117,7 +170,7 @@ impl<R: Random> Tls<R> {                                        // Cryptoを実�
   - 探す名前の最後の点は、1つだけなら無視する。`server_name`でも送らない（RFC 6066 3）。
   - 断るときのアラートは、2つの版で違ってよい。
 - RSAの秘密鍵は、読み込むときに一度署名してみて、壊れていれば断る。壊れた鍵のサーバーが起動だけして、すべてのハンドシェイクに失敗するのを防ぐ。
-- `NewSessionTicket`は形だけ確かめて捨てる。ハンドシェイク中の`CertificateRequest`には空の証明書を返す。
+- ハンドシェイク中の`CertificateRequest`には空の証明書を返す。
 - 使い終わった秘密は、上書きしてから捨てる。最適化されたプログラムのメモリーを外から読み、確かめたパケット保護の鍵と証明書の鍵が、終わった接続のヒープに残っていないことを2つの版で一度確かめた（AES-128-GCM、P-256の証明書）。接続を捨てるときに秘密の写しがヒープに残らないよう、Rattleは移しても生き残る秘密（Ed25519の種、ハンドシェイクの鍵スケジュールと秘密）を`Box`か`Vec`の後ろに置き（`Drop`が本物の場所を上書きする）、Bloodはスロットを除く前にその接続のTLSの秘密をその場で上書きする。書き込みが最適化で消えないことを言語は保証しないので、約束はしない。
   - 上書きするもの: パケット保護の鍵、IV、ヘッダーの鍵、今と次の秘密、1つ前の世代を、鍵の更新、levelの破棄、接続をあきらめるときに（AESのラウンド鍵、GHASHの表か鍵、ChaCha20の鍵も含む）。ハンドシェイクが持つものは、終わり方（完了、失敗、途中でやめる）によらない。鍵スケジュールの秘密は段ごとに、HKDFとHMACは詰め物をした鍵とそこから作ったハッシュの状態も。鍵交換の秘密鍵、証明書の秘密鍵の写し、署名のnonce、ML-KEMの種、秘密の多項式、メッセージ。サーバーが接続ごとに持つ証明書の鍵は、署名したら上書きする。
   - 上書きしないもの: X25519、Ed25519、NISTの曲線、RSAがスタックに置く途中の値（構造体とVecに残るものは上書きする）。値を移すたびにスタックに残る写し。暗号の関数がスタックに置く作業領域（ChaChaのブロックの状態、Poly1305の1回限りの鍵、SHAのメッセージの予定表など）。呼び出し側が持つもの（鍵を読み込む元のバイト列、乱数の状態）。
