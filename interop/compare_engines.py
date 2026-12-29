@@ -96,8 +96,13 @@ MISTAKES = [
     ("copy counted as there at once", "engine/connection_send.blood",
      "let copy = std.u64.saturating_add(now, rtt)", "let copy = now"),
     ("free window not used up", "engine/recovery.blood", "left -= pkt.bytes", "left -= 0"),
+    # Only shortly before the original would be as soon. At any time it would also hand back the control
+    # frames of a packet over and over, and the trace would hardly end.
     ("taken over twice", "engine/recovery.blood",
-     "if !full && pkt.eliciting && !pkt.payload.requeued &&", "if !full && pkt.eliciting &&"),
+     "if !full && pkt.eliciting && !pkt.payload.requeued &&",
+     "if !full && pkt.eliciting && (!pkt.payload.requeued || std.u64.saturating_add(pkt.time, other) < copy + 500) &&"),
+    ("taken over for any path", "engine/connection_send.blood",
+     ".Stream(r) => c.streams.keep(r),", ".Stream(r) => c.streams.lost(r),"),
 ]
 
 
