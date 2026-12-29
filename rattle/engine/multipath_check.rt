@@ -2277,7 +2277,14 @@ fn a_held_fast_path_takes_over_and_wakes() {
 // The slow path would send at once what is handed back while the pacer holds the fast one, since
 // their round trips are nearly the same. That could then be taken over again, without an end.
 fn nothing_goes_twice_while_the_fast_path_is_held() {
-    for (data, control) in [(true, false), (false, true), (true, true)] {
+    // An ACK at the time its packet left makes the fast round trip 0.
+    for (data, control, fast) in [
+        (true, false, 10_000),
+        (false, true, 10_000),
+        (true, true, 10_000),
+        (false, true, 0),
+        (true, true, 0),
+    ] {
         let (mut p, now) = one_slow_transfer();
         let mut buf: Vec<u8> = Vec::new();
         if control {
@@ -2294,11 +2301,16 @@ fn nothing_goes_twice_while_the_fast_path_is_held() {
             while p.client.transmit(now, &mut buf).is_some() {}
             p.client.paths.get_mut(&1).unwrap().suspect = false;
         }
-        p.client.paths.get_mut(&0).unwrap().rtt.smoothed = 10_100;
+        for (path, rtt) in [(0, fast + 100), (1, fast)] {
+            p.client.paths.get_mut(&path).unwrap().rtt.smoothed = rtt;
+        }
         // Too little for a full packet: the path sends nothing, however small.
         leave_credit(&mut p.client, now, 1, 1_300);
-        assert!(p.client.transmit(now, &mut buf).is_none(), "{} {}", data, control);
-        assert!(p.client.paths[&1].paced_until.is_some());
+        assert!(p.client.transmit(now, &mut buf).is_none(), "{} {} {}", data, control, fast);
+        assert!(p.client.paths[&1].paced_until.unwrap() > now);
+        if fast == 0 {
+            continue;
+        }
         // New data goes on the slow path meanwhile.
         let id = p.client.streams().open(Dir::Uni).unwrap();
         assert!(p.client.streams().write(id, &[7; 1_300]) == Ok(1_300));

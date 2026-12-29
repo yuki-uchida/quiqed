@@ -479,7 +479,8 @@ test "a held fast path takes over and wakes, and a late ACK leaves nothing to se
 // The slow path would send at once what is handed back while the pacer holds the fast one, since
 // their round trips are nearly the same. That could then be taken over again, without an end.
 test "nothing goes twice while the fast path is held" {
-    for (data, control) in [(true, false), (false, true), (true, true)] {
+    // An ACK at the time its packet left makes the fast round trip 0.
+    for (data, control, fast) in [(true, false, 10_000u64), (false, true, 10_000), (true, true, 10_000), (false, true, 0), (true, true, 0)] {
         let (client, _, now) = one_slow_transfer()
         let out: Vec<u8> = Vec.new()
         if control {
@@ -491,11 +492,13 @@ test "nothing goes twice while the fast path is held" {
             while client.transmit(now, mut out) is .Some(_) {}
             client.paths[1].suspect = false
         }
-        client.paths[0].rtt.smoothed = 10_100
+        client.paths[0].rtt.smoothed = fast + 100
+        client.paths[1].rtt.smoothed = fast
         // Too little for a full packet: the path sends nothing, however small.
         leave_credit(mut client, now, 1, client.config.mtu - 100)
         assert client.transmit(now, mut out).is_none()
-        assert client.paths[1].paced_until.is_some()
+        assert client.paths[1].paced_until.unwrap_or(0) > now
+        if fast == 0 { continue }
         // New data goes on the slow path meanwhile.
         write_stream(mut client, 1_300)
         assert full_packets(mut client, now, 0) == 1
