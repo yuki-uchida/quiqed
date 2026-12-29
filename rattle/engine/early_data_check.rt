@@ -331,6 +331,34 @@ fn datagrams_go_early() {
     }
 }
 
+// `max_datagram` holds for every packet that may carry the datagram: one of early data, whose header is longer, and
+// one after the handshake, when the server has chosen its connection ID.
+fn the_longest_datagrams_go_early() {
+    for lengths in [[8, 8, 8], [20, 20, 8], [0, 8, 20]] {
+        let mut with = config(15);
+        with.params.max_datagram_frame_size = 65536;
+        let mut p = early_pair_with_ids(&with, with.clone(), with.clone(), true, 15, lengths);
+        let most = p.client.max_datagram().unwrap();
+        assert!(most > 1100);
+        assert!(p.client.send_datagram(vec![5; most + 1], false) == Err(DatagramError::TooLarge));
+        // More than the first congestion window holds.
+        for n in 0..30 {
+            assert!(p.client.send_datagram(vec![n; most], false).is_ok());
+        }
+        let mut got = Vec::new();
+        for now in 0..20 {
+            exchange(&mut p.client, &mut p.server, now * 50_000);
+            while let Some(datagram) = p.server.receive_datagram() {
+                got.push(datagram);
+            }
+            assert!(now > 0 || got.len() > 5 && got.len() < 30);
+            exchange(&mut p.server, &mut p.client, now * 50_000);
+        }
+        assert!(got == (0..30).map(|n| vec![n; most]).collect::<Vec<_>>());
+        assert!(p.client.max_datagram().unwrap() >= most);
+    }
+}
+
 // What waits when the refusal comes was meant for a connection that never was.
 fn a_refusal_drops_datagrams() {
     let mut with = config(13);
@@ -425,6 +453,7 @@ fn main() {
     a_server_that_takes_early_data_lowers_no_limit();
     a_higher_limit_reaches_open_streams();
     datagrams_go_early();
+    the_longest_datagrams_go_early();
     a_refusal_drops_datagrams();
     a_retry_repeats_early_data();
     any_network();
