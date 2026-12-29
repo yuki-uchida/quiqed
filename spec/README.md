@@ -43,7 +43,7 @@ Each language has one answering program (`rattle/answer.rt`, `blood/answer/`). O
 | `ed25519-verify` | public key, message, signature | `ok` or `no` |
 | `ecdh-public` | `p256` or `p384`, private key | the uncompressed public key |
 | `ecdh` | curve, private key, public key of the peer | the shared secret. `no` for compressed keys and points that are not on the curve |
-| `ecdsa-sign` | curve, hash, private key, message, the nonce `k` | r and s one after the other, or `no` if `k` is out of range |
+| `ecdsa-sign` | curve, hash, private key, message, the nonce `k` | r and s one after the other, or `no` if the private key or `k` is out of range, or r or s is 0 |
 | `ecdsa-verify` | curve, hash, public key, message, r and s one after the other | `ok` or `no` |
 | **rsa** | | |
 | `rsa-pkcs1-verify` | hash, n, e, message, signature | `ok` or `no` |

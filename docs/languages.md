@@ -28,7 +28,7 @@ Incremental compilation works in Blood: after an edit, a build takes between a s
 
 | | Rattle | Blood |
 |---|---|---|
-| How correctness is checked | Contracts on the running code are proved. The protocol is proved in AnTT | Model checking, deterministic simulation, property tests |
+| How correctness is checked | Contracts on the running code are proved. Models of the protocol are proved in AnTT | Model checking, deterministic simulation, property tests |
 | Direct calls to the OS | Three files (`random`, `segments` and `wait` in `net/`), with `unsafe`. The standard library has no random numbers from the OS, no waiting for several sockets at once, and no setting to send datagrams in batches | One file (`net/segments`), for the setting to send datagrams in batches. No `unsafe`. The standard library has random numbers and waiting for several sockets |
 | ECN | Could be added, but is left out to keep the two versions equal | There is no way yet to read the marks of received packets on Windows |
 | Overwriting used keys | The type does it by itself in `Drop` | Nothing runs when a value is dropped, so the owner calls it |
