@@ -1,0 +1,239 @@
+namespace quiqed.model.early
+
+// Early data and the record of ClientHellos that keeps a copy from being taken twice
+// (RFC 8446 section 8, docs/early-data.md). A client sends a ClientHello in two datagrams and a
+// request as early data. The network loses, repeats and reorders them, and an attacker sends
+// the recorded datagrams again whenever it likes.
+//
+// A connection of the server has two times: when the first datagram makes it, against which the
+// age of the ticket is checked, and when the ClientHello is complete, at which the record is
+// asked. The attacker chooses both.
+//
+// What is left out:
+// - Bytes and keys: a copy is the same ClientHello, and the client understands only the answer
+//   of its own connection, the first one. tls/ and simulation/ test that on the real code.
+// - A third connection: two are enough to take twice.
+// - A record that is full (engine/seen_tests.blood).
+
+// Seconds. The client says that its ticket is 15 s old, so it passes for its age on a
+// connection made from OLDEST to NEWEST after the ticket.
+const OLDEST: u8 = 5
+const NEWEST: u8 = 25
+// The most from the making of a connection to the complete ClientHello for its data to be taken.
+const WITHIN: u8 = 5
+// How long the record keeps an ID.
+const KEPT: u8 = 26
+
+/// One planted mistake at a time, to show that no property holds for a trivial reason.
+@derive(Eq, Ord, Hash, Copy)
+enum Mistake {
+    Correct
+    // Early data is taken however late the ClientHello is complete.
+    NoLimit
+    // The record keeps an ID for 21 s.
+    KeptShort
+    // The age of the ticket is not checked.
+    NoAgeCheck
+    // The record is not asked.
+    NoRecord
+    // The client takes accepted early data for delivered and does not send it again.
+    ForgetsAccepted
+    // The client is not told of a refusal, and takes its data for delivered.
+    RefusalUnheard
+}
+
+@derive(Eq, Ord, Hash, Copy)
+enum Conn {
+    Absent
+    // It has the first datagram: whether the ticket passed for its age, and the seconds since.
+    Waiting { fits: bool, age: u8 }
+    Took
+    Refused
+}
+
+@derive(Eq, Ord, Hash, Copy)
+enum Client {
+    // For the answer to its ClientHello.
+    Waiting
+    // It heard that its early data was taken, or that it was not (EarlyRefused).
+    Accepted
+    Refused
+    // All that it had to send is acknowledged.
+    Done
+}
+
+@derive(Eq, Ord, Hash, Copy)
+struct State {
+    // Seconds since the ticket was made; all after NEWEST are alike.
+    now: u8
+    // The client's connection, and one that begins with a copy once that one is gone.
+    first: Conn
+    second: Conn
+    // The seconds for which the record still keeps the ID, 0 if it does not.
+    kept: u8
+    client: Client
+    // Whether the request has reached the client's connection.
+    delivered: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+enum Act {
+    Tick
+    // The first datagram of the ClientHello reaches a new connection, and the rest of it.
+    Begin { second: bool }
+    Complete { second: bool }
+    // The early data reaches the client's connection.
+    Early
+    // The client hears the server's answer.
+    Answer
+    // The client sends the request again, after the handshake.
+    Again
+    // The client hears that its request has arrived.
+    Acked
+}
+
+@derive(Copy)
+struct Link {
+    mistake: Mistake
+    attacker: bool
+}
+
+priv fn State.conn(s: State, second: bool) -> Conn {
+    if second { s.second } else { s.first }
+}
+
+priv fn Link.complete(link: Link, mut s: State, second: bool, fits: bool, age: u8) -> State {
+    let take = false
+    if fits {
+        let new = s.kept == 0 || link.mistake == .NoRecord
+        if new {
+            s.kept = if link.mistake == .KeptShort { 21 } else { KEPT }
+        }
+        take = new && (age <= WITHIN || link.mistake == .NoLimit)
+    }
+    let after: Conn = if take { .Took } else { .Refused }
+    if second { s.second = after } else { s.first = after }
+    s
+}
+
+impl verify.Model<State, Act> for Link {
+    fn init(link: Self, mut out: Vec<State>) {
+        // Without an attacker the client's datagrams arrive while the ticket is its age.
+        out.push(State {
+            now: if link.attacker { 0 } else { OLDEST }, first: .Absent, second: .Absent,
+            kept: 0, client: .Waiting, delivered: false,
+        })
+    }
+
+    fn actions(link: Self, s: State, mut out: Vec<Act>) {
+        // Nothing later changes what the client has believed or a copy that was taken twice.
+        if s.first == .Took && s.second == .Took { return }
+        if link.attacker { out.push(.Tick) }
+        if s.first == .Absent { out.push(.Begin { second: false }) }
+        if link.attacker && s.first != .Absent && s.second == .Absent { out.push(.Begin { second: true }) }
+        if s.first is .Waiting { .. } { out.push(.Complete { second: false }) }
+        if s.second is .Waiting { .. } { out.push(.Complete { second: true }) }
+        if s.first == .Took && !s.delivered { out.push(.Early) }
+        if s.client == .Waiting && (s.first == .Took || s.first == .Refused) { out.push(.Answer) }
+        if (s.client == .Accepted || s.client == .Refused) && !s.delivered { out.push(.Again) }
+        if (s.client == .Accepted || s.client == .Refused) && s.delivered { out.push(.Acked) }
+    }
+
+    fn step(link: Self, s: State, a: Act) -> Option<State> {
+        let t = s
+        match a {
+            .Tick => {
+                // Time past NEWEST changes nothing but what is counted from before.
+                if t.now <= NEWEST { t.now += 1 }
+                if t.kept > 0 { t.kept -= 1 }
+                if t.first is .Waiting { fits, age } && age <= WITHIN { t.first = .Waiting { fits, age: age + 1 } }
+                if t.second is .Waiting { fits, age } && age <= WITHIN { t.second = .Waiting { fits, age: age + 1 } }
+                if t == s { return .None }
+            }
+            .Begin { second } => {
+                let fits = link.mistake == .NoAgeCheck || (s.now >= OLDEST && s.now <= NEWEST)
+                let conn: Conn = .Waiting { fits, age: 0 }
+                if second { t.second = conn } else { t.first = conn }
+            }
+            .Complete { second } => {
+                if s.conn(second) is .Waiting { fits, age } { t = link.complete(mut t, second, fits, age) }
+            }
+            .Early => t.delivered = true,
+            .Answer => {
+                if s.first == .Took {
+                    t.client = if link.mistake == .ForgetsAccepted { .Done } else { .Accepted }
+                } else {
+                    t.client = if link.mistake == .RefusalUnheard { .Done } else { .Refused }
+                }
+            }
+            .Again => t.delivered = true,
+            .Acked => t.client = .Done,
+        }
+        .Some(t)
+    }
+
+    fn check(link: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if s.first == .Took && s.second == .Took {
+            broken.push(verify.FailureId.invariant("one ClientHello is taken twice", .Custom("once")))
+        }
+        if s.client == .Done && !s.delivered {
+            broken.push(verify.FailureId.invariant("the client is done and its request is nowhere", .Custom("delivered")))
+        }
+        if !link.attacker && s.client == .Accepted && s.first != .Took {
+            broken.push(verify.FailureId.invariant("the client is told of what did not happen", .Custom("told")))
+        }
+        let next: Vec<Act> = []
+        verify.Model.actions(link, s, mut next)
+        // Whatever is lost, something is left to happen until the client is done.
+        if next.is_empty() && !(s.client == .Done || (s.first == .Took && s.second == .Took)) {
+            broken.push(verify.FailureId.invariant("the client is left without an end", .Custom("ends")))
+        }
+        // Undisturbed it gets its early data through.
+        if !link.attacker && s.client == .Done && s.first != .Took {
+            broken.push(verify.FailureId.invariant("undisturbed early data is refused", .Custom("taken")))
+        }
+    }
+}
+
+impl verify.Named<Act> for Link {
+    fn action_name(_link: Self, a: Act) -> str {
+        match a {
+            .Tick => "a second passes",
+            .Begin { second } => "the first datagram of the ClientHello makes ${conn_name(second)}",
+            .Complete { second } => "the rest of the ClientHello reaches ${conn_name(second)}",
+            .Early => "the early data arrives",
+            .Answer => "the client hears the answer",
+            .Again => "the client sends its request again",
+            .Acked => "the client hears that its request arrived",
+        }
+    }
+}
+
+priv fn conn_name(second: bool) -> str {
+    if second { "a second connection" } else { "the client's connection" }
+}
+
+priv fn explored(mistake: Mistake, attacker: bool) -> verify.Proof<Act> {
+    let found = verify.spec<Link, State, Act>(Link { mistake, attacker }).try_explore(.{ name: "early data" })
+    if found.verdict is .Proved { stats } && stats is .Graph { states, edges, depth, .. } {
+        let _ = dbg("${states} states, ${edges} edges, depth ${depth}")
+    }
+    found.verdict
+}
+
+test "an undisturbed client gets its early data taken" {
+    explored(.Correct, false).assert_proved()
+}
+
+test "no copy is taken twice, and the client's request arrives or it hears of the refusal" {
+    explored(.Correct, true).assert_proved()
+}
+
+test "every planted mistake breaks a property" {
+    assert explored(.NoLimit, true) is .Violated { .. }
+    assert explored(.KeptShort, true) is .Violated { .. }
+    assert explored(.NoAgeCheck, true) is .Violated { .. }
+    assert explored(.NoRecord, true) is .Violated { .. }
+    assert explored(.ForgetsAccepted, true) is .Violated { .. }
+    assert explored(.RefusalUnheard, true) is .Violated { .. }
+}
