@@ -116,13 +116,16 @@ impl<C: Crypto> Driver<C> {
         let more = self.send();
         let deadline = self.endpoint.timeout().map_or(until, |at| at.min(until));
         // Asking the system what arrived costs more than reading, so it is asked only when it has to wait.
-        if !self.receive(&mut failed) && failed.is_none() && !more && !self.endpoint.has_events() {
+        let mut idle = !self.receive(&mut failed) && !more && !self.endpoint.has_events();
+        // Windows may end a wait some milliseconds early, or for the report of a closed port.
+        while idle && failed.is_none() {
             let left = deadline.saturating_sub(self.now());
-            if left > 0 {
-                let sockets = self.sockets.iter().filter(|socket| !socket.failed);
-                failed = wait(sockets.map(|socket| &socket.udp), left).err();
-                self.receive(&mut failed);
+            if left == 0 {
+                break;
             }
+            let sockets = self.sockets.iter().filter(|socket| !socket.failed);
+            failed = wait(sockets.map(|socket| &socket.udp), left).err();
+            idle = !self.receive(&mut failed);
         }
         let now = self.now();
         self.endpoint.on_timeout(now);
