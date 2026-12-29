@@ -235,6 +235,57 @@ test "a datagram waits for the path that can hold it" {
     }
 }
 
+// Any path may take a DATAGRAM, but nothing goes to a silent one while there is another.
+test "the smallest path that answers limits a datagram" {
+    let (client, _) = beside_a_full_path(1 << 20, false, 0)
+    grown(mut client.paths[1])
+    let small = client.max_datagram() ?? 0
+    assert small > 1_100 && small < 1_200
+    client.paths[0].suspect = true
+    let large = client.max_datagram() ?? 0
+    assert large == small + 252
+    client.paths[1].suspect = true
+    assert client.max_datagram() == .Some(small)
+}
+
+// The client has data to send and may ask for 1452 bytes.
+fn asking(config: Config, server_takes: u64) -> (Connection<quiqed.engine.fake_crypto.FakeCrypto>, Connection<quiqed.engine.fake_crypto.FakeCrypto>, u64) {
+    let large = config.clone()
+    large.max_mtu = 1_452
+    let other = config.clone()
+    other.params.max_udp_payload_size = server_takes
+    let (client, server) = pair(large, other, 0)
+    let now: u64 = 0
+    exchange(mut client, mut server, mut now, 200_000, 5_000, 5_000, 0)
+    if client.streams.open(.Uni) is .Some(stream) {
+        try { let _ = client.streams.write(stream, Vec.filled(50_000, 7u8).view_of())? } catch { _ => assert false }
+    }
+    (move client, move server, now)
+}
+
+test "a path carries no more than the peer takes" {
+    for takes: u64 in [1_280u64, 65_527] {
+        let (client, server, now) = asking(Config.new(), takes)
+        exchange(mut client, mut server, mut now, 500_000, 5_000, 5_000, 0)
+        assert client.paths[0].mtu.size == std.num.min(takes, 1_452)
+    }
+}
+
+// When nothing arrives at all, a lost question tells nothing about the size.
+test "a silent path is not asked how much it carries" {
+    let (client, _, now) = asking(Config.new(), 65_527)
+    let out: Vec<u8> = Vec.new()
+    let questions: u64 = 0
+    while client.transmit(now, mut out) is .Some(_) { if out.len() > 1_200 { questions += 1 } }
+    assert questions == 1
+    for _ in 0..5 {
+        now = client.timeout() ?? 0
+        client.on_timeout(now)
+        while client.transmit(now, mut out) is .Some(_) { assert out.len() <= 1_200 }
+    }
+    assert client.paths[0].space.pto_count >= 3
+}
+
 // A packet of path 0 with the given payload: a short header with a packet number of 4 bytes.
 fn crafted(mut from: Connection<quiqed.engine.fake_crypto.FakeCrypto>, payload: [u8]) -> Vec<u8> {
     let packet: Vec<u8> = Vec.new()
