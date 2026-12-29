@@ -7,12 +7,12 @@
 quiqed (QUIC + Q.E.D.) is a pair of QUIC libraries with the same features, one in pure [Rattle](https://github.com/rattle-foundation/rattle) and one in pure [Blood](https://github.com/anomalyco/blood). Both come with Multipath QUIC and with TLS 1.3 and cryptography of their own.
 
 > [!WARNING]
-> This is a research project. Do not use it in production. The cryptography has not been audited, and everything has been tested on Windows x86-64 only.
+> This is a research project. Do not use it in production. The cryptography has not been audited, and everything has been tested only on Windows x86-64 and, with rustc in place of Rattle, on one Mac with Apple silicon.
 
 ## Highlights
 
 - **Multipath QUIC** ([RFC 10069](https://www.rfc-editor.org/rfc/rfc10069.html)): one connection uses several networks at once and can go on when one of them fails. [Two cases](docs/verification.md#model-checking-and-simulation) right after a path was closed are the exception.
-- **Pure implementations, no dependencies**: each library uses only the standard library of its language. To reach Windows directly, Rattle needs three small files and Blood one. Other QUIC libraries are used only to test and measure against.
+- **Pure implementations, no dependencies**: each library uses only the standard library of its language. To call Windows or macOS directly, Rattle needs three small files for each and Blood one. Other QUIC libraries are used only to test and measure against.
 - **Sans-I/O**: the connection, TLS and cryptography own no socket, no clock and no source of random numbers. The caller passes these in. A small UDP driver is included.
 - **Proofs in Rattle**: contracts on running code are proved by the compiler, and models of the protocol are proved in AnTT.
 - **Model checking in Blood**: small models are searched through every order of events, and both ends run in a deterministic simulation that replays any failure from its number.
@@ -76,6 +76,8 @@ quiqed is not for production, so the same measurements also follow the releases 
 
 ## Try it
 
+### Windows
+
 You need Windows x86-64 and Python 3.10 or newer. The tests also need Rust (MSVC) and `openssl` on the PATH. The one that comes with Git for Windows, in `Git\usr\bin`, will do.
 
 ```powershell
@@ -86,6 +88,25 @@ python verify.py                                             # every check, abou
 ```
 
 `rattle/prove.py` proves the contracts. It needs Linux, which `setup_prover.ps1` sets up in WSL. `verify.py` skips the proofs without it.
+
+### Mac
+
+You need a Mac with Apple silicon, the command line tools of Xcode, and Python 3.10 or newer or [uv](https://docs.astral.sh/uv/). `setup.sh` also gets Rust and OpenSSL if they are missing.
+
+```sh
+./setup.sh                                                             # puts everything into .tools, changes no PATH
+.tools/python/bin/python interop/run.py --servers rattle --clients blood
+.tools/python/bin/python verify.py                                     # every check, about 2 minutes
+```
+
+Rattle has no compiler for macOS yet, so rustc builds the Rattle version there ([`rattle/rustc.py`](rattle/rustc.py)), with the files of `rattle/for_macos/` in place of those that call Windows. Four things do not work on a Mac:
+
+- The contracts are not proved.
+- Datagrams go out one by one, because macOS has no public call that sends several.
+- `bench/` does not measure.
+- The client of noq is not tested with several paths, unless `127.0.0.2` and `127.0.0.3` exist (`sudo ifconfig lo0 alias 127.0.0.2`, and the same for the other).
+
+### Use in a program
 
 [`rattle/peer.rt`](rattle/peer.rt) and [`blood/peer/`](blood/peer/main.blood) are complete clients and servers and show how to use the libraries.
 

@@ -4,7 +4,7 @@ import subprocess
 import sys
 import time
 
-from toolchain import ROOT, WORK, TOOLS
+from toolchain import ANTT, BLOOD, ROOT, WORK
 
 
 class Skipped(Exception):
@@ -32,8 +32,8 @@ CHECKS = {
         sys.executable, "spec/check.py", "rattle", "blood", "--random-handshake", "8000"),
     "Rattle and Blood give the same answers": lambda: run(sys.executable, "spec/check.py", "rattle", "blood", "--random", "4000"),
     "Rattle and Blood give the same answers on random certificates": lambda: run(sys.executable, "spec/check.py", "rattle", "blood", "--random-x509", "12000"),
-    "Blood tests": lambda: run(TOOLS / "bin/blood.exe", "test", "--release", cwd=ROOT / "blood"),
-    "AnTT proofs": lambda: run(TOOLS / "antt-x86_64-windows/antt.exe", "check", "proof", "--no-cache"),
+    "Blood tests": lambda: run(BLOOD, "test", "--release", cwd=ROOT / "blood"),
+    "AnTT proofs": lambda: run(ANTT, "check", "proof", "--no-cache"),
     "receive model matches Rattle": lambda: run(sys.executable, "proof/check_receive.py"),
     "receive check finds a broken set": lambda: run(sys.executable, "proof/check_receive.py", "--mutate"),
     "send model matches Rattle": lambda: run(sys.executable, "proof/check_send.py"),

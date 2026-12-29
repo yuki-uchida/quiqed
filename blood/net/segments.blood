@@ -5,10 +5,13 @@ namespace quiqed.net.segments
 
 const IPPROTO_IP: i32 = 0
 const IPPROTO_IPV6: i32 = 41
-// The same number for both.
+// The same number for both on Windows, but not on macOS.
 const DONT_FRAGMENT: i32 = 14
+const MACOS_DONT_FRAGMENT: i32 = 28
+const MACOS_DONT_FRAGMENT_IPV6: i32 = 62
 const IPPROTO_UDP: i32 = 17
 const UDP_SEND_MSG_SIZE: i32 = 2
+// The same on Windows and macOS, as are the two below.
 const SOL_SOCKET: i32 = 0xffff
 const SO_SNDBUF: i32 = 0x1001
 const SO_RCVBUF: i32 = 0x1002
@@ -34,20 +37,24 @@ priv struct Number {
     value: u32
 }
 
+// On macOS the function has the same name and takes the number of the descriptor.
 priv extern service Winsock {
     fn setsockopt(socket: u64, level: i32, name: i32, value: Number, len: i32) -> i32 = "setsockopt"
 }
 
 priv fn set(fd: std.os.Fd, level: i32, name: i32, value: u32) -> bool needs { Winsock } {
+    if std.os.target() is .MacOs {
+        return Winsock.setsockopt(fd.borrow().raw_fd().to_u64(), level, name, Number { value }, 4) == 0
+    }
     std.os.with_win32_socket(fd.borrow()) { socket =>
         Winsock.setsockopt(socket, level, name, Number { value }, 4) == 0
     } ?? false
 }
 
-/// Only Windows can so far.
+/// Only Windows cuts, and only Windows and macOS do the rest so far.
 pub layer Segments.System: Segments needs { Winsock } {
     fn cut(fd: std.os.Fd, size: u32) -> bool {
-        set(fd, IPPROTO_UDP, UDP_SEND_MSG_SIZE, size)
+        std.os.target() is .Windows && set(fd, IPPROTO_UDP, UDP_SEND_MSG_SIZE, size)
     }
 
     fn widen(fd: std.os.Fd) -> bool {
@@ -55,7 +62,14 @@ pub layer Segments.System: Segments needs { Winsock } {
     }
 
     fn keep_whole(fd: std.os.Fd, v4: bool) -> bool {
-        set(fd, if v4 { IPPROTO_IP } else { IPPROTO_IPV6 }, DONT_FRAGMENT, 1)
+        let name = if !(std.os.target() is .MacOs) {
+            DONT_FRAGMENT
+        } else if v4 {
+            MACOS_DONT_FRAGMENT
+        } else {
+            MACOS_DONT_FRAGMENT_IPV6
+        }
+        set(fd, if v4 { IPPROTO_IP } else { IPPROTO_IPV6 }, name, 1)
     }
 }
 

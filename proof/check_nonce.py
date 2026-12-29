@@ -60,9 +60,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / ".work"
 sys.path.insert(0, str(ROOT))
-from toolchain import RATTLE  # noqa: E402
+from toolchain import RATTLE_BUILD  # noqa: E402
 
-RATTLE_BUILD = RATTLE / "build.cmd"
 SRC = ROOT / "rattle/engine"
 
 def modules(roots: tuple[str, ...]) -> tuple[str, ...]:
@@ -1245,8 +1244,8 @@ def explain(old: Model, snap, check_phase: bool = True):
 
 
 def build_and_run(mutate: int = 0, runs: int = RUNS, ops: int = OPS):
-    if not RATTLE_BUILD.is_file():
-        raise SetupError(f"Rattle build not found: {RATTLE_BUILD}")
+    if not Path(RATTLE_BUILD[-1]).is_file():
+        raise SetupError(f"Rattle build not found: {RATTLE_BUILD[-1]}")
     files = {}
     for name in MODULES:
         path = SRC / name
@@ -1266,7 +1265,7 @@ def build_and_run(mutate: int = 0, runs: int = RUNS, ops: int = OPS):
                                               encoding="utf-8", newline="\n")
         try:
             built = subprocess.run(
-                [str(RATTLE_BUILD), "driver.rt", "out.exe"], cwd=root,
+                [*RATTLE_BUILD, "driver.rt", "out.exe"], cwd=root,
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                 timeout=45)
         except subprocess.TimeoutExpired as exc:

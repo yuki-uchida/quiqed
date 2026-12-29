@@ -22,9 +22,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / ".work"
 sys.path.insert(0, str(ROOT))
-import toolchain  # noqa: E402
+from toolchain import RATTLE_BUILD  # noqa: E402
 
-RATTLE = toolchain.RATTLE / "build.cmd"
 RANGES = ROOT / "rattle/engine" / "ranges.rt"
 
 SIZE = 24
@@ -215,8 +214,8 @@ def compare_output(stdout: str, ops: list[tuple[int, int]]) -> int:
 
 
 def run_check(mutate: bool = False) -> int:
-    if not RATTLE.is_file():
-        raise SetupError(f"Rattle not found: {RATTLE}")
+    if not Path(RATTLE_BUILD[-1]).is_file():
+        raise SetupError(f"Rattle not found: {RATTLE_BUILD[-1]}")
     if not RANGES.is_file():
         raise SetupError(f"ranges.rt not found: {RANGES}")
     WORK.mkdir(exist_ok=True)
@@ -229,7 +228,7 @@ def run_check(mutate: bool = False) -> int:
         (root / "driver.rt").write_text(driver_source(), encoding="utf-8")
         try:
             built = subprocess.run(
-                [str(RATTLE), "driver.rt", "out.exe"], cwd=root,
+                [*RATTLE_BUILD, "driver.rt", "out.exe"], cwd=root,
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                 timeout=15)
         except subprocess.TimeoutExpired as exc:

@@ -8,9 +8,9 @@ The common design of `rattle/net/` and `blood/net/`. It puts many connections, s
 |---|---|
 | `endpoint` | Routes arriving datagrams to connections by connection ID, and gathers what to send and the next time. It has no I/O, no clock and no random numbers |
 | `udp` | Connects sockets and the clock to `endpoint`. One thread runs all connections |
-| `segments` | Sends a run of datagrams of the same size with one call and has the OS cut it (`UDP_SEND_MSG_SIZE` of Windows). It also enlarges the buffers of the socket. On another OS, Blood sends them one by one, and Rattle needs another file in this place |
-| `wait` | Waits until something arrives at any of several sockets (`WSAPoll`). Only Rattle has it, for Windows. Blood uses `std.sys.Poll` of its standard library |
-| `random` | Gives random numbers of the OS, for keys and connection IDs. Only Rattle has it, so far only for Windows (ProcessPrng). Rattle has no way to write conditions for the OS, so another OS needs another file in this place. Blood uses `std.sys.Random` of its standard library |
+| `segments` | Sends a run of datagrams of the same size with one call and has the OS cut it (`UDP_SEND_MSG_SIZE` of Windows). It also enlarges the buffers of the socket. On another OS they go out one by one. Blood has the options of Windows and macOS in one file, and Rattle needs another file in this place for each OS |
+| `wait` | Waits until something arrives at any of several sockets (`WSAPoll`, on macOS `poll`). Only Rattle has it. Blood uses `std.sys.Poll` of its standard library |
+| `random` | Gives random numbers of the OS, for keys and connection IDs. Only Rattle has it (`ProcessPrng`, on macOS `getentropy`). Rattle has no way to write conditions for the OS, so another OS needs another file in this place. Those for macOS are in `rattle/for_macos/`. Blood uses `std.sys.Random` of its standard library |
 
 `endpoint` is separate so that the simulation in Blood and the comparison tests can run both ends as a whole without a real network.
 

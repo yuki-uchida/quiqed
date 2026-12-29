@@ -28,6 +28,7 @@ mod engine {
     pub mod streams;
 }
 mod net;
+mod net_udp_system;
 
 use crate::engine::connection::{Config, Event};
 use crate::engine::connection_net::{pattern, Rng};
@@ -37,8 +38,8 @@ use crate::engine::streams::{Dir, Read, StreamEvent};
 use crate::net::endpoint::{Address, Endpoint, Handle};
 use crate::net::segments::{keep_whole, send_run, widen, Cut};
 use crate::net::udp::Driver;
+use crate::net_udp_system::{break_socket, processor_time, CUTS};
 use std::net::{SocketAddr, UdpSocket};
-use std::os::windows::io::AsRawSocket;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
@@ -320,23 +321,6 @@ fn close(client: &mut Client) {
     client.driver.step(now).unwrap();
 }
 
-// Processor time that this process has used, in milliseconds.
-fn processor_time() -> f64 {
-    let script = format!(
-        "(Get-Process -Id {}).TotalProcessorTime.TotalMilliseconds",
-        std::process::id()
-    );
-    let output = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &script])
-        .output()
-        .expect("powershell");
-    String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .replace(",", ".")
-        .parse()
-        .expect("a number")
-}
-
 // An open connection with nothing to do costs no processor time.
 fn idle(client: &mut Client, servers: &[Address], data: &[u8]) {
     let settled = client.driver.now() + SECOND / 2;
@@ -378,11 +362,6 @@ fn told_at_once() {
     assert!(matches!(driver.endpoint().event(), Some((_, Event::Closed(_)))));
 }
 
-#[link(name = "ws2_32", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn closesocket(socket: usize) -> i32;
-}
-
 // The application hears of a socket that fails, once. After that the driver sleeps as before, and still reads the
 // other one.
 fn a_failed_socket_is_left_out() {
@@ -390,7 +369,7 @@ fn a_failed_socket_is_left_out() {
     for _ in 0..2 {
         driver.bind("127.0.0.1:0").unwrap();
     }
-    assert!(unsafe { closesocket(driver.sockets[0].udp.as_raw_socket() as usize) } == 0);
+    break_socket(&driver.sockets[0].udp);
     let start = driver.now();
     assert!(driver.step(start + 5 * SECOND).is_err());
     assert!(driver.now() < start + SECOND);
@@ -434,7 +413,8 @@ fn runs_are_cut() {
     let mut buffer = [0; 2000];
     for (size, len) in [(40, 40), (1200, 3800), (1452, 1452), (1200, 1400), (1300, 1300), (40, 40), (1200, 48_000)] {
         let sent: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
-        assert!(cut.send(&from, &sent, size, to.local_addr().unwrap()), "the system does not cut");
+        let taken = cut.send(&from, &sent, size, to.local_addr().unwrap());
+        assert_eq!(taken, CUTS, "whether the system cuts");
         for datagram in sent.chunks(size) {
             let n = to.recv(&mut buffer).unwrap();
             assert_eq!(buffer[..n], *datagram);

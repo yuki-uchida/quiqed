@@ -72,9 +72,7 @@ MODULES = (
 )
 
 sys.path.insert(0, str(ROOT))
-from toolchain import RATTLE  # noqa: E402
-
-BUILD_CMD = RATTLE / "build.cmd"
+from toolchain import RATTLE_BUILD  # noqa: E402
 
 # LCG PRNG shared identically between Python and the Rattle driver.
 SEED = 0x2026_122B
@@ -749,8 +747,8 @@ def compare_output(stdout: str, expected: list[str]) -> None:
 
 
 def run_check(mutate: int = 0) -> Counter:
-    if not BUILD_CMD.is_file():
-        raise SetupError(f"Rattle build.cmd not found: {BUILD_CMD}")
+    if not Path(RATTLE_BUILD[-1]).is_file():
+        raise SetupError(f"Rattle not found: {RATTLE_BUILD[-1]}")
     streams_path = RATTLE_DIR / "streams.rt"
     if not streams_path.is_file():
         raise SetupError(f"streams.rt not found: {streams_path}")
@@ -776,7 +774,7 @@ def run_check(mutate: int = 0) -> Counter:
         (root / "driver.rt").write_text(driver_text(), encoding="utf-8")
         try:
             built = subprocess.run(
-                [str(BUILD_CMD), "driver.rt", "out.exe"], cwd=root,
+                [*RATTLE_BUILD, "driver.rt", "out.exe"], cwd=root,
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                 timeout=18)
         except subprocess.TimeoutExpired as exc:

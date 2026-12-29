@@ -7,12 +7,12 @@
 quiqed（QUIC + Q.E.D.）は、同じ機能を持つ2つのQUICライブラリです。1つは[Rattle](https://github.com/rattle-foundation/rattle)だけ、もう1つは[Blood](https://github.com/anomalyco/blood)だけで書いています。どちらもMultipath QUICに対応し、TLS 1.3と暗号も自作です。
 
 > [!WARNING]
-> 研究用のプロジェクトです。本番では使わないでください。暗号は専門家の監査を受けておらず、動作を確かめたのはWindows x86-64だけです。
+> 研究用のプロジェクトです。本番では使わないでください。暗号は専門家の監査を受けておらず、動作を確かめたのは、Windows x86-64と、Appleシリコンの1台のMac（Rattleの代わりにrustcを使用）だけです。
 
 ## 特徴
 
 - **Multipath QUIC**（[RFC 10069](https://www.rfc-editor.org/rfc/rfc10069.html)）: 1本の接続で複数の回線を同時に使い、1本が切れても通信を続けられます。経路を閉じた直後の[2つの場合](docs/verification.ja.md#モデル検査とシミュレーション)だけは例外です。
-- **1つの言語だけで書き、依存なし**: どちらも、使うのはその言語の標準ライブラリだけです。Windowsを直接呼ぶのは、Rattle版の3つと、Blood版の1つの小さなファイルだけです。ほかのQUICライブラリは、通信試験と速さの比較にだけ使います。
+- **1つの言語だけで書き、依存なし**: どちらも、使うのはその言語の標準ライブラリだけです。WindowsやmacOSを直接呼ぶのは、Rattle版ではOSごとに3つ、Blood版では1つの小さなファイルだけです。ほかのQUICライブラリは、通信試験と速さの比較にだけ使います。
 - **Sans-I/O**: 接続の処理、TLS、暗号は、ソケットも時計も乱数の元も持たず、呼び出し側から受け取ります。小さなUDPドライバーも付いています。
 - **Rattleでの証明**: 動くコードに書いた契約をコンパイラで証明し、手順のモデルをAnTTで証明しています。
 - **Bloodでのモデル検査**: 小さなモデルで、起こりうる順番をすべて調べます。両端をまるごと動かすシミュレーションもあり、失敗は番号で再現できます。
@@ -76,6 +76,8 @@ quiqedは本番には使えません。そこで、本番で使うライブラ�
 
 ## 動かす
 
+### Windows
+
 Windows x86-64とPython 3.10以上が必要です。試験にはRust（MSVC）と、PATHの通った`openssl`も使います。Git for Windowsに付いてくるもの（`Git\usr\bin`）で足ります。
 
 ```powershell
@@ -86,6 +88,25 @@ python verify.py                                             # すべての検�
 ```
 
 契約の証明は`rattle/prove.py`で行います。Linuxが必要で、`setup_prover.ps1`がWSLの中に用意します。なければ、`verify.py`は証明だけを飛ばします。
+
+### Mac
+
+AppleシリコンのMac、Xcodeのコマンドラインツール、Python 3.10以上か[uv](https://docs.astral.sh/uv/)が必要です。RustとOpenSSLも、なければ`setup.sh`が用意します。
+
+```sh
+./setup.sh                                                             # すべて.toolsに置く。PATHは変えない
+.tools/python/bin/python interop/run.py --servers rattle --clients blood
+.tools/python/bin/python verify.py                                     # すべての検査。約2分
+```
+
+RattleのコンパイラにはまだmacOS版がないので、MacではRattle版をrustcでビルドします（[`rattle/rustc.py`](rattle/rustc.py)）。Windowsを呼ぶファイルは、`rattle/for_macos/`のものに差し替えます。Macでは次の4つができません。
+
+- 契約の証明はしません。
+- macOSには複数のデータグラムをまとめて送る公開の呼び出しがないので、1つずつ送ります。
+- `bench/`の測定は動きません。
+- noqのクライアントで複数経路を使う試験は、`127.0.0.2`と`127.0.0.3`がなければ飛ばします（`sudo ifconfig lo0 alias 127.0.0.2`で足せます。もう1つも同じ）。
+
+### プログラムから使う
 
 [`rattle/peer.rt`](rattle/peer.rt)と[`blood/peer/`](blood/peer/main.blood)は、そのまま動くクライアントとサーバーで、使い方の見本にもなります。
 

@@ -14,8 +14,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from compare_engines import BLOOD, RATTLE, ROOT, run, trace_of
-from toolchain import blood_cache
+from compare_engines import run, trace_of
+from toolchain import BLOOD, RATTLE_BUILD, ROOT, blood_cache
 
 ROUNDS = 5
 TRACES_AT_ONCE = 6
@@ -43,7 +43,7 @@ def edited(text, old, marker):
 def build(language, folder, cache):
     exe = folder / "trace.exe"
     if language == "rattle":
-        command, env = [RATTLE, "trace.rt", exe], None
+        command, env = [*RATTLE_BUILD, "trace.rt", exe], None
     else:
         command, env = [BLOOD, "build", "--dev", "-o", exe], blood_cache(cache)
     start = time.perf_counter()
