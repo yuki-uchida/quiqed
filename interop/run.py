@@ -212,18 +212,20 @@ class Server:
             raise RuntimeError(f"the server ended with {self.process.returncode}: {errors[-500:]}")
 
 
-def client(program, line, *args, streams=1, size=SMALL, name="localhost", root="root.der", limit=TIMEOUT, folder):
+def client(program, line, *args, streams=1, size=SMALL, times=1, name="localhost", root="root.der", limit=TIMEOUT, folder):
     before = sum(line.bytes.values())
     try:
-        done = subprocess.run([*program, "client", line.address, name, folder / root, str(streams), str(size), *args],
+        again = ["--times", str(times)] if times > 1 else []
+        done = subprocess.run([*program, "client", line.address, name, folder / root, str(streams), str(size), *again, *args],
                               capture_output=True, text=True, timeout=limit)
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"the client is not done after {limit} s")
-    if done.returncode == 0 and done.stdout.split()[:2] != ["ok", str(streams * size)]:
+    total = times * streams * size
+    if done.returncode == 0 and done.stdout.split()[:2] != ["ok", str(total)]:
         raise RuntimeError(f"the client printed {done.stdout!r}")
     carried = sum(line.bytes.values()) - before
-    if done.returncode == 0 and carried <= streams * size:
-        raise RuntimeError(f"the client reports {streams * size} bytes, but the server sent {carried}")
+    if done.returncode == 0 and carried <= total:
+        raise RuntimeError(f"the client reports {total} bytes, but the server sent {carried}")
     return done
 
 
@@ -293,11 +295,7 @@ def asked_back(program, line, folder):
 
 def comes_back(program, line, folder):
     """Three connections, the second and the third with the ticket of the one before."""
-    done = subprocess.run([*program, "client", line.address, "localhost", folder / "root.der", "1", str(SMALL), "--times", "3", "--resume"],
-                          capture_output=True, text=True, timeout=TIMEOUT)
-    if done.returncode == 0 and done.stdout.split()[:2] != ["ok", str(3 * SMALL)]:
-        raise RuntimeError(f"the client printed {done.stdout!r}")
-    return works(done)
+    return works(client(program, line, "--resume", times=3, folder=folder))
 
 
 def three_lines(program, line, folder):
