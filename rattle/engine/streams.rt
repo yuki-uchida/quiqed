@@ -1184,55 +1184,47 @@ impl Streams {
         }
     }
 
-    pub fn lost(&mut self, record: &StreamRecord) {
+    // Whether the loss of the record would leave something of it to send.
+    pub fn owes(&self, record: &StreamRecord) -> bool {
+        let send = |id| self.streams.get(&id).and_then(|s| s.send.as_ref());
+        let recv = |id| self.streams.get(&id).and_then(|s| s.recv.as_ref());
         match *record {
             StreamRecord::Stream { id, chunk } => {
-                let mut again = None;
+                send(id).map_or(false, |s| s.reset.is_none() && s.buffer.owes(&chunk))
+            }
+            StreamRecord::Reset(id) => {
+                send(id).and_then(|s| s.reset).map_or(false, |r| !r.acked)
+            }
+            StreamRecord::Stop(id) => recv(id).map_or(false, |r| r.stopped.is_some()),
+            StreamRecord::MaxStreamData(id) => recv(id).map_or(false, |r| {
+                !r.ended && r.reset.is_none() && r.final_size.is_none()
+            }),
+            StreamRecord::MaxData | StreamRecord::MaxStreams(_) => true,
+        }
+    }
+
+    pub fn lost(&mut self, record: &StreamRecord) {
+        if !self.owes(record) {
+            return;
+        }
+        let control = match *record {
+            StreamRecord::Stream { id, chunk } => {
                 if let Some(send) = self.send_mut(id) {
-                    if send.reset.is_none() {
-                        let waited = send.buffer.unsent();
-                        send.buffer.lost(&chunk);
-                        again = Some(send.buffer.unsent() - waited);
-                    }
-                }
-                if let Some(again) = again {
+                    let waited = send.buffer.unsent();
+                    send.buffer.lost(&chunk);
+                    let again = send.buffer.unsent() - waited;
                     self.waiting = self.waiting.saturating_add(again);
                     self.make_ready(id);
                 }
+                return;
             }
-            StreamRecord::Reset(id) => {
-                let resend = self
-                    .send_mut(id)
-                    .and_then(|s| s.reset.as_ref())
-                    .map_or(false, |r| !r.acked);
-                if resend {
-                    self.control.insert(Control::Reset(id));
-                }
-            }
-            StreamRecord::Stop(id) => {
-                if self.recv_mut(id).map_or(false, |r| r.stopped.is_some()) {
-                    self.control.insert(Control::Stop(id));
-                }
-            }
-            StreamRecord::MaxData => {
-                self.control.insert(Control::MaxData);
-            }
-            StreamRecord::MaxStreamData(id) => {
-                let resend = self
-                    .streams
-                    .get(&id)
-                    .and_then(|s| s.recv.as_ref())
-                    .map_or(false, |r| {
-                        !r.ended && r.reset.is_none() && r.final_size.is_none()
-                    });
-                if resend {
-                    self.control.insert(Control::MaxStreamData(id));
-                }
-            }
-            StreamRecord::MaxStreams(dir) => {
-                self.control.insert(Control::MaxStreams(dir));
-            }
-        }
+            StreamRecord::Reset(id) => Control::Reset(id),
+            StreamRecord::Stop(id) => Control::Stop(id),
+            StreamRecord::MaxData => Control::MaxData,
+            StreamRecord::MaxStreamData(id) => Control::MaxStreamData(id),
+            StreamRecord::MaxStreams(dir) => Control::MaxStreams(dir),
+        };
+        self.control.insert(control);
     }
 
     pub fn active(&self) -> usize {

@@ -373,12 +373,55 @@ test "only the fastest path takes over" {
     client.paths[1].congestion.in_flight = before
     assert full_packets(mut client, now, 1) >= 2
 
-    // Of two that are as fast, the one that can send now.
-    for held: u32 in [1u32, 2] {
+    // Of two that are as fast, the one that can send first: now, or when its pacer lets it.
+    for first: u64 in [1u64, 2] {
+        let second = 3 - first
+        let (now_free, _, at) = slow_transfer(3)
+        leave_credit(mut now_free, at, second, 0)
+        assert full_packets(mut now_free, at, first.to_u32()) >= 2
+
+        let (both, _, then) = slow_transfer(3)
+        leave_credit(mut both, then, first, both.config.mtu - 100)
+        leave_credit(mut both, then, second, 0)
+        assert both.transmit(then, mut out).is_none()
+        assert both.paths[first].paced_until.is_some() && both.paths[second].paced_until.is_none()
+
+        // With a full window it waits for an ACK, which may take longer than any pacer.
         let (client, _, now) = slow_transfer(3)
-        leave_credit(mut client, now, held.to_u64(), 0)
-        assert full_packets(mut client, now, 3 - held) >= 2
+        leave_credit(mut client, now, first, 0)
+        client.paths[second].congestion.in_flight = client.paths[second].congestion.window
+        assert client.transmit(now, mut out).is_none()
+        let .Some(ready) = client.paths[first].paced_until else { assert false; return }
+        assert full_packets(mut client, ready, first.to_u32()) >= 2
     }
+}
+
+// Nor is a path woken for what is of no use any more.
+test "what is not owed is not taken over" {
+    // The peer knows that the stream was reset, while two packets with its data are under way.
+    let (client, server, now) = one_slow_transfer()
+    let out: Vec<u8> = Vec.new()
+    client.paths[1].suspect = true
+    try { client.streams.reset(2, 0)? } catch { _ => assert false }
+    while client.transmit(now, mut out) is .Some(_) {}
+    ack_path_0(mut client, mut server, now, 0)
+    client.paths[0].rtt.smoothed = 50_000
+    client.paths[1].suspect = false
+    for credit: u64 in [3_000u64, 0] {
+        leave_credit(mut client, now, 1, credit)
+        assert client.transmit(now, mut out).is_none()
+        assert client.paths[0].space.sent.handed_back() == 0 && client.paths[1].paced_until.is_none()
+    }
+
+    // Path 2 sent copies, but then the originals arrived.
+    let (copied, peer, at) = slow_transfer(3)
+    copied.paths[1].suspect = true
+    copied.paths[2].rtt.smoothed = 30_000
+    assert full_packets(mut copied, at, 2) >= 2
+    ack_path_0(mut copied, mut peer, at, 2)
+    copied.paths[1].suspect = false
+    assert copied.transmit(at, mut out).is_none()
+    assert copied.paths[2].space.sent.handed_back() == 0
 }
 
 test "what a fast path does not take over" {

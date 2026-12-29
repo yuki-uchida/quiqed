@@ -71,7 +71,7 @@ impl<C: Crypto> Connection<C> {
             }
         }
         if route.is_none() {
-            while self.take_over(now) {}
+            self.take_over(now);
             // The path with the lowest RTT first.
             let mut order: Vec<(u64, u32)> = Vec::new();
             for (id, p) in &self.paths {
@@ -296,33 +296,37 @@ impl<C: Crypto> Connection<C> {
     // A packet on a slow path can hold up a whole transfer while the fastest has nothing to send.
     // That one then sends a copy of what would arrive sooner this way, as much as it can send now.
     // The rest stays where it is: any path sends what was handed back, so the slow one would send it
-    // again at once, have it taken over again, and so on. Returns whether anything was handed back,
-    // which may be nothing to send when its stream was reset.
-    fn take_over(&mut self, now: u64) -> bool {
+    // again at once, have it taken over again, and so on.
+    fn take_over(&mut self, now: u64) {
         if self.paths.len() < 2 || self.streams.pending() || !self.datagrams_out.is_empty() {
-            return false;
+            return;
         }
         let full = self.config.mtu as u64;
-        // Only the fastest: another would not send what `takes_data` leaves to that one.
-        let mut best: Option<((u64, bool), u32, u64)> = None;
+        // Only the fastest: another would not send what `takes_data` leaves to that one. Of two that
+        // are as fast, the one that can send first; one with a full window waits for an ACK.
+        let mut best: Option<(u64, u64, u32)> = None;
         for (id, p) in &self.paths {
             if !p.usable() || p.space.pto_count > 0 || !self.carries_data(*id) {
                 continue;
             }
-            let room = p.congestion.available().min(p.credit(now));
-            let order = (p.rtt.smoothed, room < full);
-            if best.map_or(true, |(first, _, _)| order < first) {
-                best = Some((order, *id, room));
+            let start = if self.held_by_pacer(p, now) {
+                p.pacer.ready_at(p.congestion.window, p.rtt.smoothed)
+            } else if p.congestion.available() < full {
+                u64::MAX
+            } else {
+                now
+            };
+            let order = (p.rtt.smoothed, start, *id);
+            if best.map_or(true, |first| order < first) {
+                best = Some(order);
             }
         }
-        let Some(((rtt, closed), path, mut room)) = best else { return false };
-        let held = self.held_by_pacer(&self.paths[&path], now);
-        if closed {
-            if !held {
-                return false;
-            }
-            room = 0;
+        let Some((rtt, start, path)) = best else { return };
+        if start == u64::MAX {
+            return;
         }
+        let p = &self.paths[&path];
+        let mut room = if start > now { 0 } else { p.congestion.available().min(p.credit(now)) };
         let mut waits = false;
         let mut records: Vec<Record> = Vec::new();
         for (id, p) in &mut self.paths {
@@ -332,8 +336,12 @@ impl<C: Crypto> Connection<C> {
             }
             for pkt in p.space.sent.in_flight() {
                 let later = pkt.time.saturating_add(other) > now.saturating_add(rtt);
-                let stream = pkt.payload.records.iter().any(|r| matches!(r, Record::Stream(_)));
-                if !later || !pkt.eliciting || pkt.payload.requeued || !stream {
+                if !later || !pkt.eliciting || pkt.payload.requeued {
+                    continue;
+                }
+                // Nothing is left to send of what another packet brought, or a reset dropped.
+                let owed = |r: &Record| matches!(r, Record::Stream(r) if self.streams.owes(r));
+                if !pkt.payload.records.iter().any(owed) {
                     continue;
                 }
                 // Those of an old route count 0 bytes there.
@@ -348,13 +356,12 @@ impl<C: Crypto> Connection<C> {
                 room -= bytes;
             }
         }
-        if held && waits {
+        if waits && start > now {
             if let Some(p) = self.paths.get_mut(&path) {
-                p.paced_until = Some(p.pacer.ready_at(p.congestion.window, p.rtt.smoothed));
+                p.paced_until = Some(start);
             }
         }
         self.requeue_records(&records);
-        !records.is_empty()
     }
 
     // Whether another path has to send the ACKs of this one.

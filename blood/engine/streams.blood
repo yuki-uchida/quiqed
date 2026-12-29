@@ -1324,65 +1324,50 @@ pub fn Streams.acked(mut s: Streams, record: StreamRecord) {
     }
 }
 
-pub fn Streams.lost(mut s: Streams, record: StreamRecord) {
+// Whether the loss of the record would leave something of it to send.
+pub fn Streams.owes(s: Streams, record: StreamRecord) -> bool {
     match record {
         .Stream { id, chunk } => {
-            let live = false
-            let found = s.stream_index(id)
-            if found is .Some(idx) {
-                if s.streams[idx].has_send && s.streams[idx].send.reset.is_none() {
-                    let waited = s.streams[idx].send.buffer.unsent()
-                    s.streams[idx].send.buffer.lost(chunk)
-                    let again = s.streams[idx].send.buffer.unsent() - waited
-                    s.unsent_bytes = std.u64.saturating_add(s.unsent_bytes, again)
-                    live = true
-                }
-            }
-            if live {
-                s.make_ready(id)
-            }
+            let .Some(i) = s.stream_index(id) else { return false }
+            s.streams[i].has_send && s.streams[i].send.reset.is_none() && s.streams[i].send.buffer.owes(chunk)
         }
         .Reset(id) => {
-            let resend = false
-            let found = s.stream_index(id)
-            if found is .Some(idx) {
-                if s.streams[idx].has_send && s.streams[idx].send.reset is .Some(r) && !r.acked {
-                    resend = true
-                }
-            }
-            if resend {
-                s.control_insert(Control.Reset(id))
-            }
+            let .Some(i) = s.stream_index(id) else { return false }
+            s.streams[i].has_send && s.streams[i].send.reset is .Some(r) && !r.acked
         }
         .Stop(id) => {
-            let resend = false
-            let found = s.stream_index(id)
-            if found is .Some(idx) {
-                if s.streams[idx].has_recv && s.streams[idx].recv.stopped.is_some() {
-                    resend = true
-                }
-            }
-            if resend {
-                s.control_insert(Control.Stop(id))
-            }
+            let .Some(i) = s.stream_index(id) else { return false }
+            s.streams[i].has_recv && s.streams[i].recv.stopped.is_some()
         }
-        .MaxData => s.control_insert(Control.MaxData),
         .MaxStreamData(id) => {
-            let resend = false
-            let found = s.stream_index(id)
-            if found is .Some(idx) {
-                if s.streams[idx].has_recv
-                    && !s.streams[idx].recv.ended
-                    && s.streams[idx].recv.reset.is_none()
-                    && s.streams[idx].recv.final_size.is_none()
-                {
-                    resend = true
-                }
-            }
-            if resend {
-                s.control_insert(Control.MaxStreamData(id))
-            }
+            let .Some(i) = s.stream_index(id) else { return false }
+            s.streams[i].has_recv
+                && !s.streams[i].recv.ended
+                && s.streams[i].recv.reset.is_none()
+                && s.streams[i].recv.final_size.is_none()
         }
+        .MaxData => true,
+        .MaxStreams(_) => true,
+    }
+}
+
+pub fn Streams.lost(mut s: Streams, record: StreamRecord) {
+    if !s.owes(record) {
+        return
+    }
+    match record {
+        .Stream { id, chunk } => {
+            let .Some(i) = s.stream_index(id) else { return }
+            let waited = s.streams[i].send.buffer.unsent()
+            s.streams[i].send.buffer.lost(chunk)
+            let again = s.streams[i].send.buffer.unsent() - waited
+            s.unsent_bytes = std.u64.saturating_add(s.unsent_bytes, again)
+            s.make_ready(id)
+        }
+        .Reset(id) => s.control_insert(Control.Reset(id)),
+        .Stop(id) => s.control_insert(Control.Stop(id)),
+        .MaxData => s.control_insert(Control.MaxData),
+        .MaxStreamData(id) => s.control_insert(Control.MaxStreamData(id)),
         .MaxStreams(dir) => s.control_insert(Control.MaxStreams(dir)),
     }
 }

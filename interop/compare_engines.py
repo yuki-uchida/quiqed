@@ -90,7 +90,7 @@ MISTAKES = [
      "c.paths[i].congestion.window, rtt - ahead)", "c.paths[i].congestion.window, rtt)"),
     ("slower path not held back enough", "engine/connection_send.blood",
      "waiting >= faster\n", "waiting >= faster / 2\n"),
-    ("nothing taken over", "engine/connection_send.blood", "        while c.take_over(now) {}\n", ""),
+    ("nothing taken over", "engine/connection_send.blood", "        c.take_over(now)\n", ""),
     ("slowest path takes over", "engine/connection_send.blood",
      "!found || own < rtt ||", "!found || own > rtt ||"),
     ("copy counted as there at once", "engine/connection_send.blood",
@@ -99,7 +99,8 @@ MISTAKES = [
     ("taken over twice", "engine/recovery.blood",
      "if !waits && pkt.eliciting && !pkt.payload.requeued &&", "if !waits && pkt.eliciting &&"),
     ("taken over while the pacer holds", "engine/connection_send.blood",
-     "std.num.min(c.paths[i].congestion.available(), c.paths[i].credit(now))", "c.paths[i].congestion.available()"),
+     "if start > now { 0 } else { std.num.min(c.paths[best].congestion.available(), c.paths[best].credit(now)) }",
+     "c.paths[best].congestion.available()"),
 ]
 
 

@@ -2187,12 +2187,66 @@ fn only_the_fastest_path_takes_over() {
     p.client.paths.get_mut(&1).unwrap().congestion.in_flight = before;
     assert!(full_packets(&mut p.client, now, 1) >= 2);
 
-    // Of two that are as fast, the one that can send now.
-    for held in [1, 2] {
+    // Of two that are as fast, the one that can send first: now, or when its pacer lets it.
+    for (first, second) in [(1, 2), (2, 1)] {
         let (mut p, now) = slow_transfer(3);
-        leave_credit(&mut p.client, now, held, 0);
-        assert!(full_packets(&mut p.client, now, 3 - held) >= 2, "{}", held);
+        leave_credit(&mut p.client, now, second, 0);
+        assert!(full_packets(&mut p.client, now, first) >= 2, "{}", first);
+
+        let (mut p, now) = slow_transfer(3);
+        leave_credit(&mut p.client, now, first, 1_300);
+        leave_credit(&mut p.client, now, second, 0);
+        assert!(p.client.transmit(now, &mut Vec::new()).is_none());
+        assert!(p.client.paths[&first].paced_until.is_some(), "{}", first);
+        assert!(p.client.paths[&second].paced_until.is_none());
+
+        // With a full window it waits for an ACK, which may take longer than any pacer.
+        let (mut p, now) = slow_transfer(3);
+        leave_credit(&mut p.client, now, first, 0);
+        let full = &mut p.client.paths.get_mut(&second).unwrap().congestion;
+        full.in_flight = full.window;
+        assert!(p.client.transmit(now, &mut Vec::new()).is_none());
+        let ready = p.client.paths[&first].paced_until.unwrap();
+        assert!(full_packets(&mut p.client, ready, first) >= 2, "{}", first);
     }
+}
+
+// Nor is a path woken for what is of no use any more.
+fn what_is_not_owed_is_not_taken_over() {
+    // The peer knows that the stream was reset, while two packets with its data are under way.
+    let (mut p, now) = one_slow_transfer();
+    p.client.paths.get_mut(&1).unwrap().suspect = true;
+    assert!(p.client.streams().reset(2, 0).is_ok());
+    while p.client.transmit(now, &mut Vec::new()).is_some() {}
+    let newest = p.client.paths[&0].space.sent.next_pn().unwrap() - 1;
+    let mut payload = Vec::new();
+    assert!(encode::numbers(&mut payload, 100, &[0x3e, 0, newest, 0, 0, 0]));
+    let mut ack = crafted_path(&mut p.server, 0, &payload);
+    p.client.receive(now, 0, &mut ack);
+    assert!(under_way(&mut p.client, 0) == (2, 0));
+    p.client.paths.get_mut(&0).unwrap().rtt.smoothed = 50_000;
+    p.client.paths.get_mut(&1).unwrap().suspect = false;
+    for credit in [3_000, 0] {
+        leave_credit(&mut p.client, now, 1, credit);
+        assert!(p.client.transmit(now, &mut Vec::new()).is_none());
+        assert!(under_way(&mut p.client, 0) == (2, 0), "{}", credit);
+        assert!(p.client.paths[&1].paced_until.is_none(), "{}", credit);
+    }
+
+    // Path 2 sent copies, but then the originals arrived.
+    let (mut p, now) = slow_transfer(3);
+    p.client.paths.get_mut(&1).unwrap().suspect = true;
+    p.client.paths.get_mut(&2).unwrap().rtt.smoothed = 30_000;
+    assert!(full_packets(&mut p.client, now, 2) >= 2);
+    let newest = p.client.paths[&0].space.sent.next_pn().unwrap() - 1;
+    let mut payload = Vec::new();
+    assert!(encode::numbers(&mut payload, 100, &[0x3e, 0, newest, 0, 0, 2]));
+    let mut ack = crafted_path(&mut p.server, 0, &payload);
+    p.client.receive(now, 0, &mut ack);
+    p.client.paths.get_mut(&1).unwrap().suspect = false;
+    assert!(p.client.transmit(now, &mut Vec::new()).is_none());
+    let (copies, again) = under_way(&mut p.client, 2);
+    assert!(copies >= 3 && again == 0);
 }
 
 // While its pacer holds the fast path back nothing is handed back, but it is woken to take over.
@@ -2442,6 +2496,7 @@ fn main() {
     the_slow_path_takes_what_the_fast_one_would_not_bring_sooner();
     a_free_fast_path_takes_over_what_a_slow_one_brings_later();
     only_the_fastest_path_takes_over();
+    what_is_not_owed_is_not_taken_over();
     a_held_fast_path_takes_over_and_wakes();
     nothing_goes_twice_while_the_fast_path_is_held();
     what_is_not_taken_over_yet_is_sent_again_when_lost();
