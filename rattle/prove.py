@@ -103,7 +103,8 @@ MUTATIONS = [
     ("src/ranges.rt", "known += overlap(a, b, start, end);", "known += overlap(a, b, start, start);"),
     ("src/ranges.rt", "end - start - known\n", "end - start - known.min(1)\n"),
     ("src/ranges.rt", "removed += overlap(a, b, start, end);", "removed += overlap(a, b, start, end).min(1);"),
-    ("src/seen.rt", "const KEPT: u64 = 21_000_000;", "const KEPT: u64 = 20_999_999;"),
+    ("src/seen.rt", "const KEPT: u64 = 26_000_000;", "const KEPT: u64 = 25_999_999;"),
+    ("src/claims.rt", "again ≤ made_again + 5000000)", "again ≤ made_again + 5998000)"),  # beyond what is remembered: seen
     ("src/seen.rt", "while parts.len() < PARTS {", "while parts.len() <= PARTS {"),
     ("src/seen.rt", "self.parts[id[0] as usize]", "self.parts[id[1] as usize]"),
     ("src/seen.rt", "if part[at].0 <= now {", "if part[at].0 < now {"),

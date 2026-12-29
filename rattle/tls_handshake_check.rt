@@ -15,6 +15,7 @@ use crate::engine::crypto::{Crypto, Early, Level, Side};
 use crate::engine::early::remembered;
 use crate::engine::params;
 use crate::engine::retry;
+use crate::engine::seen::Seen;
 use crate::engine::streams::{Dir, Read};
 use crate::tls::client::*;
 use crate::tls::der::{single, Reader, OCTET_STRING, SEQUENCE};
@@ -2100,6 +2101,142 @@ fn early_data() {
     }
 }
 
+const ISSUED: u64 = 1_000_000;
+
+/// A server that takes early data, whose clock shows `now` microseconds after it gave its first ticket.
+fn early_server(now: u64, choices: &Choices, config: &Config, cid: u8) -> Connection<Tls<Rng>> {
+    let ids = Ids { local: vec![cid; 8], original: vec![2; 8], retry: None, peer: Some(vec![1; 8]) };
+    let params = params::encode(&config.params_for(Side::Server, &ids));
+    let mut tls = giving(Kind::P256, 0);
+    tls.tickets = Some(Tickets { key: TICKET_KEY, now: ISSUED + now / 1000, early: Some(0) });
+    let tls = Tls::server_with(&tls, choices, params, &ids.original, Rng::new(cid as u64));
+    Connection::server(config.clone(), tls, ids, 0, now)
+}
+
+/// A client that was at such a server `age` milliseconds ago and has written "early" to a stream.
+fn early_client(age: u64, config: &Config) -> Connection<Tls<Rng>> {
+    let ids = Ids { local: vec![9; 8], original: vec![8; 8], retry: None, peer: None };
+    let params = params::encode(&config.params_for(Side::Server, &ids));
+    let mut tls = giving(Kind::P256, 0);
+    tls.tickets = Some(Tickets { key: TICKET_KEY, now: ISSUED, early: Some(0) });
+    let mut run = Run::saying(&client_config(Kind::P256), &tls, &Choices::all(), &Choices::all(), &params);
+    run.finish();
+    let mut back = back_with(run.client.session().expect("a ticket"), age);
+    back.early = true;
+    let ids = Ids { local: vec![1; 8], original: vec![2; 8], retry: None, peer: None };
+    let params = params::encode(&config.params_for(Side::Client, &ids));
+    let tls = Tls::client(&back, params, &ids.original, Rng::new(5));
+    let mut client = Connection::client(config.clone(), tls, ids, 0, 0);
+    say(&mut client, b"early");
+    client
+}
+
+fn say(conn: &mut Connection<Tls<Rng>>, text: &[u8]) {
+    let id = conn.streams().open(Dir::Bi).expect("room for a stream");
+    assert!(conn.streams().write(id, text) == Ok(text.len()) && conn.streams().finish(id).is_ok());
+}
+
+/// All that `from` has to send now. Whether early data is taken is asked of `seen`, if it comes to that.
+fn hand_over(from: &mut Connection<Tls<Rng>>, to: &mut Connection<Tls<Rng>>, now: u64, seen: &mut Seen) {
+    let mut datagram = Vec::new();
+    while from.transmit(now, &mut datagram).is_some() {
+        arrive(to, now, &mut datagram, seen);
+    }
+}
+
+fn arrive(to: &mut Connection<Tls<Rng>>, now: u64, datagram: &mut [u8], seen: &mut Seen) {
+    to.receive(now, 0, datagram);
+    if let Early::Asked(id) = to.tls.early() {
+        let first = seen.first(&id, now);
+        to.answer_early(now, first);
+    }
+}
+
+/// Early data over whole connections: taken, refused, and refused by a HelloRetryRequest.
+fn early_connections() {
+    let config = Config::new();
+    for (choices, known, taken) in [
+        (Choices::all(), false, true),
+        (Choices::all(), true, false),
+        (groups(&[SECP256R1]), false, false),
+    ] {
+        let mut seen = Seen::new();
+        let mut client = early_client(0, &config);
+        if known {
+            hand_over(&mut early_client(0, &config), &mut early_server(0, &choices, &config, 3), 0, &mut seen);
+        }
+        let mut server = early_server(0, &choices, &config, 3);
+        let (mut got, mut refused, mut connected) = (Vec::new(), 0, 0);
+        for now in 0..10 {
+            hand_over(&mut client, &mut server, now * 50_000, &mut seen);
+            assert!(now > 0 || got.is_empty());
+            while let Some(id) = server.streams().accept(Dir::Bi) {
+                let mut text = [0; 20];
+                let Ok(Read::Data(n)) = server.streams().read(id, &mut text) else { panic!("a stream with nothing") };
+                got.push((now, text[..n].to_vec(), server.replayable(id)));
+            }
+            hand_over(&mut server, &mut client, now * 50_000, &mut seen);
+            while let Some(event) = client.event() {
+                match event {
+                    Event::EarlyRefused => {
+                        assert!(connected == 0);
+                        refused += 1;
+                        say(&mut client, b"again");
+                    }
+                    Event::Connected => connected += 1,
+                    Event::Closed(reason) => panic!("closed: {:?}", reason),
+                    _ => {}
+                }
+            }
+        }
+        assert!(connected == 1 && refused == !taken as u32 && client.tls.resumed() && server.tls.resumed());
+        if taken {
+            assert!(got == [(0, b"early".to_vec(), true)]);
+        } else {
+            assert!(got.len() == 1 && got[0].0 > 0 && got[0].1 == b"again" && !got[0].2);
+        }
+    }
+}
+
+/// Somebody has recorded a flight and sends it again as often and as slowly as he likes, the first datagram apart
+/// from the others. The server takes its early data once at most.
+fn a_flight_sent_again() {
+    let config = Config::new();
+    let mut client = early_client(15_000, &config);
+    let (mut flight, mut datagram) = (Vec::new(), Vec::new());
+    while client.transmit(0, &mut datagram).is_some() {
+        flight.push(datagram.clone());
+    }
+    assert!(flight.len() > 1, "a ClientHello in two parts");
+    let mut random = Rng::new(77);
+    let mut below = |n: u64| {
+        let mut bytes = [0; 8];
+        random.fill(&mut bytes);
+        u64::from_be_bytes(bytes) % n
+    };
+    let mut taken = [0; 3];
+    for _ in 0..200 {
+        // When the server hears of a connection, and when it has all of the ClientHello.
+        let mut visits = Vec::new();
+        for _ in 0..8 {
+            let made = 4_000_000 + below(22_000_000);
+            visits.push((made + if below(2) == 0 { below(6_000_000) } else { below(40_000_000) }, made));
+        }
+        visits.sort();
+        let (mut seen, mut times) = (Seen::new(), 0);
+        for (whole, made) in visits {
+            let mut server = early_server(made, &Choices::all(), &config, 3);
+            for (at, part) in flight.iter().enumerate() {
+                arrive(&mut server, if at == 0 { made } else { whole }, &mut part.clone(), &mut seen);
+            }
+            times += (server.tls.early() == Early::Accepted) as usize;
+        }
+        assert!(times < 2, "taken {} times", times);
+        taken[times] += 1;
+    }
+    assert!(taken[1] > 100, "taken {:?}", taken);
+}
+
 /// A handshake that has ended lets go of what it needed to go on.
 fn let_go() {
     let (mut client, mut random, hello) = offering();
@@ -2161,6 +2298,8 @@ fn main() {
     server_rules_of_the_offer();
     client_rules_of_the_answer();
     early_data();
+    early_connections();
+    a_flight_sent_again();
     sessions_that_wait();
     connections();
     adversary();
