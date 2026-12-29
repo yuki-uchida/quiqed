@@ -242,3 +242,119 @@ test "a recorded ClientHello, sent for a minute in parts, is taken at most once"
         taken(flight, replays) <= 1
     }
 }
+
+// A client with a ticket and early data: a request on its first stream, already written.
+priv fn offering(seed: u64) -> quiqed.engine.connection.Connection<Either> {
+    let config = quiqed.tls.session.client_config()
+    config.session = .Some((quiqed.simulation.early.session(replay_params(.Server)), 0))
+    config.early = true
+    let ids = replay_ids(false)
+    let tls = quiqed.tls.session.Tls.client(config, replay_params(.Client), ids.original.view_of(), quiqed.tls.session.Dice.new(seed))
+    let client = quiqed.engine.connection.Connection.client(quiqed.engine.connection.Config.new(), Either.of_real(move tls), move ids, 0, 0)
+    request(mut client)
+    client
+}
+
+priv fn request(mut client: quiqed.engine.connection.Connection<Either>) {
+    let .Some(stream) = client.streams.open(.Bi) else { assert false }
+    try {
+        assert client.streams.write(stream, b"request")? == 7
+        client.streams.finish(stream)?
+    } catch {
+        _ => assert false
+    }
+}
+
+// Carries the datagrams both ways until neither side has more, with a server that asks the
+// record. The client writes its request again if it hears of a refusal; says whether it did.
+priv fn talk(
+    mut client: quiqed.engine.connection.Connection<Either>,
+    mut server: quiqed.engine.connection.Connection<Either>,
+    mut seen: quiqed.engine.seen.Seen,
+) -> bool {
+    let again = false
+    let out: Vec<u8> = Vec.new()
+    for round in 0..50u64 {
+        let now = round * 1_000
+        client.on_timeout(now)
+        server.on_timeout(now)
+        while client.transmit(now, mut out) is .Some(_) {
+            server.receive(now, 0, mut out.slice_mut(0, out.len()))
+            if server.tls.early() is .Asked(id) {
+                let new = seen.first(id, now)
+                server.answer_early(now, new)
+            }
+        }
+        while server.transmit(now, mut out) is .Some(_) {
+            client.receive(now, 0, mut out.slice_mut(0, out.len()))
+        }
+        while client.event() is .Some(event) {
+            assert !(event is .Closed(_))
+            if event is .EarlyRefused {
+                request(mut client)
+                again = true
+            }
+        }
+    }
+    again
+}
+
+priv fn heard(mut server: quiqed.engine.connection.Connection<Either>) -> bool {
+    let buf = [0u8; 16]
+    try {
+        server.streams.accept(.Bi) == .Some(0)
+            && server.streams.read(0, mut buf)? is .Data(n) && n == 7 && std.slice.eq(buf[..7], b"request")
+    } catch {
+        _ => false
+    }
+}
+
+test "early data with the real TLS is taken, refused as a repetition, or given up for a HelloRetryRequest" {
+    let seen = quiqed.engine.seen.Seen.new()
+    let client = offering(11)
+    let recording: Vec<Vec<u8>> = Vec.new()
+    let out: Vec<u8> = Vec.new()
+    while client.transmit(0, mut out) is .Some(_) {
+        recording.push(out.clone())
+    }
+    // The first one hears the client out.
+    let server = server_of(0, 12)
+    for d in recording {
+        let datagram = d.clone()
+        server.receive(0, 0, mut datagram.slice_mut(0, datagram.len()))
+        if server.tls.early() is .Asked(id) {
+            let new = seen.first(id, 0)
+            server.answer_early(0, new)
+        }
+    }
+    assert server.tls.early() == .Accepted && heard(mut server)
+    assert !talk(mut client, mut server, mut seen)
+    assert !client.tls.handshaking() && client.tls.early() == .Accepted
+
+    // The same ClientHello once more.
+    let second = server_of(0, 13)
+    for d in recording {
+        let datagram = d.clone()
+        second.receive(0, 0, mut datagram.slice_mut(0, datagram.len()))
+        if second.tls.early() is .Asked(id) {
+            let new = seen.first(id, 0)
+            assert !new
+            second.answer_early(0, new)
+        }
+    }
+    assert second.tls.early() == .Refused && !heard(mut second)
+
+    // A server whose group the client sent no share of asks for another ClientHello.
+    let config = quiqed.tls.session.server_config(0)
+    let now = quiqed.tls.session.client_config().now * 1000
+    config.tickets = .Some(quiqed.tls.session.Tickets { key: [7; 32], now, early: .Some(0) })
+    let choices = quiqed.tls.messages.Choices.all()
+    choices.groups = [quiqed.tls.messages.SECP384R1]
+    let ids = replay_ids(true)
+    let tls = quiqed.tls.session.Tls.server_with(config, choices, replay_params(.Server), ids.original.view_of(), quiqed.tls.session.Dice.new(14))
+    let third = quiqed.engine.connection.Connection.server(quiqed.engine.connection.Config.new(), Either.of_real(move tls), move ids, 0, 0)
+    let client = offering(15)
+    assert talk(mut client, mut third, mut seen)
+    assert !client.tls.handshaking() && client.tls.early() == .Refused && third.tls.early() == .None
+    assert heard(mut third)
+}
