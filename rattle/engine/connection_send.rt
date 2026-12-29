@@ -71,6 +71,7 @@ impl<C: Crypto> Connection<C> {
             }
         }
         if route.is_none() {
+            self.take_over(now);
             // The path with the lowest RTT first.
             let mut order: Vec<(u64, u32)> = Vec::new();
             for (id, p) in &self.paths {
@@ -277,7 +278,6 @@ impl<C: Crypto> Connection<C> {
             .streams
             .waiting()
             .saturating_add(self.datagram_bytes_out as u64);
-        let more = self.streams.cut_short();
         let mut faster = 0u64;
         for (id, p) in &self.paths {
             let ahead = p.rtt.smoothed;
@@ -287,27 +287,54 @@ impl<C: Crypto> Connection<C> {
                 continue;
             }
             // What this one sends in the time by which its round trip is shorter.
-            let window = p.congestion.window;
-            let time = rtt - ahead;
-            let steady = window.saturating_mul(time) / ahead.max(1);
-            let slow_start = p.congestion.threshold.map_or(true, |t| window < t);
-            let sends = match (slow_start, more) {
-                // Its window doubles every round trip. A slow path that is waited for in vain
-                // holds up the windows of the streams, and so all the others.
-                (true, true) => {
-                    let rounds = (time / ahead.max(1)).min(32);
-                    steady.max(window.saturating_mul((1u64 << rounds) - 1))
-                }
-                // What it can carry is not known yet.
-                (true, false) => steady.saturating_add(steady / 2),
-                // An ACK has to come back before the windows move on.
-                (false, true) => steady,
-                // All is here: arriving counts, which takes half a round trip.
-                (false, false) => steady / 2,
-            };
+            let sends = p.congestion.window.saturating_mul(rtt - ahead) / ahead.max(1);
             faster = faster.saturating_add(sends);
         }
         waiting >= faster
+    }
+
+    // A packet on a slow path can hold up a whole transfer while a faster one has nothing to
+    // send. That one then sends a copy of what would arrive sooner this way.
+    fn take_over(&mut self, now: u64) {
+        if self.paths.len() < 2 || self.streams.pending() || !self.datagrams_out.is_empty() {
+            return;
+        }
+        let full = self.config.mtu as u64;
+        let mut best: Option<(u64, u32, u64)> = None;
+        for (id, p) in &self.paths {
+            let free = p.congestion.available();
+            if free >= full
+                && p.usable()
+                && p.space.pto_count == 0
+                && self.carries_data(*id)
+                && best.map_or(true, |(rtt, _, _)| p.rtt.smoothed < rtt)
+            {
+                best = Some((p.rtt.smoothed, *id, free));
+            }
+        }
+        let Some((rtt, path, mut room)) = best else { return };
+        let mut records: Vec<Record> = Vec::new();
+        for (id, p) in &mut self.paths {
+            let other = p.rtt.smoothed;
+            if *id == path || other <= rtt {
+                continue;
+            }
+            for pkt in p.space.sent.in_flight() {
+                let later = pkt.time.saturating_add(other) > now.saturating_add(rtt);
+                let stream = pkt.payload.records.iter().any(|r| matches!(r, Record::Stream(_)));
+                if !later || !pkt.eliciting || pkt.payload.requeued || !stream {
+                    continue;
+                }
+                if room < pkt.bytes {
+                    break;
+                }
+                // The packet stays tracked: its ACK still counts, its loss sends nothing again.
+                pkt.payload.requeued = true;
+                records.extend_from_slice(&pkt.payload.records);
+                room -= pkt.bytes;
+            }
+        }
+        self.requeue_records(&records);
     }
 
     // Whether another path has to send the ACKs of this one.

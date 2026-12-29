@@ -184,6 +184,7 @@ pub fn Connection.transmit<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>,
         }
     }
     if route is .None {
+        c.take_over(now)
         // The path with the lowest RTT first.
         let order: Vec<(u64, u32)> = Vec.new()
         for p in c.paths {
@@ -474,7 +475,6 @@ priv fn Connection.takes_data<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, 
     }
     let rtt = c.paths[pi].rtt.smoothed
     let waiting = std.u64.saturating_add(c.streams.waiting(), c.datagram_bytes_out)
-    let more = c.streams.cut_short()
     let faster: u64 = 0
     let i: u64 = 0
     while i < c.paths.len() {
@@ -483,35 +483,55 @@ priv fn Connection.takes_data<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, 
         let answers = c.paths[i].usable() && c.paths[i].space.pto_count == 0
         if ahead < rtt && answers && c.carries_data(c.paths[i].id) {
             // What this one sends in the time by which its round trip is shorter.
-            let window = c.paths[i].congestion.window
-            let time = rtt - ahead
             let divisor: u64 = if ahead > 1 { ahead } else { 1 }
-            let steady = std.u64.saturating_mul(window, time) / divisor
-            let slow_start = match c.paths[i].congestion.threshold {
-                .Some(t) => window < t,
-                .None => true,
-            }
-            let sends: u64 = if slow_start && more {
-                // Its window doubles every round trip. A slow path that is waited for in vain
-                // holds up the windows of the streams, and so all the others.
-                let rounds = lo(time / divisor, 32)
-                let doubled = std.u64.saturating_mul(window, (1u64 << rounds) - 1)
-                if doubled > steady { doubled } else { steady }
-            } else if slow_start {
-                // What it can carry is not known yet.
-                std.u64.saturating_add(steady, steady / 2)
-            } else if more {
-                // An ACK has to come back before the windows move on.
-                steady
-            } else {
-                // All is here: arriving counts, which takes half a round trip.
-                steady / 2
-            }
+            let sends = std.u64.saturating_mul(c.paths[i].congestion.window, rtt - ahead) / divisor
             faster = std.u64.saturating_add(faster, sends)
         }
         i += 1
     }
     waiting >= faster
+}
+
+// A packet on a slow path can hold up a whole transfer while a faster one has nothing to
+// send. That one then sends a copy of what would arrive sooner this way.
+priv fn Connection.take_over<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, now: u64) {
+    if c.paths.len() < 2 || c.streams.pending() || c.datagrams_out.len() > 0 {
+        return
+    }
+    let found = false
+    let path: u32 = 0
+    let rtt: u64 = 0
+    let room: u64 = 0
+    let i: u64 = 0
+    while i < c.paths.len() {
+        let free = c.paths[i].congestion.available()
+        if free >= c.config.mtu
+            && c.paths[i].usable()
+            && c.paths[i].space.pto_count == 0
+            && c.carries_data(c.paths[i].id)
+            && (!found || c.paths[i].rtt.smoothed < rtt)
+        {
+            found = true
+            path = c.paths[i].id
+            rtt = c.paths[i].rtt.smoothed
+            room = free
+        }
+        i += 1
+    }
+    if !found {
+        return
+    }
+    let records: Vec<Record> = Vec.new()
+    let copy = std.u64.saturating_add(now, rtt)
+    i = 0
+    while i < c.paths.len() {
+        let other = c.paths[i].rtt.smoothed
+        if c.paths[i].id != path && other > rtt {
+            room = c.paths[i].space.sent.requeue_late(other, copy, room, mut records)
+        }
+        i += 1
+    }
+    c.requeue_records(records.view_of())
 }
 
 // Whether another path has to send the ACKs of this one.
