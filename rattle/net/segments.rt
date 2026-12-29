@@ -1,0 +1,43 @@
+// Sends several datagrams with one call, which the system then cuts. This file is for Windows: Rattle has
+// no conditions for the system, so another one needs a file of its own in this place, where `cut` may
+// always return false.
+use std::net::{SocketAddr, UdpSocket};
+use std::os::windows::io::AsRawSocket;
+
+const IPPROTO_UDP: i32 = 17;
+const UDP_SEND_MSG_SIZE: i32 = 2;
+
+#[link(name = "ws2_32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn setsockopt(socket: usize, level: i32, name: i32, value: *const u8, len: i32) -> i32;
+}
+
+// From now on the socket sends everything as datagrams of `size` bytes, where only the last may be shorter.
+// False if the system cannot do that. Then nothing changes.
+fn cut(udp: &UdpSocket, size: u32) -> bool {
+    let value = size.to_ne_bytes();
+    unsafe { setsockopt(udp.as_raw_socket() as usize, IPPROTO_UDP, UDP_SEND_MSG_SIZE, value.as_ptr(), 4) == 0 }
+}
+
+/// The size into which the system cuts what a socket sends, 0 at first. `None` if it cannot.
+pub struct Cut(Option<usize>);
+
+impl Cut {
+    pub fn new() -> Cut {
+        Cut(Some(0))
+    }
+
+    /// Sends datagrams of `size` bytes, where only the last may be shorter. One that cannot be sent is a lost
+    /// one.
+    pub fn send(&mut self, udp: &UdpSocket, datagrams: &[u8], size: usize, to: SocketAddr) {
+        // One datagram alone must only not be cut.
+        let fits = |now| size == now || datagrams.len() == size && (now == 0 || size < now);
+        if self.0.is_some_and(|now| !fits(now)) {
+            self.0 = cut(udp, size as u32).then_some(size);
+        }
+        let each = if self.0.is_some() { datagrams.len() } else { size };
+        for part in datagrams.chunks(each.max(1)) {
+            let _ = udp.send_to(part, to);
+        }
+    }
+}

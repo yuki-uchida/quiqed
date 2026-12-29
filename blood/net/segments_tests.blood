@@ -1,0 +1,43 @@
+namespace quiqed.net.segments
+
+const LOOPBACK: std.sys.Ipv4Addr = std.sys.Ipv4Addr { addr: 0x7f00_0001 }
+
+// What one call sends arrives as datagrams of the right sizes, whatever the socket sent before.
+priv fn send_runs() -> Cut needs { std.sys.Net, Segments } fails { std.sys.IoError } {
+    let from = std.sys.bind_udp(std.sys.SocketAddr.V4 { ip: LOOPBACK, port: 0 })?
+    defer std.sys.Net.close_quiet(move from)
+    let to = std.sys.bind_udp(std.sys.SocketAddr.V4 { ip: LOOPBACK, port: 0 })?
+    defer std.sys.Net.close_quiet(move to)
+    let address = std.sys.SocketAddr.V4 { ip: LOOPBACK, port: std.sys.Net.local_port(to)? }
+    let cut = Cut.new()
+    let runs: [(u64, u64); 7] = [(40, 40), (1200, 3800), (1452, 1452), (1200, 1400), (1300, 1300), (40, 40), (1200, 48_000)]
+    for (size, len) in runs {
+        let sent: Vec<u8> = Vec.new()
+        for i in 0..len {
+            sent.push((i % 251).to_u8())
+        }
+        cut.send(from, sent.view_of(), size, address)
+        let at: u64 = 0
+        while at < len {
+            let got = std.bytes.Bytes.new()
+            let info = std.sys.Net.recv_from(to, mut got, 2000)?
+            let end = std.num.min(at + size, len)
+            assert info.len == end - at
+            assert got.view_of() == sent.view_of()[at..end]
+            at = end
+        }
+    }
+    cut
+}
+
+test "the system cuts a run into its datagrams" {
+    provide { std.sys.Host, Segments.System } {
+        assert send_runs()?.size == .Some(1200)
+    }
+}
+
+test "without help from the system each datagram of a run is sent alone" {
+    provide { std.sys.Host, Segments.Never } {
+        assert send_runs()?.size == .None
+    }
+}

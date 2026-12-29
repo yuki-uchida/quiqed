@@ -9,12 +9,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::endpoint::{Address, Endpoint};
+use super::segments::Cut;
 use crate::engine::crypto::Crypto;
 
 // Datagrams under way between the reading threads and `step`.
 const QUEUE: usize = 1024;
 // Most datagrams that one step takes, and sends, so that neither direction holds up the other.
 const BATCH: usize = 256;
+// Datagrams from this size on are sent several at once. Shorter ones seldom follow each other.
+const LONG: usize = 1200;
+// The most that one call sends, which is what a UDP datagram could hold over IPv4.
+const RUN: usize = 65507;
 // How long a reading thread takes at most to notice that its driver is gone.
 const NOTICE: Duration = Duration::from_millis(100);
 
@@ -24,6 +29,7 @@ struct Socket {
     udp: UdpSocket,
     ipv4: bool,
     reader: Option<JoinHandle<()>>,
+    cut: Cut,
 }
 
 pub struct Driver<C: Crypto> {
@@ -34,6 +40,8 @@ pub struct Driver<C: Crypto> {
     stop: Arc<AtomicBool>,
     start: Instant,
     out: Vec<u8>,
+    // Datagrams that go out together, all from one socket to one address.
+    run: Vec<u8>,
 }
 
 fn address(from: SocketAddr) -> Address {
@@ -97,6 +105,7 @@ impl<C: Crypto> Driver<C> {
             stop: Arc::new(AtomicBool::new(false)),
             start: Instant::now(),
             out: Vec::new(),
+            run: Vec::new(),
         }
     }
 
@@ -113,6 +122,7 @@ impl<C: Crypto> Driver<C> {
             udp,
             ipv4,
             reader: Some(reader),
+            cut: Cut::new(),
         });
         Ok(number)
     }
@@ -173,19 +183,39 @@ impl<C: Crypto> Driver<C> {
     }
 
     fn send(&mut self) {
+        // Where the run goes, and the size of all its datagrams but the last.
+        let mut goes = None;
+        let mut size = 0;
         for _ in 0..BATCH {
             let now = self.now();
-            let (socket, to) = match self.endpoint.transmit(now, &mut self.out) {
-                Some(next) => next,
-                None => return,
-            };
-            if let Some(socket) = self.sockets.get(socket as usize) {
-                // A datagram that cannot be sent is a lost one.
-                let _ = socket
-                    .udp
-                    .send_to(&self.out, socket_address(to, socket.ipv4));
+            let next = self.endpoint.transmit(now, &mut self.out);
+            let joins = next.is_some()
+                && next == goes
+                && size >= LONG
+                && self.out.len() <= size
+                && self.run.len() % size == 0
+                && self.run.len() + self.out.len() <= RUN;
+            if !joins {
+                self.send_run(goes, size);
+                size = self.out.len();
+            }
+            goes = next;
+            if next.is_none() {
+                return;
+            }
+            self.run.extend_from_slice(&self.out);
+        }
+        self.send_run(goes, size);
+    }
+
+    fn send_run(&mut self, goes: Option<(u32, Address)>, size: usize) {
+        if let Some((socket, to)) = goes {
+            if let Some(socket) = self.sockets.get_mut(socket as usize) {
+                let to = socket_address(to, socket.ipv4);
+                socket.cut.send(&socket.udp, &self.run, size, to);
             }
         }
+        self.run.clear();
     }
 }
 

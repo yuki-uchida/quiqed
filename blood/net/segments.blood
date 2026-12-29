@@ -1,0 +1,77 @@
+namespace quiqed.net.segments
+
+// Sends several datagrams with one call, which the system then cuts.
+
+const IPPROTO_UDP: i32 = 17
+const UDP_SEND_MSG_SIZE: i32 = 2
+
+pub service Segments default Segments.System {
+    /// From now on the socket sends everything as datagrams of `size` bytes, where only the last may be
+    /// shorter. False if the system cannot do that. Then nothing changes.
+    fn cut(fd: std.os.Fd, size: u32) -> bool
+}
+
+@repr(C)
+priv struct Size {
+    value: u32
+}
+
+priv extern service Winsock {
+    fn setsockopt(socket: u64, level: i32, name: i32, value: Size, len: i32) -> i32 = "setsockopt"
+}
+
+/// Only Windows can so far.
+pub layer Segments.System: Segments needs { Winsock } {
+    fn cut(fd: std.os.Fd, size: u32) -> bool {
+        std.os.with_win32_socket(fd.borrow()) { socket =>
+            Winsock.setsockopt(socket, IPPROTO_UDP, UDP_SEND_MSG_SIZE, Size { value: size }, 4) == 0
+        } ?? false
+    }
+}
+
+/// Every datagram is sent alone, as over the network of std.sim.
+pub layer Segments.Never: Segments {
+    fn cut(_fd: std.os.Fd, _size: u32) -> bool {
+        false
+    }
+}
+
+/// The size into which the system cuts what a socket sends, 0 at first. None if it cannot.
+@derive(Copy)
+pub struct Cut {
+    size: Option<u64>
+}
+
+pub fn Cut.new() -> Cut {
+    Cut { size: .Some(0) }
+}
+
+/// Sends datagrams of `size` bytes, where only the last may be shorter. One that cannot be sent is a lost
+/// one.
+pub fn Cut.send(
+    mut c: Cut,
+    fd: std.os.Fd,
+    datagrams: [u8],
+    size: u64,
+    to: std.sys.SocketAddr,
+) needs { std.sys.Net, Segments } {
+    let all = datagrams.len()
+    if c.size is .Some(now) {
+        // One datagram alone must only not be cut.
+        let fits = size == now || all == size && (now == 0 || size < now)
+        if !fits {
+            c.size = if Segments.cut(fd, size.to_u32()) { .Some(size) } else { .None }
+        }
+    }
+    let each = if c.size.is_some() { all } else { size }
+    let from: u64 = 0
+    while from < all {
+        let end = std.num.min(from + each, all)
+        try {
+            let _ = std.sys.Net.send_to(fd, to, datagrams[from..end])?
+        } catch {
+            _ => {}
+        }
+        from = end
+    }
+}

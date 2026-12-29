@@ -1,11 +1,15 @@
 namespace quiqed.net.udp
 
 // Connects an endpoint to UDP sockets and a clock; one thread serves every connection
-// (docs/endpoint.md). Only std services are used, so std.sim can stand in for the network.
+// (docs/endpoint.md). All it needs are services, so std.sim can stand in for the network.
 
 // How much one step sends or takes from a socket before it turns to the other direction.
 const BURST: u64 = 64
 const DATAGRAM_MAX: u64 = 65536
+// Datagrams from this size on are sent several at once. Shorter ones seldom follow each other.
+const LONG: u64 = 1200
+// The most that one call sends, which is what a UDP datagram could hold over IPv4.
+const RUN: u64 = 65507
 // Winsock codes for an earlier datagram that reached nobody.
 const WSAENETRESET: i32 = 10052
 const WSAECONNRESET: i32 = 10054
@@ -14,6 +18,7 @@ priv struct Bound {
     // An IPv4 socket reaches only mapped addresses.
     v4: bool
     address: quiqed.net.endpoint.Address
+    cut: quiqed.net.segments.Cut
 }
 
 pub struct Driver<C> {
@@ -25,6 +30,8 @@ pub struct Driver<C> {
     ready: Vec<std.sys.PollEvent>
     incoming: std.bytes.Bytes
     outgoing: Vec<u8>
+    // Datagrams that go out together, all from one socket to one address.
+    run: Vec<u8>
     // The clock reading at creation, in nanoseconds.
     start: u64
 }
@@ -41,6 +48,7 @@ pub fn Driver.new<C: quiqed.engine.crypto.Crypto>(
         ready: Vec.new(),
         incoming: std.bytes.Bytes.new(),
         outgoing: Vec.new(),
+        run: Vec.new(),
         start: std.sys.Clock.now(),
     }
 }
@@ -64,7 +72,7 @@ pub fn Driver.bind<C: quiqed.engine.crypto.Crypto>(
         std.sys.Interest.of(.Readable),
     )?
     d.sockets.push_linear(move fd)
-    d.bound.push(Bound { v4: addr is .V4 { .. }, address: local })
+    d.bound.push(Bound { v4: addr is .V4 { .. }, address: local, cut: quiqed.net.segments.Cut.new() })
     number.to_u32()
 }
 
@@ -87,7 +95,7 @@ pub fn Driver.now<C: quiqed.engine.crypto.Crypto>(d: Driver<C>) -> u64 needs { s
 pub fn Driver.step<C: quiqed.engine.crypto.Crypto>(
     mut d: Driver<C>,
     until: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, quiqed.net.segments.Segments } fails { std.sys.IoError } {
     let now = d.now()
     let more = d.flush(now)
     let wake = match d.endpoint.timeout() {
@@ -124,37 +132,61 @@ pub fn Driver.close<C: quiqed.engine.crypto.Crypto>(move d: Driver<C>) needs { s
 }
 
 // Sends up to a burst; true when there may be more.
-priv fn Driver.flush<C: quiqed.engine.crypto.Crypto>(mut d: Driver<C>, now: u64) -> bool needs { std.sys.Net } {
-    let sent: u64 = 0
-    while sent < BURST {
-        let .Some((socket, peer)) = d.endpoint.transmit(now, mut d.outgoing) else { return false }
-        d.send(socket, peer)
-        sent += 1
+priv fn Driver.flush<C: quiqed.engine.crypto.Crypto>(
+    mut d: Driver<C>,
+    now: u64,
+) -> bool needs { std.sys.Net, quiqed.net.segments.Segments } {
+    // Where the run goes, and the size of all its datagrams but the last.
+    let goes: Option<(u32, quiqed.net.endpoint.Address)> = .None
+    let size: u64 = 0
+    for _ in 0..BURST {
+        let next = d.endpoint.transmit(now, mut d.outgoing)
+        let len = d.outgoing.len()
+        let joins = next.is_some() && next == goes && size >= LONG && len <= size
+            && d.run.len() % size == 0 && d.run.len() + len <= RUN
+        if !joins {
+            d.send_run(goes, size)
+            size = len
+        }
+        goes = next
+        if next.is_none() {
+            return false
+        }
+        d.run.push_bytes(d.outgoing.view_of())
     }
+    d.send_run(goes, size)
     true
 }
 
-// A datagram that cannot be sent counts as lost.
+priv fn Driver.send_run<C: quiqed.engine.crypto.Crypto>(
+    mut d: Driver<C>,
+    goes: Option<(u32, quiqed.net.endpoint.Address)>,
+    size: u64,
+) needs { std.sys.Net, quiqed.net.segments.Segments } {
+    if goes is .Some((socket, peer)) {
+        d.send(socket.to_u64(), peer, size)
+    }
+    d.run.clear()
+}
+
 priv fn Driver.send<C: quiqed.engine.crypto.Crypto>(
     mut d: Driver<C>,
-    socket: u32,
+    at: u64,
     peer: quiqed.net.endpoint.Address,
-) needs { std.sys.Net } {
-    let at = socket.to_u64()
+    size: u64,
+) needs { std.sys.Net, quiqed.net.segments.Segments } {
     let .Some(bound) = d.bound.get_view(at) else { return }
     let .Some(to) = to_socket(peer, bound.v4) else { return }
+    let cut = bound.cut
     // A linear Vec is walked: the compiler cannot lower a borrow of one of its elements by index.
     let number: u64 = 0
     for fd in d.sockets {
         if number == at {
-            try {
-                let _ = std.sys.Net.send_to(fd, to, d.outgoing.view_of())?
-            } catch {
-                _ => {}
-            }
+            cut.send(fd, d.run.view_of(), size, to)
         }
         number += 1
     }
+    d.bound[at].cut = cut
 }
 
 // Hands the endpoint up to a burst of datagrams from each socket.
