@@ -114,12 +114,12 @@ fn early_params(&self) -> Option<Vec<u8>>;              // クライアント: E
 
 **サーバー**
 
-- `receive`が、`Asked`になったところで止まり、同じデータグラムの残りを取っておく。`answer_early(now, first)`が`decide_early`を呼び、残りを処理する。`transmit`は、まだ答えがなければ`answer_early(now, false)`とする。答え忘れで止まらないようにするため。
+- `receive`が、`Asked`になったところで止まり、同じデータグラムの残りを取っておく。`answer_early(now, first)`が`decide_early`を呼び、残りを処理する。接続を作ってから5秒（ちょうど5秒は含む）を過ぎていたら、`first`が真でも断る。`transmit`は、まだ答えがなければ`answer_early(now, false)`とする。答え忘れで止まらないようにするため。
 - `Accepted`になったら、相手のパラメーターをすぐに使い、`Event::Early`を出す。binderが`ClientHello`全体を守っているので、書き換えられていない。
 - `Accepted`の間は、ハンドシェイクが終わる前から1-RTTで送る。そうしないと、最初の返事が普通の接続と同じ2往復目になり、0-RTTの意味がない。アドレスを確かめるまでの3倍の制限は、そのまま効く。
-- `ZeroRtt`のパケットは、`Accepted`でハンドシェイクが終わるまでの間だけ開ける。それより前に届いたものと、後に届いたものは捨てる。クライアントが1-RTTで送り直す。
+- `ZeroRtt`のパケットは、`Accepted`でハンドシェイクが終わるまでの間だけ開ける。それより前と後は鍵がないので、届いても捨てる。クライアントが1-RTTで送り直す。
 - `ZeroRtt`のパケットに入っていてはいけないフレーム（`ACK`、`CRYPTO`、`HANDSHAKE_DONE`、`NEW_TOKEN`、`PATH_RESPONSE`、`RETIRE_CONNECTION_ID`、複数経路のフレーム）は`PROTOCOL_VIOLATION`。
-- 0-RTTで開かれたストリームの数を向きごとに覚え、`replayable(id)`が答える。
+- 0-RTTで開かれたストリームの数を向きごとに覚え、`replayable(id)`が答える。DATAGRAMには印がない。`Event::Connected`を取り出したときに届いていたものまでは、写しかもしれないとみなす。
 
 ## エンドポイント
 
@@ -132,14 +132,16 @@ impl Seen {
 }
 ```
 
-- 1つを21秒覚える。同じ`ClientHello`が年齢の検査を通るのは、最初に通ってから長くて20秒なので、その間は必ず断れる。
+- 1つを26秒覚える。チケットの年齢は接続を作ったときに確かめるので、同じ`ClientHello`が通るのは、20秒の幅の中で作られた接続だけ。そろうまでに最大5秒かかるので、受けることがあるのは25秒の幅の中だけになり、その間は必ず断れる。
+- 5秒の上限（下の`answer_early`）がないと、これは成り立たない。攻撃者が`ClientHello`の前半だけを先に送って年齢の検査を通し、控えが消えてから残りを送れば、同じデータがもう一度渡る。
 - `id`の先頭の1バイトで256組に分け、1組に512個まで。いっぱいなら、忘れずに偽を返す。0-RTTを断るだけで、接続はできる。
 
 ## 確かめ方
 
 | 何を | どこで |
 |---|---|
-| `Seen`が、21秒の間に同じ`id`に2度は真を返さないこと、1組の上限を超えないこと | Rattleの証明（`rattle/proved/src/seen.rt`、2回の間に何が来ても断ることは`claims.rt`の`taken_twice`） |
+| `Seen`が、26秒の間に同じ`id`に2度は真を返さないこと、1組の上限を超えないこと。年齢の検査と5秒の上限を合わせると、同じ`ClientHello`を2度は受けないこと | Rattleの証明（`rattle/proved/src/seen.rt`、合わせた主張は`claims.rt`の`taken_twice`） |
+| 本物のTLSで、同じ`ClientHello`を分けて、遅らせて、何度送っても、受けるのは1度だけなこと | `rattle/tls_handshake_check.rt`、`blood/simulation/tls_tests.blood` |
 | 受ける、断る、`HelloRetryRequest`、Retry、損失、順番の入れ替わり、送り直しのどの組でも、データが欠けず、2度渡らず、接続が必ず落ち着くこと | Bloodのモデル検査とシミュレーション |
 | 0-RTTの鍵 | RFC 8448 4の値（`spec/tls.py`） |
 | 拡張の組み合わせと、受ける条件の境目 | `spec/handshake.py`（2つの版に同じ質問） |
