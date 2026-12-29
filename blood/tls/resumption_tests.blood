@@ -1,0 +1,140 @@
+namespace quiqed.tls.resumption
+
+// The ticket against the words of docs/tls.md, and the extensions.
+
+// A ticket with this content, sealed by the words of docs/tls.md and not by `seal`.
+priv fn by_hand(key: [u8; 32], salt: [u8; 16], content: [u8]) -> Vec<u8> {
+    let secret = quiqed.crypto.hkdf.extract(.Sha256, salt, key)
+    let own = [0u8; 32]
+    assert quiqed.tls.schedule.expand_label(.Sha256, secret.as_slice(), b"ticket key", b"", mut own)
+    let nonce = [0u8; 12]
+    assert quiqed.tls.schedule.expand_label(.Sha256, secret.as_slice(), b"ticket iv", b"", mut nonce)
+    let .Some(cipher) = quiqed.crypto.chacha.ChaCha20Poly1305.new(own) else { assert false }
+    let data = content.to_vec()
+    let tag = cipher.seal(nonce, b"", mut data)
+    let out = salt[..].to_vec()
+    out.push_bytes(data.view_of())
+    out.push_bytes(tag)
+    out
+}
+
+// Version, suite, time, ticket_age_add and `len` bytes of PSK.
+priv fn content(version: u8, code: u16, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = [version, (code >> 8).to_u8(), code.to_u8(), 1, 2, 3, 4, 5, 6, 7, 8, 0x0a, 0x0b, 0x0c, 0x0d]
+    out.push_bytes(Vec.filled(len, 0x5au8))
+    out
+}
+
+priv fn same(a: Ticket, b: Ticket) -> bool {
+    a.suite == b.suite && a.created == b.created && a.age_add == b.age_add && a.psk.as_slice() == b.psk.as_slice()
+}
+
+test "a ticket is salt, then the sealed content of docs/tls.md" {
+    let key = [7u8; 32]
+    let salt = [9u8; 16]
+    for suite in [quiqed.tls.schedule.Suite.Aes128GcmSha256, quiqed.tls.schedule.Suite.Aes256GcmSha384] {
+        let len = suite.hash().len()
+        let ticket = Ticket {
+            suite,
+            created: 0x0102_0304_0506_0708,
+            age_add: 0x0a0b_0c0d,
+            psk: quiqed.tls.schedule.digest_of(Vec.filled(len, 0x5au8)),
+        }
+        let sealed = seal(key, salt, ticket)
+        assert sealed == by_hand(key, salt, content(1, suite.code(), len))
+        assert open(key, sealed) is .Some(t) && same(t, ticket)
+    }
+}
+
+test "what is sealed opens, and nothing that differs from it does" {
+    verify.property(seed: 3, trials: 25) { mut t =>
+        let suites: [quiqed.tls.schedule.Suite; 3] = [.Aes128GcmSha256, .Aes256GcmSha384, .ChaCha20Poly1305Sha256]
+        let suite = suites[t.pick(3)]
+        let key = [0u8; 32]
+        for i in 0..32 {
+            key[i] = t.pick(256).to_u8()
+        }
+        let salt = [0u8; 16]
+        for i in 0..16 {
+            salt[i] = t.pick(256).to_u8()
+        }
+        let psk: Vec<u8> = []
+        for _ in 0..suite.hash().len() {
+            psk.push(t.pick(256).to_u8())
+        }
+        let ticket = Ticket {
+            suite,
+            created: t.pick(1 << 48),
+            age_add: t.pick(1 << 32).to_u32(),
+            psk: quiqed.tls.schedule.digest_of(psk),
+        }
+        let sealed = seal(key, salt, ticket)
+        let good = open(key, sealed) is .Some(back) && same(back, ticket)
+        // Every byte of it: the salt, the content and the tag.
+        let changed: u64 = 0
+        for at in 0..sealed.len() {
+            let damaged = sealed.clone()
+            damaged[at] ^= (1 + t.pick(255)).to_u8()
+            if open(key, damaged).is_some() {
+                changed += 1
+            }
+        }
+        let longer = sealed.clone()
+        longer.push(0)
+        let other = key
+        other[t.pick(32)] ^= 1
+        good && changed == 0 && open(key, longer).is_none() && open(key, sealed[..sealed.len() - 1]).is_none()
+            && open(key, sealed[..t.pick(sealed.len())]).is_none() && open(other, sealed).is_none()
+    }
+}
+
+priv fn opens(data: [u8]) -> bool {
+    let key = [7u8; 32]
+    open(key, by_hand(key, [9u8; 16], data)).is_some()
+}
+
+test "only the first form of the content, a known suite and a PSK of its hash open" {
+    assert opens(content(1, 0x1301, 32))
+    assert opens(content(1, 0x1302, 48))
+    assert !opens(content(0, 0x1301, 32))
+    assert !opens(content(2, 0x1301, 32))
+    assert !opens(content(1, 0x1304, 32))
+    assert !opens(content(1, 0x1301, 31))
+    assert !opens(content(1, 0x1301, 48))
+    assert !opens(content(1, 0x1302, 32))
+}
+
+test "an offer of one ticket reads back, and no cut or longer one does" {
+    let data = encode_offer(b"name", 0x0102_0304, 32)
+    let expected: Vec<u8> = [0, 10, 0, 4, 'n', 'a', 'm', 'e', 1, 2, 3, 4, 0, 33, 32]
+    expected.push_bytes(Vec.filled(32, 0u8))
+    assert data == expected
+    let .Some(read) = decode_offer(data) else { assert false }
+    assert read.identities.len() == 1 && read.identities[0] == std.bytes.of_str("name")
+    assert read.binders.len() == 1 && read.binders[0].len() == 32 && read.binders_len == 35
+    for n in 0..data.len() {
+        assert decode_offer(data[..n]).is_none()
+    }
+    data.push(0)
+    assert decode_offer(data).is_none()
+}
+
+test "a binder has 32 bytes or more" {
+    let offer: Vec<u8> = [0, 7, 0, 1, 1, 0, 0, 0, 0, 0, 32, 31]
+    offer.push_bytes(Vec.filled(31, 0u8))
+    assert decode_offer(offer).is_none()
+    offer[10] = 33
+    offer[11] = 32
+    offer.push(0)
+    assert decode_offer(offer).is_some()
+}
+
+test "the modes are one list of at least one" {
+    assert encode_modes() == [1u8, 1]
+    assert decode_modes(encode_modes()) == .Some([1u8])
+    assert decode_modes([2, 0, 1]) == .Some([0u8, 1])
+    assert decode_modes([]).is_none()
+    assert decode_modes([0]).is_none()
+    assert decode_modes([2, 1]).is_none()
+    assert decode_modes([1, 1, 1]).is_none()
+}

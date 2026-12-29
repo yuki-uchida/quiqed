@@ -21,6 +21,10 @@ pub struct Puppet {
     /// The key type the puppet proves itself with (quiqed.tls.session.KEYS).
     pub key: u64
     source: quiqed.tls.session.Dice
+    /// The pre-shared key that a ClientHello may offer, empty for none.
+    pub psk: Vec<u8>
+    /// Whether the ServerHello takes it up.
+    pub takes: bool
 }
 
 pub fn Puppet.new(suite: quiqed.tls.schedule.Suite, group: u16, key: u64) -> Puppet {
@@ -35,7 +39,25 @@ pub fn Puppet.new(suite: quiqed.tls.schedule.Suite, group: u16, key: u64) -> Pup
         application: quiqed.tls.schedule.Secrets { client: empty, server: empty },
         key,
         source: quiqed.tls.session.Dice.new(SEED),
+        psk: [],
+        takes: false,
     }
+}
+
+/// The binder of RFC 8446, 4.2.11.2 by its words: an HMAC under the finished key of the
+/// "res binder" secret, over what comes before the list of binders.
+pub fn binder_of(psk: [u8], transcript: [u8]) -> Vec<u8> {
+    let alg: quiqed.crypto.hash.Alg = if psk.len() == 32 { .Sha256 } else { .Sha384 }
+    let zeros = Vec.filled(alg.len(), 0u8)
+    let early = quiqed.crypto.hkdf.extract(alg, zeros, psk)
+    let empty = quiqed.crypto.hash.digest(alg, b"")
+    let key = Vec.filled(alg.len(), 0u8)
+    assert quiqed.tls.schedule.expand_label(alg, early.as_slice(), b"res binder", empty.as_slice(), mut key)
+    let finished = Vec.filled(alg.len(), 0u8)
+    assert quiqed.tls.schedule.expand_label(alg, key, b"finished", b"", mut finished)
+    let mac = quiqed.crypto.hmac.Hmac.new(alg, finished)
+    mac.update(quiqed.crypto.hash.digest(alg, transcript).as_slice())
+    mac.finish().as_slice().to_vec()
 }
 
 pub fn Puppet.hash(p: Puppet) -> quiqed.crypto.hash.Digest {
@@ -52,6 +74,17 @@ pub fn Puppet.hears(mut p: Puppet, message: [u8]) {
     let hello = try { Option.Some(quiqed.tls.messages.decode_client_hello(message[4..])?) } catch { _ => .None }
     let .Some(hello) = hello else { assert false }
     p.hello = move hello
+    // An offer is last, and its binder is that of the key.
+    if quiqed.tls.messages.find(p.hello.extensions, 41).is_some() {
+        assert p.hello.extensions[p.hello.extensions.len() - 1].kind == 41
+        let len = p.psk.len()
+        let cut = message.len() - len - 3
+        let content = p.transcript.clone()
+        content.push_bytes(message[..cut])
+        let head: Vec<u8> = [0, (len + 1).to_u8(), len.to_u8()]
+        assert message[cut..cut + 3] == head[..]
+        assert message[cut + 3..] == binder_of(p.psk, content)[..]
+    }
     p.saw(message)
 }
 
@@ -163,9 +196,17 @@ pub fn share_of(group: u16, key: [u8]) -> Vec<u8> {
 /// The ServerHello that answers the ClientHello, and the handshake secrets that follow from it.
 pub fn Puppet.hello_back(mut p: Puppet) -> Vec<u8> {
     let (own, shared) = p.exchange()
-    let message = server_hello(p.fresh(), p.suite.code(), [versions(), ext(51, share_of(p.group, own))])
+    let extensions: Vec<quiqed.tls.messages.Extension> = [versions(), ext(51, share_of(p.group, own))]
+    if p.takes {
+        extensions.push(ext(41, [0, 0]))
+    }
+    let message = server_hello(p.fresh(), p.suite.code(), extensions)
     p.saw(message)
-    p.schedule = quiqed.tls.schedule.Schedule.new(p.suite.hash())
+    p.schedule = if p.takes {
+        quiqed.tls.schedule.Schedule.resuming(p.suite.hash(), p.psk)
+    } else {
+        quiqed.tls.schedule.Schedule.new(p.suite.hash())
+    }
     p.secrets = p.schedule.handshake(shared, p.hash())
     message
 }
@@ -299,7 +340,15 @@ pub struct Run {
 
 /// A client that has sent its ClientHello, which the puppet has heard.
 pub fn Run.start(choices: quiqed.tls.messages.Choices, move puppet: Puppet) -> Run {
-    let client = Client.new(quiqed.tls.session.client_config(), choices, std.bytes.of_str("client params"))
+    Run.with(quiqed.tls.session.client_config(), choices, move puppet)
+}
+
+priv fn Run.with(
+    config: quiqed.tls.session.ClientConfig,
+    choices: quiqed.tls.messages.Choices,
+    move puppet: Puppet,
+) -> Run {
+    let client = Client.new(config, choices, std.bytes.of_str("client params"))
     let run = Run { client, source: quiqed.tls.session.Dice.new(1), puppet: move puppet, out: [] }
     let ok = try { run.client.start(mut run.source, mut run.out)?; true } catch { _ => false }
     assert ok
@@ -426,7 +475,7 @@ test "the ClientHello is what RFC 8446 and RFC 9001 ask for" {
     for e in hello {
         kinds.push(e.kind)
     }
-    assert kinds == [0u16, 10, 13, 50, 16, 43, 51, 0x39]
+    assert kinds == [0u16, 10, 13, 50, 16, 43, 51, 0x39, 45]
     let .Some(data) = quiqed.tls.messages.find(hello, 51) else { assert false }
     let .Some(shares) = quiqed.tls.messages.decode_client_shares(data) else { assert false }
     assert shares.len() == 2 && shares[0].group == 0x11ec && shares[0].key.len() == 1216
@@ -772,4 +821,199 @@ test "what a client holds of a handshake is overwritten" {
     r.client.wipe()
     assert r.client.secrets.client.bytes == [0; 64] && r.client.secrets.server.bytes == [0; 64]
     assert r.client.schedule.secret.bytes == [0; 64] && r.client.offered.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Resumption
+// ---------------------------------------------------------------------------
+
+// A session that the client holds, of a server it would trust as well. With its age_add, any age
+// of more than 15 ms goes past 2^32.
+priv fn held(suite: quiqed.tls.schedule.Suite) -> quiqed.tls.session.Session {
+    quiqed.tls.session.Session {
+        suite,
+        secret: quiqed.tls.schedule.digest_of(Vec.filled(suite.hash().len(), 0x42u8)),
+        ticket: Vec.filled(40, 9u8),
+        age_add: 0xffff_fff0,
+        lifetime: 3600,
+        chain: [quiqed.tls.session.certificate_of(0)],
+    }
+}
+
+// A client that offers a session of `offered` 100 ms after its ticket came, and a puppet that
+// takes it up.
+priv fn resuming(offered: quiqed.tls.schedule.Suite, suite: quiqed.tls.schedule.Suite) -> Run {
+    let config = quiqed.tls.session.client_config()
+    config.session = .Some((held(offered), 100))
+    let puppet = Puppet.new(suite, 0x11ec, 0)
+    puppet.psk = Vec.filled(offered.hash().len(), 0x42u8)
+    puppet.takes = true
+    Run.with(config, quiqed.tls.messages.Choices.all(), move puppet)
+}
+
+priv fn plain_resuming() -> Run {
+    resuming(.Aes128GcmSha256, .Aes128GcmSha256)
+}
+
+// The flight of a resumed server, the client's answer to it, and the resumption master secret
+// that both have then.
+priv fn Run.resumes(mut r: Run) -> Option<quiqed.crypto.hash.Digest> {
+    if r.step(8) != 0 {
+        return .None
+    }
+    let finished = r.puppet.finished()
+    if r.give(finished) != 0 || r.client.state != .Connected || r.out.len() != 2 {
+        return .None
+    }
+    if r.out[0] is .Send(level, flight) && level == .Handshake && r.puppet.answered(finished, flight, false) {
+        r.puppet.saw(flight)
+        return .Some(r.puppet.schedule.resumption(r.puppet.hash()))
+    }
+    .None
+}
+
+priv fn a_ticket(lifetime: u32, nonce: [u8], len: u64) -> Vec<u8> {
+    frame(4, quiqed.tls.messages.encode_new_session_ticket(quiqed.tls.messages.NewSessionTicket {
+        lifetime,
+        age_add: 5,
+        nonce: nonce.to_vec(),
+        ticket: Vec.filled(len, 3u8),
+        extensions: [],
+    }))
+}
+
+test "the offer of a session, its age hidden modulo 2^32, and the modes without one too" {
+    let r = plain_resuming()
+    let .Some(data) = quiqed.tls.messages.find(r.puppet.hello.extensions, 41) else { assert false }
+    let expected: Vec<u8> = [0, 46, 0, 40]
+    expected.push_bytes(Vec.filled(40, 9u8))
+    // 100 + 0xfffffff0 - 2^32.
+    expected.push_bytes([0, 0, 0, 84, 0, 33, 32])
+    assert data[..expected.len()] == expected[..] && data.len() == expected.len() + 32
+    assert quiqed.tls.messages.find(r.puppet.hello.extensions, 45) == .Some([1u8, 1])
+    let r = Run.plain()
+    assert quiqed.tls.messages.find(r.puppet.hello.extensions, 41).is_none()
+    assert quiqed.tls.messages.find(r.puppet.hello.extensions, 45) == .Some([1u8, 1])
+}
+
+test "a resumed server is proved by the key alone, and its tickets come from this connection" {
+    let suites: [quiqed.tls.schedule.Suite; 3] = [.Aes128GcmSha256, .Aes256GcmSha384, .ChaCha20Poly1305Sha256]
+    for suite in suites {
+        let r = resuming(suite, suite)
+        assert r.give(r.puppet.hello_back()) == 0 && r.installed()
+        // Used up with the ServerHello.
+        assert r.client.psk.is_empty() && r.client.resumed
+        let .Some(resumption) = r.resumes() else { assert false }
+        assert r.give(a_ticket(7200, [0, 1], 3)) == 0 && r.out.is_empty()
+        let .Some(next) = r.client.next_session() else { assert false }
+        let psk = quiqed.tls.schedule.ticket_secret(suite.hash(), resumption, [0, 1])
+        assert next.secret.as_slice() == psk.as_slice()
+        assert next.suite == suite && next.lifetime == 7200 && next.age_add == 5 && next.ticket == [3u8, 3, 3]
+        assert next.chain == held(suite).chain
+    }
+}
+
+test "the tickets of a whole handshake come from its transcript, with the empty certificate too" {
+    for asked in [false, true] {
+        let r = Run.plain()
+        assert r.give(r.puppet.hello_back()) == 0
+        assert r.step(8) == 0 && (!asked || r.step(13) == 0) && r.step(11) == 0 && r.step(15) == 0
+        let finished = r.puppet.finished()
+        assert r.give(finished) == 0
+        if r.out[0] is .Send(_, flight) {
+            assert r.puppet.answered(finished, flight, asked)
+            let from: u64 = if asked { 8 } else { 0 }
+            r.puppet.saw(flight[from..])
+        }
+        let resumption = r.puppet.schedule.resumption(r.puppet.hash())
+        assert r.give(a_ticket(7200, [0], 3)) == 0
+        let .Some(next) = r.client.next_session() else { assert false }
+        let psk = quiqed.tls.schedule.ticket_secret(.Sha256, resumption, [0])
+        assert next.secret.as_slice() == psk.as_slice()
+        assert next.chain == [quiqed.tls.session.certificate_of(0)] && !r.client.resumed
+    }
+}
+
+test "after a resumed EncryptedExtensions only Finished comes" {
+    for kind in [11u8, 13, 15] {
+        let r = plain_resuming()
+        assert r.give(r.puppet.hello_back()) == 0 && r.step(8) == 0
+        assert r.step(kind) == alert(10)
+    }
+}
+
+// The ServerHello of a resuming puppet after `change`, and what the client says to it.
+priv fn resumed_with(change: (mut quiqed.tls.messages.ServerHello) -> ()) -> u64 {
+    let r = plain_resuming()
+    let message = r.puppet.hello_back()
+    let decoded = try { Option.Some(quiqed.tls.messages.decode_server_hello(message[4..])?) } catch { _ => .None }
+    let .Some(hello) = decoded else { assert false }
+    change(mut hello)
+    r.give(frame(2, quiqed.tls.messages.encode_server_hello(hello)))
+}
+
+test "the pre-shared key of the ServerHello is the one offered, of its hash, with a key exchange" {
+    assert resumed_with({ _h => }) == 0
+    // Another suite of the same hash will do.
+    assert resumed_with({ h => h.suite = 0x1303 }) == 0
+    assert resumed_with({ h => h.suite = 0x1302 }) == alert(47)
+    assert resumed_with({ h => h.extensions[2].data = [0, 1] }) == alert(47)
+    assert resumed_with({ h => h.extensions[2].data = [0] }) == alert(50)
+    assert resumed_with({ h => h.extensions[2].data = [0, 0, 0] }) == alert(50)
+    assert resumed_with({ h => h.extensions.retain { e => e.kind != 51 } }) == alert(109)
+}
+
+test "a server that leaves the offer does the whole handshake" {
+    let r = plain_resuming()
+    r.puppet.takes = false
+    assert r.give(r.puppet.hello_back()) == 0 && r.installed()
+    assert r.client.psk.is_empty() && !r.client.resumed
+    assert r.finishes(false)
+}
+
+test "after a HelloRetryRequest the offer stays with a new binder, after the cookie" {
+    let r = resuming(.Aes128GcmSha256, .ChaCha20Poly1305Sha256)
+    r.puppet.group = 0x0017
+    let .Some(before) = quiqed.tls.messages.find(r.puppet.hello.extensions, 41) else { assert false }
+    assert r.give(r.puppet.retry(0x0017, b"keep me")) == 0
+    if r.out[0] is .Send(_, second) {
+        // Which checks the binder over the new transcript.
+        r.puppet.hears(second)
+    }
+    let after = r.puppet.hello.extensions
+    assert after[after.len() - 2].kind == 44 && after[after.len() - 1].kind == 41
+    // The same ticket and age.
+    assert after[after.len() - 1].data[..48] == before[..48]
+    assert after[after.len() - 1].data != before
+    assert r.give(r.puppet.hello_back()) == 0 && r.installed()
+    assert r.resumes().is_some() && r.client.resumed
+}
+
+test "a HelloRetryRequest of another hash takes the offer out" {
+    let r = resuming(.Aes128GcmSha256, .Aes256GcmSha384)
+    r.puppet.group = 0x0017
+    assert r.give(r.puppet.retry(0x0017, b"c")) == 0
+    if r.out[0] is .Send(_, second) {
+        r.puppet.hears(second)
+    }
+    assert quiqed.tls.messages.find(r.puppet.hello.extensions, 41).is_none() && r.client.psk.is_empty()
+    // Which the server cannot take up any more.
+    let message = r.puppet.hello_back()
+    assert r.give(message) == alert(110)
+}
+
+test "a ticket of no lifetime or too long makes no session, and four wait at most" {
+    let r = plain_resuming()
+    assert r.give(r.puppet.hello_back()) == 0 && r.resumes().is_some()
+    assert r.give(a_ticket(0, [0], 3)) == 0 && r.give(a_ticket(60, [0], 16385)) == 0
+    assert r.client.next_session().is_none()
+    assert r.give(a_ticket(60, [0], 16384)) == 0
+    assert r.client.next_session() is .Some(s) && s.ticket.len() == 16384
+    for len in 1u64..6 {
+        assert r.give(a_ticket(60, [0], len)) == 0
+    }
+    for len in 2u64..6 {
+        assert r.client.next_session() is .Some(s) && s.ticket.len() == len
+    }
+    assert r.client.next_session().is_none()
 }

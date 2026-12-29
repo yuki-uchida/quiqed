@@ -79,11 +79,13 @@ pub fn client_config() -> ClientConfig {
         name: .Dns(std.bytes.of_str("server.test")),
         alpn: [std.bytes.of_str("echo"), std.bytes.of_str("chat-1")],
         now: NOW,
+        session: .None,
     }
 }
 
 pub fn server_config(kind: u64) -> ServerConfig {
-    ServerConfig { chain: [certificate_of(kind)], key: key_of(kind), alpn: [std.bytes.of_str("chat-1")] }
+    let alpn: Vec<Vec<u8>> = [std.bytes.of_str("chat-1")]
+    ServerConfig { chain: [certificate_of(kind)], key: key_of(kind), alpn: alpn, tickets: .None }
 }
 
 // A client that trusts the fingerprint of the certificate made for that.
@@ -859,4 +861,192 @@ test "a connection that is given up has no keys left, in the middle of the hands
         assert client.write() is .None && server.write() is .None
         assert client.client[0].secrets.client.bytes == [0; 64] && client.client[0].offered.is_empty()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Resumption
+// ---------------------------------------------------------------------------
+
+/// When the tickets of these tests are sealed, in milliseconds since 1970.
+priv const SEALED: u64 = NOW * 1000
+
+priv fn ticketing(key: u8, now: u64) -> ServerConfig {
+    let config = server_config(0)
+    config.tickets = .Some(Tickets { key: [key; 32], now })
+    config
+}
+
+priv fn resuming_with(session: Session, age: u64) -> ClientConfig {
+    let config = client_config()
+    config.session = .Some((session.clone(), age))
+    config
+}
+
+priv struct Met {
+    resumed: bool
+    client_hellos: u64
+    /// The one that the server's ticket made.
+    session: Session
+}
+
+// A handshake that must succeed, both sides agreeing on whether it resumed, with one ticket.
+priv fn meet(
+    client: ClientConfig, server: ServerConfig, theirs: quiqed.tls.messages.Choices, seed: u64,
+) -> Option<Met> {
+    let (c, s) = pair(client, server, quiqed.tls.messages.Choices.all(), theirs, seed)
+    let flow = pump(mut c, mut s, whole)
+    if flow.error != 0 || !agreed(mut c, mut s) || c.resumed() != s.resumed() || s.session().is_some() {
+        return .None
+    }
+    let session = c.session()?
+    if c.session().is_some() {
+        return .None
+    }
+    .Some(Met { resumed: c.resumed(), client_hellos: flow.client_hellos, session })
+}
+
+test "a connection resumes with the ticket of the one before it, and again with that of the resumed one" {
+    let suites: [quiqed.tls.schedule.Suite; 3] = [.Aes128GcmSha256, .Aes256GcmSha384, .ChaCha20Poly1305Sha256]
+    for suite in suites {
+        let theirs = one_suite(suite)
+        let .Some(first) = meet(client_config(), ticketing(1, SEALED), theirs, 1) else { assert false }
+        assert !first.resumed && first.session.suite == suite && first.session.lifetime == 86400
+        let .Some(second) = meet(resuming_with(first.session, 1000), ticketing(1, SEALED + 1000), theirs, 2) else {
+            assert false
+        }
+        assert second.resumed && second.session.ticket != first.session.ticket
+        assert second.session.secret.as_slice() != first.session.secret.as_slice()
+        assert second.session.chain == first.session.chain
+        let .Some(third) = meet(resuming_with(second.session, 5), ticketing(1, SEALED + 2000), theirs, 3) else {
+            assert false
+        }
+        assert third.resumed
+    }
+}
+
+test "after a HelloRetryRequest the offer stays for the same hash and goes for another" {
+    let suites: [quiqed.tls.schedule.Suite; 2] = [.Aes128GcmSha256, .Aes256GcmSha384]
+    for i in 0..2 {
+        let .Some(first) = meet(client_config(), ticketing(1, SEALED), one_suite(suites[i]), 1) else { assert false }
+        for same in [true, false] {
+            let theirs = only(quiqed.tls.messages.SECP256R1)
+            theirs.suites = [suites[if same { i } else { 1 - i }]]
+            let .Some(next) = meet(resuming_with(first.session, 10), ticketing(1, SEALED), theirs, 2) else {
+                assert false
+            }
+            assert next.client_hellos == 2 && next.resumed == same
+        }
+    }
+}
+
+// Whether the next connection resumes; `.None` when it fails.
+priv fn resumed_with(session: Session, server: ServerConfig) -> Option<bool> {
+    let met = meet(resuming_with(session, 10), server, quiqed.tls.messages.Choices.all(), 2)?
+    .Some(met.resumed)
+}
+
+test "a ticket that is too old, of another key or damaged gives the whole handshake" {
+    let all = quiqed.tls.messages.Choices.all()
+    let .Some(first) = meet(client_config(), ticketing(1, SEALED), all, 1) else { assert false }
+    // A day is not past a day; a clock that went back makes the ticket fresh.
+    assert resumed_with(first.session, ticketing(1, SEALED + 86_400_000)) == .Some(true)
+    assert resumed_with(first.session, ticketing(1, SEALED + 86_400_001)) == .Some(false)
+    assert resumed_with(first.session, ticketing(1, SEALED - 5000)) == .Some(true)
+    assert resumed_with(first.session, ticketing(2, SEALED)) == .Some(false)
+    assert resumed_with(first.session, server_config(0)).is_none()
+    for at in [0u64, 20, first.session.ticket.len() - 1] {
+        let damaged = first.session.clone()
+        damaged.ticket[at] ^= 1
+        assert resumed_with(damaged, ticketing(1, SEALED)) == .Some(false)
+    }
+}
+
+test "a server without ticket keys takes no offer and gives no ticket" {
+    let all = quiqed.tls.messages.Choices.all()
+    let .Some(first) = meet(client_config(), ticketing(1, SEALED), all, 1) else { assert false }
+    let (c, s) = pair(resuming_with(first.session, 10), server_config(0), all, all, 2)
+    assert pump(mut c, mut s, whole).error == 0 && agreed(mut c, mut s)
+    assert !c.resumed() && !s.resumed() && c.session().is_none()
+}
+
+test "a binder that does not fit ends the handshake" {
+    let all = quiqed.tls.messages.Choices.all()
+    let .Some(first) = meet(client_config(), ticketing(1, SEALED), all, 1) else { assert false }
+    let (c, s) = pair(resuming_with(first.session, 10), ticketing(1, SEALED), all, all, 2)
+    let .Some((_, hello)) = c.write() else { assert false }
+    hello[hello.len() - 1] ^= 1
+    assert deliver(mut s, .Initial, hello, whole) == 0x100 + 51
+    assert s.write().is_none() && !s.resumed()
+}
+
+// The first ClientHello of a client, and whether it offers a pre-shared key.
+priv fn offers(config: ClientConfig, ours: quiqed.tls.messages.Choices) -> bool {
+    let (c, _) = pair(config, server_config(0), ours, quiqed.tls.messages.Choices.all(), 1)
+    let .Some((_, hello)) = c.write() else { assert false }
+    let found = try {
+        let read = quiqed.tls.messages.decode_client_hello(hello[4..])?
+        quiqed.tls.messages.find(read.extensions, quiqed.tls.messages.PRE_SHARED_KEY).is_some()
+    } catch {
+        _ => false
+    }
+    found
+}
+
+test "a session is offered only while the server would still be trusted without it" {
+    let all = quiqed.tls.messages.Choices.all()
+    let .Some(first) = meet(client_config(), ticketing(1, SEALED), all, 1) else { assert false }
+    assert offers(resuming_with(first.session, 10), all)
+    // The certificate has expired since, the name asked for is another, or the trust: the whole
+    // handshake is done, and it fails as it does without a session.
+    let late = resuming_with(first.session, 10)
+    late.now = NOW + 20 * 365 * 86400
+    assert !offers(late, all) && failing(late, ticketing(1, SEALED), all, all) == 0x100 + 45
+    let elsewhere = resuming_with(first.session, 10)
+    elsewhere.name = .Dns(std.bytes.of_str("other.test"))
+    assert !offers(elsewhere, all) && failing(elsewhere, ticketing(1, SEALED), all, all) == 0x100 + 42
+    let stranger = resuming_with(first.session, 10)
+    stranger.trust = .Roots([certificate_of(1)])
+    assert !offers(stranger, all) && failing(stranger, ticketing(1, SEALED), all, all) == 0x100 + 48
+}
+
+test "a session is offered within its lifetime, a week, its hash and the longest ticket" {
+    let all = quiqed.tls.messages.Choices.all()
+    let .Some(first) = meet(client_config(), ticketing(1, SEALED), one_suite(.Aes128GcmSha256), 1) else { assert false }
+    assert offers(resuming_with(first.session, 86_400_000), all)
+    assert !offers(resuming_with(first.session, 86_400_001), all)
+    let long = first.session.clone()
+    long.lifetime = 4_000_000
+    assert offers(resuming_with(long, 604_800_000), all)
+    assert !offers(resuming_with(long, 604_800_001), all)
+    assert offers(resuming_with(first.session, 10), one_suite(.ChaCha20Poly1305Sha256))
+    assert !offers(resuming_with(first.session, 10), one_suite(.Aes256GcmSha384))
+    let ticket = first.session.clone()
+    ticket.ticket = Vec.filled(16384, 7u8)
+    assert offers(resuming_with(ticket, 10), all)
+    ticket.ticket = Vec.filled(16385, 7u8)
+    assert !offers(resuming_with(ticket, 10), all)
+    ticket.ticket = []
+    assert !offers(resuming_with(ticket, 10), all)
+}
+
+test "a connection that is given up keeps no session and no key of the tickets" {
+    let all = quiqed.tls.messages.Choices.all()
+    let (c, s) = pair(client_config(), ticketing(1, SEALED), all, all, 1)
+    assert pump(mut c, mut s, whole).error == 0
+    assert c.client[0].sessions.len() == 1 && c.client[0].resumption.bytes != [0; 64]
+    // The server has given its ticket and needs neither any more.
+    assert s.server[0].resumption.bytes == [0; 64] && s.server[0].tickets[0].key == [0; 32]
+    c.wipe()
+    assert c.client[0].sessions.is_empty() && c.client[0].resumption.bytes == [0; 64] && c.session().is_none()
+}
+
+test "after a failure a resumed connection claims nothing, and hands out no session" {
+    let all = quiqed.tls.messages.Choices.all()
+    let .Some(first) = meet(client_config(), ticketing(1, SEALED), all, 1) else { assert false }
+    let (c, s) = pair(resuming_with(first.session, 10), ticketing(1, SEALED), all, all, 2)
+    assert pump(mut c, mut s, whole).error == 0 && c.resumed() && s.resumed()
+    // A KeyUpdate, which QUIC has no place for, with a session of the client still waiting.
+    assert deliver(mut c, .OneRtt, [24, 0, 0, 1, 0], whole) == 0x10a
+    assert deliver(mut s, .OneRtt, [24, 0, 0, 1, 0], whole) == 0x10a
+    assert !c.resumed() && !s.resumed() && c.session().is_none()
 }

@@ -26,6 +26,13 @@ pub struct Server {
     asked: u16
     /// The verify_data that the client's Finished must hold.
     expected: quiqed.crypto.hash.Digest
+    /// The key of the tickets, when the server resumes.
+    tickets: Vec<quiqed.tls.session.Tickets>
+    pub resumed: bool
+    /// Whether a ticket follows the client's Finished, and what it is made of.
+    ticket_due: bool
+    suite: quiqed.tls.schedule.Suite
+    resumption: quiqed.crypto.hash.Digest
     /// The host name the client asked for.
     pub server_name: Option<Vec<u8>>
     pub selected: Option<Vec<u8>>
@@ -37,7 +44,12 @@ priv struct Offer {
     suite: quiqed.tls.schedule.Suite
     groups: Vec<u16>
     shares: Vec<quiqed.tls.messages.KeyShare>
-    scheme: u16
+    /// The scheme to sign with, and whether the client named any: with a pre-shared key that is
+    /// taken up, neither is needed (RFC 8446, 9.2).
+    scheme: Option<u16>
+    signs: bool
+    psks: Option<quiqed.tls.resumption.Psks>
+    psk_dhe: bool
     server_name: Option<Vec<u8>>
     protocol: Vec<u8>
     params: Vec<u8>
@@ -48,6 +60,10 @@ pub fn Server.new(
     choices: quiqed.tls.messages.Choices,
     move params: Vec<u8>,
 ) -> Server {
+    let tickets: Vec<quiqed.tls.session.Tickets> = []
+    if config.tickets is .Some(t) {
+        tickets.push(t.clone())
+    }
     Server {
         chain: config.chain.clone(),
         key: config.key.clone(),
@@ -59,6 +75,11 @@ pub fn Server.new(
         first: .None,
         asked: 0,
         expected: quiqed.tls.schedule.digest_of(b""),
+        tickets,
+        resumed: false,
+        ticket_due: false,
+        suite: .Aes128GcmSha256,
+        resumption: quiqed.tls.schedule.digest_of(b""),
         server_name: .None,
         selected: .None,
         peer_params: .None,
@@ -109,6 +130,9 @@ pub fn Server.receive<R: quiqed.tls.signature.Random>(
             }
             if !quiqed.crypto.constant_time.equal(data, s.expected.as_slice()) {
                 refuse(quiqed.tls.messages.DECRYPT_ERROR)?
+            }
+            if s.ticket_due {
+                s.issue(mut random, mut out)
             }
             s.wipe()
             s.state = .Connected
@@ -173,19 +197,32 @@ priv fn Server.read_hello(s: Server, h: quiqed.tls.messages.ClientHello) -> Offe
         && quiqed.tls.messages.find(h.extensions, quiqed.tls.messages.PSK_KEY_EXCHANGE_MODES).is_none() {
         refuse(quiqed.tls.messages.MISSING_EXTENSION)?
     }
+    let psks: Option<quiqed.tls.resumption.Psks> = .None
     if quiqed.tls.messages.find(h.extensions, quiqed.tls.messages.PRE_SHARED_KEY) is .Some(data) {
-        if !quiqed.tls.messages.is_psk_offer(data) {
-            refuse(quiqed.tls.messages.DECODE_ERROR)?
+        let .Some(offered) = quiqed.tls.resumption.decode_offer(data) else {
+            fail quiqed.tls.messages.alert(quiqed.tls.messages.DECODE_ERROR)
         }
+        if offered.identities.len() != offered.binders.len() {
+            refuse(quiqed.tls.messages.ILLEGAL_PARAMETER)?
+        }
+        psks = .Some(offered)
     }
+    let psk_dhe = false
     if quiqed.tls.messages.find(h.extensions, quiqed.tls.messages.PSK_KEY_EXCHANGE_MODES) is .Some(data) {
-        if quiqed.tls.messages.decode_psk_modes(data) is .None {
-            refuse(quiqed.tls.messages.DECODE_ERROR)?
+        let .Some(modes) = quiqed.tls.resumption.decode_modes(data) else {
+            fail quiqed.tls.messages.alert(quiqed.tls.messages.DECODE_ERROR)
         }
+        psk_dhe = modes.contains(quiqed.tls.resumption.PSK_DHE_KE)
     }
-    // Without resumption all three have to be there (RFC 8446, 9.2).
+    // A key exchange is always made, so both of these have to be there (RFC 8446, 9.2). The
+    // schemes may be left out next to a pre-shared key.
     let groups = list_of(h.extensions, quiqed.tls.messages.SUPPORTED_GROUPS)?
-    let schemes = list_of(h.extensions, quiqed.tls.messages.SIGNATURE_ALGORITHMS)?
+    let schemes = quiqed.tls.messages.find(h.extensions, quiqed.tls.messages.SIGNATURE_ALGORITHMS)
+    let signs = psks.is_none() || schemes.is_some()
+    let schemes: Vec<u16> = []
+    if signs {
+        schemes = list_of(h.extensions, quiqed.tls.messages.SIGNATURE_ALGORITHMS)?
+    }
     let shares = quiqed.tls.messages.find(h.extensions, quiqed.tls.messages.KEY_SHARE)
     let .Some(shares) = shares else { fail quiqed.tls.messages.alert(quiqed.tls.messages.MISSING_EXTENSION) }
     let .Some(shares) = quiqed.tls.messages.decode_client_shares(shares) else { fail quiqed.tls.messages.alert(quiqed.tls.messages.DECODE_ERROR) }
@@ -236,8 +273,32 @@ priv fn Server.read_hello(s: Server, h: quiqed.tls.messages.ClientHello) -> Offe
             scheme = .Some(mine)
         }
     }
-    let .Some(scheme) = scheme else { fail quiqed.tls.messages.alert(quiqed.tls.messages.HANDSHAKE_FAILURE) }
-    Offer { suite, groups, shares, scheme, server_name, protocol, params }
+    if psks.is_none() && scheme.is_none() {
+        refuse(quiqed.tls.messages.HANDSHAKE_FAILURE)?
+    }
+    Offer { suite, groups, shares, scheme, signs, psks, psk_dhe, server_name, protocol, params }
+}
+
+// The first of the first four tickets that opens, is no older than a day and is of the hash of
+// the suite: its place in the offer, with its PSK in `psk` (docs/tls.md).
+priv fn Server.take_up(s: Server, offer: Offer, mut psk: quiqed.crypto.hash.Digest) -> Option<u64> {
+    if s.tickets.is_empty() || !offer.psk_dhe {
+        return .None
+    }
+    let .Some(offered) = offer.psks else { return .None }
+    for i in 0..std.num.min(offered.identities.len(), 4) {
+        let opened = quiqed.tls.resumption.open(s.tickets[0].key, offered.identities[i])
+        if opened is .Some(ticket) {
+            // A time ahead of this server's counts as now.
+            let age = std.u64.saturating_sub(s.tickets[0].now, ticket.created)
+            let lifetime = quiqed.tls.resumption.TICKET_LIFETIME.to_u64() * 1000
+            if age <= lifetime && ticket.suite.hash() == offer.suite.hash() {
+                psk = ticket.psk
+                return .Some(i)
+            }
+        }
+    }
+    .None
 }
 
 // The group to use (docs/tls.md): the hybrid whenever both can, else one whose share is here.
@@ -318,6 +379,7 @@ priv fn Server.client_hello<R: quiqed.tls.signature.Random>(
             quiqed.tls.messages.RETRY_RANDOM,
             offer.suite,
             quiqed.tls.messages.encode_u16(group),
+            .None,
         )
         s.transcript.add(retry)
         s.first = .Some(move h)
@@ -326,18 +388,37 @@ priv fn Server.client_hello<R: quiqed.tls.signature.Random>(
         out.push(.Send(.Initial, retry))
         return
     }
+    let psk = quiqed.tls.schedule.digest_of(b"")
+    defer psk.wipe()
+    let taken = s.take_up(offer, mut psk)
+    // Without a pre-shared key the certificate is the only proof (RFC 8446, 9.2).
+    if taken.is_none() && offer.scheme.is_none() {
+        refuse(if offer.signs { quiqed.tls.messages.HANDSHAKE_FAILURE } else { quiqed.tls.messages.MISSING_EXTENSION })?
+    }
+    // The secrets of this flight go however it ends.
+    let schedule = quiqed.tls.schedule.Schedule.new(alg)
+    defer schedule.wipe()
+    let selected: Option<u16> = .None
+    if taken is .Some(i) {
+        schedule = quiqed.tls.schedule.Schedule.resuming(alg, psk.as_slice())
+        // The binder, over the hello up to the list of binders (RFC 8446, 4.2.11.2), before the work
+        // of the key exchange.
+        let .Some(offered) = offer.psks else { fail quiqed.tls.messages.alert(quiqed.tls.messages.INTERNAL_ERROR) }
+        let binder = schedule.binder(s.transcript.hash_with(alg, message[..message.len() - offered.binders_len]))
+        if !quiqed.crypto.constant_time.equal(offered.binders[i], binder.as_slice()) {
+            refuse(quiqed.tls.messages.DECRYPT_ERROR)?
+        }
+        selected = .Some(i.to_u16())
+    }
     let exchanged = quiqed.tls.messages.respond(group, share, mut random)
     let .Some((own, shared)) = exchanged else { fail quiqed.tls.messages.alert(quiqed.tls.messages.ILLEGAL_PARAMETER) }
-    // The secrets of this flight go however it ends.
     defer std.mem.volatile_zero(mut shared)
     s.transcript.add(message)
     let bytes = [0u8; 32]
     random.fill(mut bytes)
     let answer = quiqed.tls.messages.KeyShare { group, key: own }
-    let hello = hello_of(bytes, offer.suite, quiqed.tls.messages.encode_server_share(answer))
+    let hello = hello_of(bytes, offer.suite, quiqed.tls.messages.encode_server_share(answer), selected)
     s.transcript.add(hello)
-    let schedule = quiqed.tls.schedule.Schedule.new(alg)
-    defer schedule.wipe()
     let secrets = schedule.handshake(shared, s.transcript.hash(alg))
     defer secrets.wipe()
 
@@ -347,28 +428,43 @@ priv fn Server.client_hello<R: quiqed.tls.signature.Random>(
     extensions.push(quiqed.tls.messages.Extension { kind: quiqed.tls.messages.QUIC_TRANSPORT_PARAMETERS, data: s.params.clone() })
     let flight: Vec<u8> = []
     s.put(mut flight, quiqed.tls.messages.ENCRYPTED_EXTENSIONS, quiqed.tls.messages.encode_encrypted_extensions(extensions))
-    let certificate = quiqed.tls.messages.Certificate { context: [], entries: [] }
-    for der in s.chain {
-        certificate.entries.push(quiqed.tls.messages.CertificateEntry { certificate: der.clone(), extensions: [] })
+    // A resumed handshake has no certificate: the PSK is the proof.
+    if taken.is_none() {
+        let certificate = quiqed.tls.messages.Certificate { context: [], entries: [] }
+        for der in s.chain {
+            certificate.entries.push(quiqed.tls.messages.CertificateEntry { certificate: der.clone(), extensions: [] })
+        }
+        let certificate = quiqed.tls.messages.encode_certificate(certificate)
+        if certificate.len() > quiqed.tls.messages.MAX_MESSAGE {
+            refuse(quiqed.tls.messages.INTERNAL_ERROR)?
+        }
+        s.put(mut flight, quiqed.tls.messages.CERTIFICATE, certificate)
+        let content = quiqed.tls.messages.server_signed_content(s.transcript.hash(alg).as_slice())
+        let .Some(scheme) = offer.scheme else { fail quiqed.tls.messages.alert(quiqed.tls.messages.INTERNAL_ERROR) }
+        let .Some(signature) = s.key.sign(scheme, content, mut random) else {
+            fail quiqed.tls.messages.alert(quiqed.tls.messages.INTERNAL_ERROR)
+        }
+        let proof = quiqed.tls.messages.CertificateVerify { scheme, signature }
+        s.put(mut flight, quiqed.tls.messages.CERTIFICATE_VERIFY, quiqed.tls.messages.encode_certificate_verify(proof))
     }
-    let certificate = quiqed.tls.messages.encode_certificate(certificate)
-    if certificate.len() > quiqed.tls.messages.MAX_MESSAGE {
-        refuse(quiqed.tls.messages.INTERNAL_ERROR)?
-    }
-    s.put(mut flight, quiqed.tls.messages.CERTIFICATE, certificate)
-    let content = quiqed.tls.messages.server_signed_content(s.transcript.hash(alg).as_slice())
-    let .Some(signature) = s.key.sign(offer.scheme, content, mut random) else {
-        fail quiqed.tls.messages.alert(quiqed.tls.messages.INTERNAL_ERROR)
-    }
-    // A connection signs once, so its copy of the key goes now.
+    // A connection signs once or never, so its copy of the key goes now.
     s.key.wipe()
-    let proof = quiqed.tls.messages.CertificateVerify { scheme: offer.scheme, signature }
-    s.put(mut flight, quiqed.tls.messages.CERTIFICATE_VERIFY, quiqed.tls.messages.encode_certificate_verify(proof))
     let mac = quiqed.tls.schedule.finished(alg, secrets.server, s.transcript.hash(alg))
     s.put(mut flight, quiqed.tls.messages.FINISHED, mac.as_slice())
     let application = schedule.application(s.transcript.hash(alg))
     defer application.wipe()
     s.expected = quiqed.tls.schedule.finished(alg, secrets.client, s.transcript.hash(alg))
+    s.resumed = taken.is_some()
+    s.suite = offer.suite
+    s.ticket_due = !s.tickets.is_empty() && offer.psk_dhe
+    if s.ticket_due {
+        // The client's Finished can only be this one, so the resumption master secret is known
+        // already and the master secret need not stay (RFC 8446, 4.6.1).
+        let theirs = quiqed.tls.messages.frame(quiqed.tls.messages.FINISHED, s.expected.as_slice())
+        s.resumption = schedule.resumption(s.transcript.hash_with(alg, theirs))
+    } else {
+        s.wipe_tickets()
+    }
 
     s.server_name = offer.server_name.clone()
     s.selected = .Some(offer.protocol.clone())
@@ -381,21 +477,65 @@ priv fn Server.client_hello<R: quiqed.tls.signature.Random>(
     out.push(.Install(.OneRtt, offer.suite, Box.new(application.clone())))
 }
 
-// A ServerHello or HelloRetryRequest; `share` is the data of its key_share.
-priv fn hello_of(random: [u8; 32], suite: quiqed.tls.schedule.Suite, move share: Vec<u8>) -> Vec<u8> {
+// One ticket, which also a resumed connection gets (docs/tls.md).
+priv fn Server.issue<R: quiqed.tls.signature.Random>(
+    mut s: Server,
+    mut random: R,
+    mut out: Vec<quiqed.tls.messages.Output>,
+) {
+    let salt = [0u8; 16]
+    random.fill(mut salt)
+    let add = [0u8; 4]
+    random.fill(mut add)
+    let age_add: u32 = 0
+    for byte in add {
+        age_add = (age_add << 8) | byte.to_u32()
+    }
+    let nonce: [u8; 1] = [0]
+    let ticket = quiqed.tls.resumption.Ticket {
+        suite: s.suite,
+        created: s.tickets[0].now,
+        age_add,
+        psk: quiqed.tls.schedule.ticket_secret(s.suite.hash(), s.resumption, nonce),
+    }
+    let sealed = quiqed.tls.resumption.seal(s.tickets[0].key, salt, ticket)
+    ticket.wipe()
+    let body = quiqed.tls.messages.encode_new_session_ticket(quiqed.tls.messages.NewSessionTicket {
+        lifetime: quiqed.tls.resumption.TICKET_LIFETIME,
+        age_add,
+        nonce: nonce[..].to_vec(),
+        ticket: sealed,
+        extensions: [],
+    })
+    out.push(.Send(.OneRtt, quiqed.tls.messages.frame(quiqed.tls.messages.NEW_SESSION_TICKET, body)))
+}
+
+// A ServerHello or HelloRetryRequest; `share` is the data of its key_share, `selected` the place
+// of the pre-shared key taken up.
+priv fn hello_of(
+    random: [u8; 32],
+    suite: quiqed.tls.schedule.Suite,
+    move share: Vec<u8>,
+    selected: Option<u16>,
+) -> Vec<u8> {
+    let extensions: Vec<quiqed.tls.messages.Extension> = [
+        quiqed.tls.messages.Extension { kind: quiqed.tls.messages.KEY_SHARE, data: share },
+        quiqed.tls.messages.Extension {
+            kind: quiqed.tls.messages.SUPPORTED_VERSIONS,
+            data: quiqed.tls.messages.encode_u16(quiqed.tls.messages.TLS_1_3),
+        },
+    ]
+    if selected is .Some(index) {
+        let data = quiqed.tls.messages.encode_u16(index)
+        extensions.push(quiqed.tls.messages.Extension { kind: quiqed.tls.messages.PRE_SHARED_KEY, data })
+    }
     let body = quiqed.tls.messages.encode_server_hello(quiqed.tls.messages.ServerHello {
         version: quiqed.tls.messages.LEGACY_VERSION,
         random,
         session_id: [],
         suite: suite.code(),
         compression: 0,
-        extensions: [
-            quiqed.tls.messages.Extension { kind: quiqed.tls.messages.KEY_SHARE, data: share },
-            quiqed.tls.messages.Extension {
-                kind: quiqed.tls.messages.SUPPORTED_VERSIONS,
-                data: quiqed.tls.messages.encode_u16(quiqed.tls.messages.TLS_1_3),
-            },
-        ],
+        extensions,
     })
     quiqed.tls.messages.frame(quiqed.tls.messages.SERVER_HELLO, body)
 }
@@ -407,8 +547,16 @@ priv fn Server.put(mut s: Server, mut flight: Vec<u8>, kind: u8, body: [u8]) {
     flight.push_bytes(message)
 }
 
+priv fn Server.wipe_tickets(mut s: Server) {
+    for i in 0..s.tickets.len() {
+        std.mem.volatile_zero(mut s.tickets[i].key)
+    }
+}
+
 /// Overwrites the secrets that are still held.
 pub fn Server.wipe(mut s: Server) {
     s.key.wipe()
     std.mem.volatile_zero(mut s.expected.bytes)
+    s.resumption.wipe()
+    s.wipe_tickets()
 }

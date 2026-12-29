@@ -1820,6 +1820,14 @@ def returning_server_cases():
     schemes = [*replaced(OFFERED, 13, u16list([0x0401])), MODES]
     yield from handshake("no scheme for the key and a good ticket", with_offer([good], [psk], schemes))
     yield from case("no scheme for the key and a ticket that is none", "128", (INITIAL, with_offer([junk], [psk], schemes)))
+    # What stands behind the client is settled before the key exchange is computed.
+    useless = [*replaced(OFFERED, 51, shares((0x001D, zeros))), MODES]
+    for name, expected, ticket_, damage, extensions in [
+        ("a good ticket", "12f", good, [], useless), ("a wrong binder", "133", good, [0], useless),
+        ("a ticket that is none", "12f", junk, [], useless), ("nor signature_algorithms", "16d", junk, [], without(useless, 13)),
+        ("no scheme for the key", "128", junk, [], replaced(useless, 13, u16list([0x0401]))),
+    ]:
+        yield from case(f"a share of zeros, {name}", expected, (INITIAL, with_offer([ticket_], [psk], extensions, damage=damage)))
     yield from case("no modes", "16d", (INITIAL, with_offer([good], [psk], OFFERED)))
     yield from handshake("early_data", with_offer([good], [psk], [*OFFERED, MODES, (42, b"")]))
     yield from case("another extension behind the offer", "12f", (INITIAL, client_hello(
@@ -1844,6 +1852,10 @@ def returning_server_cases():
     request = written(server((INITIAL, first), tickets=TICKETS), 1)
     before = first_of_a_retry(first) + (request[0][1] if request else b"")
     yield from handshake("after a retry, an offer that was not there before", first, with_offer([good], [psk], sharing, before))
+    # Whether signature_algorithms may be missing shows only once a ServerHello is due.
+    first, again = [with_offer([junk], [psk], without(extensions, 13)) for extensions in [asking, sharing]]
+    yield from case("no signature_algorithms and a ticket that is none, before a retry", "waiting", (INITIAL, first))
+    yield from case("no signature_algorithms and a ticket that is none, after a retry", "16d", (INITIAL, first), (INITIAL, again))
 
     # -- the ticket goes out for a Finished that holds, and only then
     hello = with_offer([good], [psk])

@@ -124,8 +124,8 @@ impl<R: Random> Tls<R> {                                        // Cryptoを実�
 
 - 差し出されたものは、`tickets`がなくても形を確かめる: `psk_key_exchange_modes`がなければ`missing_extension`、名前とbinderの数が違えば`illegal_parameter`。
 - 使うのは、`psk_dhe_ke`を許す相手の、最初の4つの名前のうち、次をすべて満たす最初のもの: 自分の鍵で開く、作ってから1日を過ぎていない、選んだスイートと同じハッシュ。なければ普通のハンドシェイクをする。スイート、鍵交換、ALPNの選び方は、再開でも変わらない。
-- binderは、`ServerHello`を返す直前に確かめる。合わなければ`decrypt_error`（4.2.11）。`HelloRetryRequest`を返すときは確かめない。
-- `pre_shared_key`があるときの`signature_algorithms`は、再開するなら要らない（9.2）。再開しないことになってから、なければ`missing_extension`、合うものがなければ`handshake_failure`にする。
+- binderは、`ServerHello`を返すことに決めてから、鍵交換の計算より前に確かめる。合わなければ`decrypt_error`（4.2.11）。`HelloRetryRequest`を返すときは確かめない。
+- `pre_shared_key`があるときの`signature_algorithms`は、再開するなら要らない（9.2）。再開しないことになってから、鍵交換の計算より前に、なければ`missing_extension`、合うものがなければ`handshake_failure`にする。`HelloRetryRequest`を返すときは、まだ決めない。
 - 再開したら、`EncryptedExtensions`の次に`Finished`を送る。証明書は送らない。
 - クライアントの`Finished`が合ったら、`psk_dhe_ke`を許す相手に、`NewSessionTicket`を1つ、1-RTTで送る。再開した接続でも送る。`ticket_lifetime`は86,400秒、`ticket_nonce`は1バイトの0、拡張はない。乱数は、`salt`の16バイト、`ticket_age_add`の4バイト（ビッグエンディアン）の順に、2回に分けて引く。
 

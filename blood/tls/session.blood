@@ -11,6 +11,8 @@ pub struct ClientConfig {
     pub alpn: Vec<Vec<u8>>
     /// Seconds since 1970.
     pub now: u64
+    /// A session of an earlier connection, and the milliseconds since its ticket came.
+    pub session: Option<(Session, u64)>
 }
 
 pub struct ServerConfig {
@@ -20,6 +22,33 @@ pub struct ServerConfig {
     pub key: quiqed.tls.signature.SigningKey
     /// Application protocols, the preferred first.
     pub alpn: Vec<Vec<u8>>
+    /// Without them no ticket is given out and none is taken.
+    pub tickets: Option<Tickets>
+}
+
+/// What a client keeps of a connection to resume it. Using one only once keeps a watcher from
+/// seeing that two connections are of the same client (RFC 8446, C.4).
+pub struct Session {
+    pub suite: quiqed.tls.schedule.Suite
+    /// The pre-shared key.
+    pub secret: quiqed.crypto.hash.Digest
+    pub ticket: Vec<u8>
+    pub age_add: u32
+    /// Seconds.
+    pub lifetime: u32
+    /// The certificates that proved the server, checked again before the session is offered.
+    pub chain: Vec<Vec<u8>>
+}
+
+pub fn Session.wipe(mut s: Session) {
+    s.secret.wipe()
+}
+
+/// The key that seals the tickets of a server, to be guarded like its private key, and the time
+/// in milliseconds since 1970.
+pub struct Tickets {
+    pub key: [u8; 32]
+    pub now: u64
 }
 
 pub struct Tls<R> {
@@ -135,6 +164,22 @@ pub fn Tls.alpn<R: quiqed.tls.signature.Random>(s: Tls<R>) -> Option<Vec<u8>> {
 /// On a server, the name the client asked for.
 pub fn Tls.server_name<R: quiqed.tls.signature.Random>(s: Tls<R>) -> Option<Vec<u8>> {
     if s.server.is_empty() || s.failure.is_some() { .None } else { s.server[0].server_name.clone() }
+}
+
+/// Whether the peers proved themselves by the key of an earlier connection instead of a
+/// certificate.
+pub fn Tls.resumed<R: quiqed.tls.signature.Random>(s: Tls<R>) -> bool {
+    if s.failure.is_some() {
+        return false
+    }
+    if s.client.is_empty() { s.server[0].resumed } else { s.client[0].resumed }
+}
+
+/// On a client, the next session that the server's tickets have made, the oldest first. Those not
+/// taken go with `wipe`.
+pub fn Tls.session<R: quiqed.tls.signature.Random>(mut s: Tls<R>) -> Option<Session> {
+    // A failure has wiped them already.
+    if s.client.is_empty() { .None } else { s.client[0].next_session() }
 }
 
 priv fn Tls.level<R: quiqed.tls.signature.Random>(s: Tls<R>) -> quiqed.engine.crypto.Level {

@@ -21,6 +21,9 @@ pub struct Caller {
     application: quiqed.tls.schedule.Secrets
     /// The key type of the server (quiqed.tls.session.KEYS), by which its proof is checked.
     key: u64
+    /// The pre-shared key offered, empty for none, and which of the binders are made right.
+    psk: Vec<u8>
+    right: Vec<u64>
 }
 
 pub fn ext(kind: u16, move data: Vec<u8>) -> quiqed.tls.messages.Extension {
@@ -78,6 +81,8 @@ pub fn Caller.new(key: u64) -> Caller {
         secrets: quiqed.tls.schedule.Secrets { client: empty, server: empty },
         application: quiqed.tls.schedule.Secrets { client: empty, server: empty },
         key,
+        psk: [],
+        right: [],
     }
     caller.offer([0x11ec, 0x001d])
     caller
@@ -158,8 +163,29 @@ pub fn Caller.send(mut c: Caller) -> Vec<u8> {
         extensions: copy,
     })
     let message = framed(1, body)
+    c.bind(mut message)
     c.transcript.push_bytes(message)
     message
+}
+
+// Writes the binders that are to be right, over the message up to the list of them.
+priv fn Caller.bind(c: Caller, mut message: Vec<u8>) {
+    if c.psk.is_empty() {
+        return
+    }
+    let .Some(data) = quiqed.tls.messages.find(c.hello.extensions, 41) else { return }
+    let .Some(offer) = quiqed.tls.resumption.decode_offer(data) else { assert false }
+    let len = c.psk.len()
+    let list = 2 + offer.binders.len() * (1 + len)
+    let content = c.transcript.clone()
+    content.push_bytes(message[..message.len() - list])
+    let binder = quiqed.tls.client.binder_of(c.psk, content)
+    for i in c.right {
+        let at = message.len() - list + 2 + i * (1 + len) + 1
+        for j in 0..len {
+            message[at + j] = binder[j]
+        }
+    }
 }
 
 pub fn framed(kind: u8, body: [u8]) -> Vec<u8> {
@@ -210,6 +236,8 @@ pub struct Flight {
     pub scheme: u16
     pub protocol: Vec<u8>
     pub params: Vec<u8>
+    /// The pre-shared key that the server took up.
+    pub selected: Option<u16>
 }
 
 priv fn split(bytes: [u8]) -> Vec<Vec<u8>> {
@@ -232,19 +260,35 @@ pub fn Caller.reads(mut c: Caller, initial: [u8], handshake: [u8]) -> Option<Fli
     }
     let decoded = try { Option.Some(quiqed.tls.messages.decode_server_hello(initial[4..])?) } catch { _ => .None }
     let hello = decoded?
+    let selected: Option<u16> = .None
+    if quiqed.tls.messages.find(hello.extensions, 41) is .Some(data) {
+        selected = .Some(quiqed.tls.messages.decode_u16(data)?)
+    }
+    let extensions_due: u64 = if selected.is_some() { 3 } else { 2 }
     if hello.version != 0x0303 || hello.is_retry() || !hello.session_id.is_empty() || hello.compression != 0
-        || hello.extensions.len() != 2 || quiqed.tls.messages.find(hello.extensions, 43) != .Some([3u8, 4]) {
+        || hello.extensions.len() != extensions_due
+        || quiqed.tls.messages.find(hello.extensions, 43) != .Some([3u8, 4]) {
         return .None
     }
     c.suite = quiqed.tls.schedule.Suite.from_code(hello.suite)?
     let share = quiqed.tls.messages.decode_server_share(quiqed.tls.messages.find(hello.extensions, 51)?)?
     let shared = c.agree(share.group, share.key)?
     c.transcript.push_bytes(initial)
-    c.schedule = quiqed.tls.schedule.Schedule.new(c.suite.hash())
+    c.schedule = if selected.is_some() {
+        quiqed.tls.schedule.Schedule.resuming(c.suite.hash(), c.psk)
+    } else {
+        quiqed.tls.schedule.Schedule.new(c.suite.hash())
+    }
     c.secrets = c.schedule.handshake(shared, c.hash())
 
     let messages = split(handshake)
-    if messages.len() != 4 || messages[0][0] != 8 || messages[1][0] != 11 || messages[2][0] != 15 || messages[3][0] != 20 {
+    // A resumed server sends no certificate and no proof with one.
+    let kinds: Vec<u8> = []
+    for message in messages {
+        kinds.push(message[0])
+    }
+    let due: Vec<u8> = if selected.is_some() { [8, 20] } else { [8, 11, 15, 20] }
+    if kinds != due {
         return .None
     }
     let encrypted = try { Option.Some(quiqed.tls.messages.decode_encrypted_extensions(messages[0][4..])?) } catch { _ => .None }
@@ -259,40 +303,47 @@ pub fn Caller.reads(mut c: Caller, initial: [u8], handshake: [u8]) -> Option<Fli
     let params = quiqed.tls.messages.find(extensions, 0x39)?
     c.transcript.push_bytes(messages[0])
 
-    // An empty context and the one certificate, without extensions (RFC 8446, 4.4.2).
-    let der = quiqed.tls.session.certificate_of(c.key)
-    let n = der.len()
-    let certificate: Vec<u8> = [0, ((n + 5) >> 16).to_u8(), ((n + 5) >> 8).to_u8(), (n + 5).to_u8(), (n >> 16).to_u8(), (n >> 8).to_u8(), n.to_u8()]
-    certificate.push_bytes(der)
-    certificate.push_bytes([0, 0])
-    if messages[1] != framed(11, certificate) {
-        return .None
-    }
-    c.transcript.push_bytes(messages[1])
+    let scheme: u16 = 0
+    if selected.is_none() {
+        // An empty context and the one certificate, without extensions (RFC 8446, 4.4.2).
+        let der = quiqed.tls.session.certificate_of(c.key)
+        let n = der.len()
+        let certificate: Vec<u8> = [
+            0, ((n + 5) >> 16).to_u8(), ((n + 5) >> 8).to_u8(), (n + 5).to_u8(),
+            (n >> 16).to_u8(), (n >> 8).to_u8(), n.to_u8(),
+        ]
+        certificate.push_bytes(der)
+        certificate.push_bytes([0, 0])
+        if messages[1] != framed(11, certificate) {
+            return .None
+        }
+        c.transcript.push_bytes(messages[1])
 
-    let proof = messages[2][4..]
-    if proof.len() < 4 {
-        return .None
+        let proof = messages[2][4..]
+        if proof.len() < 4 {
+            return .None
+        }
+        scheme = (proof[0].to_u16() << 8) | proof[1].to_u16()
+        let content: Vec<u8> = Vec.filled(64, 0x20u8)
+        content.push_bytes(b"TLS 1.3, server CertificateVerify")
+        content.push(0)
+        let hash = c.hash()
+        content.push_bytes(hash.as_slice())
+        let public = quiqed.tls.session.key_of(c.key).public_key()
+        if !public.verify(scheme, content, proof[4..]) {
+            return .None
+        }
+        c.transcript.push_bytes(messages[2])
     }
-    let scheme = (proof[0].to_u16() << 8) | proof[1].to_u16()
-    let content: Vec<u8> = Vec.filled(64, 0x20u8)
-    content.push_bytes(b"TLS 1.3, server CertificateVerify")
-    content.push(0)
-    let hash = c.hash()
-    content.push_bytes(hash.as_slice())
-    let public = quiqed.tls.session.key_of(c.key).public_key()
-    if !public.verify(scheme, content, proof[4..]) {
-        return .None
-    }
-    c.transcript.push_bytes(messages[2])
 
     let mac = quiqed.tls.schedule.finished(c.suite.hash(), c.secrets.server, c.hash())
-    if messages[3] != framed(20, mac.as_slice()) {
+    let last = messages[messages.len() - 1]
+    if last != framed(20, mac.as_slice()) {
         return .None
     }
-    c.transcript.push_bytes(messages[3])
+    c.transcript.push_bytes(last)
     c.application = c.schedule.application(c.hash())
-    .Some(Flight { group: share.group, suite: c.suite, scheme, protocol: protocols[0].clone(), params })
+    .Some(Flight { group: share.group, suite: c.suite, scheme, protocol: protocols[0].clone(), params, selected })
 }
 
 /// The same, with the secrets that the server installs between the messages.
@@ -741,4 +792,262 @@ test "the server's copy of its key goes once it has signed, and with a server th
     let r = Call.start(quiqed.tls.messages.Choices.all(), 3)
     r.server.wipe()
     assert r.server.key.sign(0x0804, b"", mut r.source).is_none()
+}
+
+// ---------------------------------------------------------------------------
+// Resumption
+// ---------------------------------------------------------------------------
+
+priv const NOW_MS: u64 = 1798588800 * 1000
+
+// A ticket under the key of `byte`, whose PSK the puppet knows: 0x42 over the length of the hash.
+priv fn sealed(byte: u8, suite: quiqed.tls.schedule.Suite, created: u64) -> Vec<u8> {
+    let ticket = quiqed.tls.resumption.Ticket {
+        suite,
+        created,
+        age_add: 7,
+        psk: quiqed.tls.schedule.digest_of(Vec.filled(suite.hash().len(), 0x42u8)),
+    }
+    quiqed.tls.resumption.seal([byte; 32], [3; 16], ticket)
+}
+
+priv fn good() -> Vec<u8> {
+    sealed(1, .Aes128GcmSha256, NOW_MS)
+}
+
+priv fn junk() -> Vec<u8> {
+    sealed(2, .Aes128GcmSha256, NOW_MS)
+}
+
+// An offer of these tickets with a binder of zeros for each.
+priv fn offer_of(identities: [Vec<u8>], binders: u64) -> Vec<u8> {
+    let names: Vec<u8> = []
+    for identity in identities {
+        names.push_bytes([(identity.len() >> 8).to_u8(), identity.len().to_u8()])
+        names.push_bytes(identity.view_of())
+        names.push_bytes([0, 0, 0, 0])
+    }
+    let out: Vec<u8> = [(names.len() >> 8).to_u8(), names.len().to_u8()]
+    out.push_bytes(names.view_of())
+    out.push_bytes([0, (binders * 33).to_u8()])
+    for _ in 0..binders {
+        out.push(32)
+        out.push_bytes(Vec.filled(32, 0u8))
+    }
+    out
+}
+
+// The offer of these, with the binders at `right` made with the key.
+priv fn Caller.resume(mut c: Caller, identities: [Vec<u8>], move right: Vec<u64>) {
+    c.set(45, .Some([1, 1]))
+    c.set(41, .Some(offer_of(identities, identities.len())))
+    c.psk = Vec.filled(32, 0x42u8)
+    c.right = right
+    c.hello.suites = [0x1301]
+}
+
+priv fn Call.ticketing() -> Call {
+    let config = quiqed.tls.session.server_config(0)
+    config.tickets = .Some(quiqed.tls.session.Tickets { key: [1; 32], now: NOW_MS })
+    let server = Server.new(config, quiqed.tls.messages.Choices.all(), std.bytes.of_str("server params"))
+    Call { server, source: quiqed.tls.session.Dice.new(1), caller: Caller.new(0), out: [] }
+}
+
+// Sends the ClientHello, checks the flight and ends the handshake: which key was taken up, with
+// what the server sends after the client's Finished left in `out`.
+priv fn Call.resumes(mut r: Call) -> Option<Option<u16>> {
+    if r.hello() != 0 || r.server.state != .Finished {
+        return .None
+    }
+    let flight = r.caller.hears(r.out)?
+    if r.server.resumed != flight.selected.is_some() {
+        return .None
+    }
+    let finished = r.caller.finished()
+    if r.give(finished) != 0 || r.server.state != .Connected {
+        return .None
+    }
+    r.caller.transcript.push_bytes(finished)
+    .Some(flight.selected)
+}
+
+// The one NewSessionTicket that the server sent.
+priv fn ticket_of(out: [quiqed.tls.messages.Output]) -> Option<quiqed.tls.messages.NewSessionTicket> {
+    if out.len() != 1 {
+        return .None
+    }
+    let found: Option<quiqed.tls.messages.NewSessionTicket> = .None
+    if out[0] is .Send(level, message) && level == .OneRtt && message[0] == 4 {
+        found = try { Option.Some(quiqed.tls.messages.decode_new_session_ticket(message[4..])?) } catch { _ => .None }
+    }
+    found
+}
+
+test "a ticket is taken up, and another one follows the client's Finished" {
+    for resumed in [false, true] {
+        let r = Call.ticketing()
+        r.caller.resume([if resumed { good() } else { junk() }], [0])
+        let .Some(selected) = r.resumes() else { assert false }
+        assert selected == if resumed { Option.Some(0u16) } else { Option.None }
+        // Signed or not, the copy of the certificate's key has gone.
+        assert r.server.key.sign(0x0403, b"", mut r.source).is_none()
+        let .Some(ticket) = ticket_of(r.out) else { assert false }
+        assert ticket.lifetime == 86400 && ticket.nonce == [0u8] && ticket.extensions.is_empty()
+        let .Some(held) = quiqed.tls.resumption.open([1; 32], ticket.ticket) else { assert false }
+        assert held.suite == .Aes128GcmSha256 && held.created == NOW_MS && held.age_add == ticket.age_add
+        let resumption = r.caller.schedule.resumption(r.caller.hash())
+        let psk = quiqed.tls.schedule.ticket_secret(.Sha256, resumption, [0])
+        assert held.psk.as_slice() == psk.as_slice()
+        assert r.server.resumption.bytes == [0; 64] && r.server.tickets[0].key == [0; 32]
+    }
+}
+
+// Random bytes that note how many were asked for each time.
+priv struct Counted {
+    dice: quiqed.tls.session.Dice
+    sizes: Vec<u64>
+}
+
+impl quiqed.tls.signature.Random for Counted {
+    fn fill(mut c: Counted, mut out: [u8]) {
+        c.sizes.push(out.len())
+        quiqed.tls.signature.Random.fill(mut c.dice, mut out)
+    }
+}
+
+test "the salt of 16 bytes and then ticket_age_add are drawn" {
+    let r = Call.ticketing()
+    r.caller.resume([good()], [0])
+    assert r.hello() == 0 && r.caller.hears(r.out).is_some()
+    let finished = r.caller.finished()
+    let random = Counted { dice: quiqed.tls.session.Dice.new(5), sizes: [] }
+    let out: Vec<quiqed.tls.messages.Output> = []
+    let ok = try { r.server.receive(finished, mut random, mut out)?; true } catch { _ => false }
+    assert ok && random.sizes == [16u64, 4]
+    let same = quiqed.tls.session.Dice.new(5)
+    let drawn = [0u8; 20]
+    quiqed.tls.signature.Random.fill(mut same, mut drawn)
+    let .Some(ticket) = ticket_of(out) else { assert false }
+    assert ticket.ticket[..16] == drawn[..16]
+    let age_add = (drawn[16].to_u32() << 24) | (drawn[17].to_u32() << 16)
+        | (drawn[18].to_u32() << 8) | drawn[19].to_u32()
+    assert ticket.age_add == age_add
+}
+
+// Which of these the server takes up, the binders all being right; the outer `.None` if the
+// handshake does not finish.
+priv fn taken(identities: [Vec<u8>]) -> Option<Option<u16>> {
+    let r = Call.ticketing()
+    let right: Vec<u64> = []
+    for i in 0..identities.len() {
+        right.push(i)
+    }
+    r.caller.resume(identities, move right)
+    r.resumes()
+}
+
+test "the first of the first four tickets that opens, is fresh and of the hash is taken" {
+    assert taken([good()]) == .Some(.Some(0))
+    assert taken([good(), good()]) == .Some(.Some(0))
+    assert taken([junk(), good()]) == .Some(.Some(1))
+    assert taken([junk(), junk(), junk(), good()]) == .Some(.Some(3))
+    assert taken([junk(), junk(), junk(), junk(), good()]) == .Some(.None)
+    assert taken([sealed(1, .Aes128GcmSha256, NOW_MS - 86_400_000)]) == .Some(.Some(0))
+    assert taken([sealed(1, .Aes128GcmSha256, NOW_MS - 86_400_001)]) == .Some(.None)
+    assert taken([sealed(1, .Aes128GcmSha256, NOW_MS + 60_000)]) == .Some(.Some(0))
+    assert taken([sealed(1, .ChaCha20Poly1305Sha256, NOW_MS)]) == .Some(.Some(0))
+    assert taken([sealed(1, .Aes256GcmSha384, NOW_MS)]) == .Some(.None)
+    assert taken([sealed(1, .Aes256GcmSha384, NOW_MS), good()]) == .Some(.Some(1))
+}
+
+test "only the binder of the ticket taken is checked, and a wrong one is refused" {
+    let r = Call.ticketing()
+    r.caller.resume([junk(), good()], [1])
+    assert r.resumes() == .Some(.Some(1))
+    let r = Call.ticketing()
+    r.caller.resume([junk(), good()], [0])
+    assert r.hello() == alert(51)
+    let r = Call.ticketing()
+    r.caller.resume([good()], [])
+    assert r.hello() == alert(51)
+    // A binder of the wrong length is a wrong one.
+    let r = Call.ticketing()
+    let long: Vec<u8> = offer_of([good()], 0)
+    long[long.len() - 1] = 34
+    long.push(33)
+    long.push_bytes(Vec.filled(33, 0u8))
+    r.caller.set(45, .Some([1, 1]))
+    r.caller.set(41, .Some(long))
+    assert r.hello() == alert(51)
+}
+
+test "without psk_dhe_ke, or without keys for tickets, nothing is taken and no ticket given" {
+    let r = Call.ticketing()
+    r.caller.resume([good()], [0])
+    r.caller.set(45, .Some([1, 0]))
+    assert r.resumes() == .Some(.None) && r.out.is_empty()
+    // Neither does a client that names no mode.
+    let r = Call.ticketing()
+    assert r.resumes() == .Some(.None) && r.out.is_empty()
+    let r = Call.plain()
+    r.caller.resume([good()], [0])
+    assert r.resumes() == .Some(.None) && r.out.is_empty()
+}
+
+test "names and binders are as many, with a server without tickets too" {
+    for (names, binders) in [(2u64, 1u64), (1, 2)] {
+        let identities: Vec<Vec<u8>> = []
+        for _ in 0..names {
+            identities.push(good())
+        }
+        assert with_psk([1, 1], offer_of(identities, binders)) == alert(47)
+    }
+}
+
+// The first ClientHello of a server that resumes, without signature_algorithms or with these.
+priv fn signed_by(move ticket: Vec<u8>, move schemes: Option<Vec<u8>>) -> u64 {
+    let r = Call.ticketing()
+    r.caller.resume([ticket], [0])
+    r.caller.set(13, schemes)
+    r.hello()
+}
+
+test "signature_algorithms is needed only when nothing is taken up" {
+    assert signed_by(good(), .None) == 0
+    assert signed_by(good(), .Some(numbers([0x0503]))) == 0
+    assert signed_by(junk(), .None) == alert(109)
+    assert signed_by(junk(), .Some(numbers([0x0503]))) == alert(40)
+    // What is there is read all the same.
+    assert signed_by(good(), .Some([0, 1, 1])) == alert(50)
+    assert changed({ c =>
+        c.resume([good()], [0])
+        c.set(13, .None)
+    }) == alert(109)
+}
+
+test "after a HelloRetryRequest the binder covers it, and the first one is not checked" {
+    for right in [true, false] {
+        let r = Call.ticketing()
+        r.caller.resume([good()], [])
+        r.caller.offer([0x001d])
+        assert r.asked(0x11ec)
+        r.caller.offer([0x11ec])
+        if right {
+            r.caller.right = [0]
+            assert r.resumes() == .Some(.Some(0))
+        } else {
+            assert r.hello() == alert(51)
+        }
+    }
+}
+
+test "what a server holds of resumption is overwritten" {
+    let r = Call.ticketing()
+    r.caller.resume([good()], [0])
+    assert r.hello() == 0
+    // A resumed connection never signs, so the key's copy is not waited for.
+    assert r.server.resumed && r.server.key.sign(0x0403, b"", mut r.source).is_none()
+    assert r.server.resumption.bytes != [0; 64] && r.server.tickets[0].key != [0; 32]
+    r.server.wipe()
+    assert r.server.resumption.bytes == [0; 64] && r.server.tickets[0].key == [0; 32]
 }
