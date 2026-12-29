@@ -2226,6 +2226,32 @@ fn what_was_taken_over_is_kept_for_the_fast_path() {
     assert!(full_packets(&mut p.client, now.max(ready), 1) == 0);
 }
 
+// Only data is taken over. A frame that every path may send would go back to the slow one again and
+// again. One that shares its packet with data is sent once more, as the packet is given up.
+fn control_frames_are_not_taken_over() {
+    for with_data in [false, true] {
+        let (mut p, now) = one_slow_transfer();
+        p.client.paths.get_mut(&1).unwrap().suspect = true;
+        assert!(p.client.streams().reset(2, 0).is_ok());
+        if with_data {
+            let id = p.client.streams().open(Dir::Uni).unwrap();
+            assert!(p.client.streams().write(id, &[7; 100]) == Ok(100));
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        while p.client.transmit(now, &mut buf).is_some() {}
+        let fast = p.client.paths.get_mut(&1).unwrap();
+        fast.suspect = false;
+        fast.pacer
+            .on_sent(1 << 30, now, fast.congestion.window, fast.rtt.smoothed);
+        let mut sent = Vec::new();
+        while let Some(route) = p.client.transmit(now, &mut buf) {
+            sent.push(route);
+        }
+        assert!(sent == vec![0; with_data as usize], "{} packets", sent.len());
+        assert!(p.client.streams().waiting() == 100 * with_data as u64);
+    }
+}
+
 // one-way delay in us, bytes per second, longest queue in us, losses per thousand
 type Way = (u64, u64, u64, u64);
 
@@ -2398,6 +2424,7 @@ fn main() {
     a_free_fast_path_takes_over_what_a_slow_one_brings_later();
     a_held_fast_path_takes_over_and_wakes();
     what_was_taken_over_is_kept_for_the_fast_path();
+    control_frames_are_not_taken_over();
     an_ack_for_a_path_never_used();
     control_frames_pass_a_transfer();
     closing_a_dead_path_is_no_delay();
