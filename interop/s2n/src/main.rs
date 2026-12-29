@@ -69,9 +69,11 @@ async fn server(listen: SocketAddr, certificate: &str, key: &str) -> Result<()> 
     std::process::exit(0)
 }
 
-/// What the builder of s2n-quic makes, but it resumes only when asked to, for which the builder has no setting.
+/// What the builder of s2n-quic makes, but every connection is the first to its server, as in the other programs. The
+/// builder has no setting for that. s2n-quic resumes no session anyway: it drops the TLS state after the handshake. But
+/// rustls would remember which key exchange the server took, and offer only that one from then on.
 #[allow(deprecated)]
-fn tls_client(root: &str, resume: bool) -> Result<rustls::Client> {
+fn tls_client(root: &str) -> Result<rustls::Client> {
     use rustls::rustls::{client::Resumption, crypto, pki_types::CertificateDer, version::TLS13, ClientConfig, RootCertStore};
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(std::fs::read(root)?))?;
@@ -84,14 +86,12 @@ fn tls_client(root: &str, resume: bool) -> Result<rustls::Client> {
         .with_root_certificates(roots)
         .with_no_client_auth();
     config.alpn_protocols = vec![ALPN.to_vec()];
-    if !resume {
-        config.resumption = Resumption::disabled();
-    }
+    config.resumption = Resumption::disabled();
     Ok(rustls::Client::new(config))
 }
 
-async fn client(server: SocketAddr, name: &str, root: &str, streams: usize, size: usize, times: usize, resume: bool) -> Result<()> {
-    let tls = tls_client(root, resume)?;
+async fn client(server: SocketAddr, name: &str, root: &str, streams: usize, size: usize, times: usize) -> Result<()> {
+    let tls = tls_client(root)?;
     let mut client = Client::builder().with_tls(tls)?.with_io("127.0.0.1:0")?.start()?;
     let block = Arc::new(pattern());
     let start = Instant::now();
@@ -141,18 +141,14 @@ async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = async {
-        let (args, resume) = match args[..] {
-            [ref rest @ .., "--resume"] => (rest, true),
-            _ => (&args[..], false),
-        };
-        let (args, times) = match *args {
+        let (args, times) = match args[..] {
             [ref rest @ .., "--times", n] => (rest, n.parse()?),
-            _ => (args, 1),
+            _ => (&args[..], 1),
         };
         match *args {
             ["server", listen, certificate, key] => server(listen.parse()?, certificate, key).await,
             ["client", address, name, root, streams, size] => {
-                client(address.parse()?, name, root, streams.parse()?, size.parse()?, times, resume).await
+                client(address.parse()?, name, root, streams.parse()?, size.parse()?, times).await
             }
             _ => Err("wrong arguments, see docs/endpoint.md".into()),
         }
