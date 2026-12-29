@@ -230,11 +230,13 @@ class Server:
 
     def close(self):
         try:
-            _, errors = self.process.communicate(timeout=10)
+            # It takes a tenth of a second, but on a very busy computer two took more than 10 s.
+            _, errors = self.process.communicate(timeout=TIMEOUT)
         except subprocess.TimeoutExpired:
+            state = "goes on" if self.process.poll() is None else "is gone, but its output stays open"
             self.process.kill()
             self.process.communicate()
-            raise RuntimeError("the server does not end when its input ends")
+            raise RuntimeError(f"{TIMEOUT} s after its input ended the server {state}")
         if self.process.returncode:
             raise RuntimeError(f"the server ended with {self.process.returncode}: {errors[-500:]}")
 
