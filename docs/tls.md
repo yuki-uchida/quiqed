@@ -97,7 +97,7 @@ impl<R: Random> Tls<R> {                                        // Cryptoを実�
     // client_withとserver_withは、使う暗号スイートと鍵交換をChoicesで絞る
     pub fn alpn(&self) -> Option<&[u8]>;                        // 決まったもの
     pub fn server_name(&self) -> Option<&[u8]>;                 // サーバー側: 相手が求めた名前
-    pub fn resumed(&self) -> bool;                              // 証明書の代わりに前の接続の鍵で確かめたか
+    pub fn resumed(&self) -> bool;                              // 証明書の代わりに前の接続の鍵で確かめたか。ハンドシェイクが終わるまでは偽
     pub fn session(&mut self) -> Option<Session>;               // クライアント側: 届いたもの。古い順に1つずつ
 }
 ```
