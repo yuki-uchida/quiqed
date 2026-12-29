@@ -655,7 +655,7 @@ def check_offer(message, before, session, age):
 
 def usable(session, age, name, now, suites):
     """docs/tls.md: when a client offers its session."""
-    return (age <= min(session.lifetime, 7 * 86400) * 1000 and len(session.ticket) <= 1 << 14
+    return (age <= min(session.lifetime, 7 * 86400) * 1000 and 0 < len(session.ticket) <= 1 << 14
             and HASHES[session.suite] in [HASHES[suite] for suite in suites]
             and session.chain in [(LEAF,), DEEP] and name == NAME and abs(now - NOW) <= 86400)
 
@@ -1637,6 +1637,7 @@ def returning_client_cases():
         ("a week old", SESSION._replace(lifetime=2**32 - 1), week), ("more than a week old", SESSION._replace(lifetime=2**32 - 1), week + 1),
         ("of a second", SESSION._replace(lifetime=1), 1000), ("of a second, too old", SESSION._replace(lifetime=1), 1001),
         ("whose age wraps", SESSION._replace(age_add=2**32 - 1), 1), ("without anything added", SESSION._replace(age_add=0), 12345),
+        ("with an empty ticket", SESSION._replace(ticket=b""), 0),
         ("with a ticket of 16 KiB", SESSION._replace(ticket=bytes(1 << 14)), 0),
         ("with a ticket above 16 KiB", SESSION._replace(ticket=bytes((1 << 14) + 1)), 0),
         ("with a chain of two", SESSION._replace(chain=DEEP), 0), ("without a certificate", SESSION._replace(chain=()), 0),
@@ -1659,7 +1660,7 @@ def returning_client_cases():
     for name, expected, extensions in [
         ("the second of one", "12f", share + [(41, u16(1))]), ("a number of one byte", "132", share + [(41, b"\0")]),
         ("a number of three bytes", "132", share + [(41, bytes(3))]), ("no number", "132", share + [(41, b"")]),
-        ("two numbers", "refused", share + [(41, u16(0))] * 2), ("no key_share", "refused", [share[0], (41, u16(0))]),
+        ("two numbers", "refused", share + [(41, u16(0))] * 2), ("no key_share", "12f", [share[0], (41, u16(0))]),
         ("the number first", "waiting", [(41, u16(0))] + share), ("the modes", "12f", share + [(41, u16(0)), (45, v8(b"\1"))]),
     ]:
         yield from case(f"an answer with {name}", expected, (INITIAL, server_hello(extensions)))

@@ -37,7 +37,8 @@ def serve(lie):
 
 
 def fetch(lie, address, name, root, streams, size, *more):
-    total = int(streams) * int(size)
+    options = [more[i:i + 2] for i in range(0, len(more), 2)]
+    total = int(streams) * int(size) * int(dict(option for option in options if len(option) == 2).get("--times", 1))
     host, port = address.rsplit(":", 1)
     wrong = name != "localhost" or root.endswith("stranger.der")
     if lie == "crash" and wrong:
@@ -54,7 +55,7 @@ def fetch(lie, address, name, root, streams, size, *more):
         except socket.timeout:
             pass  # The case with losses.
     if lie == "one-line":
-        for local in more[1::2]:
+        for local in [option[1] for option in options if option[0] == "--local"]:
             other = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             other.bind((local.rsplit(":", 1)[0], 0))
             other.sendto(b"0", (host, int(port)))
