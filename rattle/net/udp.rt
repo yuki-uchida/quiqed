@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::Instant;
 
 use super::endpoint::{Address, Endpoint};
-use super::segments::Cut;
+use super::segments::{widen, Cut};
 use super::wait::wait;
 use crate::engine::crypto::Crypto;
 
@@ -15,6 +15,7 @@ const BATCH: usize = 256;
 const LONG: usize = 1200;
 // The most that one call sends, which is what a UDP datagram could hold over IPv4.
 const RUN: usize = 65507;
+
 struct Socket {
     udp: UdpSocket,
     ipv4: bool,
@@ -67,6 +68,8 @@ impl<C: Crypto> Driver<C> {
         let udp = UdpSocket::bind(address)?;
         let ipv4 = udp.local_addr()?.is_ipv4();
         udp.set_nonblocking(true)?;
+        // Without the room it works too, only slower.
+        widen(&udp);
         let number = self.sockets.len() as u32;
         self.sockets.push(Socket {
             udp,
@@ -95,26 +98,28 @@ impl<C: Crypto> Driver<C> {
 
     // Waits until a datagram arrives, a timer is due or `until` comes, then handles what
     // arrived and sends what there is to send. It does not wait while the application has events
-    // to read.
+    // to read. When a socket fails, the others and the timers still get their turn before the error is
+    // returned, so an application may go on with the paths that are left.
     pub fn step(&mut self, until: u64) -> io::Result<()> {
+        let mut failed = None;
         let more = self.send();
         let deadline = self.endpoint.timeout().map_or(until, |at| at.min(until));
         // Asking the system what arrived costs more than reading, so it is asked only when it has to wait.
-        if !self.receive()? && !more && !self.endpoint.has_events() {
+        if !self.receive(&mut failed) && failed.is_none() && !more && !self.endpoint.has_events() {
             let left = deadline.saturating_sub(self.now());
             if left > 0 {
-                wait(self.sockets.iter().map(|socket| &socket.udp), left)?;
-                self.receive()?;
+                failed = wait(self.sockets.iter().map(|socket| &socket.udp), left).err();
+                self.receive(&mut failed);
             }
         }
         let now = self.now();
         self.endpoint.on_timeout(now);
         self.send();
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
     // Hands the endpoint what arrived; true when there was anything.
-    fn receive(&mut self) -> io::Result<bool> {
+    fn receive(&mut self, failed: &mut Option<io::Error>) -> bool {
         let mut any = false;
         for number in 0..self.sockets.len() {
             for _ in 0..BATCH {
@@ -129,11 +134,14 @@ impl<C: Crypto> Driver<C> {
                     // Windows tells what became of an earlier datagram: a closed port (WSAECONNRESET)
                     // or an expired TTL (WSAENETRESET).
                     Err(e) if e.kind() == io::ErrorKind::ConnectionReset || e.raw_os_error() == Some(10052) => {}
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        *failed = Some(e);
+                        break;
+                    }
                 }
             }
         }
-        Ok(any)
+        any
     }
 
     // True when there may be more.

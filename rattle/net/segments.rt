@@ -1,26 +1,36 @@
-// Sends several datagrams with one call, which the system then cuts. This file is for Windows: Rattle has
-// no conditions for the system, so another one needs a file of its own in this place, where `cut` may
-// always return false.
+// Sends several datagrams with one call, which the system then cuts, and lets a socket hold several such
+// runs. This file is for Windows: Rattle has no conditions for the system, so another one needs a file of its
+// own in this place, where `set` may always return false.
 use std::net::{SocketAddr, UdpSocket};
 use std::os::windows::io::AsRawSocket;
 
 const IPPROTO_UDP: i32 = 17;
 const UDP_SEND_MSG_SIZE: i32 = 2;
+const SOL_SOCKET: i32 = 0xffff;
+const SO_SNDBUF: i32 = 0x1001;
+const SO_RCVBUF: i32 = 0x1002;
+// Bytes that may wait in a socket, in each direction. The 64 KiB that Windows gives hold one run only.
+const ROOM: u32 = 4 << 20;
 
 #[link(name = "ws2_32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn setsockopt(socket: usize, level: i32, name: i32, value: *const u8, len: i32) -> i32;
 }
 
-// From now on the socket sends everything as datagrams of `size` bytes, where only the last may be shorter.
 // False if the system cannot do that. Then nothing changes.
-fn cut(udp: &UdpSocket, size: u32) -> bool {
-    let value = size.to_ne_bytes();
-    unsafe { setsockopt(udp.as_raw_socket() as usize, IPPROTO_UDP, UDP_SEND_MSG_SIZE, value.as_ptr(), 4) == 0 }
+fn set(udp: &UdpSocket, level: i32, name: i32, value: u32) -> bool {
+    let value = value.to_ne_bytes();
+    unsafe { setsockopt(udp.as_raw_socket() as usize, level, name, value.as_ptr(), 4) == 0 }
 }
 
-/// The size into which the system cuts what a socket sends, 0 at first. `None` if it cannot.
-pub struct Cut(Option<usize>);
+/// Makes room for runs that arrive before anyone reads them, and that leave more slowly than they are sent.
+pub fn widen(udp: &UdpSocket) -> bool {
+    set(udp, SOL_SOCKET, SO_RCVBUF, ROOM) && set(udp, SOL_SOCKET, SO_SNDBUF, ROOM)
+}
+
+/// The size of the datagrams into which the system cuts all that a socket sends, where only the last may be
+/// shorter. 0 at first, `None` if it cannot.
+pub struct Cut(pub Option<usize>);
 
 impl Cut {
     pub fn new() -> Cut {
@@ -33,7 +43,7 @@ impl Cut {
         // One datagram alone must only not be cut.
         let fits = |now| size == now || datagrams.len() == size && (now == 0 || size < now);
         if self.0.is_some_and(|now| !fits(now)) {
-            self.0 = cut(udp, size as u32).then_some(size);
+            self.0 = set(udp, IPPROTO_UDP, UDP_SEND_MSG_SIZE, size as u32).then_some(size);
         }
         let each = if self.0.is_some() { datagrams.len() } else { size };
         for part in datagrams.chunks(each.max(1)) {

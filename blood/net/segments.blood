@@ -1,37 +1,59 @@
 namespace quiqed.net.segments
 
-// Sends several datagrams with one call, which the system then cuts.
+// Sends several datagrams with one call, which the system then cuts, and lets a socket hold several such
+// runs.
 
 const IPPROTO_UDP: i32 = 17
 const UDP_SEND_MSG_SIZE: i32 = 2
+const SOL_SOCKET: i32 = 0xffff
+const SO_SNDBUF: i32 = 0x1001
+const SO_RCVBUF: i32 = 0x1002
+// Bytes that may wait in a socket, in each direction. The 64 KiB that Windows gives hold one run only.
+const ROOM: u32 = 4 << 20
 
 pub service Segments default Segments.System {
     /// From now on the socket sends everything as datagrams of `size` bytes, where only the last may be
     /// shorter. False if the system cannot do that. Then nothing changes.
     fn cut(fd: std.os.Fd, size: u32) -> bool
+
+    /// Makes room for runs that arrive before anyone reads them, and that leave more slowly than they are
+    /// sent. False if the system cannot do that.
+    fn widen(fd: std.os.Fd) -> bool
 }
 
 @repr(C)
-priv struct Size {
+priv struct Number {
     value: u32
 }
 
 priv extern service Winsock {
-    fn setsockopt(socket: u64, level: i32, name: i32, value: Size, len: i32) -> i32 = "setsockopt"
+    fn setsockopt(socket: u64, level: i32, name: i32, value: Number, len: i32) -> i32 = "setsockopt"
+}
+
+priv fn set(fd: std.os.Fd, level: i32, name: i32, value: u32) -> bool needs { Winsock } {
+    std.os.with_win32_socket(fd.borrow()) { socket =>
+        Winsock.setsockopt(socket, level, name, Number { value }, 4) == 0
+    } ?? false
 }
 
 /// Only Windows can so far.
 pub layer Segments.System: Segments needs { Winsock } {
     fn cut(fd: std.os.Fd, size: u32) -> bool {
-        std.os.with_win32_socket(fd.borrow()) { socket =>
-            Winsock.setsockopt(socket, IPPROTO_UDP, UDP_SEND_MSG_SIZE, Size { value: size }, 4) == 0
-        } ?? false
+        set(fd, IPPROTO_UDP, UDP_SEND_MSG_SIZE, size)
+    }
+
+    fn widen(fd: std.os.Fd) -> bool {
+        set(fd, SOL_SOCKET, SO_RCVBUF, ROOM) && set(fd, SOL_SOCKET, SO_SNDBUF, ROOM)
     }
 }
 
 /// Every datagram is sent alone, as over the network of std.sim.
 pub layer Segments.Never: Segments {
     fn cut(_fd: std.os.Fd, _size: u32) -> bool {
+        false
+    }
+
+    fn widen(_fd: std.os.Fd) -> bool {
         false
     }
 }

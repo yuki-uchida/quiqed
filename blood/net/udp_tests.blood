@@ -312,6 +312,48 @@ test "a download goes on over the second path when the first is partitioned" {
     }
 }
 
+// Every step reports the socket that is gone, and still serves the other one and the timers.
+test "a download goes on over the second path when the first socket fails" {
+    provide {
+        std.sim.SimNetStore()
+        std.sim.SimClockStore()
+        std.sim.SimTapeStore()
+        std.sim.SimNet
+        quiqed.net.segments.Segments.Never
+        std.sim.SimPoll
+        std.sim.SimClock
+    } {
+        std.sim.Env.seed(1)
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 5_000_000, max_jitter_ns: 3_000_000, drop_one_in: 80 })
+        let t = Transfer.start(600_000, 2, .None)?
+        errdefer Transfer.close(move t)
+        let opened = false
+        let gone = false
+        let errors: u64 = 0
+        while !t.finished && t.client.now() < 120 * SECOND {
+            t.apps()
+            let now = t.client.now()
+            try { t.client.step(now)? } catch { _ => errors += 1 }
+            let now = t.server.now()
+            t.server.step(now)?
+            if t.connected && !opened {
+                opened = t.second_path()?
+            }
+            if opened && !gone && t.received > t.size / 4 {
+                for fd in t.client.sockets {
+                    std.sim.NetCtrl.close(fd.borrow().raw_fd(), std.sim.ClockCtrl.peek_ns())?
+                    break
+                }
+                gone = true
+            }
+            t.advance()
+        }
+        assert gone && errors > 0
+        assert t.finished && !t.wrong && t.received == t.size
+        t.close()
+    }
+}
+
 test "an idle driver sleeps until the time it is given" {
     provide {
         std.sim.SimNetStore()

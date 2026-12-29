@@ -57,11 +57,13 @@ pub fn Driver.new<C: quiqed.engine.crypto.Crypto>(
 pub fn Driver.bind<C: quiqed.engine.crypto.Crypto>(
     mut d: Driver<C>,
     address: str,
-) -> u32 needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
+) -> u32 needs { std.sys.Net, std.sys.Poll, quiqed.net.segments.Segments } fails { std.sys.IoError, std.Malformed } {
     let addr = std.sys.SocketAddr.parse(address)?
     let fd = std.sys.bind_udp(addr)?
     errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
+    // Without the room it works too, only slower.
+    let _ = quiqed.net.segments.Segments.widen(fd)
     let local = from_socket(addr)
     local.port = std.sys.Net.local_port(fd)?
     let number = d.sockets.len()
@@ -91,11 +93,13 @@ pub fn Driver.now<C: quiqed.engine.crypto.Crypto>(d: Driver<C>) -> u64 needs { s
 
 // Waits until something arrives, a deadline of the endpoint passes or `until` comes, then
 // deals with what arrived and what is to be sent. It does not wait while there is work, or while
-// the application has events to read.
+// the application has events to read. When a socket fails, the others and the timers still get their turn
+// before the error is returned, so an application may go on with the paths that are left.
 pub fn Driver.step<C: quiqed.engine.crypto.Crypto>(
     mut d: Driver<C>,
     until: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, quiqed.net.segments.Segments } fails { std.sys.IoError } {
+    let failed: Option<std.sys.IoError> = .None
     let now = d.now()
     let more = d.flush(now)
     let wake = match d.endpoint.timeout() {
@@ -103,11 +107,15 @@ pub fn Driver.step<C: quiqed.engine.crypto.Crypto>(
         .None => until,
     }
     // Asking the system what arrived costs more than reading, so it is asked only when it has to wait.
-    if !d.drain()? && !more && d.endpoint.events.len() == 0 && wake > now {
+    if !d.drain(mut failed) && failed.is_none() && !more && d.endpoint.events.len() == 0 && wake > now {
         let wait: Option<u64> = if wake == std.u64.MAX { .None } else { .Some((wake - now).saturating_mul(1000)) }
         // Which socket woke it does not matter: every socket is read, and an empty one says so.
-        let _ = std.sys.Poll.wait(mut d.poller, mut d.ready, wait)?
-        let _ = d.drain()?
+        try {
+            let _ = std.sys.Poll.wait(mut d.poller, mut d.ready, wait)?
+        } catch {
+            error => failed = .Some(error),
+        }
+        let _ = d.drain(mut failed)
     }
     let after = d.now()
     if d.endpoint.timeout() is .Some(t) {
@@ -116,6 +124,9 @@ pub fn Driver.step<C: quiqed.engine.crypto.Crypto>(
         }
     }
     let _ = d.flush(after)
+    if move failed is .Some(error) {
+        fail error
+    }
 }
 
 pub fn Driver.close<C: quiqed.engine.crypto.Crypto>(move d: Driver<C>) needs { std.sys.Net, std.sys.Poll } {
@@ -189,7 +200,8 @@ priv fn Driver.send<C: quiqed.engine.crypto.Crypto>(
 // Hands the endpoint up to a burst of datagrams from each socket; true when there were any.
 priv fn Driver.drain<C: quiqed.engine.crypto.Crypto>(
     mut d: Driver<C>,
-) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    mut failed: Option<std.sys.IoError>,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
     let any = false
     let number: u32 = 0
     for fd in d.sockets {
@@ -209,7 +221,8 @@ priv fn Driver.drain<C: quiqed.engine.crypto.Crypto>(
                         break
                     }
                     if !unreachable_report(error.kind) {
-                        fail error
+                        failed = .Some(error)
+                        break
                     }
                 }
             }

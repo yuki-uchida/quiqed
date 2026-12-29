@@ -31,7 +31,7 @@ use crate::engine::crypto::Side;
 use crate::engine::fake_crypto::FakeCrypto;
 use crate::engine::streams::{Dir, Read, StreamEvent};
 use crate::net::endpoint::{Address, Endpoint, Handle};
-use crate::net::segments::Cut;
+use crate::net::segments::{widen, Cut};
 use crate::net::udp::Driver;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -373,7 +373,6 @@ fn told_at_once() {
     assert!(matches!(driver.endpoint().event(), Some((_, Event::Closed(_)))));
 }
 
-// Every byte is filled, also at the end of an odd length, and no two calls give the same.
 // What one call sends arrives as datagrams of the right sizes, whatever the socket sent before.
 fn runs_are_cut() {
     let (from, to) = (UdpSocket::bind("127.0.0.1:0").unwrap(), UdpSocket::bind("127.0.0.1:0").unwrap());
@@ -388,8 +387,28 @@ fn runs_are_cut() {
             assert_eq!(buffer[..n], *datagram);
         }
     }
+    // The system did it.
+    assert_eq!(cut.0, Some(1200));
 }
 
+// Several runs wait until someone reads them.
+fn runs_wait() {
+    let (from, to) = (UdpSocket::bind("127.0.0.1:0").unwrap(), UdpSocket::bind("127.0.0.1:0").unwrap());
+    assert!(widen(&from) && widen(&to));
+    to.set_nonblocking(true).unwrap();
+    let mut cut = Cut::new();
+    for _ in 0..20 {
+        cut.send(&from, &[7; 48_000], 1200, to.local_addr().unwrap());
+    }
+    let mut buffer = [0; 2000];
+    let mut waited = 0;
+    while let Ok(n) = to.recv(&mut buffer) {
+        waited += n;
+    }
+    assert_eq!(waited, 20 * 48_000);
+}
+
+// Every byte is filled, also at the end of an odd length, and no two calls give the same.
 fn random_bytes_differ() {
     let mut seen = [0u8; 33];
     let mut last = [0u8; 33];
@@ -408,6 +427,7 @@ fn random_bytes_differ() {
 fn main() {
     told_at_once();
     runs_are_cut();
+    runs_wait();
     let data = Arc::new(pattern(7, SIZE));
     let stop = Arc::new(AtomicBool::new(false));
     let (listening, listens) = channel();
