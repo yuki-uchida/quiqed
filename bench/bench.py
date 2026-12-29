@@ -4,7 +4,7 @@ python bench/bench.py measure [--before REVISION]    the working tree, and REVIS
 python bench/bench.py measure --revision REVISION    an older version instead of the working tree
 python bench/bench.py log LIBRARY CHANGE IN_ENGLISH [--reverted]    adds the last measurement to the log and draws it
 python bench/bench.py releases [--keep]    the other libraries alone: the releases of bench/releases.json, side by side
-python bench/bench.py draw     draws the charts and writes the tables of README.md, README.ja.md and bench/README.md
+python bench/bench.py draw     draws the charts and writes the tables of README.md and bench/README.md, in both languages
 python bench/bench.py check    ends with 1 if what is drawn does not belong to the log
 
 Every program is the `peer` of docs/endpoint.md: both ends are of the same library, talk over UDP on this
@@ -314,8 +314,6 @@ def main():
         chart.draw(options.log)
     elif wrong := chart.outdated(options.log):
         sys.exit("run `python bench/bench.py draw`: outdated " + ", ".join(wrong))
-    elif gone := chart.missing():
-        sys.exit("shown in a README, but not there: " + ", ".join(gone))
 
 
 if __name__ == "__main__":

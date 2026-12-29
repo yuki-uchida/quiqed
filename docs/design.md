@@ -1,0 +1,255 @@
+# Design of the connection engine
+
+[日本語](design.ja.md)
+
+The structure of `rattle/engine/` and `blood/engine/`, and what they do where the specifications leave the choice to the implementation. The overall plan is in [plan.md](plan.md), TLS in [tls.md](tls.md), and the way to UDP in [endpoint.md](endpoint.md).
+
+## Structure
+
+```text
+connection.rt    the state of a connection, its configuration, opening and closing paths, events
+connection_send.rt     packet assembly, timers, closing
+connection_receive.rt  receiving packets, handling frames
+acks.rt          received packet numbers and when to send an ACK (per packet number space)
+cids.rt          issuing and replacing connection IDs (per path)
+streams.rt       the set of streams, their IDs, flow control
+buffers.rt       keeping and resending sent data, reordering received data
+recovery.rt      RTT, loss detection, congestion control
+mtu.rt           the search for the size of datagrams that a path carries
+params.rt        transport parameters
+path_frames.rt   the frames of MPQUIC (RFC 10069)
+encode.rt        writing the frames of QUIC v1
+ranges.rt        sets of ranges of packet numbers and byte offsets
+crypto.rt        the boundary to TLS (a trait)
+early.rt         what 0-RTT takes over from an earlier connection
+retry.rt         Retry packets and their tokens
+seen.rt          the record of ClientHellos that brought early data
+packet / frames / stream / core    the reading and writing that existed before
+```
+
+The engine has no I/O and no clock. Only `Connection` in `connection.rt` holds the state of a connection. The caller passes in received data, the current time and random numbers, and gets the data to send and the next time. The boundary to TLS is a trait (`crypto.rt`), so another TLS can be connected as well as our own.
+
+## Common rules
+
+- Times and durations are microseconds in a `u64`. The caller chooses the origin.
+- Ranges are `[start, end)`. Packet numbers and byte offsets use the same `RangeSet`.
+- No value from the peer causes a panic. An allocation in proportion to a length is made only after the length has been checked against a limit.
+- The source stays within what both Rattle's `#![dialect(Rust)]` and rustc compile. It uses no external crates, no `unsafe` and no async code.
+- Checks are in `<module>_check.rt` and print `<module> ok` at the end.
+
+## Signatures between the modules
+
+```rust
+// ranges.rt (implemented)
+impl RangeSet { new, is_empty, len, get, first, last, contains, insert, remove, keep_highest }
+
+// buffers.rt
+pub struct Chunk { pub offset: u64, pub len: usize, pub fin: bool }
+impl SendBuffer {
+    pub fn new() -> Self;
+    pub fn write(&mut self, data: &[u8]);
+    pub fn finish(&mut self);
+    pub fn poll(&mut self, max: usize, limit: u64) -> Option<Chunk>; // resends first, new data only below limit
+    pub fn copy(&self, offset: u64, out: &mut [u8]);
+    pub fn acked(&mut self, chunk: &Chunk);
+    pub fn lost(&mut self, chunk: &Chunk);
+    pub fn pending(&self, limit: u64) -> bool;
+    pub fn end(&self) -> u64;       // end of what was written
+    pub fn sent(&self) -> u64;      // end of what was sent at least once
+    pub fn buffered(&self) -> usize; // bytes kept because they are not acknowledged
+    pub fn done(&self) -> bool;     // all acknowledged, including the FIN
+}
+impl RecvBuffer {
+    pub fn new() -> Self;
+    pub fn insert(&mut self, offset: u64, data: &[u8], fin: bool) -> Result<u64, StreamError>; // growth of the highest offset
+    pub fn reset(&mut self, final_size: u64) -> Result<u64, StreamError>;
+    pub fn read(&mut self, out: &mut [u8]) -> usize;
+    pub fn readable(&self) -> usize;
+    pub fn offset(&self) -> u64;    // read up to here
+    pub fn highest(&self) -> u64;
+    pub fn finished(&self) -> bool; // all read, including the FIN
+}
+
+// recovery.rt
+impl Rtt { new(initial), update(latest, ack_delay), restart(latest, ack_delay), pto(max_ack_delay) -> u64 }
+impl NewReno { new(mtu), resize(mtu), on_sent, on_acked, on_lost, on_persistent, forget, available() -> u64 }
+impl Pacer { new(mtu), resize(mtu), on_sent, credit(now, window, rtt) -> u64, ready_at(window, rtt) -> u64 }
+pub struct Sent<T> { pub pn: u64, pub time: u64, pub bytes: u64, pub eliciting: bool, pub payload: T }
+impl SentPackets<T> {
+    pub fn new(packet_threshold: u64) -> Self;
+    pub fn next_pn(&self) -> Option<u64>;
+    pub fn record(&mut self, packet: Sent<T>);
+    pub fn ack(&mut self, ranges: &RangeSet) -> Result<Vec<Sent<T>>, Unsent>;
+    pub fn detect_lost(&mut self, now: u64, rtt: &Rtt) -> Vec<Sent<T>>;
+    pub fn loss_time(&self) -> Option<u64>;
+    pub fn take_all(&mut self) -> Vec<Sent<T>>;
+}
+
+// acks.rt: the receiving side of one packet number space
+impl Received {
+    pub fn new(at_once: bool) -> Self;              // Initial and Handshake are always answered at once
+    pub fn is_new(&self, pn: u64) -> bool;
+    pub fn largest(&self) -> Option<u64>;
+    pub fn record(&mut self, pn: u64, eliciting: bool, now: u64, max_ack_delay: u64);
+    pub fn pending(&self) -> bool;                  // an ACK goes along if there is something else to send
+    pub fn deadline(&self) -> Option<u64>;          // an ACK is sent by this time
+    pub fn write(&mut self, out: &mut Vec<u8>, limit: usize, path: Option<u32>, now: u64, exponent: u64) -> Option<u64>;
+    pub fn confirmed(&mut self, largest: u64);      // the peer has an ACK that covers up to largest
+}
+
+// cids.rt: the connection IDs of one path
+impl LocalIds {                                     // IDs given to the peer
+    pub fn new(first: Option<Vec<u8>>) -> Self;
+    pub fn set_limit(&mut self, limit: u64);
+    pub fn next(&self) -> u64;                      // the sequence number of the ID that is issued next
+    pub fn missing(&self) -> u64;                   // how many more can be issued
+    pub fn unsent(&self) -> bool;
+    pub fn issue(&mut self, id: Vec<u8>, token: [u8; 16]);
+    pub fn write(&mut self, out: &mut Vec<u8>, limit: usize, path: Option<u32>) -> Option<u64>;
+    pub fn lost(&mut self, sequence: u64);
+    pub fn retire(&mut self, sequence: u64, used: &[u8]) -> Result<Option<Vec<u8>>, u64>;
+}
+impl RemoteIds {                                    // IDs received from the peer
+    pub fn new(first: Option<Vec<u8>>, limit: u64) -> Self;
+    pub fn replace_first(&mut self, id: Vec<u8>, token: Option<[u8; 16]>);
+    pub fn add(&mut self, sequence: u64, retire_prior_to: u64, id: &[u8], token: &[u8]) -> Result<(), u64>;
+    pub fn current(&self) -> Option<&[u8]>;
+    pub fn switch(&mut self) -> bool;               // changes to another ID and retires the current one
+    pub fn is_reset(&self, token: &[u8]) -> bool;
+    pub fn retiring(&self) -> bool;                 // the peer still has to be told of retired IDs
+    pub fn write_retire(&mut self, out: &mut Vec<u8>, limit: usize, path: Option<u32>) -> Option<u64>;
+    pub fn lost_retire(&mut self, sequence: u64);
+}
+
+// crypto.rt (implemented): the boundary to TLS. Level, Side, Opened, the trait Crypto
+
+// streams.rt
+pub enum Dir { Bi, Uni }
+pub enum StreamEvent { Opened(Dir), Available(Dir), Readable(u64), Writable(u64), Stopped { id: u64, code: u64 }, Finished(u64) }
+impl Streams {
+    pub fn new(side: Side, local: &Params, send_window: u64) -> Self;
+    pub fn set_peer(&mut self, peer: &Params);
+    // For the application
+    pub fn open(&mut self, dir: Dir) -> Option<u64>;
+    pub fn accept(&mut self, dir: Dir) -> Option<u64>;
+    pub fn write(&mut self, id: u64, data: &[u8]) -> Result<usize, WriteError>;
+    pub fn finish(&mut self, id: u64) -> Result<(), WriteError>;
+    pub fn reset(&mut self, id: u64, code: u64) -> Result<(), WriteError>;
+    pub fn set_priority(&mut self, id: u64, priority: i32) -> Result<(), WriteError>;
+    pub fn read(&mut self, id: u64, out: &mut [u8]) -> Result<Read, ReadError>;
+    pub fn stop(&mut self, id: u64, code: u64) -> Result<(), ReadError>;
+    pub fn readable(&self, id: u64) -> usize;           // bytes that can be read now
+    pub fn stop_code(&self, id: u64) -> Option<u64>;    // the reason in the STOP_SENDING of the peer
+    pub fn event(&mut self) -> Option<StreamEvent>;
+    // For the packets
+    pub fn on_frame(&mut self, frame: &Frame<'_>) -> Result<bool, u64>; // Err is a transport error code
+    pub fn pending(&self) -> bool;
+    pub fn fill(&mut self, out: &mut Vec<u8>, limit: usize, sent: &mut Vec<StreamRecord>);
+    pub fn acked(&mut self, record: &StreamRecord);
+    pub fn lost(&mut self, record: &StreamRecord);
+}
+
+// connection.rt
+pub enum Event { Early, EarlyRefused, Connected, Closed(Reason), Drained, Stream(StreamEvent), DatagramReceived, DatagramsUnblocked,
+                 CidIssued(Vec<u8>), CidRetired(Vec<u8>), PathAvailable, PathOpened(u32), PathClosed { path: u32, code: u64 } }
+pub enum Reason { Local(Close), Peer(Close), TimedOut, Reset, VersionMismatch }  // Closed comes once, when the end is certain; Drained once, when the state may be dropped
+impl<C: Crypto> Connection<C> {
+    pub fn client(config: Config, crypto: C, ids: Ids, route: u32, now: u64) -> Self;
+    pub fn server(config: Config, crypto: C, ids: Ids, route: u32, now: u64) -> Self;
+    pub fn receive(&mut self, now: u64, route: u32, datagram: &mut [u8]);
+    pub fn transmit(&mut self, now: u64, out: &mut Vec<u8>) -> Option<u32>; // one datagram and the route it goes to
+    pub fn timeout(&self) -> Option<u64>;
+    pub fn on_timeout(&mut self, now: u64);
+    pub fn event(&mut self) -> Option<Event>;
+    pub fn streams(&mut self) -> &mut Streams;
+    // When the send queue is full, true drops the oldest first and false returns Err(Full)
+    pub fn send_datagram(&mut self, data: Vec<u8>, drop_oldest: bool) -> Result<(), DatagramError>;
+    pub fn receive_datagram(&mut self) -> Option<Vec<u8>>;
+    pub fn max_datagram(&self) -> Option<usize>;
+    pub fn close(&mut self, now: u64, code: u64, reason: &[u8]);
+    pub fn open_path(&mut self, now: u64, route: u32) -> Result<u32, PathError>;
+    pub fn abandon_path(&mut self, now: u64, path: u32, code: u64) -> Result<(), PathError>;
+    pub fn set_path_status(&mut self, path: u32, backup: bool) -> Result<(), PathError>;
+    pub fn paths(&self) -> Vec<PathStats>;
+    pub fn uses_route(&self, route: u32) -> bool;   // if false, the number may be used again for another address
+    pub fn stats(&self) -> Stats;
+}
+```
+
+A lost control frame does not come back as the frame itself. It puts back the state "the latest value has to be sent again". So old limits and cancelled states are never resent. `StreamRecord` and the records of the connection only say which state was sent.
+
+## Paths
+
+A path is identified by `PathId: u32`. The 4-tuple is passed as `Route: u32`, a number that the caller assigns. Each path has its own packet numbers, received packet numbers, `SentPackets`, `Rtt`, `NewReno` and connection IDs. Streams and DATAGRAM frames belong to no path. Lost stream data goes back to the `SendBuffer` and is resent on any path with room. The same happens when a path is closed.
+
+The implementation started from draft-21, which became [RFC 10069](https://www.rfc-editor.org/rfc/rfc10069.html) with no change to numbers, formats or rules. Where the specification leaves the choice to the implementation, these are the rules.
+
+| Item | Rule |
+|---|---|
+| Negotiation | `Config.max_paths` is the number of paths in use at once. Only when it is 2 or more is `initial_max_path_id = max_paths` sent, which allows one path ID more than the number in use (the spare). Multipath is used only when both sides send it and the connection IDs of both are not empty. `MAX_PATH_ID` goes up by one each time a path has been put away, so there are never more than `max_paths + 1` paths, counting those that are being put away |
+| Paths at once | The client has at most as many paths that are not closed as the smaller of its own `max_paths` and the first limit of the peer (2 if that is less than 2). `open_path` beyond that gives `Unavailable`. A path that has begun to close does not count, so the next one can be opened with the spare ID right after a close. The limit of the peer counts too, so that the spare of the peer is left. With another implementation that allows only two IDs, both are used. When the client is another implementation that uses the spare as a path, the server accepts it. An application that was refused learns from `PathAvailable` that it can try again. The event comes when either side has closed a path and made room, and when a new path ID is ready on both sides (`PathClosed` is too late, as it comes when the state is dropped) |
+| Connection IDs | Path 0 gets as many as the `active_connection_id_limit` of the peer allows, at most 4. Every other path ID up to the limit of both sides gets 2, given ahead with `PATH_NEW_CONNECTION_ID`. The client gets `PathAvailable` when it has the IDs of the peer for an unused path ID |
+| Opening | Only the client can call `open_path`. It sends a `PATH_CHALLENGE`, padded to 1200 bytes, on the new path, and no data until the answer comes. When the server receives an authentic packet for an unused path ID, it creates the path and validates it too. Path IDs need not be opened in order. A path ID that was closed is never used again. The anti-amplification limit of 3 times is counted per path. The `PATH_CHALLENGE` is sent again every PTO until it is answered (RFC 9000 13.3). It carries the same 8 bytes as the first one. 13.3 says that the content differs each time. On a link whose round trip is longer than the PTO, that would mean either dropping a correct answer that comes late or remembering without limit what was sent. Each validation starts with a value that cannot be predicted, so only a peer that received a `PATH_CHALLENGE` sent on that path can produce the answer (8.2.1). If no answer comes within 3 PTOs (the PTO here is the larger of the longest among the open paths and the initial one of a new path, RFC 9000 8.2.4), the client closes the path with `PATH_UNSTABLE_OR_POOR`. If no other path answers, it goes on sending and does not close. This link may be the first to work again, and there may be no path ID left for another path. The idle timeout limits how long this goes on |
+| Acknowledgements | Once multipath is negotiated, path 0 uses `PATH_ACK` too. ACKs go back on the path on which the packets came. This keeps the RTT stable, without the slowness of another path in it. The ACK of a suspect path is sent on another path as well. When a path is dead in one direction only, the ACK gets through only on another path. When both links were dead and one is back, it gets through only on the one that is back. The ACK of a closed path goes on another path |
+| Scheduling | Among the validated paths with room in the congestion window, the one with the lowest RTT is used. A path that either side has marked `BACKUP` is used only when no other path can be. Frames about the whole connection or about other paths go into the packet before streams, so that a long transfer does not hold them up. Stream data and DATAGRAM frames go on a slow path only when more is waiting than the faster paths can deliver before it. The bytes that wait to be sent for the first time or again (at least a whole send window while a writer waits for room) have to reach the sum of what each faster path can send in the time by which its RTT is shorter (window × difference ÷ RTT). A path that cannot carry data, one whose PTO has expired without an answer, and one whose size is too small for the first DATAGRAM waiting do not count as faster paths. If a path that is too small counted, neither path would send, and the DATAGRAM would stay in the queue |
+| Taking over | This applies when no stream data and no DATAGRAM waits to be sent. The fastest path is the one with the lowest RTT among those that can carry data and whose PTO has not expired. If two are equal, it is the one that can send first, and a path with a full congestion window comes last. It takes the content of packets that wait for an answer on paths with a larger RTT, if a copy sent now should be answered sooner, and sends it again, oldest first on each path. Only packets that carry stream data or frames about streams (`RESET_STREAM`, `STOP_SENDING`, limits of flow control) and still have something that would be resent on loss are eligible. Data of a reset stream and data already acknowledged through another copy do not count and are no reason to wake up. The path takes only as much as its congestion window and pacing let it send now. Packing again can change the length of the headers and leave a few bytes over, which become ordinary waiting data. While pacing holds the path back it takes nothing. It wakes when it can send and decides with the estimates of that moment. Data that was taken over can go on any path. If it were taken during the wait, a slow path with a similar round trip would send it again at once, the fast path would take it again, and so on. Until it is taken it is ordinary data of the slow path and can be resent on any path when it is lost. While the congestion window of the fastest path is full, the next fastest does not take over either, because the scheduling rule above does not send what is left to the faster path. The cost is that taking over waits for the PTO of the fastest path when that path goes silent with a full window. The record of the original packet is kept, so a late ACK is valid, and a loss does not send the data a third time. The congestion window of the slow path is not reduced. The estimate at the time of sending is sometimes wrong (the RTT of an unused path, the speed during slow start, losses on the slow path), and without this rule everything would wait for a few packets |
+| Judging silence | When another usable path exists, the PTO does not count from the last packet sent. It counts from when the answers stopped: the later of when the packet that has waited longest was sent and when the last ACK arrived. By RFC 9002, steady traffic would keep putting the PTO off, and a dead link would go unnoticed until the congestion window is full |
+| Measuring the RTT again | While data is being sent, a path not measured for 1 second or more is sent a PING, and the RTT is set from that result alone. Otherwise a path that fell out of use with the RTT of a busy moment would not be chosen even after it is free again. The RTT starts afresh only from an answer to a packet sent 1 second or more after the last measurement, so one old answer that comes late does not decide it. This is not done on backup paths |
+| Suspect paths | A path whose PTO expires while another usable path exists carries no new data until it is answered. The content of its unanswered packets goes back at once to what has to be resent. The records of the packets are kept, so a late ACK is valid too. The path goes on sending only PING and ACK, and returns to normal when a packet sent after the suspicion is answered. A late answer to something sent before that neither restores the path nor stops the probes. The last usable path is never made suspect and keeps being probed with data. When a silent path returns, the content that remains on other silent paths is taken back at once too |
+| Probe interval | With 2 or more paths, doubling the PTO never makes the gap longer than 1 second (or the PTO itself if that is more than 1 second). So whichever link returns first is noticed within about 1 second |
+| Keep-alive | `keep_alive` is counted per path, and each usable path sends its PING. Without it, a waiting path that is dead is noticed only when it is used next. A path that is suspect before it is needed is not chosen to switch to |
+| Closing by itself | When another usable path exists, the client closes a path with `PATH_UNSTABLE_OR_POOR` after no answer for as long as the idle timeout, counted from when it became suspect (or from its last answer after that). The silence of a path that was asked nothing does not count. The server never closes a path by itself and keeps validating. If both sides closed paths, then with two links that are each dead in one direction, each side could close the path that the other uses, and the connection would end (the model in `blood/model/`, with one frame in flight at a time, confirms that no order of events leads there when only one side does it) |
+| How a path closes | `PATH_ABANDON` goes on another path. After the `PATH_ABANDON` of the peer arrives, the path still receives for 3 PTOs. The content of packets that wait for an answer goes to other paths after 1 PTO of silence, so that closing a path on a dead link is no slower than leaving it open. If the one of the peer never comes, the path is removed 3 PTOs after our own `PATH_ABANDON` is acknowledged. After the period the state of the path is dropped and its connection IDs are given back with `CidRetired`. When a path begins to close, the doubled PTOs of the remaining paths are reset. A path that was silent may now have to carry the data and does not inherit that wait. If there is no other validated path, `abandon_path` returns `LastPath`. If the peer closes the last path, the connection closes |
+| Closing the connection | `CONNECTION_CLOSE` is sent on all open paths, so that the peer gets it even if one of them is dead |
+| Pacing | Each path is held to 5/4 of a window per RTT. At most 20 ms' worth goes out at once (10 to 256 packets). RFC 9002 7.7 recommends no more than the initial window (10 packets). It is more here because a wait on Windows ends only at a tick of 15.6 ms, and with less the window could not be used up. In exchange, links with shallow buffers are slower (1.93 seconds, against 1.67 seconds with at most 10 packets, for a simulated transfer of 4 MB with a round trip of 40 ms and a buffer of 32 kB). A fast path that is only waiting for pacing still counts as a faster path in the scheduling rule, so the wait alone moves no data to a slow path |
+| Datagram size | Each path starts at 1200 bytes and searches for whether it can go up to `max_mtu` (RFC 8899, RFC 9000 14.3). Once the handshake is confirmed and data is waiting, it sends one PING padded to the size in question. When the ACK arrives, it sends at that size from then on. It asks for the largest first and, if that fails, for the middle of the range that is left. It stops when less than 20 bytes are left and starts again from the largest 10 minutes later. A size is not given up until it has been lost 3 times. The packet that asks does not use the congestion window, its loss is not taken as congestion, and it does not start the PTO. Without an answer for 3 PTOs it counts as lost. RFC 8899 5.1.1 asks to wait at least 1 second, which QUIC does not need because it measures the RTT. When the size grows, the initial value and the minimum of the congestion window (2 datagrams) grow with it. RFC 8899 3 says not to increase the window, but this follows RFC 9002 7.2, because with a window of less than one datagram nothing could ever be sent again. Backup paths are asked too, because the smallest path sets the limit for DATAGRAM frames. When the size that a path carries becomes smaller later, only the large packets vanish, silently. When 6 large packets are lost and no large one arrives in between, or when the PTO expires 2 times in a row, the path goes back to 1200 bytes and searches again. The same happens when the address of the path changes. With a socket whose datagrams are cut on the way, an arrival proves nothing, and cutting is not allowed either (RFC 9000 14), so the engine does not search by default. Whoever provides a socket that does not let datagrams be cut raises `max_mtu` |
+| Congestion control | An independent NewReno per path. Paths that share a bottleneck can take more bandwidth than a single connection would |
+
+Two of the rules above, scheduling and taking over, gave these results in `python rattle/path_times.py` (simulated links, 60 random networks with 2 or 3 paths). "Before" is without the rule that makes slow paths wait (a328fae). Transfer times are relative to the best path alone, which is 100 (the mean is the geometric mean).
+
+| Measured | Mean, before→after | Median | 90% | Longest |
+|---|---|---|---|---|
+| Transfer of 20 kB | 168→113 | 160→100 | 431→183 | 3040→550 |
+| Transfer of 200 kB | 118→95 | 100→96 | 231→128 | 2475→152 |
+| Transfer of 2 MB | 91→84 | 87→83 | 130→117 | 397→238 |
+| 200 kB, 1 path goes silent on the way | 193→173 | 163→136 | 600→562 | 2879→2619 |
+| 2 MB, 1 path goes silent on the way | 159→151 | 129→128 | 592→576 | 4165→4332 |
+
+| A frame every 33 ms | Mean time to arrive, before→after (ms) | 95% (ms) | Bytes sent (frames are 100) |
+|---|---|---|---|
+| 40% of the widest path | 78→68 | 126→104 | 100→101 |
+| 80% of the widest path | 209→186 | 329→268 | 96→98 |
+| 80% of all paths together | 530→479 | 836→756 | 92→96 |
+
+When a path goes silent, the bad cases have hardly changed. They depend on the time it takes to notice the silent path, which these two rules do not shorten.
+
+The spare path ID is there so that a path can be opened on a link that works even if another link fails right after a close. `MAX_PATH_ID` goes up only after the state of the closed path is dropped, and a frame has to arrive on another path for that. There is one spare, so these two cases remain (confirmed with `blood/model/`).
+
+- When the remaining link fails while 2 paths are still being put away, no new path can be opened. This happens when the application closes 2 in a row.
+- When the server closes the path on a link that works and another link fails before the `PATH_ABANDON` arrives, the client goes on using that path and ends with the idle timeout.
+
+There is one more case of waiting. If the server uses up the anti-amplification limit of 3 times on a path before it has validated it, and the address of the client changes in that time, the server can send nothing on that path. It goes on when the client sends something there. If the client has nothing to send and does not use `keep_alive`, the path keeps waiting for as long as other paths hold the connection.
+
+There are 2 differences from draft-21. `PATHS_BLOCKED` and `PATH_CIDS_BLOCKED` are received and checked but never sent. A frame with a path ID too large to read is answered with `FRAME_ENCODING_ERROR`, where the draft has `PROTOCOL_VIOLATION`.
+
+The resending of "suspect paths" together with "a late ACK" is part of what is proved: in `proof/src/Send.antt`, `lose`, `abandon` and `acknowledge` may happen in any order.
+
+### Rules that do not depend on the number of paths
+
+These are the rules where RFC 9001 and 9002 leave the choice to the implementation, or where following them as written gets stuck.
+
+- When the Initial or Handshake space has no packet that waits for an answer, one packet may go even if the congestion window is full. If the first answers of the server are lost one after another, the window fills with packets that the peer cannot read, and the one that is needed could not be sent.
+- Packets that fail to decrypt are counted over the whole connection. After more than 2 to the power of 36 of them it closes with `AEAD_LIMIT_REACHED`. The lowest limit among the ciphers of TLS 1.3 is used for every cipher.
+- After a key update, the previous keys are kept until the next update. RFC 9001 recommends dropping them after about 3 PTOs. A packet is accepted with the new keys only if its number is higher than any seen so far.
+- The next update may start once an ACK for a packet sent with the current keys has arrived on any one path. The ACK of a path that is being closed counts too, that of a path whose record is gone does not. The specification recommends waiting 3 times the largest PTO after that ACK (Multipath extension 2.5, SHOULD). There is no wait because an update comes by default about every 8.4 million packets, and 3 PTOs pass in that time. With a small `key_update_after`, old packets of a slow path may be dropped unopened. They count as lost and are sent again.
+
+## Cryptography
+
+The `.rt` files in `rattle/crypto/` compile with both Rattle and rustc. Neither language uses the AES instructions of the CPU, and AES is computed with logical operations, without table lookups. There is no table-based AES, because its timing leaks the key. ChaCha20 computes 8 blocks at once with the vectors of `lanes.rt`. Stable rustc has no vectors, so for tests the array version in `rattle/for_rustc/` takes its place.
+
+- No secret value decides a branch or an array index, and none is divided. Choices use the masks of `constant_time.rt`, and tables are read in full every time.
+- The top of each file says what is secret. Functions used only for verification do not run in constant time.
+- Expanded keys for traffic, and the intermediate values listed in [the design of TLS](tls.md), are overwritten after use.
+- There is no separate function per kind. The size or the curve is an argument. One multiplication in `montgomery.rt` serves P-256 up to P-521.
+
+Correctness is checked with the public data of Wycheproof, agreement of both versions on random input, and the laws of arithmetic at the borders where carries occur (`rattle/crypto/*_check.rt`). That timing does not leak keys rests only on the coding rules above. There is no test for it.

@@ -1,0 +1,88 @@
+# The record of speed
+
+[日本語](README.ja.md)
+
+`bench.py` measures the Rattle and Blood versions beside Quinn, noq and s2n-quic. The results, and what was changed at that time, go into `log.jsonl` as one line each, and the charts and tables are made from it. Lines are never rewritten.
+
+```powershell
+python bench/bench.py measure --before HEAD    # measures the working tree and the version of HEAD in turn with the other three
+python bench/bench.py log rattle "変更の説明" "The change in English"    # adds the current result to the log and redraws the charts and tables
+python bench/bench.py log rattle "変更の説明" "The change in English" --reverted    # also keeps changes that did not help and were taken back
+python bench/bench.py releases --keep          # measures only the other three, release by release, and adds that to its log
+python bench/bench.py check                    # whether the charts and tables belong to the log (verify.py checks it too)
+```
+
+## What is measured
+
+Every program is the `peer` of [docs/endpoint.md](../docs/endpoint.md), with the same use, the same way to make the data and the same way to check it. Server and client are separate processes of the same library that talk over UDP inside one computer. The client checks every byte that arrives, and the measurement fails if one is wrong.
+
+| | What happens |
+|---|---|
+| Large transfer | Received on one stream. We look at the speed and at the CPU time that both sides used (efficiency) |
+| Small requests | One connection opens stream after stream, each for a response of 1,000 bytes |
+| New connections | Connect, receive 1,000 bytes, close. One after another, and the certificate is checked again each time |
+
+- The amount is chosen for each library so that one run takes about 0.6 seconds (the medians in the log are between 0.15 and 0.76 seconds). Each is measured 5 times, taking turns in changing order, and the median and the range are given.
+- "Effect" is written only if the ranges of the 5 runs before and the 5 runs after do not overlap. If they do, it says "No measurable difference".
+- In the chart over time, Quinn in the same rounds is 100%. This way results can be compared even if the computer or its load on that day was different.
+- The other libraries are built with `--release` and thin LTO and keep their default settings, except for the one in the next point. Every library makes its datagrams as large as the path allows.
+- "New connections" measures the first connection to a peer about which nothing is remembered. By default rustls, which the three others use, remembers the connection before, and from the second one on they get cheaper. Quinn and noq resume with the earlier key and skip the check of the certificate. s2n-quic does not resume, but sends only the key exchange that was used before. So the clients of the three are kept from remembering earlier connections. One comparison before this was decided showed that remembering lowers the CPU time of the client for each connection from 2.2 ms to 1.8 ms with Quinn, and from 1.5 ms to 1.0 ms with s2n-quic (this comparison is not in the log).
+- The servers keep their defaults, so Quinn and noq send two tickets for each connection that are never used. s2n-quic makes tickets but drops the state of TLS before it sends them, so it sends none. The Rattle and Blood versions give out no tickets in this measurement.
+- Each keeps its default cipher suite. A pair of Quinn or noq uses AES-256-GCM, a pair of s2n-quic AES-128-GCM, and the Rattle and Blood versions ChaCha20-Poly1305. The key exchange is X25519MLKEM768 for all. So the differences include those between the ciphers.
+- If other programs used more than 30% of the CPU in more than a quarter of the samples, the result cannot be added to the log. `--busy` adds it anyway.
+- This is not the speed over a real network. `rattle/path_times.py` shows how the library does on networks with delay and loss.
+
+## The other libraries, release by release
+
+We also follow whether the other three get faster from release to release. `releases.json` lists the versions that are measured, `releases.jsonl` holds the results.
+
+Every version is built as the same `peer` program with the same settings and measured in turn in the same rounds. In brackets is the difference from the version in the row above, only if the ranges of the 5 runs do not overlap. The packages whose names end in `-proto` and `-udp` decide the speed of Quinn and noq, so their versions are those of that time too. Other packages, such as the cryptography (aws-lc-rs), have today's versions as far as the old release accepts them. So the differences come from changes in the library itself.
+
+![Bar charts of the speed of Quinn, noq and s2n-quic by release, with the values of the table below](releases.svg)
+
+<!-- releases: python bench/bench.py releases --keep -->
+| Library | Version | Released | Large transfer (MiB/s) | Large transfer, efficiency (MiB per CPU second) | Small requests (per second, 1,000 bytes each) | New connections (per second, one after another) |
+|---|---|---|---:|---:|---:|---:|
+| Quinn | 0.11.6 | 2024-11-13 | 202<br>197–206 | 99.2<br>90.8–119 | 26,598<br>25,661–28,554 | 427<br>425–430 |
+| Quinn | 0.11.9 | 2025-08-27 | 204<br>199–206 | 100<br>90.3–113 | 26,427<br>23,655–27,581 | 429<br>421–430 |
+| Quinn | 0.11.12 | 2026-09-30 | 200<br>194–200 | 84.9<br>79.8–105 | 21,972<br>21,031–23,811 | 428<br>406–431 |
+| noq | 1.0.0 | 2026-06-15 | 178<br>164–189 | 86.1<br>73.0–93.2 | 19,334<br>17,965–20,040 | 402<br>396–405 |
+| noq | 1.3.0 | 2026-09-09 | 199<br>184–202 | 91.5<br>86.2–97.5 | 18,688<br>17,208–21,039 | 399<br>330–408 |
+| noq | 1.7.0 | 2026-12-09 | 190<br>178–199 | 87.3<br>78.7–97.9 | 19,564<br>15,735–19,918 | 421 (+5%)<br>413–424 |
+| s2n-quic | 1.50.0 | 2024-11-12 | 144<br>141–151 | 56.5<br>54.9–63.0 | 42,295<br>30,361–44,345 | 447<br>442–451 |
+| s2n-quic | 1.64.0 | 2025-08-25 | 147<br>146–150 | 59.3<br>55.0–61.2 | 42,775<br>38,452–44,623 | 456<br>439–465 |
+| s2n-quic | 1.94.0 | 2026-12-23 | 147<br>146–150 | 66.9<br>57.0–70.7 | 41,847<br>41,380–44,620 | 457<br>452–463 |
+
+Measured on 2026-12-29, Intel Core i7-10700F. In three quarters of the samples other programs used 13% of the CPU or less.
+<!-- /releases -->
+
+What else matters for the choice, checked on 2026-12-29 in the source of the newest version of each.
+
+| | Quinn 0.11.12 | noq 1.7.0 | s2n-quic 1.94.0 |
+|---|---|---|---|
+| License | MIT or Apache-2.0 | MIT or Apache-2.0 | Apache-2.0 |
+| Multiple paths (MPQUIC) | no | yes | no |
+| Required Rust | 1.85 | 1.89 | 1.95 |
+
+Seen while running them: after a server of Quinn 0.11.12 or noq 1.7.0 took early data and the first half of its `ServerHello` was lost, it may not send that part again, and the connection times out after 30 seconds. With a relay that dropped 3% of the datagrams, and 3 connections at a time on a busy computer, this happened in 6 of 180 tries with noq and in 1 of 80 with Quinn. s2n-quic was not tried.
+
+Do not decide by these numbers alone. Everything was measured inside one Windows computer, and how datagrams are sent and received in batches differs between systems. Compare again under conditions close to the system and network that you will use.
+
+## The log of changes
+
+The percentages are the values of Rattle / Blood, with Quinn in the same rounds as 100%.
+
+<!-- bench: python bench/bench.py draw -->
+| Number | Measured | Version | Library | Change | Effect | Large transfer | Large transfer, efficiency | Small requests | New connections |
+|---:|---|---|---|---|---|---:|---:|---:|---:|
+| 1 | 2026-12-29 | 8395dcc | both | The version that the measurements start with (compared with itself, to see the error of the method) | No measurable difference | 21% / 37% | 19% / 41% | 216% / 324% | 138% / 100% |
+| 2 | 2026-12-29 | 7047705 | both | The client offers ChaCha20 first | Large transfer Rattle +47% Blood +15%; Small requests Rattle +52% Blood +11% | 36% / 43% | 33% / 51% | 230% / 249% | 151% / 102% |
+| 3 | 2026-12-29 | b968d00 | Rattle | Compute ChaCha20 eight blocks at a time with SIMD | Large transfer +17%; Small requests +14% | 41% / 42% | 37% / 52% | 238% / 223% | 168% / 106% |
+| 4 | 2026-12-29 | d908b09 | both | Send datagrams of the same size in one call (USO) | Large transfer Rattle +171% Blood +76%; Small requests Rattle +114% Blood +13% | 116% / 85% | 112% / 100% | 796% / 400% | 152% / 100% |
+| 5 | 2026-12-29 | 43cc8e4 | Blood | Copy stream data in blocks instead of byte by byte | Large transfer +25% | 121% / 105% | 152% / 132% | 725% / 453% | 153% / 101% |
+| 6 | 2026-12-29 | edc712d | both | Read the sockets first and wait only when they are empty; Rattle drops its reader threads | No measurable difference | 125% / 109% | 172% / 130% | 694% / 492% | 151% / 100% |
+| 7 | 2026-12-29 | 98bf217 | Blood | Compact the receive buffer only after half of it was read | No measurable difference | 121% / 108% | 161% / 131% | 760% / 495% | 153% / 99% |
+| 8 | 2026-12-29 | 5e22cc9 | both | Widen the socket buffers to 4 MiB | No measurable difference | 124% / 112% | 157% / 125% | 713% / 489% | 153% / 101% |
+| 9 | 2026-12-29 | 9da6be5 | both | Search for the datagram size that the path carries, and grow from 1,200 to 1,452 bytes | New connections Blood -3% | 141% / 122% | 199% / 155% | 796% / 527% | 149% / 97% |
+| 10 | 2026-12-29 | 187e6c6 | both | Send and accept 0-RTT | No measurable difference | 141% / 126% | 185% / 159% | 791% / 528% | 155% / 103% |
+<!-- /bench -->

@@ -60,3 +60,7 @@ gh api graphql -F owner='{owner}' -F repo='{repo}' -F number=<番号> -f query='
 ```
 
 返信は`gh api repos/{owner}/{repo}/pulls/<番号>/comments/<databaseId>/replies -f body=...`、解決済みにするのはGraphQLの`resolveReviewThread(input: {threadId: <id>})`で行う。
+
+## 日英の文書
+
+文書はすべて英語（`X.md`）と日本語（`X.ja.md`）がある。同じコミットで両方を直す。2つの形がそろっていることと、リンクが切れていないことは、`python docs/check.py`が確かめる。1つしかないのは、ライセンスと表示、`decisions.tsv`、別のファイルを指すだけのファイル。

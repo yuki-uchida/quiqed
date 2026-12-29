@@ -60,6 +60,7 @@ CHECKS = {
     "our clients, with several paths, talk to noq": lambda: run(
         sys.executable, "interop/run.py", "--servers", "noq", "--clients", "rattle,blood"),
     "performance charts belong to the log": lambda: run(sys.executable, "bench/bench.py", "check"),
+    "documents in both languages": lambda: run(sys.executable, "docs/check.py"),
 }
 
 

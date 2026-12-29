@@ -1,4 +1,5 @@
-"""Draws the logs of bench.py: the charts, and the tables between the marks in README.md, README.ja.md and bench/README.md.
+"""Draws the logs of bench.py: the charts, and the tables between the marks in README.md and bench/README.md
+and of their Japanese versions.
 
 Every chart is drawn in English (log-latest.svg) and in Japanese (log-latest.ja.svg), as the pages that show them are named.
 Computers differ, so the history shows each library beside Quinn, measured in the same rounds.
@@ -81,6 +82,10 @@ class Words:
     releases: str
     median: str
     where: str
+    # The heads of the tables in bench/README.md, before those of the panels, and what a version is called that has changes.
+    history_columns: list
+    releases_columns: list
+    changed: str
 
 
 ENGLISH = Words(
@@ -95,7 +100,9 @@ ENGLISH = Words(
     history_head="Speed over time, with Quinn as 100%",
     changes="Changes (numbers as on the horizontal axis)", newest="Changes (numbers as on the horizontal axis, the newest {})",
     releases="Speed of other QUIC libraries by release", median="Median and range",
-    where="Measured on {date}, {machine}. In three quarters of the samples other programs used {load:.0%} of the CPU or less.")
+    where="Measured on {date}, {machine}. In three quarters of the samples other programs used {load:.0%} of the CPU or less.",
+    history_columns=["Number", "Measured", "Version", "Library", "Change", "Effect"], releases_columns=["Library", "Version", "Released"],
+    changed="{} with changes")
 JAPANESE = Words(
     mark=".ja", change="change",
     panels=[("大きな転送の速さ", "大きな転送", "MiB/秒"),
@@ -108,7 +115,9 @@ JAPANESE = Words(
     history_head="Quinnを100%としたときの速さの移り変わり",
     changes="変更（番号は横軸）", newest="変更（番号は横軸、新しい{}件）",
     releases="ほかのQUICライブラリの、版ごとの速さ", median="中央値と範囲",
-    where="測った日 {date}、{machine}。ほかのプログラムが使ったCPUは、測った回の4分の3で{load:.0%}以下だった。")
+    where="測った日 {date}、{machine}。ほかのプログラムが使ったCPUは、測った回の4分の3で{load:.0%}以下だった。",
+    history_columns=["番号", "測った日", "版", "対象", "変更", "前との差"], releases_columns=["ライブラリ", "版", "公開日"],
+    changed="{}から変更")
 
 STYLE = """
 .back { fill: #ffffff } text { font-family: system-ui, 'Segoe UI', 'Yu Gothic UI', 'Hiragino Sans', sans-serif; fill: #191919; font-size: 13px }
@@ -349,28 +358,27 @@ def latest_table(entry, words):
     return table([words.median, *NAMES.values()], rows, range(1, 1 + len(NAMES)))
 
 
-def history_table(entries):
-    """For bench/README.md, which is in Japanese, as is `releases_table`."""
+def history_table(entries, words):
     rows = []
     for at, entry in enumerate(entries):
         ratios = [" / ".join("" if ratio is None else f"{ratio:.0f}%" for ratio in (beside_quinn(entry, kind, value, name) for name in OWN))
                   for kind, value in PANELS]
-        revision = entry["revision"] + ("から変更" if entry["changed"] else "")
-        rows.append([str(at + 1), entry["measured"][:10], revision, whose(entry, JAPANESE), entry["change"].replace("|", "\\|"),
-                     effects(entry, JAPANESE), *ratios])
-    return table(["番号", "測った日", "版", "対象", "変更", "前との差", *(title for title, *_ in JAPANESE.panels)], rows, [0, 6, 7, 8, 9])
+        revision = words.changed.format(entry["revision"]) if entry["changed"] else entry["revision"]
+        rows.append([str(at + 1), entry["measured"][:10], revision, whose(entry, words), entry[words.change].replace("|", "\\|"),
+                     effects(entry, words), *ratios])
+    return table([*words.history_columns, *(title for title, *_ in words.panels)], rows, [0, 6, 7, 8, 9])
 
 
-def releases_table(entry):
+def releases_table(entry, words):
     rows = []
     for library, version, older in in_order(entry):
         row = [NAMES[library], version, entry["dates"][f"{library} {version}"]]
         for kind, value in PANELS:
             found = values(entry, kind, value, f"{library} {version}")
             change = moved(values(entry, kind, value, f"{library} {older}"), found)
-            row.append(f"{shown(median(found))}{f'（{change}）' if change else ''}<br>{shown(min(found))}〜{shown(max(found))}")
+            row.append(f"{shown(median(found))}{words.about.format(change) if change else ''}<br>{words.span.format(shown(min(found)), shown(max(found)))}")
         rows.append(row)
-    return table(["ライブラリ", "版", "公開日", *(f"{title}（{unit}）" for title, _, unit in JAPANESE.panels)], rows, range(3, 3 + len(PANELS)))
+    return table([*words.releases_columns, *(title + words.about.format(unit) for title, _, unit in words.panels)], rows, range(3, 3 + len(PANELS)))
 
 
 def lines(path):
@@ -390,14 +398,14 @@ def files(log):
             out[log.with_name(f"{log.stem}-latest{words.mark}.svg")] = latest_chart(kept[-1], words)
             out[log.with_name(f"{log.stem}-history{words.mark}.svg")] = history_chart(entries, words)
             tables[BENCH.parent / f"README{words.mark}.md", "log"] = f"{latest_table(kept[-1], words)}\n\n{where(kept[-1], words)}"
-        tables[BENCH / "README.md", "log"] = history_table(entries)
+            tables[BENCH / f"README{words.mark}.md", "log"] = history_table(entries, words)
     # Only what the computer measured on which the libraries are developed belongs into the text.
     if log != BENCH / "log.jsonl":
         return out
     for entry in lines(BENCH / "releases.jsonl")[-1:]:
         for words in ENGLISH, JAPANESE:
             out[BENCH / f"releases{words.mark}.svg"] = releases_chart(entry, words)
-        tables[BENCH / "README.md", "releases"] = f"{releases_table(entry)}\n\n{where(entry, JAPANESE)}"
+            tables[BENCH / f"README{words.mark}.md", "releases"] = f"{releases_table(entry, words)}\n\n{where(entry, words)}"
     for (path, name), made in tables.items():
         start, end = MARKS[name]
         page = out.get(path) or path.read_text(encoding="utf-8")
@@ -409,12 +417,6 @@ def files(log):
 def draw(log):
     for path, made in files(log).items():
         path.write_text(made, encoding="utf-8")
-
-
-def missing():
-    """The pictures that a README shows and that are not there."""
-    shown_in = {page: re.findall(r"\]\(([^)]+\.svg)\)", page.read_text(encoding="utf-8")) for page in (BENCH.parent / "README.md", BENCH.parent / "README.ja.md", BENCH / "README.md")}
-    return sorted({name for page, names in shown_in.items() for name in names if not (page.parent / name).exists()})
 
 
 def outdated(log):

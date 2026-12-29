@@ -93,7 +93,7 @@ pub struct ClientConfig { pub trust: Trust, pub name: Name, pub alpn: Vec<Vec<u8
     pub early: bool }                                           // 0-RTTを送るか
 pub struct ServerConfig { pub chain: Vec<Vec<u8>>, pub key: SigningKey, pub alpn: Vec<Vec<u8>>,
     pub tickets: Option<Tickets> }                              // なければ再開を受けず、チケットも出さない
-pub struct Session { pub suite: Suite, pub secret: Secret, pub ticket: Vec<u8>, pub age_add: u32, pub lifetime: u32, pub chain: Vec<Vec<u8>>,
+pub struct Session { pub suite: Suite, pub secret: Box<Secret>, pub ticket: Vec<u8>, pub age_add: u32, pub lifetime: u32, pub chain: Vec<Vec<u8>>,
     pub early: Option<EarlySession> }                           // サーバーが0-RTTを許したときだけ
 pub struct EarlySession { pub alpn: Vec<u8>, pub params: Vec<u8> }
 pub struct Tickets { pub key: [u8; 32], pub now: u64,           // チケットを封じる鍵と、1970年からのミリ秒

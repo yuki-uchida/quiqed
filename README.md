@@ -25,7 +25,7 @@ A proof, a model checker and a second implementation each find mistakes that the
 - Both libraries judged more than 200,000 random certificate chains. Comparing the answers exposed 22 differences, all fixed. Two mistakes that both libraries shared came to light only by reading the RFC.
 - The model checker found that a connection could die if a network failed right after another path had been closed. The design was changed in both languages.
 
-The connection engine in Blood is a port of the one in Rattle, so the two can share mistakes there. TLS and cryptography were written separately from the same design. [docs/languages.md](docs/languages.md) (Japanese) compares the two languages, from build times to the mistakes each one exposed.
+The connection engine in Blood is a port of the one in Rattle, so the two can share mistakes there. TLS and cryptography were written separately from the same design. [docs/languages.md](docs/languages.md) compares the two languages, from build times to the mistakes each one exposed.
 
 ## Status
 
@@ -45,7 +45,7 @@ What the proofs cover, and what they do not:
 - Proved on models in AnTT, which are then compared with the code on the same inputs: receiving, sending, flow control, congestion accounting, and that no nonce is used twice.
 - **Not proved**: the connection as a whole, timers, the TLS handshake and most of the cryptography. Tests, simulation and model checking cover these.
 
-[docs/verification.md](docs/verification.md) (Japanese) lists every property and its limits.
+[docs/verification.md](docs/verification.md) lists every property and its limits.
 
 ## Performance
 
@@ -70,7 +70,7 @@ These numbers come from one Windows computer talking to itself, not from a real 
 
 ### Other libraries, release by release
 
-quiqed is not for production, so the same measurements also follow the releases of the libraries that are. They are meant as one input for choosing among them. [bench/README.md](bench/README.md) (Japanese) has the method, the licenses and the differences in features.
+quiqed is not for production, so the same measurements also follow the releases of the libraries that are. They are meant as one input for choosing among them. [bench/README.md](bench/README.md) has the method, the licenses and the differences in features.
 
 ![Bar charts of the speed of Quinn, noq and s2n-quic by release](bench/releases.svg)
 
@@ -98,7 +98,7 @@ spec/      questions made from the specifications, asked of both
 proof/     proofs in AnTT, and their comparison with the running code
 interop/   the libraries against each other, Quinn and noq, and the two engines line by line
 bench/     speed beside other QUIC libraries, with its log and charts
-docs/      plan and design (Japanese)
+docs/      plan and design
 ```
 
 [decisions.tsv](decisions.tsv) (Japanese) is the log of the decisions made on the way.
