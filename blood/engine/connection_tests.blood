@@ -708,6 +708,10 @@ test "a short idle timeout still keeps a connection for three PTOs" {
 fn early_pair(config: Config, known: Config, takes: bool) -> (Connection<quiqed.engine.fake_crypto.FakeCrypto>, Connection<quiqed.engine.fake_crypto.FakeCrypto>) {
     let client_ids = Ids { local: id(1), original: id(2), retry: .None, peer: .None }
     let server_ids = Ids { local: id(3), original: id(2), retry: .None, peer: .Some(id(1)) }
+    early_pair_of(config, known, takes, move client_ids, move server_ids)
+}
+
+fn early_pair_of(config: Config, known: Config, takes: bool, move client_ids: Ids, move server_ids: Ids) -> (Connection<quiqed.engine.fake_crypto.FakeCrypto>, Connection<quiqed.engine.fake_crypto.FakeCrypto>) {
     let cp = quiqed.engine.params.encode(config.params_for(.Client, client_ids))
     let sp = quiqed.engine.params.encode(config.params_for(.Server, server_ids))
     let theirs = quiqed.engine.params.encode(known.params_for(.Server, server_ids))
@@ -778,6 +782,39 @@ test "early data is taken up to 5 seconds after the connection was made, and not
         assert !client.tls.ready(.ZeroRtt) && !server.tls.ready(.ZeroRtt)
         // After a refusal the streams start over.
         assert client.streams.open(.Bi) == .Some(if taken { 4u64 } else { 0 })
+    }
+}
+
+// A packet of early data has a long header, and the client may not know yet how long the
+// server's connection ID will be.
+test "datagrams of the longest length go early" {
+    let config = Config.new()
+    config.params.max_datagram_frame_size = 65535
+    config.datagram_buffer = 100_000
+    for len in [0u64, 8, 20] {
+        let client_ids = Ids { local: Vec.filled(len, 1u8), original: Vec.filled(20, 2u8), retry: .None, peer: .None }
+        let server_ids = Ids { local: Vec.filled(20, 3u8), original: Vec.filled(20, 2u8), retry: .None, peer: .Some(Vec.filled(len, 1u8)) }
+        let (client, server) = early_pair_of(config.clone(), config.clone(), true, move client_ids, move server_ids)
+        let longest = client.max_datagram() ?? 0
+        assert longest > 1000
+        for i in 0..30 {
+            try { client.send_datagram(Vec.filled(longest, i.to_u8()), false)? } catch { _ => assert false }
+        }
+        hear_first(mut client, mut server, 0, true)
+        let arrived: u64 = 0
+        while server.receive_datagram() is .Some(d) {
+            assert d.len() == longest && d[0] == arrived.to_u8()
+            arrived += 1
+        }
+        // As many as the first congestion window takes.
+        assert arrived >= 5
+        let now: u64 = 0
+        exchange(mut client, mut server, mut now, 1_000_000, 5_000, 5_000, 0)
+        while server.receive_datagram() is .Some(d) {
+            assert d.len() == longest && d[0] == arrived.to_u8()
+            arrived += 1
+        }
+        assert arrived == 30
     }
 }
 
