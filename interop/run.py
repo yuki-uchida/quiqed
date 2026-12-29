@@ -450,7 +450,7 @@ def main():
     if options.mutate:
         with tempfile.TemporaryDirectory(dir=WORK) as folder:
             sys.exit(pretend(Path(folder)))
-    failed = False
+    failed = []
     with tempfile.TemporaryDirectory(dir=WORK) as folder, ThreadPoolExecutor(4) as pool:
         folder = Path(folder)
         names = sorted({*servers, *clients})
@@ -464,11 +464,12 @@ def main():
             try:
                 print(f"ok    {client_:6} -> {server:6}  {name:16} {job.result()}")
             except Exception as error:
-                failed = True
-                print(f"FAIL  {client_:6} -> {server:6}  {name:16} {error}")
+                failed.append(f"FAIL  {client_:6} -> {server:6}  {name:16} {error}")
     if not jobs:
         sys.exit("no such case")
-    sys.exit(failed)
+    # At the end, which is what verify.py shows of a long output.
+    print(*failed, sep="\n", end="\n" * bool(failed))
+    sys.exit(bool(failed))
 
 
 if __name__ == "__main__":
