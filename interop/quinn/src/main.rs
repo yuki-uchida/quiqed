@@ -2,18 +2,22 @@
 //! builds it on noq, a fork of Quinn.
 //! Quinn has one path, so `--paths` and `--local` work only on noq, with the feature `paths`. `--suite NAME`
 //! and `--group NAME` leave only one cipher suite or key exchange, so that the other side has to use it.
-//! rustls resumes whenever it can. Here it does so only with `--resume`, so that connections can be compared.
+//! rustls resumes whenever it can. Here it does so only with `--resume`, so that connections can be compared, and
+//! then it has to from the second one on.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::CryptoProvider;
 use rustls::quic::Suite;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::{CipherSuite, CipherSuiteCommon, SupportedCipherSuite, Tls13CipherSuite};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::{CipherSuite, CipherSuiteCommon, DigitallySignedStruct, SignatureScheme, SupportedCipherSuite, Tls13CipherSuite};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -152,12 +156,40 @@ fn stand_in() -> Result<SupportedCipherSuite> {
     }))))
 }
 
+/// The verifier of rustls, which counts the servers that showed a certificate: one that resumes shows none.
+#[derive(Debug)]
+struct Counting(Arc<WebPkiServerVerifier>, AtomicUsize);
+
+type Verified<T> = std::result::Result<T, rustls::Error>;
+
+impl ServerCertVerifier for Counting {
+    fn verify_server_cert(&self, leaf: &CertificateDer<'_>, chain: &[CertificateDer<'_>], name: &ServerName<'_>, ocsp: &[u8], now: UnixTime) -> Verified<ServerCertVerified> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        self.0.verify_server_cert(leaf, chain, name, ocsp, now)
+    }
+
+    fn verify_tls12_signature(&self, message: &[u8], leaf: &CertificateDer<'_>, signed: &DigitallySignedStruct) -> Verified<HandshakeSignatureValid> {
+        self.0.verify_tls12_signature(message, leaf, signed)
+    }
+
+    fn verify_tls13_signature(&self, message: &[u8], leaf: &CertificateDer<'_>, signed: &DigitallySignedStruct) -> Verified<HandshakeSignatureValid> {
+        self.0.verify_tls13_signature(message, leaf, signed)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_verify_schemes()
+    }
+}
+
 async fn client(provider: Arc<CryptoProvider>, server: SocketAddr, name: &str, root: &str, streams: usize, size: usize, times: usize, resume: bool, locals: &[SocketAddr]) -> Result<()> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(std::fs::read(root)?))?;
+    let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone()).build()?;
+    let verifier = Arc::new(Counting(verifier, AtomicUsize::new(0)));
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_root_certificates(roots)
+        .dangerous()
+        .with_custom_certificate_verifier(verifier.clone())
         .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
     if !resume {
@@ -178,6 +210,10 @@ async fn client(provider: Arc<CryptoProvider>, server: SocketAddr, name: &str, r
         }
         fetch(&connection, streams, size, &block).await?;
         connection.close(0u32.into(), b"");
+    }
+    let shown = verifier.1.load(Ordering::Relaxed);
+    if shown != if resume { 1 } else { times } {
+        return Err(format!("{shown} of {times} servers showed a certificate").into());
     }
     println!("ok {} {}", times * streams * size, start.elapsed().as_millis());
     endpoint.wait_idle().await;

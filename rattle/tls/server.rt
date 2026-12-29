@@ -1,6 +1,7 @@
 //! The handshake of a server (RFC 8446, sections 2 and 4).
 use super::client::{respond, Choices, Output, X25519MLKEM768};
 use super::messages::*;
+use super::resumption::{open, seal, Content, Offer, Tickets, LIFETIME};
 use super::schedule::{self, Schedule, Secret, Suite};
 use super::session::ServerConfig;
 use super::signature::{Random, SigningKey};
@@ -8,12 +9,23 @@ use crate::crypto::constant_time::{equal, wipe};
 use crate::crypto::hash::{Alg, Hasher};
 use crate::engine::crypto::Level;
 
+/// The most identities of an offer that are looked at.
+const OFFERS: usize = 4;
+
 /// What the server waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     ClientHello,
     Finished,
     Connected,
+}
+
+/// How the server shows who it is.
+enum Proof {
+    /// With its certificate and a signature of this scheme.
+    Signature(u16),
+    /// With the PSK of the offer at this place.
+    Resumed(u16, Schedule),
 }
 
 pub struct Server {
@@ -26,8 +38,13 @@ pub struct Server {
     params: Vec<u8>,
     /// After a HelloRetryRequest, the first ClientHello and the group that was asked for.
     retry: Option<(Hello, u16)>,
+    suite: Suite,
     alg: Alg,
     transcript: Hasher,
+    tickets: Option<Tickets>,
+    /// Kept to the client's Finished for a client that takes tickets.
+    schedule: Option<Box<Schedule>>,
+    pub resumed: bool,
     /// What the client's Finished is made with.
     client_secret: Option<Box<Secret>>,
     pub alpn: Option<Vec<u8>>,
@@ -58,8 +75,12 @@ impl Server {
             choices: choices.clone(),
             params,
             retry: None,
+            suite: Suite::Aes128GcmSha256,
             alg: Alg::Sha256,
             transcript: Hasher::new(Alg::Sha256),
+            tickets: config.tickets.clone(),
+            schedule: None,
+            resumed: false,
             client_secret: None,
             alpn: None,
             peer_params: None,
@@ -71,6 +92,8 @@ impl Server {
     pub fn abandon(&mut self) {
         self.client_secret = None;
         self.key = None;
+        self.tickets = None;
+        self.schedule = None;
     }
 
     pub fn connected(&self) -> bool {
@@ -106,7 +129,10 @@ impl Server {
         self.expects(bytes.first().copied().unwrap_or(0))?;
         match decode(bytes)? {
             Message::ClientHello(hello) => self.client_hello(hello, bytes, random, out),
-            Message::Finished(data) => self.finished(&data, bytes),
+            Message::Finished(data) => {
+                self.finished(&data, bytes)?;
+                self.ticket(random, out)
+            }
             _ => Err(UNEXPECTED_MESSAGE),
         }
     }
@@ -125,6 +151,8 @@ impl Server {
         let mut protocols = None;
         let mut params = None;
         let mut name = None;
+        let mut modes = None;
+        let mut offer = None;
         for extension in &hello.extensions {
             match extension {
                 Extension::SupportedVersions(list) => versions = Some(list),
@@ -134,6 +162,8 @@ impl Server {
                 Extension::Alpn(list) => protocols = Some(list),
                 Extension::TransportParameters(data) => params = Some(data),
                 Extension::ServerName(names) => name = names.iter().find(|(kind, _)| *kind == 0).map(|(_, host)| host),
+                Extension::Other(PSK_KEY_EXCHANGE_MODES, list) => modes = Some(&list[1..]),
+                Extension::Other(PRE_SHARED_KEY, data) => offer = Some(Offer::read(data)),
                 _ => {}
             }
         }
@@ -152,12 +182,21 @@ impl Server {
         let params = params.ok_or(MISSING_EXTENSION)?;
         let groups = groups.ok_or(MISSING_EXTENSION)?;
         let shares = shares.ok_or(MISSING_EXTENSION)?;
-        let schemes = schemes.ok_or(MISSING_EXTENSION)?;
-        // RFC 8446, 4.2.9. The offer itself is not taken up.
-        let has = |kind: u16| hello.extensions.iter().any(|extension| extension.kind() == kind);
-        if has(PRE_SHARED_KEY) && !has(PSK_KEY_EXCHANGE_MODES) {
+        if schemes.is_none() && offer.is_none() {
             return Err(MISSING_EXTENSION);
         }
+        // RFC 8446, 4.2.9 and 4.2.11, whether it is taken up or not.
+        if let Some(offer) = &offer {
+            if modes.is_none() {
+                return Err(MISSING_EXTENSION);
+            }
+            if offer.identities.len() != offer.binders.len() {
+                return Err(ILLEGAL_PARAMETER);
+            }
+        }
+        // psk_dhe_ke, the only mode here.
+        let resumes = modes.map_or(false, |modes| modes.contains(&1));
+        let has = |kind: u16| hello.extensions.iter().any(|extension| extension.kind() == kind);
 
         // The first of the client's that this server takes (docs/tls.md).
         let suite = hello.suites.iter().find_map(|code| self.choices.suites.iter().copied().find(|suite| suite.code() == *code));
@@ -177,8 +216,14 @@ impl Server {
             }
         }
         let key = self.key.as_ref().ok_or(INTERNAL_ERROR)?;
-        let scheme = key.schemes().iter().copied().find(|scheme| schemes.contains(scheme));
-        let scheme = scheme.ok_or(HANDSHAKE_FAILURE)?;
+        let scheme = match schemes {
+            Some(list) => key.schemes().iter().copied().find(|scheme| list.contains(scheme)).ok_or(HANDSHAKE_FAILURE),
+            None => Err(MISSING_EXTENSION),
+        };
+        // With an offer it may turn out that nothing has to be signed.
+        if offer.is_none() {
+            scheme?;
+        }
         // Without ALPN, or with nothing in common (RFC 9001, 8.1).
         let protocols = protocols.ok_or(NO_APPLICATION_PROTOCOL)?;
         let protocol = self.protocols.iter().find(|protocol| protocols.contains(protocol));
@@ -226,19 +271,51 @@ impl Server {
             self.retry = Some((hello, group));
             return Ok(());
         };
+        let resumed = match &offer {
+            Some(offer) if resumes => self.resume(offer, suite, bytes)?,
+            _ => None,
+        };
+        let proof = match resumed {
+            Some((place, schedule)) => Proof::Resumed(place, schedule),
+            None => Proof::Signature(scheme?),
+        };
         let (share, shared) = respond(group, &entry.key, random)?;
+        if !resumes {
+            self.tickets = None;
+        }
         self.server_name = name.cloned();
         self.peer_params = Some(params.clone());
         self.alpn = Some(protocol);
         self.transcript.update(bytes);
-        self.flight(suite, scheme, Share { group, key: share }, shared, random, out)
+        self.flight(suite, proof, Share { group, key: share }, shared, random, out)
+    }
+
+    /// The first offer that a ticket of ours stands behind, and where it stands. An error if its binder is wrong.
+    fn resume(&self, offer: &Offer, suite: Suite, bytes: &[u8]) -> Result<Option<(u16, Schedule)>, u64> {
+        let Some(tickets) = &self.tickets else { return Ok(None) };
+        for (place, identity) in offer.identities.iter().take(OFFERS).enumerate() {
+            let Some(content) = open(&tickets.key, identity) else { continue };
+            // A clock that was set back makes a ticket look new.
+            let age = tickets.now.saturating_sub(content.issued);
+            if age > LIFETIME as u64 * 1000 || content.suite.hash() != self.alg {
+                continue;
+            }
+            let mut transcript = self.transcript.clone();
+            transcript.update(&bytes[..bytes.len() - offer.tail]);
+            let schedule = Schedule::resuming(suite.hash(), content.secret.as_slice());
+            if !equal(offer.binders[place], schedule.binder(&transcript.finish()).as_slice()) {
+                return Err(DECRYPT_ERROR);
+            }
+            return Ok(Some((place as u16, schedule)));
+        }
+        Ok(None)
     }
 
     /// ServerHello to Finished.
     fn flight<R: Random>(
         &mut self,
         suite: Suite,
-        scheme: u16,
+        proof: Proof,
         share: Share,
         mut shared: Vec<u8>,
         random: &mut R,
@@ -246,17 +323,24 @@ impl Server {
     ) -> Result<(), u64> {
         let mut fresh = [0; 32];
         random.fill(&mut fresh);
+        let mut extensions = vec![Extension::KeyShare(share), Extension::SelectedVersion(0x0304)];
+        let (scheme, mut schedule) = match proof {
+            Proof::Signature(scheme) => (Some(scheme), Schedule::new(self.alg)),
+            Proof::Resumed(place, schedule) => {
+                extensions.push(Extension::Other(PRE_SHARED_KEY, place.to_be_bytes().to_vec()));
+                (None, schedule)
+            }
+        };
         let server_hello = encode(&Message::ServerHello(Hello {
             version: 0x0303,
             random: fresh,
             session_id: Vec::new(),
             suites: vec![suite.code()],
             compression: vec![0],
-            extensions: vec![Extension::KeyShare(share), Extension::SelectedVersion(0x0304)],
+            extensions,
         }));
         self.transcript.update(&server_hello);
         out.push(Output::Send(Level::Initial, server_hello));
-        let mut schedule = Schedule::new(self.alg);
         let secrets = schedule.handshake(&shared, &self.transcript.clone().finish());
         wipe(&mut shared);
         out.push(Output::Keys(Level::Handshake, suite, secrets.clone()));
@@ -266,19 +350,23 @@ impl Server {
             Extension::Alpn(vec![protocol]),
             Extension::TransportParameters(self.params.clone()),
         ]));
-        let mut entries = Vec::new();
-        for data in &self.chain {
-            entries.push(CertificateEntry { data: data.clone(), extensions: Vec::new() });
+        if let Some(scheme) = scheme {
+            let mut entries = Vec::new();
+            for data in &self.chain {
+                entries.push(CertificateEntry { data: data.clone(), extensions: Vec::new() });
+            }
+            flight.extend_from_slice(&encode(&Message::Certificate(Vec::new(), entries)));
+            self.transcript.update(&flight);
+            let content = signed_content(true, self.transcript.clone().finish().as_slice());
+            let key = self.key.as_ref().ok_or(INTERNAL_ERROR)?;
+            let signature = key.sign(scheme, &content, random).ok_or(INTERNAL_ERROR)?;
+            let verify = encode(&Message::CertificateVerify(scheme, signature));
+            self.transcript.update(&verify);
+            flight.extend_from_slice(&verify);
+        } else {
+            self.transcript.update(&flight);
         }
-        flight.extend_from_slice(&encode(&Message::Certificate(Vec::new(), entries)));
-        self.transcript.update(&flight);
-        let content = signed_content(true, self.transcript.clone().finish().as_slice());
-        let key = self.key.as_ref().ok_or(INTERNAL_ERROR)?;
-        let signature = key.sign(scheme, &content, random).ok_or(INTERNAL_ERROR)?;
         self.key = None;
-        let verify = encode(&Message::CertificateVerify(scheme, signature));
-        self.transcript.update(&verify);
-        flight.extend_from_slice(&verify);
         let data = schedule::finished(self.alg, &secrets.server, &self.transcript.clone().finish());
         let finished = encode(&Message::Finished(data.as_slice().to_vec()));
         self.transcript.update(&finished);
@@ -288,6 +376,11 @@ impl Server {
         let application = schedule.application(&self.transcript.clone().finish());
         out.push(Output::Keys(Level::OneRtt, suite, application));
         self.client_secret = Some(Box::new(secrets.client.clone()));
+        self.suite = suite;
+        self.resumed = scheme.is_none();
+        if self.tickets.is_some() {
+            self.schedule = Some(Box::new(schedule));
+        }
         self.state = State::Finished;
         Ok(())
     }
@@ -305,6 +398,32 @@ impl Server {
         }
         self.transcript.update(bytes);
         self.state = State::Connected;
+        Ok(())
+    }
+
+    /// One ticket to come back with, if this server gives any and the client takes them.
+    fn ticket<R: Random>(&mut self, random: &mut R, out: &mut Vec<Output>) -> Result<(), u64> {
+        let (Some(tickets), Some(schedule)) = (self.tickets.take(), self.schedule.take()) else { return Ok(()) };
+        let mut salt = [0; 16];
+        random.fill(&mut salt);
+        let mut add = [0; 4];
+        random.fill(&mut add);
+        let nonce = vec![0];
+        let resumption = schedule.resumption(&self.transcript.clone().finish());
+        let content = Content {
+            suite: self.suite,
+            issued: tickets.now,
+            age_add: u32::from_be_bytes(add),
+            secret: Box::new(schedule::ticket_secret(self.alg, &resumption, &nonce)),
+        };
+        let message = encode(&Message::NewSessionTicket(Ticket {
+            lifetime: LIFETIME,
+            age_add: content.age_add,
+            nonce,
+            ticket: seal(&tickets.key, &salt, &content).ok_or(INTERNAL_ERROR)?,
+            extensions: Vec::new(),
+        }));
+        out.push(Output::Send(Level::OneRtt, message));
         Ok(())
     }
 }

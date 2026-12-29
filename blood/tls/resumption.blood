@@ -1,0 +1,191 @@
+namespace quiqed.tls.resumption
+
+// Resumption (RFC 8446, 4.2.9, 4.2.11 and 4.6.1): the tickets, sealed so that a server keeps
+// nothing of them, in the format of docs/tls.md, and the two extensions that carry an offer.
+
+/// The one way a key is used here: together with a key exchange.
+pub const PSK_DHE_KE: u8 = 1
+
+/// Seconds a ticket of ours is good for.
+pub const TICKET_LIFETIME: u32 = 86_400
+
+/// The longest ticket a client keeps: the lengths of a ClientHello have 16 bits.
+pub const MAX_TICKET: u64 = 1 << 14
+
+priv const VERSION: u8 = 1
+// The content before the PSK: version, suite, time and ticket_age_add.
+priv const HEAD: u64 = 15
+priv const SALT: u64 = 16
+priv const TAG: u64 = 16
+
+/// What a ticket holds.
+pub struct Ticket {
+    pub suite: quiqed.tls.schedule.Suite
+    /// Milliseconds since 1970.
+    pub created: u64
+    pub age_add: u32
+    pub psk: quiqed.crypto.hash.Digest
+}
+
+pub fn Ticket.wipe(mut t: Ticket) {
+    t.psk.wipe()
+}
+
+// Each ticket has a key and nonce of its own, from its salt.
+priv fn keys_of(key: [u8; 32], salt: [u8]) -> (quiqed.crypto.chacha.ChaCha20Poly1305, [u8; 12]) {
+    let secret = quiqed.crypto.hkdf.extract(.Sha256, salt, key)
+    defer secret.wipe()
+    let own = [0u8; 32]
+    defer std.mem.volatile_zero(mut own)
+    let nonce = [0u8; 12]
+    let done = quiqed.tls.schedule.expand_label(.Sha256, secret.as_slice(), b"ticket key", b"", mut own)
+        && quiqed.tls.schedule.expand_label(.Sha256, secret.as_slice(), b"ticket iv", b"", mut nonce)
+    assert done
+    let .Some(cipher) = quiqed.crypto.chacha.ChaCha20Poly1305.new(own) else { assert false }
+    (cipher, nonce)
+}
+
+/// The ticket under `key`; `salt` is random and new for every ticket.
+pub fn seal(key: [u8; 32], salt: [u8; 16], ticket: Ticket) -> Vec<u8> {
+    // Made at its full length, so that no copy of the PSK stays behind where it grew.
+    let content: Vec<u8> = Vec.with_capacity(HEAD + ticket.psk.len)
+    content.push(VERSION)
+    content.push((ticket.suite.code() >> 8).to_u8())
+    content.push(ticket.suite.code().to_u8())
+    content.push_u32_be((ticket.created >> 32).to_u32())
+    content.push_u32_be((ticket.created & 0xffff_ffff).to_u32())
+    content.push_u32_be(ticket.age_add)
+    content.push_bytes(ticket.psk.as_slice())
+    let (cipher, nonce) = keys_of(key, salt)
+    defer cipher.wipe()
+    let tag = cipher.seal(nonce, b"", mut content)
+    let out: Vec<u8> = Vec.with_capacity(SALT + content.len() + TAG)
+    out.push_bytes(salt)
+    out.push_bytes(content.view_of())
+    out.push_bytes(tag)
+    out
+}
+
+/// What the ticket holds, when it was sealed under `key` and nothing of it has changed.
+pub fn open(key: [u8; 32], ticket: [u8]) -> Option<Ticket> {
+    // No longer than the content with the longest PSK: what a stranger sends is not copied first.
+    if ticket.len() < SALT + HEAD + TAG || ticket.len() > SALT + HEAD + 48 + TAG {
+        return .None
+    }
+    let (cipher, nonce) = keys_of(key, ticket[..SALT])
+    defer cipher.wipe()
+    let end = ticket.len() - TAG
+    let content = ticket[SALT..end].to_vec()
+    defer std.mem.volatile_zero(mut content)
+    if !cipher.open(nonce, b"", mut content, ticket[end..]) || content[0] != VERSION {
+        return .None
+    }
+    let suite = quiqed.tls.schedule.Suite.from_code((content[1].to_u16() << 8) | content[2].to_u16())?
+    if content.len() != HEAD + suite.hash().len() {
+        return .None
+    }
+    let created: u64 = 0
+    for i in 3..11 {
+        created = (created << 8) | content[i].to_u64()
+    }
+    let age_add: u32 = 0
+    for i in 11..15 {
+        age_add = (age_add << 8) | content[i].to_u32()
+    }
+    .Some(Ticket { suite, created, age_add, psk: quiqed.tls.schedule.digest_of(content[HEAD..]) })
+}
+
+// ---------------------------------------------------------------------------
+// The data of the extensions. `.None` means that it cannot be decoded.
+// ---------------------------------------------------------------------------
+
+/// The pre-shared keys that a ClientHello offers. Their ages matter for early data only, of
+/// which there is none.
+pub struct Psks {
+    pub identities: Vec<Vec<u8>>
+    pub binders: Vec<Vec<u8>>
+    /// Bytes of the list of binders with its length: what ends the hello.
+    pub binders_len: u64
+}
+
+priv fn part(mut r: std.bytes.Reader, n: u64) -> Option<Vec<u8>> {
+    let bytes = r.take(n)?
+    .Some(bytes.to_vec())
+}
+
+priv fn vector8(mut r: std.bytes.Reader) -> Option<Vec<u8>> {
+    let n = r.u8()?
+    part(mut r, n.to_u64())
+}
+
+priv fn vector16(mut r: std.bytes.Reader) -> Option<Vec<u8>> {
+    let n = r.u16_be()?
+    part(mut r, n.to_u64())
+}
+
+/// OfferedPsks (RFC 8446, 4.2.11): identities with their ages, then binders of 32 bytes or more.
+/// Whether they are as many is for the reader to say.
+pub fn decode_offer(data: [u8]) -> Option<Psks> {
+    let r = std.bytes.Reader.new(data)
+    let names = vector16(mut r)?
+    let proofs = vector16(mut r)?
+    if !r.is_empty() {
+        return .None
+    }
+    let identities: Vec<Vec<u8>> = []
+    let each = std.bytes.Reader.new(names.view_of())
+    while !each.is_empty() {
+        let identity = vector16(mut each)?
+        if identity.is_empty() {
+            return .None
+        }
+        let _ = each.u32_be()?
+        identities.push(identity)
+    }
+    let binders: Vec<Vec<u8>> = []
+    let each = std.bytes.Reader.new(proofs.view_of())
+    while !each.is_empty() {
+        let binder = vector8(mut each)?
+        if binder.len() < 32 {
+            return .None
+        }
+        binders.push(binder)
+    }
+    if identities.is_empty() || binders.is_empty() {
+        return .None
+    }
+    .Some(Psks { identities, binders, binders_len: 2 + proofs.len() })
+}
+
+/// The offer of one ticket, with zeros where its binder goes: the binder is made over the whole
+/// hello up to there, so it is written last.
+pub fn encode_offer(ticket: [u8], obfuscated_age: u32, binder_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let names = ticket.len() + 6
+    out.push((names >> 8).to_u8())
+    out.push((names & 255).to_u8())
+    out.push((ticket.len() >> 8).to_u8())
+    out.push((ticket.len() & 255).to_u8())
+    out.push_bytes(ticket)
+    out.push_u32_be(obfuscated_age)
+    out.push(0)
+    out.push((binder_len + 1).to_u8())
+    out.push(binder_len.to_u8())
+    out.push_bytes(Vec.filled(binder_len, 0u8))
+    out
+}
+
+/// The ways a client would use a pre-shared key (RFC 8446, 4.2.9).
+pub fn decode_modes(data: [u8]) -> Option<Vec<u8>> {
+    let r = std.bytes.Reader.new(data)
+    let modes = vector8(mut r)?
+    if modes.is_empty() || !r.is_empty() {
+        return .None
+    }
+    .Some(modes)
+}
+
+/// What our client offers: a key exchange always, so that an old ticket key opens no old traffic.
+pub fn encode_modes() -> Vec<u8> {
+    [1, PSK_DHE_KE]
+}

@@ -2,7 +2,7 @@
 // The program of docs/endpoint.md that the interoperability runner starts: the whole library over UDP.
 //
 //   peer server 127.0.0.1:0 CERTIFICATE.der[,ISSUER.der...] KEY.der [--paths N] [--retry]
-//   peer client 127.0.0.1:PORT NAME ROOT.der STREAMS SIZE [--local ADDRESS]... [--times N]
+//   peer client 127.0.0.1:PORT NAME ROOT.der STREAMS SIZE [--local ADDRESS]... [--times N] [--resume]
 
 mod crypto;
 mod engine;
@@ -13,13 +13,14 @@ use std::io::Read as _;
 use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::thread;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::engine::connection::{Config, Event, PathError, Reason};
 use crate::engine::streams::{Dir, Read, StreamEvent};
 use crate::net::endpoint::{Address, Endpoint, Handle};
 use crate::net::random;
 use crate::net::udp::Driver;
+use crate::tls::resumption::{Session, Tickets};
 use crate::tls::session::{ClientConfig, ServerConfig, Tls};
 use crate::tls::signature::{Random, SigningKey};
 use crate::tls::x509::{Name, Trust};
@@ -136,16 +137,23 @@ impl Answer {
     }
 }
 
+fn since_1970() -> Result<Duration, String> {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "the clock is before 1970".to_string())
+}
+
 fn server(listen: &str, certificates: &str, key: &str, paths: u32, retry: bool) -> Result<(), String> {
     let chain = certificates
         .split(',')
         .map(read_file)
         .collect::<Result<Vec<_>, _>>()?;
     let key = SigningKey::from_pkcs8(&read_file(key)?).ok_or_else(|| format!("{key}: no key that can sign"))?;
-    let tls = ServerConfig {
+    let mut ticket_key = [0; 32];
+    random::fill(&mut ticket_key);
+    let mut tls = ServerConfig {
         chain,
         key,
         alpn: vec![ALPN.to_vec()],
+        tickets: Some(Tickets { key: ticket_key, now: 0 }),
     };
     let mut config = Config::new();
     config.max_paths = paths;
@@ -177,6 +185,9 @@ fn server(listen: &str, certificates: &str, key: &str, paths: u32, retry: bool) 
                 Some(attempt) => attempt,
                 None => continue,
             };
+            if let Some(tickets) = &mut tls.tickets {
+                tickets.now = since_1970()?.as_millis() as u64;
+            }
             let session = Tls::server(&tls, attempt.params.clone(), &attempt.original, OsRandom);
             endpoint.accept(attempt, session, now);
         }
@@ -218,6 +229,8 @@ struct Request<'a> {
     size: usize,
     locals: Vec<&'a str>,
     times: usize,
+    // From the second connection on, the ticket of the one before has to do for the certificate.
+    resume: bool,
 }
 
 fn client(wanted: &Request<'_>) -> Result<(), String> {
@@ -226,14 +239,12 @@ fn client(wanted: &Request<'_>) -> Result<(), String> {
         Ok(IpAddr::V6(ip)) => Name::Ip(ip.octets().to_vec()),
         Err(_) => Name::Dns(wanted.name.as_bytes().to_vec()),
     };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "the clock is before 1970".to_string())?;
-    let tls = ClientConfig {
+    let mut tls = ClientConfig {
         trust: Trust::Roots(vec![read_file(wanted.root)?]),
         name,
         alpn: vec![ALPN.to_vec()],
-        now: now.as_secs(),
+        now: since_1970()?.as_secs(),
+        session: None,
     };
     let mut driver: Driver<Tls<OsRandom>> = Driver::new(Endpoint::new(None));
     // Socket 0 carries the first path, socket `i` the path from the i-th --local.
@@ -245,14 +256,21 @@ fn client(wanted: &Request<'_>) -> Result<(), String> {
     let block = pattern();
     let start = Instant::now();
     for _ in 0..wanted.times {
-        fetch(wanted, &tls, &block, &mut driver)?;
+        let came = Instant::now();
+        let session = fetch(wanted, &tls, &block, &mut driver)?;
+        if wanted.resume {
+            let session = session.ok_or("the server gave no ticket")?;
+            // Counted from the start of the connection, so a little more than the ticket's real age.
+            tls.session = Some((session, came.elapsed().as_millis() as u64));
+        }
     }
     println!("ok {} {}", wanted.times * wanted.streams * wanted.size, start.elapsed().as_millis());
     step(&mut driver)
 }
 
-// Gets everything over one new connection and closes it. What says so goes out with the next step.
-fn fetch(wanted: &Request<'_>, tls: &ClientConfig, block: &[u8], driver: &mut Driver<Tls<OsRandom>>) -> Result<(), String> {
+// Gets everything over one new connection and closes it. What says so goes out with the next step. Gives the
+// last ticket of the server.
+fn fetch(wanted: &Request<'_>, tls: &ClientConfig, block: &[u8], driver: &mut Driver<Tls<OsRandom>>) -> Result<Option<Session>, String> {
     let mut config = Config::new();
     config.max_paths = 1 + wanted.locals.len() as u32;
     let request = format!("GET /{}\r\n", wanted.size);
@@ -299,6 +317,9 @@ fn fetch(wanted: &Request<'_>, tls: &ClientConfig, block: &[u8], driver: &mut Dr
             Some(conn) => conn,
             None => return Err("the connection is gone".to_string()),
         };
+        if tls.session.is_some() && !conn.tls.resumed() {
+            return Err("the server did not resume".to_string());
+        }
         let streams = conn.streams();
         while requested < wanted.streams {
             let stream = match streams.open(Dir::Bi) {
@@ -340,10 +361,14 @@ fn fetch(wanted: &Request<'_>, tls: &ClientConfig, block: &[u8], driver: &mut Dr
         }
     }
     let now = driver.now();
+    let mut last = None;
     if let Some(conn) = driver.endpoint().connection(handle) {
+        while let Some(session) = conn.tls.session() {
+            last = Some(session);
+        }
         conn.close(now, 0, b"");
     }
-    Ok(())
+    Ok(last)
 }
 
 fn run(args: &[&str]) -> Result<(), String> {
@@ -362,6 +387,10 @@ fn run(args: &[&str]) -> Result<(), String> {
             server(listen, certificates, key, paths, retry)
         }
         ["client", address, name, root, streams, size, options @ ..] => {
+            let (resume, options) = match options {
+                [options @ .., "--resume"] => (true, options),
+                _ => (false, options),
+            };
             let mut locals = Vec::new();
             let mut times = 1;
             for option in options.chunks(2) {
@@ -379,6 +408,7 @@ fn run(args: &[&str]) -> Result<(), String> {
                 size: number(size)?,
                 locals,
                 times,
+                resume,
             })
         }
         _ => Err(usage()),

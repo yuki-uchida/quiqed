@@ -1,6 +1,6 @@
 namespace quiqed.tls.schedule
 
-// The key schedule of TLS 1.3 without PSK (RFC 8446, section 7) and the secrets and keys that
+// The key schedule of TLS 1.3 (RFC 8446, section 7) and the secrets and keys that
 // QUIC derives (RFC 9001, sections 5 and 6).
 
 @derive(Copy, Eq, Show)
@@ -132,8 +132,38 @@ pub struct Schedule {
 
 pub fn Schedule.new(alg: quiqed.crypto.hash.Alg) -> Schedule {
     let zeros = [0u8; 64]
-    let secret = quiqed.crypto.hkdf.extract(alg, zeros[0..alg.len()], zeros[0..alg.len()])
+    Schedule.resuming(alg, zeros[0..alg.len()])
+}
+
+/// The schedule of a resumed handshake: the early secret comes from the pre-shared key.
+pub fn Schedule.resuming(alg: quiqed.crypto.hash.Alg, psk: [u8]) -> Schedule {
+    let zeros = [0u8; 64]
+    let secret = quiqed.crypto.hkdf.extract(alg, zeros[0..alg.len()], psk)
     Schedule { alg, secret }
+}
+
+/// The binder of the pre-shared key: a Finished under its "res binder" secret. Only right after
+/// `resuming`; `transcript` is the hash up to the list of binders.
+pub fn Schedule.binder(s: Schedule, transcript: quiqed.crypto.hash.Digest) -> quiqed.crypto.hash.Digest {
+    let empty = quiqed.crypto.hash.digest(s.alg, b"")
+    let key = expand_digest(s.alg, s.secret, b"res binder", empty.as_slice())
+    defer key.wipe()
+    finished(s.alg, key, transcript)
+}
+
+/// The resumption master secret; `transcript` is the hash up to the client's Finished. Only
+/// after `application`.
+pub fn Schedule.resumption(s: Schedule, transcript: quiqed.crypto.hash.Digest) -> quiqed.crypto.hash.Digest {
+    expand_digest(s.alg, s.secret, b"res master", transcript.as_slice())
+}
+
+/// The pre-shared key of the ticket with this nonce, at most 255 bytes (RFC 8446, 4.6.1).
+pub fn ticket_secret(
+    alg: quiqed.crypto.hash.Alg,
+    resumption: quiqed.crypto.hash.Digest,
+    nonce: [u8],
+) -> quiqed.crypto.hash.Digest {
+    expand_digest(alg, resumption, b"resumption", nonce)
 }
 
 // Derive-Secret(secret, "derived", ""), then HKDF-Extract with what is new.
@@ -159,7 +189,8 @@ pub fn Schedule.handshake(mut s: Schedule, shared: [u8], transcript: quiqed.cryp
     }
 }
 
-/// The application secrets; `transcript` is the hash up to the server's Finished.
+/// The application secrets; `transcript` is the hash up to the server's Finished. The master
+/// secret stays for `resumption`, until `wipe`.
 pub fn Schedule.application(mut s: Schedule, transcript: quiqed.crypto.hash.Digest) -> Secrets {
     let zeros = [0u8; 64]
     s.advance(zeros[0..s.alg.len()])
@@ -167,7 +198,6 @@ pub fn Schedule.application(mut s: Schedule, transcript: quiqed.crypto.hash.Dige
         client: expand_digest(s.alg, s.secret, b"c ap traffic", transcript.as_slice()),
         server: expand_digest(s.alg, s.secret, b"s ap traffic", transcript.as_slice()),
     }
-    s.wipe()
     secrets
 }
 

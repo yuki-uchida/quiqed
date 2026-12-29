@@ -7,6 +7,11 @@ namespace quiqed.tls.client
 pub const SCHEMES: [u16; 6] = [0x0403, 0x0503, 0x0807, 0x0804, 0x0805, 0x0806]
 pub const CERTIFICATE_SCHEMES: [u16; 9] = [0x0403, 0x0503, 0x0807, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601]
 
+/// Tickets kept until the application takes their sessions.
+priv const SESSIONS: u64 = 4
+/// No session is kept longer (RFC 8446, 4.6.1).
+priv const WEEK_MS: u64 = 604_800_000
+
 /// What the client waits for.
 @derive(Copy, Eq, Show)
 pub enum State {
@@ -46,6 +51,17 @@ pub struct Client {
     transcript: quiqed.tls.messages.Transcript
     certificate_asked: bool
     server_key: Option<quiqed.tls.signature.PublicKey>
+    /// The session offered, until the ServerHello takes it or leaves it.
+    psk: Vec<quiqed.tls.session.Session>
+    /// Its obfuscated_ticket_age.
+    age: u32
+    /// The certificates that proved the server: those received, or those of the session resumed.
+    chain: Vec<Vec<u8>>
+    pub resumed: bool
+    /// The resumption master secret, which the PSKs of later tickets come from.
+    resumption: quiqed.crypto.hash.Digest
+    /// Sessions that nobody has taken yet, the oldest first.
+    sessions: Vec<quiqed.tls.session.Session>
     pub selected: Option<Vec<u8>>
     pub peer_params: Option<Vec<u8>>
 }
@@ -56,6 +72,13 @@ pub fn Client.new(
     move params: Vec<u8>,
 ) -> Client {
     let empty = quiqed.tls.schedule.digest_of(b"")
+    let psk: Vec<quiqed.tls.session.Session> = []
+    let age: u32 = 0
+    if config.session is .Some(kept) && offerable(kept.0, kept.1, config, choices) {
+        // Modulo 2^32 (RFC 8446, 4.2.11.1).
+        age = ((kept.1 + kept.0.age_add.to_u64()) & 0xffff_ffff).to_u32()
+        psk.push(kept.0.clone())
+    }
     Client {
         trust: config.trust.clone(),
         name: config.name.clone(),
@@ -80,9 +103,34 @@ pub fn Client.new(
         transcript: quiqed.tls.messages.Transcript.new(),
         certificate_asked: false,
         server_key: .None,
+        psk,
+        age,
+        chain: [],
+        resumed: false,
+        resumption: empty,
+        sessions: Vec.with_capacity(SESSIONS + 1),
         selected: .None,
         peer_params: .None,
     }
+}
+
+// Whether a session may be offered: still alive, of a hash this client can use, and of a server
+// that would be trusted now as well (docs/tls.md).
+priv fn offerable(
+    session: quiqed.tls.session.Session,
+    age: u64,
+    config: quiqed.tls.session.ClientConfig,
+    choices: quiqed.tls.messages.Choices,
+) -> bool {
+    if session.ticket.is_empty() || session.ticket.len() > quiqed.tls.resumption.MAX_TICKET
+        || age > WEEK_MS || age > session.lifetime.to_u64() * 1000 {
+        return false
+    }
+    let usable = false
+    for suite in choices.suites {
+        usable = usable || suite.hash() == session.suite.hash()
+    }
+    usable && quiqed.tls.x509.verify_server(config.trust, config.name, config.now, session.chain) is .Ok(_)
 }
 
 /// The encryption level of the next message from the server.
@@ -157,8 +205,25 @@ priv fn Client.share<R: quiqed.tls.signature.Random>(
 priv fn Client.send_hello(mut c: Client, mut out: Vec<quiqed.tls.messages.Output>) {
     let body = quiqed.tls.messages.encode_client_hello(c.hello)
     let message = quiqed.tls.messages.frame(quiqed.tls.messages.CLIENT_HELLO, body)
+    if !c.psk.is_empty() {
+        c.bind(mut message)
+    }
     c.transcript.add(message)
     out.push(.Send(.Initial, message))
+}
+
+// Writes the binder of the session into the ClientHello. It covers the message up to the list of
+// binders, which ends it: two bytes of its length, one of the binder's, and the binder.
+priv fn Client.bind(c: Client, mut message: Vec<u8>) {
+    let alg = c.psk[0].suite.hash()
+    let len = alg.len()
+    let schedule = quiqed.tls.schedule.Schedule.resuming(alg, c.psk[0].secret.as_slice())
+    defer schedule.wipe()
+    let binder = schedule.binder(c.transcript.hash_with(alg, message[..message.len() - len - 3]))
+    let at = message.len() - len
+    for i in 0..len {
+        message[at + i] = binder.bytes[i]
+    }
 }
 
 /// Sends the first ClientHello. Call once.
@@ -198,6 +263,14 @@ pub fn Client.start<R: quiqed.tls.signature.Random>(
     extensions.push(extension(quiqed.tls.messages.SUPPORTED_VERSIONS, quiqed.tls.messages.encode_versions(versions)))
     extensions.push(extension(quiqed.tls.messages.KEY_SHARE, shares))
     extensions.push(extension(quiqed.tls.messages.QUIC_TRANSPORT_PARAMETERS, c.params.clone()))
+    // Sent without a session, too: a server gives no ticket without it.
+    extensions.push(extension(quiqed.tls.messages.PSK_KEY_EXCHANGE_MODES, quiqed.tls.resumption.encode_modes()))
+    // The offer is the last extension (RFC 8446, 4.2.11).
+    if !c.psk.is_empty() {
+        let binder = c.psk[0].suite.hash().len()
+        let offer = quiqed.tls.resumption.encode_offer(c.psk[0].ticket, c.age, binder)
+        extensions.push(extension(quiqed.tls.messages.PRE_SHARED_KEY, offer))
+    }
     c.hello.extensions = extensions
     c.send_hello(mut out)
 }
@@ -238,7 +311,8 @@ pub fn Client.receive<R: quiqed.tls.signature.Random>(
         .EncryptedExtensions => {
             c.encrypted_extensions(body)?
             c.transcript.add(message)
-            c.state = .CertificateRequest
+            // A resumed server has proved itself already: no certificate comes (RFC 8446, 4.3.2).
+            c.state = if c.resumed { .Finished } else { .CertificateRequest }
         }
         .CertificateRequest if kind == quiqed.tls.messages.CERTIFICATE_REQUEST => {
             c.certificate_request(body)?
@@ -256,7 +330,7 @@ pub fn Client.receive<R: quiqed.tls.signature.Random>(
             c.state = .Finished
         }
         .Finished => c.finished(message, mut out)?,
-        .Connected => check_ticket(body)?,
+        .Connected => c.ticket(body)?,
     }
 }
 
@@ -295,7 +369,8 @@ priv fn Client.server_hello<R: quiqed.tls.signature.Random>(
     // was asked, and a cookie.
     for e in h.extensions {
         if e.kind != quiqed.tls.messages.SUPPORTED_VERSIONS && e.kind != quiqed.tls.messages.KEY_SHARE
-            && !(retry && e.kind == quiqed.tls.messages.COOKIE) {
+            && !(retry && e.kind == quiqed.tls.messages.COOKIE)
+            && !(e.kind == quiqed.tls.messages.PRE_SHARED_KEY && !c.psk.is_empty()) {
             refuse(quiqed.tls.messages.UNSUPPORTED_EXTENSION)?
         }
     }
@@ -310,7 +385,21 @@ priv fn Client.server_hello<R: quiqed.tls.signature.Random>(
             refuse(quiqed.tls.messages.ILLEGAL_PARAMETER)?
         }
     }
-    let .Some(share) = share else { fail quiqed.tls.messages.alert(quiqed.tls.messages.MISSING_EXTENSION) }
+    let resumed = false
+    if quiqed.tls.messages.find(h.extensions, quiqed.tls.messages.PRE_SHARED_KEY) is .Some(data) {
+        let .Some(index) = quiqed.tls.messages.decode_u16(data) else {
+            fail quiqed.tls.messages.alert(quiqed.tls.messages.DECODE_ERROR)
+        }
+        // One was offered, and its hash has to be that of the suite.
+        if index != 0 || suite.hash() != c.psk[0].suite.hash() {
+            refuse(quiqed.tls.messages.ILLEGAL_PARAMETER)?
+        }
+        resumed = true
+    }
+    // Without a key exchange, a taken offer is not in the mode that was asked for (4.2.11).
+    let .Some(share) = share else {
+        fail quiqed.tls.messages.alert(if resumed { quiqed.tls.messages.ILLEGAL_PARAMETER } else { quiqed.tls.messages.MISSING_EXTENSION })
+    }
     let .Some(share) = quiqed.tls.messages.decode_server_share(share) else { fail quiqed.tls.messages.alert(quiqed.tls.messages.DECODE_ERROR) }
     let shared: Option<Vec<u8>> = .None
     let found = false
@@ -325,7 +414,14 @@ priv fn Client.server_hello<R: quiqed.tls.signature.Random>(
     c.wipe_offered()
     c.suite = suite
     c.transcript.add(message)
-    c.schedule = quiqed.tls.schedule.Schedule.new(suite.hash())
+    if resumed {
+        c.schedule = quiqed.tls.schedule.Schedule.resuming(suite.hash(), c.psk[0].secret.as_slice())
+        c.chain = c.psk[0].chain.clone()
+        c.resumed = true
+    } else {
+        c.schedule = quiqed.tls.schedule.Schedule.new(suite.hash())
+    }
+    c.wipe_psk()
     c.secrets = c.schedule.handshake(shared, c.transcript.hash(suite.hash()))
     std.mem.volatile_zero(mut shared)
     c.state = .EncryptedExtensions
@@ -365,6 +461,13 @@ priv fn Client.hello_retry<R: quiqed.tls.signature.Random>(
         echo = .Some(data.clone())
     }
     c.retried = .Some(suite)
+    // A key of another hash cannot go with this suite (RFC 8446, 4.1.4).
+    if !c.psk.is_empty() && c.psk[0].suite.hash() != suite.hash() {
+        c.wipe_psk()
+    }
+    // The offer stands aside, so that the cookie goes before it.
+    let offer = quiqed.tls.messages.find(c.hello.extensions, quiqed.tls.messages.PRE_SHARED_KEY)
+    c.hello.extensions.retain { e => e.kind != quiqed.tls.messages.PRE_SHARED_KEY }
     c.transcript.retry(suite.hash())
     c.transcript.add(message)
     if group is .Some(wanted) {
@@ -378,6 +481,9 @@ priv fn Client.hello_retry<R: quiqed.tls.signature.Random>(
     }
     if echo is .Some(data) {
         c.hello.extensions.push(extension(quiqed.tls.messages.COOKIE, data.clone()))
+    }
+    if !c.psk.is_empty() && offer is .Some(data) {
+        c.hello.extensions.push(extension(quiqed.tls.messages.PRE_SHARED_KEY, data.clone()))
     }
     // A cookie that leaves no room for the rest cannot be returned (docs/tls.md).
     if quiqed.tls.messages.client_hello_len(c.hello) > quiqed.tls.messages.MAX_MESSAGE {
@@ -470,6 +576,7 @@ priv fn Client.certificate(mut c: Client, body: [u8]) -> () fails { quiqed.engin
         .Ok(key) => c.server_key = .Some(key),
         .Err(alert) => refuse(alert)?,
     }
+    c.chain = chain
 }
 
 priv fn Client.certificate_verify(mut c: Client, body: [u8]) -> () fails { quiqed.engine.crypto.CryptoError } {
@@ -512,16 +619,19 @@ priv fn Client.finished(
         flight.push_bytes(certificate)
     }
     let mac = quiqed.tls.schedule.finished(alg, c.secrets.client, c.transcript.hash(alg))
-    flight.push_bytes(quiqed.tls.messages.frame(quiqed.tls.messages.FINISHED, mac.as_slice()))
-    c.wipe()
+    let own = quiqed.tls.messages.frame(quiqed.tls.messages.FINISHED, mac.as_slice())
+    c.transcript.add(own)
+    flight.push_bytes(own)
+    c.resumption = c.schedule.resumption(c.transcript.hash(alg))
+    c.wipe_handshake()
     c.state = .Connected
     out.push(.Send(.Handshake, flight))
     out.push(.Install(.OneRtt, c.suite, Box.new(application.clone())))
     application.wipe()
 }
 
-// A ticket is checked and thrown away: there is no resumption.
-priv fn check_ticket(body: [u8]) -> () fails { quiqed.engine.crypto.CryptoError } {
+// Makes a session of a ticket. The oldest gives way when too many wait.
+priv fn Client.ticket(mut c: Client, body: [u8]) -> () fails { quiqed.engine.crypto.CryptoError } {
     let ticket = quiqed.tls.messages.decode_new_session_ticket(body)?
     if quiqed.tls.messages.find(ticket.extensions, quiqed.tls.messages.EARLY_DATA) is .Some(data) {
         if data.len() != 4 {
@@ -532,6 +642,39 @@ priv fn check_ticket(body: [u8]) -> () fails { quiqed.engine.crypto.CryptoError 
             fail quiqed.engine.crypto.CryptoError { code: quiqed.tls.messages.PROTOCOL_VIOLATION }
         }
     }
+    // Zero says to throw it away (RFC 8446, 4.6.1), and a longer one is not offered (docs/tls.md).
+    if ticket.lifetime == 0 || ticket.ticket.len() > quiqed.tls.resumption.MAX_TICKET {
+        return
+    }
+    c.sessions.push(quiqed.tls.session.Session {
+        suite: c.suite,
+        secret: quiqed.tls.schedule.ticket_secret(c.suite.hash(), c.resumption, ticket.nonce),
+        ticket: ticket.ticket.clone(),
+        age_add: ticket.age_add,
+        lifetime: ticket.lifetime,
+        chain: c.chain.clone(),
+    })
+    if c.sessions.len() > SESSIONS {
+        let _ = c.next_session()
+    }
+}
+
+/// Takes the oldest session that has not been taken.
+pub fn Client.next_session(mut c: Client) -> Option<quiqed.tls.session.Session> {
+    if c.sessions.is_empty() {
+        return .None
+    }
+    let first = c.sessions[0].clone()
+    // The others move to a new list, and each is overwritten where it lay.
+    let rest: Vec<quiqed.tls.session.Session> = Vec.with_capacity(SESSIONS + 1)
+    for i in 0..c.sessions.len() {
+        if i > 0 {
+            rest.push(c.sessions[i].clone())
+        }
+        c.sessions[i].wipe()
+    }
+    c.sessions = rest
+    .Some(first)
 }
 
 priv fn Client.wipe_offered(mut c: Client) {
@@ -541,9 +684,28 @@ priv fn Client.wipe_offered(mut c: Client) {
     }
 }
 
-/// Overwrites the secrets that are still held.
-pub fn Client.wipe(mut c: Client) {
+// Overwrites the pre-shared key and gives the session up.
+priv fn Client.wipe_psk(mut c: Client) {
+    for i in 0..c.psk.len() {
+        c.psk[i].wipe()
+    }
+    c.psk = []
+}
+
+// What only the handshake needs.
+priv fn Client.wipe_handshake(mut c: Client) {
     c.wipe_offered()
+    c.wipe_psk()
     c.secrets.wipe()
     c.schedule.wipe()
+}
+
+/// Overwrites the secrets that are still held, those of the sessions nobody took too.
+pub fn Client.wipe(mut c: Client) {
+    c.wipe_handshake()
+    c.resumption.wipe()
+    for i in 0..c.sessions.len() {
+        c.sessions[i].wipe()
+    }
+    c.sessions = []
 }

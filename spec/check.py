@@ -273,7 +273,7 @@ def compare_answers(languages, questions, answers):
     first, second = languages
     found = Counter()
     for (name, question, expected), one, other in zip(questions, answers[first], answers[second]):
-        if question[0].startswith("handshake-"):
+        if question[0].startswith(("handshake-", "resume-")):
             found[how := handshake.alike(one, other, expected)] += 1
             if how == "differ" and found[how] <= 8:
                 print(f"{name}\n  {first} {' '.join(one.split()[-5:])[:80]}, {second} {' '.join(other.split()[-5:])[:80]}")
@@ -396,7 +396,7 @@ def main():
             for number_, (name, question, expected) in enumerate(questions):
                 expected = answers[languages[0]][number_] if options.random else expected
                 got = answers[language][number_]
-                if question[0].startswith("handshake-") and not options.random:
+                if question[0].startswith(("handshake-", "resume-")) and not options.random:
                     right = handshake.meets(got, expected)
                 else:
                     right = got == expected and got != "?"

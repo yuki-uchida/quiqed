@@ -42,6 +42,13 @@ priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Failure
     }
 }
 
+priv fn random_key() -> [u8; 32] needs { std.sys.Random } fails { Failure } {
+    let bytes = random_bytes(32)?
+    let key = [0u8; 32]
+    for i: u64 in 0..32 { key[i] = bytes[i] }
+    key
+}
+
 // Stocks a connection again once half of its random bytes are gone.
 priv fn restock(
     mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Stock>>,
@@ -173,14 +180,17 @@ priv fn server(listen: str, certificates: str, key: str, paths: u64, retry: bool
     let .Some(signing) = quiqed.tls.signature.SigningKey.from_pkcs8(read_file(key)?.view_of()) else {
         fail Failure { reason: "no usable private key in $key" }
     }
-    let tls = quiqed.tls.session.ServerConfig { chain, key: signing, alpn: [std.bytes.of_str(ALPN)] }
+    let tls = quiqed.tls.session.ServerConfig {
+        chain,
+        key: signing,
+        alpn: [std.bytes.of_str(ALPN)],
+        tickets: .None,
+    }
+    let ticket_key = random_key()?
     let endpoint: quiqed.net.endpoint.Endpoint<quiqed.tls.session.Tls<Stock>> =
         quiqed.net.endpoint.Endpoint.new(.Some(config(paths)))
     if retry {
-        let bytes = random_bytes(32)?
-        let key = [0u8; 32]
-        for i: u64 in 0..32 { key[i] = bytes[i] }
-        endpoint.token_key = .Some(key)
+        endpoint.token_key = .Some(random_key()?)
     }
     let driver = quiqed.net.udp.Driver.new(move endpoint)?
     defer quiqed.net.udp.Driver.close(move driver)
@@ -203,6 +213,7 @@ priv fn server(listen: str, certificates: str, key: str, paths: u64, retry: bool
                 // Without a key the attempt comes back at once.
                 let .Some(attempt) = driver.endpoint.retry(move first, driver.now()) else { continue }
                 let random = Stock { bytes: random_bytes(STOCK)? }
+                tls.tickets = .Some(quiqed.tls.session.Tickets { key: ticket_key, now: (std.time.wall_ns() / 1_000_000).to_u64() })
                 let session = quiqed.tls.session.Tls.server(tls, attempt.params.clone(), attempt.original.view_of(), move random)
                 let now = driver.now()
                 connections.push(driver.endpoint.accept(move attempt, move session, now))
@@ -263,6 +274,8 @@ priv struct Request {
     size: u64
     // The whole of it over so many connections, one after the other.
     times: u64
+    // From the second connection on, the ticket of the one before has to do for the certificate.
+    resume: bool
 }
 
 // Opens the streams that the server allows and reads what has arrived; true once all is there.
@@ -359,6 +372,7 @@ priv fn client(address: str, name: str, root: str, request: Request, locals: [st
         name: server_name(name),
         alpn: [std.bytes.of_str(ALPN)],
         now: (std.time.wall_ns() / 1_000_000_000).to_u64(),
+        session: .None,
     }
     let peer = quiqed.net.udp.from_socket(std.sys.SocketAddr.parse(address)?)
     let endpoint: quiqed.net.endpoint.Endpoint<quiqed.tls.session.Tls<Stock>> =
@@ -376,7 +390,14 @@ priv fn client(address: str, name: str, root: str, request: Request, locals: [st
     let began = std.sys.Clock.now()
     let last: Option<quiqed.net.endpoint.Handle> = .None
     for _ in 0..request.times {
-        last = .Some(download(mut driver, tls, peer, request, locals, data.view_of(), mut buf)?)
+        let came = std.sys.Clock.now()
+        let (handle, session) = download(mut driver, tls, peer, request, locals, data.view_of(), mut buf)?
+        last = .Some(handle)
+        if request.resume {
+            let .Some(kept) = session else { fail Failure { reason: "the server gave no ticket" } }
+            // Counted from the start of the connection, so a little more than the ticket's real age.
+            tls.session = .Some((kept, (std.sys.Clock.now() - came) / 1_000_000))
+        }
     }
     let ms = (std.sys.Clock.now() - began) / 1_000_000
     let bytes = request.times * request.streams * request.size
@@ -392,7 +413,7 @@ priv fn client(address: str, name: str, root: str, request: Request, locals: [st
     }
 }
 
-// Gets everything over one new connection and closes it.
+// Gets everything over one new connection and closes it. Gives the last ticket of the server too.
 priv fn download(
     mut driver: quiqed.net.udp.Driver<quiqed.tls.session.Tls<Stock>>,
     tls: quiqed.tls.session.ClientConfig,
@@ -401,7 +422,7 @@ priv fn download(
     locals: [str],
     data: [u8],
     mut buf: Vec<u8>,
-) -> quiqed.net.endpoint.Handle needs {
+) -> (quiqed.net.endpoint.Handle, Option<quiqed.tls.session.Session>) needs {
     std.sys.Net,
     quiqed.net.segments.Segments,
     std.sys.Poll,
@@ -445,16 +466,23 @@ priv fn download(
         }
         let fetched = driver.endpoint.connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Stock>>) -> Result<bool, Failure> =>
             try {
+                if tls.session.is_some() && !c.tls.resumed() {
+                    fail Failure { reason: "the server did not resume" }
+                }
                 restock(mut c)?
                 fetch(mut c, request, mut fetches, data, mut buf)?
             }
         }
         if fetched is .Some(result) && result? {
             let now = driver.now()
+            let last: Option<quiqed.tls.session.Session> = .None
             let _ = driver.endpoint.connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Stock>>) -> () =>
+                while c.tls.session() is .Some(session) {
+                    last = .Some(session)
+                }
                 c.close(now, 0, b"")
             }
-            return handle
+            return (handle, last)
         }
     }
 }
@@ -474,7 +502,8 @@ priv fn run(args: [str]) needs {
     std.tasks.Tasks,
 } fails { Failure, std.sys.IoError, std.Malformed } {
     let retry = args.len() > 4 && args[0] == "server" && args[args.len() - 1] == "--retry"
-    let args = if retry { args[..args.len() - 1] } else { args }
+    let resume = args.len() > 6 && args[0] == "client" && args[args.len() - 1] == "--resume"
+    let args = if retry || resume { args[..args.len() - 1] } else { args }
     if args.len() >= 4 && args[0] == "server" && (args.len() == 4 || args.len() == 6 && args[4] == "--paths") {
         let paths = if args.len() == 6 { number(args[5])? } else { 1 }
         server(args[1], args[2], args[3], paths, retry)?
@@ -492,7 +521,7 @@ priv fn run(args: [str]) needs {
             }
             i += 2
         }
-        let request = Request { streams: number(args[4])?, size: number(args[5])?, times }
+        let request = Request { streams: number(args[4])?, size: number(args[5])?, times, resume }
         client(args[1], args[2], args[3], request, locals.view_of())?
     } else {
         fail Failure { reason: "wrong arguments, see docs/endpoint.md" }

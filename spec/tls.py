@@ -4,6 +4,8 @@ The values are those of the texts of RFC 8448 and RFC 9001. RFC 8448 prints no t
 the server's Finished, nor for the client's after its Certificate, so those hashes are SHA-256 of
 the handshake messages that it prints (RFC 8446, 4.4.1).
 """
+import hashlib
+import hmac
 
 # RFC 8448, sections 3, 5, 6 and 7.
 TRACES = [
@@ -327,6 +329,28 @@ EXPANDS = [
         "a021d3a05bd418a772813875ef79b0af68c5123215427ab7333f8c27722a9fd5",
         "0b5d4407cea0a42a3a81dd477647b7fe9180db297e5114f1ad8796b4dc475004"),
 ]
+# RFC 8448, section 4, which resumes the connection of section 3.
+RESUMED = {
+    "psk": "4ecd0eb6ec3b4d87f5d6028f922ca4c5851a277fd41311c9e62d2c9492e1c4f3",
+    "nonce": "0000",
+    "prefix": "63224b2e4573f2d3454ca84b9d009a04f6be9e05711a8396473aefa01e924a14",
+    "binder": "3add4fb2d8fdf822a0ca3cf7678ef5e88dae990141c5924d57bb6fa31b9e5f9d",
+    "shared": "f44194756ff9ec9d25180635d66ea6824c6ab3bf179977be37f723570e7ccb2e",
+    "hs": "f736cb34fe25e701551bee6fd24c1cc7102a7daf9405cb15d97aafe16f757d03",
+    "ap": "b0aeffc46a2cfe33114e6fd7d51f9f04b1ca3c497dab08934a774a9d9ad7dbf3",
+    "c hs": "2faac08f851d35fea3604fcb4de82dc62c9b164a70974d0462e27f1ab278700f",
+    "s hs": "fe927ae271312e8bf0275b581c54eef020450dc4ecffaa05a1a35d27518e7803",
+    "c ap": "2abbf2b8e381d23dbebe1dd2a7d16a8bf484cb4950d23fb7fb7fa8547062d9a1",
+    "s ap": "cc21f1bf8feb7dd5fa505bd9c4b468a9984d554a993dc49e6d285598fb672691",
+}
+# The hash up to the client's Finished and the resumption master secret, of sections 3 and 4.
+RESUMPTION = [
+    ("209145a96ee8e2a122ff810047cc952684658d6049e86429426db87c54ad143d",
+     "7df235f2031d2a051287d02b0241b0bfdaf86cc856231f2d5aba46c434ec196c"),
+    ("c3c122e0bd907a4a3ff6112d8fd53dbf89c773d9552e8b6b9d56d361b3a97bf6",
+     "5e95bdf1f89005ea2e9aa0ba85e728e3c19c5fe0c699e3f5bee59faebd0b5406"),
+]
+
 # RFC 9001, appendix A. The headers are unprotected.
 DCID = "8394c8f03e515708"
 CLIENT_SECRET = "c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea"
@@ -379,6 +403,36 @@ def chacha_seal(key, nonce, aad, data):
     return cipher + tag.to_bytes(16, "little")
 
 
+def chacha_open(key, nonce, aad, sealed):
+    """The data, or None if the tag is another."""
+    data = chacha_seal(key, nonce, aad, sealed[:-16])[:-16]
+    return data if chacha_seal(key, nonce, aad, data) == sealed else None
+
+
+def ticket_cipher(key, salt):
+    """The key and the nonce of one ticket (docs/tls.md)."""
+    hash_ = lambda key, data: hmac.new(key, data, hashlib.sha256).digest()
+    label = lambda size, text: size.to_bytes(2, "big") + bytes([len(text)]) + text + b"\0\1"
+    secret = hash_(salt, key)
+    return hash_(secret, label(32, b"tls13 ticket key")), hash_(secret, label(12, b"tls13 ticket iv"))[:12]
+
+
+def ticket(key, salt, suite, issued, age_add, psk, form=1):
+    content = bytes([form]) + suite.to_bytes(2, "big") + issued.to_bytes(8, "big") + age_add.to_bytes(4, "big") + psk
+    return salt + chacha_seal(*ticket_cipher(key, salt), b"", content)
+
+
+def open_ticket(key, sealed):
+    """(suite, time, age_add, PSK) of a ticket of this key, or None."""
+    if len(sealed) < 32 or (content := chacha_open(*ticket_cipher(key, sealed[:16]), b"", sealed[16:])) is None:
+        return None
+    number = lambda start, end: int.from_bytes(content[start:end], "big")
+    suite, psk = number(1, 3), content[15:]
+    if content[:1] != b"\1" or len(psk) != {0x1301: 32, 0x1302: 48, 0x1303: 32}.get(suite):
+        return None
+    return suite, number(3, 11), number(11, 15), psk
+
+
 def chacha_packet(nonce, header, pn_offset, payload):
     """A protected 1-RTT packet of the keys of A.5 (RFC 9001, 5.3 and 5.4)."""
     packet = bytearray(header + chacha_seal(bytes.fromhex(CHACHA_KEY), nonce, header, payload))
@@ -419,6 +473,62 @@ def key_phase():
     common = ("chacha20poly1305", "sha256", CHACHA_SECRET, "-")
     yield "key phase, seal", ("quic-seal", *common, 654360564, 1, header + payload), packet
     yield "key phase, open", ("quic-open", *common, 654360563, 1, packet), "no"
+
+
+def resumption():
+    """The second connection of RFC 8448 from the first, and the first as one whose PSK is zeros (RFC 8446, 7.1)."""
+    first = dict(TRACES)["simple 1-RTT"]
+    for name, psk, trace, (transcript, secret) in [
+        ("section 3", "00" * 32, first, RESUMPTION[0]), ("section 4", RESUMED["psk"], RESUMED, RESUMPTION[1]),
+    ]:
+        secrets = trace["c hs"] + trace["s hs"] + trace["c ap"] + trace["s ap"] + secret
+        yield f"RFC 8448 {name}, secrets with a PSK", (
+            "tls-psk", "sha256", psk, trace["shared"], trace["hs"], trace["ap"], transcript), secrets
+    yield "RFC 8448 section 4, binder", ("tls-binder", "sha256", RESUMED["psk"], RESUMED["prefix"]), RESUMED["binder"]
+    yield "RFC 8448 section 3, secret of the ticket", (
+        "tls-ticket-secret", "sha256", RESUMPTION[0][1], RESUMED["nonce"]), RESUMED["psk"]
+    for wrong in [CHACHA_SECRET[2:], CHACHA_SECRET + "00", "-"]:
+        for at in [2, 4, 5, 6]:
+            words = ["tls-psk", "sha256", *[CHACHA_SECRET] * 5]
+            words[at] = wrong
+            yield f"argument {at} of tls-psk of another length", tuple(words), "no"
+        yield "PSK for a binder of another length", ("tls-binder", "sha256", wrong, CHACHA_SECRET), "no"
+        yield "transcript for a binder of another length", ("tls-binder", "sha256", CHACHA_SECRET, wrong), "no"
+        yield "resumption master secret of another length", ("tls-ticket-secret", "sha256", wrong, "00"), "no"
+
+
+def tickets():
+    """No text has values for these, so they are worked out here after docs/tls.md."""
+    key, salt = bytes(range(32)), bytes(range(100, 116))
+    good = None
+    for suite, size in [(0x1301, 32), (0x1302, 48), (0x1303, 32)]:
+        for issued, age_add in [(0, 0), (1_800_000_000_123, 0x89ABCDEF), (2**64 - 1, 2**32 - 1)]:
+            psk = bytes(range(200, 200 + size))
+            good = ticket(key, salt, suite, issued, age_add, psk)
+            assert open_ticket(key, good) == (suite, issued, age_add, psk)
+            name = f"ticket of {suite:#06x} from {issued}"
+            words = f"{suite:04x} {issued} {age_add} {psk.hex()}"
+            yield f"{name}, seal", ("ticket-seal", key.hex(), salt.hex(), *words.split()), good.hex()
+            yield f"{name}, open", ("ticket-open", key.hex(), good.hex()), words
+    for at in range(len(good)):
+        damaged = good[:at] + bytes([good[at] ^ 1 << at % 8]) + good[at + 1:]
+        yield f"ticket with a change at {at}", ("ticket-open", key.hex(), damaged.hex()), "no"
+        yield f"ticket of {at} bytes", ("ticket-open", key.hex(), good[:at].hex()), "no"
+    yield "ticket with a byte behind", ("ticket-open", key.hex(), good.hex() + "00"), "no"
+    yield "ticket of another key", ("ticket-open", bytes(32).hex(), good.hex()), "no"
+    psk = bytes(32)
+    for name, sealed in [
+        ("of another form", ticket(key, salt, 0x1301, 1, 2, psk, form=2)), ("of an unknown suite", ticket(key, salt, 0x1304, 1, 2, psk)),
+        ("with a PSK a byte short", ticket(key, salt, 0x1301, 1, 2, psk[1:])), ("with a PSK a byte long", ticket(key, salt, 0x1301, 1, 2, psk + b"0")),
+        ("with a PSK of the other hash", ticket(key, salt, 0x1302, 1, 2, psk)), ("without a PSK", ticket(key, salt, 0x1301, 1, 2, b"")),
+        ("without content", salt + chacha_seal(*ticket_cipher(key, salt), b"", b"")),
+    ]:
+        yield f"ticket {name}", ("ticket-open", key.hex(), sealed.hex()), "no"
+    content = ("1301", 1, 2, psk.hex())
+    yield "key of 31 bytes to seal a ticket", ("ticket-seal", key[1:].hex(), salt.hex(), *content), "no"
+    yield "salt of 15 bytes", ("ticket-seal", key.hex(), salt[1:].hex(), *content), "no"
+    yield "PSK of 31 bytes to seal", ("ticket-seal", key.hex(), salt.hex(), *content[:3], psk[1:].hex()), "no"
+    yield "key of 31 bytes to open a ticket", ("ticket-open", key[1:].hex(), good.hex()), "no"
 
 
 def lengths():
@@ -467,3 +577,5 @@ def questions():
     yield from multipath()
     yield from key_phase()
     yield from lengths()
+    yield from resumption()
+    yield from tickets()

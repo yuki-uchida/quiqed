@@ -1,6 +1,6 @@
 namespace quiqed.answer.handshake
 
-// The group `handshake` of spec/README.md.
+// The group `handshake` of spec/README.md, with resumption.
 
 /// The random bytes of a question, as spec/README.md says how they come from its seed.
 priv struct Seeded {
@@ -119,7 +119,31 @@ priv fn learned(mut line: Vec<u8>, value: Option<Vec<u8>>) {
     }
 }
 
-priv fn run(mut tls: quiqed.tls.session.Tls<Seeded>, words: Vec<str>, first: u64) -> quiqed.answer.Answer {
+// A session of a client as one word, as the question gives its parts.
+priv fn session(mut line: Vec<u8>, s: quiqed.tls.session.Session) {
+    let code = s.suite.code()
+    push(mut line, [(code >> 8).to_u8(), code.to_u8()])
+    line.push(':')
+    push(mut line, s.secret.as_slice())
+    line.push(':')
+    push(mut line, s.ticket.view_of())
+    text(mut line, ":${s.age_add}:${s.lifetime}:")
+    for i in 0..s.chain.len() {
+        if i > 0 {
+            line.push(',')
+        }
+        push(mut line, s.chain[i].view_of())
+    }
+}
+
+// The answer of the resume kinds says after the first packet whether the connection was resumed,
+// and a client then what sessions it got.
+priv fn run(
+    mut tls: quiqed.tls.session.Tls<Seeded>,
+    words: Vec<str>,
+    first: u64,
+    resume: bool,
+) -> quiqed.answer.Answer {
     let line: Vec<u8> = []
     written(mut tls, mut line)
     let refused: u64 = 0
@@ -160,34 +184,90 @@ priv fn run(mut tls: quiqed.tls.session.Tls<Seeded>, words: Vec<str>, first: u64
     } else {
         learned(mut line, .None)
     }
+    if resume {
+        text(mut line, if tls.resumed() { " yes" } else { " no" })
+        while refused == 0 && tls.session() is .Some(kept) {
+            line.push(' ')
+            session(mut line, kept)
+        }
+    }
     .Text(line)
 }
 
+// The session that a resume-client question offers: suite, PSK, ticket, age_add, lifetime and
+// chain, then the milliseconds since it came.
+priv fn offered(words: Vec<str>) -> Result<(quiqed.tls.session.Session, u64), quiqed.answer.Answer> {
+    let .Some(suite) = quiqed.tls.schedule.Suite.from_code(code(words[9])) else { return .Err(.Unknown) }
+    let psk = quiqed.answer.hex(words[10])
+    if psk.len() != suite.hash().len() {
+        return .Err(.No)
+    }
+    let age_add = std.num.parse_u64(words[12]) catch { _ => return .Err(.Unknown) }
+    let lifetime = std.num.parse_u64(words[13]) catch { _ => return .Err(.Unknown) }
+    let age = std.num.parse_u64(words[15]) catch { _ => return .Err(.Unknown) }
+    if age_add > 0xffff_ffff || lifetime > 0xffff_ffff {
+        return .Err(.Unknown)
+    }
+    let session = quiqed.tls.session.Session {
+        suite,
+        secret: quiqed.tls.schedule.digest_of(psk),
+        ticket: quiqed.answer.hex(words[11]),
+        age_add: age_add.to_u32(),
+        lifetime: lifetime.to_u32(),
+        chain: list(words[14]),
+    }
+    .Ok((session, age))
+}
+
 pub fn answer(words: Vec<str>) -> quiqed.answer.Answer {
-    let client = words[0] == "handshake-client"
-    let first: u64 = if client { 9 } else { 8 }
-    if words.len() < first || !client && words[0] != "handshake-server" {
+    let kind = words[0]
+    let resume = kind == "resume-client" || kind == "resume-server"
+    let client = kind == "handshake-client" || kind == "resume-client"
+    if !resume && kind != "handshake-client" && kind != "handshake-server" {
+        return .Unknown
+    }
+    // What the arrivals come after: the suites and groups end the arguments that both share.
+    let shared: u64 = if client { 9 } else { 8 }
+    let first: u64 = shared + if !resume { 0 } else if client { 7 } else { 2 }
+    if words.len() < first {
         return .Unknown
     }
     let seed = std.num.parse_u64(words[1]) catch { _ => return .Unknown }
     let random = Seeded { seed, counter: 0 }
     let dcid = std.bytes.of_str("original")
-    let .Some(choices) = choices(words[first - 2], words[first - 1]) else { return .Unknown }
+    let .Some(choices) = choices(words[shared - 2], words[shared - 1]) else { return .Unknown }
     if client {
+        let session: Option<(quiqed.tls.session.Session, u64)> = .None
+        if resume {
+            match offered(words) {
+                .Ok(kept) => session = .Some(kept),
+                .Err(refused) => return refused,
+            }
+        }
         let config = quiqed.tls.session.ClientConfig {
             trust: .Roots(list(words[2])),
             name: .Dns(quiqed.answer.hex(words[3])),
             now: std.num.parse_u64(words[4]) catch { _ => return .Unknown },
             alpn: list(words[5]),
+            session,
         }
         let params = quiqed.answer.hex(words[6])
         let tls = quiqed.tls.session.Tls.client_with(config, choices, params, dcid, random)
-        run(mut tls, words, first)
+        run(mut tls, words, first, resume)
     } else {
         let .Some(key) = quiqed.tls.signature.SigningKey.from_pkcs8(quiqed.answer.hex(words[3])) else { return .Unknown }
-        let config = quiqed.tls.session.ServerConfig { chain: list(words[2]), key, alpn: list(words[4]) }
+        let tickets: Option<quiqed.tls.session.Tickets> = .None
+        if resume {
+            let bytes = quiqed.answer.hex(words[8])
+            if bytes.len() != 32 {
+                return .No
+            }
+            let now = std.num.parse_u64(words[9]) catch { _ => return .Unknown }
+            tickets = .Some(quiqed.tls.session.Tickets { key: quiqed.answer.tls.key32(bytes), now })
+        }
+        let config = quiqed.tls.session.ServerConfig { chain: list(words[2]), key, alpn: list(words[4]), tickets }
         let params = quiqed.answer.hex(words[5])
         let tls = quiqed.tls.session.Tls.server_with(config, choices, params, dcid, random)
-        run(mut tls, words, first)
+        run(mut tls, words, first, resume)
     }
 }

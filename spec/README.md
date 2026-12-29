@@ -54,6 +54,11 @@ python spec/check.py rattle blood --random-handshake 8000 --seed 5   # ハンド
 | `tls-expand` | ハッシュ、秘密、ラベル、文脈、長さ | HKDF-Expand-Label（RFC 8446 7.1）。ラベルは`tls13 `を付ける前のバイト列 |
 | `tls-secrets` | ハッシュ、鍵交換の秘密、ServerHelloまでのハッシュ、サーバーのFinishedまでのハッシュ | PSKなしの4つの秘密を並べたもの: ハンドシェイクのクライアントとサーバー、アプリケーションのクライアントとサーバー |
 | `tls-finished` | ハッシュ、送る側のハンドシェイクの秘密、そこまでのハッシュ | Finishedの`verify_data` |
+| `tls-psk` | ハッシュ、PSK、鍵交換の秘密、ServerHelloまでのハッシュ、サーバーのFinishedまでのハッシュ、クライアントのFinishedまでのハッシュ | `tls-secrets`と同じ4つの秘密と、resumption master secretを並べたもの |
+| `tls-binder` | ハッシュ、PSK、binderの前までのハッシュ | 再開のbinder（`res binder`） |
+| `tls-ticket-secret` | ハッシュ、resumption master secret、`ticket_nonce` | そのチケットのPSK |
+| `ticket-seal` | チケットの鍵（32バイト）、salt（16バイト）、暗号スイートの番号（4桁の16進）、作った時刻、`ticket_age_add`（どちらも10進）、PSK | [チケット](../docs/tls.md#セッションの再開) |
+| `ticket-open` | チケットの鍵、チケット | `暗号スイート 時刻 ticket_age_add PSK`の4語。形は`ticket-seal`の引数と同じ。開かなければ`no` |
 | `quic-initial` | クライアントが最初に選んだ接続ID | Initialのクライアントとサーバーの秘密を並べたもの |
 | `quic-keys` | 暗号の種類（`seal`と同じ）、ハッシュ、秘密。ハッシュは、TLSの暗号スイートでその暗号と組になるもの。`quic-seal`と`quic-open`でも同じ | 鍵、IV、ヘッダー保護の鍵を並べたもの |
 | `quic-next` | ハッシュ、秘密 | 鍵を更新した後の秘密 |
@@ -65,12 +70,15 @@ python spec/check.py rattle blood --random-handshake 8000 --seed 5   # ハンド
 | **handshake** | | |
 | `handshake-client` | 種、信頼する証明書、サーバーの名前（DNS名のバイト列）、時刻、ALPN、QUICのパラメーター、暗号スイート、鍵交換、届くもの… | 下を参照 |
 | `handshake-server` | 種、証明書の列、秘密鍵（PKCS #8）、ALPN、QUICのパラメーター、暗号スイート、鍵交換、届くもの… | 下を参照 |
+| `resume-client` | `handshake-client`の鍵交換までと同じもの、`Session`の6つ（暗号スイート、PSK、チケット、`age_add`、`lifetime`、証明書の列）、届いてからのミリ秒、届くもの… | 下を参照 |
+| `resume-server` | `handshake-server`の鍵交換までと同じもの、チケットの鍵、時刻（ミリ秒）、届くもの… | 下を参照 |
 
 ### handshake
 
 - 証明書の列とALPNの名前は`,`で区切る。暗号スイートと鍵交換は、TLSの番号（4桁の16進）を`,`で区切る。
 - 届くものは`レベル:バイト列`の語を順に並べる。レベルは0がInitial、1がHandshake、2が1-RTT。
 - 答えは、何も届かないうちに書くもの、続けて届くものごとに書くものを`レベル:バイト列`の語で並べ、それぞれを`/`で区切る。最後の`/`の後は、状態、ALPN、相手のパラメーター、サーバーの名前、最初のパケットの5語で、ないものは`no`。状態は`done`、`waiting`か、断ったときのエラー番号（16進。`0x100 + アラート`か`a`）。断ったら、残りは渡さない。
+- `resume-client`と`resume-server`の答えは、最初のパケットの後にもう1語、再開したなら`yes`、ほかは`no`（終わっていないときと断ったときも）。クライアントはその後に、届いた`Session`を古い順に、1つを1語で`暗号スイート:PSK:チケット:age_add:lifetime:証明書の列`と並べる（数は10進）。断ったら並べない。
 - 最初のパケットは、`done`のときだけ答える。`43 0707070707070707 00000000 000102…0f`（短いヘッダー、8バイトの接続ID、番号0、本文16バイト）を、1-RTTの鍵で保護したもの。
 
 乱数は種から次のように作る。n番目（0から）の32バイトは、SHA-256(種の8バイト ‖ nの8バイト)（どちらもビッグエンディアン）。乱数を1回求めるたびに次の番号から使い、32バイトを超える分は続く番号から取り、使い残しは捨てる。同じバイト列を書くには、2つの言語が同じ順で同じ長さを求める必要がある。
@@ -80,4 +88,5 @@ python spec/check.py rattle blood --random-handshake 8000 --seed 5   # ハンド
 | 鍵交換の鍵 | X25519MLKEM768はML-KEMのdとz（32バイトずつ）、次にX25519の秘密鍵（32バイト）。x25519は秘密鍵32バイト。secp256r1とsecp384r1は秘密鍵（32、48バイト）で、範囲の外なら引き直す |
 | クライアントのClientHello | 鍵交換の鍵を並べる順に作り、次にrandom（32バイト） |
 | HelloRetryRequestの後 | 頼まれた鍵交換の鍵だけ |
-| サーバーの返事 | 自分の鍵交換の鍵（X25519MLKEM768は、先にカプセル化の32バイト、次にX25519の秘密鍵）、ServerHelloのrandom（32バイト）、CertificateVerifyの署名（ECDSAは32バイト、RSA-PSSはソルト、Ed25519はなし） |
+| サーバーの返事 | 自分の鍵交換の鍵（X25519MLKEM768は、先にカプセル化の32バイト、次にX25519の秘密鍵）、ServerHelloのrandom（32バイト）、CertificateVerifyの署名（ECDSAは32バイト、RSA-PSSはソルト、Ed25519はなし）。再開したら署名はない |
+| サーバーのチケット | salt（16バイト）、`ticket_age_add`（4バイト） |
