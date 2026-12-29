@@ -50,6 +50,7 @@ to stay within the time limit; the comparison and the model checks are the same.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -64,12 +65,25 @@ from toolchain import RATTLE  # noqa: E402
 RATTLE_BUILD = RATTLE / "build.cmd"
 SRC = ROOT / "rattle/engine"
 
-MODULES = (
-    "acks.rt", "buffers.rt", "cids.rt", "connection.rt",
-    "connection_receive.rt", "connection_send.rt", "core.rt", "crypto.rt",
-    "encode.rt", "fake_crypto.rt", "frames.rt", "packet.rt", "params.rt",
-    "path_frames.rt", "ranges.rt", "recovery.rt", "stream.rt", "streams.rt",
-)
+def modules(roots: tuple[str, ...]) -> tuple[str, ...]:
+    """The files of the engine that the driver needs: `roots`, and all that they name with `super::`."""
+    found: set[str] = set()
+    waiting = list(roots)
+    while waiting:
+        name = waiting.pop()
+        if name in found:
+            continue
+        found.add(name)
+        path = SRC / f"{name}.rt"
+        if not path.is_file():
+            raise SystemExit(f"missing Rattle module: {path}")
+        text = re.sub(r"//.*", "", path.read_text(encoding="utf-8"))
+        for one, several in re.findall(r"\bsuper::(?:(\w+)|\{([^}]*)\})", text):
+            waiting.extend([one] if one else re.findall(r"\w+", several))
+    return tuple(f"{name}.rt" for name in sorted(found))
+
+
+MODULES = modules(("connection", "connection_receive", "connection_send", "fake_crypto"))
 
 RUNS = 280
 OPS = 80
@@ -102,24 +116,7 @@ TAG_PEER_FRAME_NONE = 16
 PUMP_OFFSET = 100
 
 DRIVER_TEMPLATE = r'''#![dialect(Rust)]
-mod acks;
-mod buffers;
-mod cids;
-mod connection;
-mod connection_receive;
-mod connection_send;
-mod core;
-mod crypto;
-mod encode;
-mod fake_crypto;
-mod frames;
-mod packet;
-mod params;
-mod path_frames;
-mod ranges;
-mod recovery;
-mod stream;
-mod streams;
+__MODULES__
 
 use crate::connection::{Config, Connection, Ids, PathError, State};
 use crate::crypto::{Crypto, Level, Opened, Side};
@@ -198,6 +195,15 @@ impl Crypto for RecCrypto {
     }
     fn ready(&self, level: Level) -> bool {
         self.inner.ready(level)
+    }
+    fn retry_tag(signed: &[u8]) -> Option<[u8; 16]> {
+        FakeCrypto::retry_tag(signed)
+    }
+    fn token_mac(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
+        FakeCrypto::token_mac(key, data)
+    }
+    fn restart(&mut self, dcid: &[u8]) {
+        self.inner.restart(dcid);
     }
     fn discard(&mut self, level: Level) {
         self.inner.discard(level)
@@ -449,11 +455,13 @@ fn make_pair(seed: u64, key_after: u64) -> Pair {
     let client_ids = Ids {
         local: cid(1, 8),
         original: cid(2, 8),
+        retry: None,
         peer: None,
     };
     let server_ids = Ids {
         local: cid(3, 8),
         original: cid(2, 8),
+        retry: None,
         peer: Some(cid(1, 8)),
     };
     let cp = cc.params_for(Side::Client, &client_ids);
@@ -952,7 +960,8 @@ def driver_source(runs: int, ops: int) -> str:
     return (DRIVER_TEMPLATE
             .replace("__RUNS__", str(runs))
             .replace("__OPS__", str(ops))
-            .replace("__SEED__", str(SEED)))
+            .replace("__SEED__", str(SEED))
+            .replace("__MODULES__", "\n".join(f"mod {Path(name).stem};" for name in MODULES)))
 
 
 # ---------------------------------------------------------------------------
