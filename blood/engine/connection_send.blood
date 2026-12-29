@@ -492,69 +492,57 @@ priv fn Connection.takes_data<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, 
     waiting >= faster
 }
 
-// Whether a path can be counted on for data that another one has under way.
-priv fn Connection.takes_over<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, path: u32) -> bool {
-    let .Some(pi) = c.path_index(path) else { return false }
-    c.paths[pi].usable() && c.paths[pi].space.pto_count == 0 && c.carries_data(path)
-}
-
-// Whether the path has taken over data that it has not sent yet.
-priv fn Connection.keeps_data<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, path: u32) -> bool {
-    c.kept_by == path && c.streams.keeps()
-}
-
 // A packet on a slow path can hold up a whole transfer while a faster one has nothing to
-// send. That one then sends a copy of what would arrive sooner this way. The copy is kept for
-// it: a slower path that has room while the pacer holds the fast one would send it again and
-// again.
+// send. That one then sends a copy of what would arrive sooner this way, as much as it can send
+// now. The rest stays where it is: any path sends what was handed back, so the slow one would
+// send it again at once, have it taken over again, and so on.
 priv fn Connection.take_over<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, now: u64) {
-    if c.streams.keeps() {
-        if c.takes_over(c.kept_by) {
-            return
-        }
-        c.streams.release_kept()
-    }
     if c.paths.len() < 2 || c.streams.pending() || c.datagrams_out.len() > 0 {
         return
     }
     let found = false
-    let path: u32 = 0
+    let best: u64 = 0
     let rtt: u64 = 0
     let room: u64 = 0
     let i: u64 = 0
     while i < c.paths.len() {
         let free = c.paths[i].congestion.available()
         if free >= c.config.mtu
-            && c.takes_over(c.paths[i].id)
+            && c.paths[i].usable()
+            && c.paths[i].space.pto_count == 0
+            && c.carries_data(c.paths[i].id)
             && (!found || c.paths[i].rtt.smoothed < rtt)
         {
             found = true
-            path = c.paths[i].id
+            best = i
             rtt = c.paths[i].rtt.smoothed
-            room = free
+            let credit = c.paths[i].credit(now)
+            room = if credit < c.config.mtu { 0 } else { std.num.min(free, credit) }
         }
         i += 1
     }
     if !found {
         return
     }
+    let held = room == 0
+    let waits = false
     let records: Vec<Record> = Vec.new()
     let copy = std.u64.saturating_add(now, rtt)
     i = 0
     while i < c.paths.len() {
         let other = c.paths[i].rtt.smoothed
-        if c.paths[i].id != path && other > rtt {
-            room = c.paths[i].space.sent.requeue_late(other, copy, room, mut records)
+        if i != best && other > rtt {
+            let (left, more) = c.paths[i].space.sent.requeue_late(other, copy, room, mut records)
+            room = left
+            waits = waits || more
         }
         i += 1
     }
-    c.kept_by = path
-    for record in records {
-        match record {
-            .Stream(r) => c.streams.keep(r),
-            _ => c.requeue_records([record]),
-        }
+    if held && waits {
+        let window = c.paths[best].congestion.window
+        c.paths[best].paced_until = .Some(c.paths[best].pacer.ready_at(window, rtt))
     }
+    c.requeue_records(records.view_of())
 }
 
 // Whether another path has to send the ACKs of this one.
@@ -590,7 +578,7 @@ priv fn Connection.other_content<C: quiqed.engine.crypto.Crypto>(c: Connection<C
     if !c.carries_data(path) {
         return false
     }
-    if crypto || c.handshake_done_due || c.streams.control_pending() || c.keeps_data(path) || c.max_path_due {
+    if crypto || c.handshake_done_due || c.streams.control_pending() || c.max_path_due {
         return true
     }
     if (c.datagrams_out.len() > 0 || c.streams.pending()) && c.takes_data(path) {
@@ -1034,16 +1022,9 @@ priv fn Connection.build<C: quiqed.engine.crypto.Crypto>(
             eliciting = true
             wrote = true
         }
-        let keeps = match own {
-            .Some(path) => c.keeps_data(path),
-            .None => false,
-        }
-        if out.len() < data_limit && (keeps || c.streams.pending()) {
+        if out.len() < data_limit && c.streams.pending() {
             let before = out.len()
             let scratch: Vec<quiqed.engine.streams.StreamRecord> = Vec.new()
-            if keeps {
-                c.streams.fill_kept(mut out, data_limit, mut scratch)
-            }
             if content {
                 c.streams.fill(mut out, data_limit, mut scratch)
             } else {

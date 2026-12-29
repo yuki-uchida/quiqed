@@ -98,8 +98,8 @@ MISTAKES = [
     ("free window not used up", "engine/recovery.blood", "left -= pkt.bytes", "left -= 0"),
     ("taken over twice", "engine/recovery.blood",
      "if !full && pkt.eliciting && !pkt.payload.requeued &&", "if !full && pkt.eliciting &&"),
-    ("taken over for any path", "engine/connection_send.blood",
-     ".Stream(r) => c.streams.keep(r),", ".Stream(r) => c.streams.lost(r),"),
+    ("taken over while the pacer holds", "engine/connection_send.blood",
+     "room = if credit < c.config.mtu { 0 } else { std.num.min(free, credit) }", "room = free"),
 ]
 
 

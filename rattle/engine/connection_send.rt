@@ -8,7 +8,7 @@ use super::crypto::{Crypto, Level, Side};
 use super::encode;
 use super::packet;
 use super::recovery::{NewReno, Pacer, Rtt, Sent};
-use super::streams::{StreamRecord, Streams};
+use super::streams::Streams;
 
 // What the shortest packet with an ACK may take beside its connection IDs: a short or a long header,
 // the longest ACK of one range and the tag.
@@ -293,30 +293,11 @@ impl<C: Crypto> Connection<C> {
         waiting >= faster
     }
 
-    // Whether a path can be counted on for data that another one has under way.
-    fn takes_over(&self, path: u32) -> bool {
-        self.paths
-            .get(&path)
-            .map_or(false, |p| p.usable() && p.space.pto_count == 0)
-            && self.carries_data(path)
-    }
-
-    // Whether the path has taken over data that it has not sent yet.
-    fn keeps_data(&self, path: u32) -> bool {
-        self.kept_by == path && self.streams.keeps()
-    }
-
     // A packet on a slow path can hold up a whole transfer while a faster one has nothing to
-    // send. That one then sends a copy of what would arrive sooner this way. The copy is kept for
-    // it: a slower path that has room while the pacer holds the fast one would send it again and
-    // again.
+    // send. That one then sends a copy of what would arrive sooner this way, as much as it can send
+    // now. The rest stays where it is: any path sends what was handed back, so the slow one would
+    // send it again at once, have it taken over again, and so on.
     fn take_over(&mut self, now: u64) {
-        if self.streams.keeps() {
-            if self.takes_over(self.kept_by) {
-                return;
-            }
-            self.streams.release_kept();
-        }
         if self.paths.len() < 2 || self.streams.pending() || !self.datagrams_out.is_empty() {
             return;
         }
@@ -325,13 +306,19 @@ impl<C: Crypto> Connection<C> {
         for (id, p) in &self.paths {
             let free = p.congestion.available();
             if free >= full
-                && self.takes_over(*id)
+                && p.usable()
+                && p.space.pto_count == 0
+                && self.carries_data(*id)
                 && best.map_or(true, |(rtt, _, _)| p.rtt.smoothed < rtt)
             {
-                best = Some((p.rtt.smoothed, *id, free));
+                let credit = p.credit(now);
+                let room = if credit < full { 0 } else { free.min(credit) };
+                best = Some((p.rtt.smoothed, *id, room));
             }
         }
         let Some((rtt, path, mut room)) = best else { return };
+        let held = room == 0;
+        let mut waits = false;
         let mut records: Vec<Record> = Vec::new();
         for (id, p) in &mut self.paths {
             let other = p.rtt.smoothed;
@@ -340,17 +327,13 @@ impl<C: Crypto> Connection<C> {
             }
             for pkt in p.space.sent.in_flight() {
                 let later = pkt.time.saturating_add(other) > now.saturating_add(rtt);
-                // Not for control frames alone: those are not kept, so a slower path would send them
-                // again and again.
-                let data = pkt
-                    .payload
-                    .records
-                    .iter()
-                    .any(|r| matches!(r, Record::Stream(StreamRecord::Stream { .. })));
-                if !later || !pkt.eliciting || pkt.payload.requeued || !data {
+                let stream = pkt.payload.records.iter().any(|r| matches!(r, Record::Stream(_)));
+                if !later || !pkt.eliciting || pkt.payload.requeued || !stream {
                     continue;
                 }
-                if room < pkt.bytes {
+                // Those of an old route count 0 bytes.
+                if room < pkt.bytes.max(1) {
+                    waits = true;
                     break;
                 }
                 // The packet stays tracked: its ACK still counts, its loss sends nothing again.
@@ -359,13 +342,12 @@ impl<C: Crypto> Connection<C> {
                 room -= pkt.bytes;
             }
         }
-        self.kept_by = path;
-        for record in &records {
-            match record {
-                Record::Stream(r) => self.streams.keep(r),
-                _ => self.requeue_records(std::slice::from_ref(record)),
+        if held && waits {
+            if let Some(p) = self.paths.get_mut(&path) {
+                p.paced_until = Some(p.pacer.ready_at(p.congestion.window, p.rtt.smoothed));
             }
         }
+        self.requeue_records(&records);
     }
 
     // Whether another path has to send the ACKs of this one.
@@ -401,7 +383,6 @@ impl<C: Crypto> Connection<C> {
             && (crypto
                 || self.handshake_done_due
                 || self.streams.control_pending()
-                || self.keeps_data(path)
                 || (!self.datagrams_out.is_empty() || self.streams.pending()) && self.takes_data(path)
                 || self.max_path_due
                 || self.pending.values().any(|u| u.local_ids.unsent() || u.remote_ids.retiring())
@@ -727,14 +708,9 @@ impl<C: Crypto> Connection<C> {
                 eliciting = true;
                 wrote = true;
             }
-            let keeps = own.map_or(false, |path| self.keeps_data(path));
-            if out.len() < data_limit && (keeps || self.streams.pending()) {
+            if out.len() < data_limit && self.streams.pending() {
                 let before = out.len();
                 self.fill_scratch.clear();
-                if keeps {
-                    self.streams
-                        .fill_kept(out, data_limit, &mut self.fill_scratch);
-                }
                 if content {
                     self.streams.fill(out, data_limit, &mut self.fill_scratch);
                 } else {
