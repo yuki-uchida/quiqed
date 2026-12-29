@@ -852,6 +852,81 @@ test "early data behind the ClientHello in its datagram is not lost while the se
     assert server.streams.accept(.Bi) == .Some(0)
 }
 
+// A second datagram comes before anybody has answered. It cannot be read without the answer, so that is no.
+test "whoever does not ask in time takes no early data" {
+    let (client, server) = early_pair(Config.new(), Config.new(), true)
+    let _ = request(mut client, .Bi)
+    let out: Vec<u8> = Vec.new()
+    assert client.transmit(0, mut out).is_some()
+    server.receive(0, 0, mut out)
+    assert server.tls.early() is .Asked(_)
+    let next: Vec<u8> = [0x40]
+    server.receive(0, 0, mut next)
+    server.answer_early(0, true)
+    assert server.tls.early() == .Refused
+    let now: u64 = 0
+    exchange(mut client, mut server, mut now, 1_000_000, 5_000, 5_000, 0)
+    assert client.handshake_complete && refusals(mut client) == 1
+}
+
+// One datagram takes all the room there is.
+fn fill(mut c: Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> bool {
+    try { c.send_datagram(Vec.filled(100, 5u8), false)? } catch { _ => return false }
+    try {
+        c.send_datagram(Vec.filled(100, 5u8), false)?
+        false
+    } catch {
+        _ => true
+    }
+}
+
+// What waits when the refusal comes was meant for a connection that never was, and so were the events.
+test "a refusal leaves nothing of early data behind" {
+    let config = Config.new()
+    config.params.max_datagram_frame_size = 1000
+    config.datagram_buffer = 100
+    let (client, server) = early_pair(config.clone(), config, false)
+    assert fill(mut client)
+    hear_first(mut client, mut server, 0, true)
+    // The application has not heard yet that there is room again, and fills it.
+    assert fill(mut client)
+    let out: Vec<u8> = Vec.new()
+    while server.transmit(1, mut out) is .Some(_) {
+        client.receive(1, 0, mut out)
+    }
+    assert client.event() is .Some(.EarlyRefused)
+    while client.event() is .Some(event) {
+        assert !(event is .Stream(_)) && !(event is .DatagramsUnblocked) && !(event is .DatagramReceived)
+    }
+    let now: u64 = 1
+    exchange(mut client, mut server, mut now, 1_000_000, 5_000, 5_000, 0)
+    assert server.receive_datagram().is_none()
+}
+
+test "packets of early data do not count towards a key update" {
+    let config = Config.new()
+    config.params.max_datagram_frame_size = 1000
+    config.key_update_after = 6
+    let (client, server) = early_pair(config.clone(), config, true)
+    for _ in 0..8 {
+        try { client.send_datagram(Vec.filled(900, 5u8), false)? } catch { _ => assert false }
+    }
+    hear_first(mut client, mut server, 0, true)
+    let now: u64 = 0
+    exchange(mut client, mut server, mut now, 1_000_000, 5_000, 5_000, 0)
+    assert client.handshake_complete && client.stats().key_updates == 0
+}
+
+// The packet that opens a stream closes the connection, and the application may read the stream still.
+test "a stream of early data may be a copy even if the handshake is never over" {
+    let (client, server) = early_pair(Config.new(), Config.new(), true)
+    hear_first(mut client, mut server, 0, true)
+    let packet = early_packet(mut client, [0x0au8, 0, 1, 7, 0x1c, 0, 0, 0])
+    server.receive(0, 0, mut packet)
+    assert !server.handshake_complete && server.streams.accept(.Bi) == .Some(0)
+    assert server.replayable(0) && !client.replayable(0)
+}
+
 // A packet of early data with these frames, sealed as the client would.
 fn early_packet(mut client: Connection<quiqed.engine.fake_crypto.FakeCrypto>, frames: [u8]) -> Vec<u8> {
     let out: Vec<u8> = [0xd3, 0, 0, 0, 1, 8]
@@ -919,6 +994,61 @@ test "until the handshake is over a client goes by what it remembers" {
     } catch {
         _ => assert false
     }
+}
+
+// How much the server can read of these streams now.
+fn heard(mut c: Connection<quiqed.engine.fake_crypto.FakeCrypto>, streams: [u64]) -> u64 {
+    let buf = Vec.filled(1000, 0u8)
+    let count: u64 = 0
+    for id in streams {
+        loop {
+            let got = try { c.streams.read(id, mut buf)? } catch { _ => break }
+            match got {
+                .Data(n) => count += n,
+                _ => break,
+            }
+        }
+    }
+    count
+}
+
+test "limits that grow when early data is taken reach the streams that wait for them" {
+    let known = Config.new()
+    known.params.initial_max_data = 150
+    known.params.initial_max_stream_data_bidi_local = 100
+    known.params.initial_max_stream_data_bidi_remote = 100
+    known.params.initial_max_stream_data_uni = 100
+    known.params.initial_max_streams_bidi = 1
+    known.params.initial_max_streams_uni = 1
+    let now_has = Config.new()
+    now_has.params.initial_max_stream_data_bidi_local = 100
+    let (client, server) = early_pair(now_has, known, true)
+    let data = Vec.filled(3000, 7u8)
+    let .Some(both) = client.streams.open(.Bi) else { assert false }
+    let .Some(one) = client.streams.open(.Uni) else { assert false }
+    try {
+        assert client.streams.write(both, data.view_of())? == 100 && client.streams.write(one, data.view_of())? == 100
+    } catch {
+        _ => assert false
+    }
+    hear_first(mut client, mut server, 0, true)
+    assert heard(mut server, [both, one]) == 150
+    let out: Vec<u8> = Vec.new()
+    while server.transmit(1, mut out) is .Some(_) {
+        client.receive(1, 0, mut out)
+    }
+    // Nothing is written until what had to wait has gone.
+    let now: u64 = 1
+    exchange(mut client, mut server, mut now, 1_000_000, 5_000, 5_000, 0)
+    assert heard(mut server, [both, one]) == 50
+    try {
+        assert client.streams.write(both, data.view_of())? == 3000 && client.streams.write(one, data.view_of())? == 3000
+    } catch {
+        _ => assert false
+    }
+    exchange(mut client, mut server, mut now, 1_000_000, 5_000, 5_000, 0)
+    assert heard(mut server, [both, one]) == 6000
+    assert client.streams.open(.Bi).is_some() && client.streams.open(.Uni).is_some()
 }
 
 test "a server that took early data may not lower what it was sent by" {

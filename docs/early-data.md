@@ -114,12 +114,12 @@ fn early_params(&self) -> Option<Vec<u8>>;              // クライアント: E
 
 **サーバー**
 
-- `receive`が、`Asked`になったところで止まり、同じデータグラムの残りを取っておく。`answer_early(now, first)`が`decide_early`を呼び、残りを処理する。接続を作ってから5秒（ちょうど5秒は含む）を過ぎていたら、`first`が真でも断る。`transmit`は、まだ答えがなければ`answer_early(now, false)`とする。答え忘れで止まらないようにするため。
+- `receive`が、`Asked`になったところで止まり、同じデータグラムの残りを取っておく。`answer_early(now, first)`が`decide_early`を呼び、残りを処理する。接続を作ってから5秒（ちょうど5秒は含む）を過ぎていたら、`first`が真でも断る。次の`receive`と`transmit`は、まだ答えがなければ`answer_early(now, false)`とする。答え忘れで止まらないようにするため。
 - `Accepted`になったら、相手のパラメーターをすぐに使い、`Event::Early`を出す。binderが`ClientHello`全体を守っているので、書き換えられていない。
 - `Accepted`の間は、ハンドシェイクが終わる前から1-RTTで送る。そうしないと、最初の返事が普通の接続と同じ2往復目になり、0-RTTの意味がない。アドレスを確かめるまでの3倍の制限は、そのまま効く。
 - `ZeroRtt`のパケットは、`Accepted`でハンドシェイクが終わるまでの間だけ開ける。それより前と後は鍵がないので、届いても捨てる。クライアントが1-RTTで送り直す。
 - `ZeroRtt`のパケットに入っていてはいけないフレーム（`ACK`、`CRYPTO`、`HANDSHAKE_DONE`、`NEW_TOKEN`、`PATH_RESPONSE`、`RETIRE_CONNECTION_ID`、複数経路のフレーム）は`PROTOCOL_VIOLATION`。
-- 0-RTTで開かれたストリームの数を向きごとに覚え、`replayable(id)`が答える。DATAGRAMには印がない。`Event::Connected`を取り出したときに届いていたものまでは、写しかもしれないとみなす。
+- ハンドシェイクが終わるまでにクライアントが開いたストリームは、すべて0-RTTのもの。その数を向きごとに覚え、`replayable(id)`が答える。DATAGRAMには印がない。`Event::Connected`を取り出したときに届いていたものまでは、写しかもしれないとみなす。
 
 ## エンドポイント
 

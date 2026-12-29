@@ -26,6 +26,8 @@ pub fn Connection.space_received_largest<C: quiqed.engine.crypto.Crypto>(c: Conn
 }
 
 pub fn Connection.receive<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, now: u64, route: u32, mut datagram: [u8]) {
+    // Nothing goes on before the question about early data is answered.
+    c.answer_early(now, false)
     let n = datagram.len()
     if n == 0 {
         return
@@ -612,9 +614,6 @@ priv fn Connection.receive_packet<C: quiqed.engine.crypto.Crypto>(
             }
             .None => {}
         },
-    }
-    if level == .ZeroRtt {
-        c.early_streams = c.streams.peer_opened()
     }
     c.stats.received_packets = c.stats.received_packets.saturating_add(1)
     c.last_activity = now
@@ -1379,6 +1378,7 @@ priv fn Connection.poll_handshake<C: quiqed.engine.crypto.Crypto>(mut c: Connect
         c.state = .Connected
         c.events.push_back(Event.Connected)
         if c.side == .Server {
+            c.early_streams = c.streams.peer_opened()
             c.handshake_confirmed = true
             c.handshake_done_due = true
             c.discard(.Handshake)
@@ -1416,9 +1416,10 @@ priv fn Connection.apply_peer_params<C: quiqed.engine.crypto.Crypto>(mut c: Conn
             fail TransportError { code: TRANSPORT_PARAMETER_ERROR }
         }
     }
-    if c.side == .Client && c.tls.early() == .Accepted {
+    let remembered = c.remembered.take()
+    if remembered is .Some(old) && c.tls.early() == .Accepted {
         // RFC 9000 section 7.4.1: nothing that early data went by may have shrunk.
-        if c.remembered is .Some(old) && quiqed.engine.early.shrunk(old, peer) {
+        if quiqed.engine.early.shrunk(old, peer) {
             fail TransportError { code: PROTOCOL_VIOLATION }
         }
         c.streams.raise_peer(peer)
