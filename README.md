@@ -101,6 +101,16 @@ Blood版の接続の処理は、`rattle/engine/`を移植したもの。同じ�
 <!-- bench: python bench/bench.py draw -->
 <!-- /bench -->
 
+### ほかのライブラリの、版ごとの速さ
+
+ほかの3つは、版が上がって速くなっているかも測っている。同じプログラムを版だけ変えてビルドし、交互に測った。
+
+![Quinn、noq、s2n-quicの、版ごとの速さの棒グラフ。同じ内容の表がbench/README.mdにある](bench/releases.svg)
+
+ライセンスや複数経路への対応の違いと、数字の読み方は[bench/](bench/README.md)にある。
+
+### 測り方
+
 測り方と変更ごとの数字は[bench/](bench/README.md)、改善の進め方は[スキル](.agents/skills/tune-performance/SKILL.md)にある。
 
 ## 開発

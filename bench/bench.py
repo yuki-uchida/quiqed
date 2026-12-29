@@ -3,6 +3,7 @@
 python bench/bench.py measure [--before REVISION]    the working tree, and REVISION in the same rounds
 python bench/bench.py measure --revision REVISION    an older version instead of the working tree
 python bench/bench.py log LIBRARY CHANGE [--reverted]    adds the last measurement to the log and draws it
+python bench/bench.py releases [--keep]    the other libraries alone: the releases of bench/releases.json, side by side
 python bench/bench.py draw     draws the charts and writes the tables of README.md and bench/README.md
 python bench/bench.py check    ends with 1 if what is drawn does not belong to the log
 
@@ -11,8 +12,11 @@ computer, and the client compares every byte. How to use this for tuning is in .
 """
 import argparse
 import ctypes
+import hashlib
 import io
 import json
+import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -76,6 +80,40 @@ def build_others(names):
     return {name: ROOT / f"interop/{OTHERS[name]}/target/release/quiqed-peer-{OTHERS[name]}.exe" for name in names}
 
 
+def build_release(name, version, pinned):
+    """The program on another release of a library, with all other packages as in the current one."""
+    source, folder = ROOT / "interop" / OTHERS[name], WORK / f"bench/releases/{name}-{version}"
+    toml = re.sub('version = "=[^"]+"', f'version = "={version}"', (source / "Cargo.toml").read_text(encoding="utf-8"), count=1)
+    # The program of noq is the one of Quinn.
+    toml = toml.replace("../quinn/", f"{(ROOT / 'interop/quinn').as_posix()}/")
+    program = ROOT / "interop" / ("quinn" if name == "noq" else OTHERS[name]) / "src/main.rs"
+    made_from = hashlib.sha256((toml + json.dumps(pinned) + program.read_text(encoding="utf-8")).encode()).hexdigest()[:12]
+    exe = folder / f"{made_from}.exe"
+    if not exe.exists():
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True)
+        (folder / "Cargo.toml").write_text(toml, encoding="utf-8")
+        shutil.copy(source / "Cargo.lock", folder)
+        if name != "noq":
+            shutil.copytree(source / "src", folder / "src")
+        for package, precise in pinned.items():
+            done(["cargo", "update", "-p", package, "--precise", precise], folder)
+        target = WORK / "bench/releases/target"
+        done(["cargo", "build", "--release", "--target-dir", target], folder)
+        shutil.copy(target / f"release/quiqed-peer-{OTHERS[name]}.exe", exe)
+    return exe
+
+
+def versions():
+    """The versions of the other libraries that interop/ pins, with the packages that decide their speed."""
+    found = {}
+    for name, folder in OTHERS.items():
+        lock = (ROOT / "interop" / folder / "Cargo.lock").read_text(encoding="utf-8")
+        packages = dict(re.findall(r'name = "([^"]+)"\nversion = "([^"]+)"', lock))
+        found[name] = {package: packages[package] for package in (name, f"{name}-proto", f"{name}-udp", "aws-lc-rs") if package in packages}
+    return found
+
+
 def processor():
     with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
         name = winreg.QueryValueEx(key, "ProcessorNameString")[0]
@@ -126,6 +164,36 @@ def sample(program, kind, amount, folder):
         server.close()
 
 
+def compare(programs, folder, rounds):
+    """The samples of every program for each kind of work, and the share of the computer that others used."""
+    samples, others = {}, []
+    for kind, least in KINDS.items():
+        taken, amounts = samples.setdefault(kind, {}), {}
+        for name, program in programs.items():
+            # Not counted: it warms up, and tells how much work takes about as long as a sample should.
+            try:
+                first = sample(program, kind, least, folder)[0]
+            except RuntimeError as error:
+                # Older versions of the program know fewer options.
+                if "wrong arguments" not in str(error):
+                    raise
+                continue
+            taken[name], amounts[name] = [], max(least, round(least * SAMPLE / max(first, 0.001)))
+        # Each round starts with another program, so that none has a better place.
+        order = list(taken)
+        for round_ in range(rounds):
+            at = round_ % max(1, len(order))
+            for name in order[at:] + order[:at]:
+                *result, share = sample(programs[name], kind, amounts[name], folder)
+                taken[name].append([amounts[name], *(round(value, 4) for value in result)])
+                others.append(share)
+    return samples, round(median(others), 2)
+
+
+def measured(options):
+    return {"measured": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ"), "machine": options.machine or processor()}
+
+
 def measure(options):
     names = options.only.split(",") if options.only else [*OTHERS, *OWN]
     own = [name for name in names if name in OWN]
@@ -139,39 +207,35 @@ def measure(options):
         if options.before:
             (folder / "before").mkdir()
             programs.update({f"{name} before": exe for name, exe in build_own(folder / "before", own, options.before).items()})
-        samples, others = {}, []
-        for kind, least in KINDS.items():
-            taken = samples[kind] = {}
-            for name, program in programs.items():
-                # Not counted: it warms up, and tells how much work takes about as long as a sample should.
-                try:
-                    first = sample(program, kind, least, folder)[0]
-                except RuntimeError as error:
-                    # Older versions of the program know fewer options.
-                    if "wrong arguments" not in str(error):
-                        raise
-                    continue
-                taken[name] = [max(least, round(least * SAMPLE / max(first, 0.001)))]
-            # Each round starts with another program, so that none has a better place.
-            order = list(taken)
-            amounts = {name: taken[name].pop() for name in order}
-            for round_ in range(options.rounds):
-                at = round_ % max(1, len(order))
-                for name in order[at:] + order[:at]:
-                    *result, share = sample(programs[name], kind, amounts[name], folder)
-                    taken[name].append([amounts[name], *(round(value, 4) for value in result)])
-                    others.append(share)
+        samples, load = compare(programs, folder, options.rounds)
     entry = {
-        "measured": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ"),
-        "machine": options.machine or processor(),
-        "others_load": round(median(others), 2),
+        **measured(options),
+        "others_load": load,
         "revision": done(["git", "rev-parse", "--short=7", options.revision or "HEAD"]),
         "changed": not options.revision and bool(done(["git", "status", "--porcelain", "rattle", "blood"])),
         "before": options.before and done(["git", "rev-parse", "--short=7", options.before]),
+        "versions": versions(),
         "samples": samples,
     }
     LAST.write_text(json.dumps(entry), encoding="utf-8")
     report(entry)
+
+
+def releases(options):
+    """Measures the releases of the other libraries. Their charts show the last run only, whose numbers all belong together."""
+    wanted = json.loads((BENCH / "releases.json").read_text(encoding="utf-8"))
+    programs = {f"{name} {version}": build_release(name, version, about.get("with", {}))
+                for name, known in wanted.items() for version, about in known.items()}
+    with tempfile.TemporaryDirectory(dir=WORK / "bench") as folder:
+        certificates(Path(folder))
+        samples, load = compare(programs, Path(folder), options.rounds)
+    entry = {**measured(options), "others_load": load, "samples": samples,
+             "dates": {f"{name} {version}": about["date"] for name, known in wanted.items() for version, about in known.items()}}
+    report(entry)
+    if options.keep:
+        with open(BENCH / "releases.jsonl", "a", encoding="utf-8", newline="\n") as file:
+            file.write(json.dumps(entry) + "\n")
+        chart.draw(BENCH / "log.jsonl")
 
 
 def report(entry):
@@ -180,7 +244,7 @@ def report(entry):
         print(f"\n{chart.KINDS[kind].title} ({chart.KINDS[kind].unit})")
         for name, runs in taken.items():
             speeds = sorted(chart.KINDS[kind].speed(run) for run in runs)
-            line = f"  {name:14} {median(speeds):10,.1f}  ({speeds[0]:,.1f} - {speeds[-1]:,.1f})"
+            line = f"  {name:16} {median(speeds):10,.1f}  ({speeds[0]:,.1f} - {speeds[-1]:,.1f})"
             line += f"  processor per {chart.KINDS[kind].each}: server {chart.cost(kind, runs, 2):7.3f} ms, client {chart.cost(kind, runs, 3):7.3f} ms"
             if f"{name} before" in taken:
                 old = median(chart.KINDS[kind].speed(run) for run in taken[f"{name} before"])
@@ -204,10 +268,13 @@ def main():
     one.add_argument("--before", metavar="REVISION")
     one.add_argument("--revision")
     one.add_argument("--only", metavar="NAME,...", help=f"of {', '.join([*OTHERS, *OWN])}")
-    one.add_argument("--rounds", type=int, default=5)
-    one.add_argument("--machine", help="its name in the log")
+    other = commands.add_parser("releases")
+    other.add_argument("--keep", action="store_true", help="add the result to bench/releases.jsonl and draw it")
+    for command in one, other:
+        command.add_argument("--rounds", type=int, default=5)
+        command.add_argument("--machine", help="its name in the log")
     one = commands.add_parser("log")
-    one.add_argument("library", choices=[*OWN, "both"])
+    one.add_argument("library", choices=[*OWN, "both", *OTHERS])
     one.add_argument("change")
     one.add_argument("--reverted", action="store_true")
     for command in one, commands.add_parser("draw"), commands.add_parser("check"):
@@ -215,6 +282,8 @@ def main():
     options = parser.parse_args()
     if options.command == "measure":
         measure(options)
+    elif options.command == "releases":
+        releases(options)
     elif options.command == "log":
         log(options)
     elif options.command == "draw":

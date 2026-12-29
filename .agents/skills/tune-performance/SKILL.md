@@ -1,6 +1,6 @@
 ---
 name: tune-performance
-description: quiqedのRattle版とBlood版の速さを、Quinnなどほかのライブラリと比べて測り、1つずつ変えて速くし、変更と結果を記録とグラフに残す手順。速さの測定、比較、改善、READMEの性能グラフの更新、暗号・TLS・接続の処理・UDPのうち速さに関わる変更をするときに使う。
+description: quiqedのRattle版とBlood版の速さを、Quinnなどほかのライブラリと比べて測り、1つずつ変えて速くし、変更と結果を記録とグラフに残す手順。Quinn、noq、s2n-quicが版ごとに速くなっているかも追う。速さの測定、比較、改善、READMEの性能グラフの更新、暗号・TLS・接続の処理・UDPのうち速さに関わる変更、比べるライブラリの版の更新をするときに使う。
 ---
 
 # 速さを測り、改善し、記録に残す
@@ -31,7 +31,8 @@ description: quiqedのRattle版とBlood版の速さを、Quinnなどほかのラ
 
 ## 場所の調べ方
 
-- どちらの実行ファイルも`blood profile --sample --bin EXE -- 引数`で、時間を使っている関数を見られる。
+- `python bench/hotspots.py {rattle|blood} [bulk|requests|connections]`で、サーバーとクライアントそれぞれの、時間を使っている関数を見られる。`blood profile --sample`はWindowsでは動かない。
+- 1つの関数を速くするときは、それだけを何万回も呼ぶ小さなプログラムを`.work/`に作り、そこで速くしてからリポジトリに入れる。残すかどうかは、必ず`measure`で決める。
 - サーバーとクライアントのどちらが詰まっているかは、`measure`が出す「processor per GiB」で分かる。1秒の転送で片側がCPUを1秒使っていれば、そちらが上限になっている。
 
 ## 速さと引き換えにしないもの
@@ -42,6 +43,18 @@ description: quiqedのRattle版とBlood版の速さを、Quinnなどほかのラ
 - 2つの版の動きをそろえる。`python interop/compare_engines.py`が1行でも違えば、どちらかが誤り。
 
 検査は`python verify.py`。暗号を変えたら`python spec/check.py rattle blood`、経路や再送を変えたら`python rattle/path_times.py`も見る。
+
+## ほかのライブラリの版を追う
+
+比べる相手も、版ごとに速くなっているかを追う。性能を見直すときに、相手の新しい版が出ていないかも確かめ、出ていれば次を行う。
+
+1. `bench/releases.json`に版と公開日を足す。Quinnは`quinn-proto`と`quinn-udp`の版も書く。それぞれ、約2年前、約1年前、いまの版を残し、間の版は消してよい。消した版の数字は`releases.jsonl`に残る。
+2. `interop/<名前>/`の版も上げ、`python interop/run.py`で通信できることを確かめる。
+3. `python bench/bench.py releases --keep`で、全部の版を同じ回に測り、グラフと表を描き直す。
+4. `python bench/bench.py measure`と`python bench/bench.py log quinn "Quinnを0.11.13に上げる"`で、変更の記録にも足す。Quinnは100%の基準なので、上げるとRattleとBloodの割合も動く。その理由が記録に残るようにする。
+5. `bench/README.md`の、ライセンス、複数経路への対応、必要なRustの表を、新しい版のソースで確かめて直す。
+
+「速くなった」「遅くなった」と書けるのは、同じ回に測って範囲が重ならないときだけ。選ぶ相談を受けたら、速さだけで答えず、この表と、測ったのがWindowsの1台の中だけであることも伝える。
 
 ## 比べる相手や、測る種類を増やす
 

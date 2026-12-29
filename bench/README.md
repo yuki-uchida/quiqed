@@ -6,6 +6,7 @@
 python bench/bench.py measure --before HEAD    # 作業中の版とHEADの版を、ほかの3つと交互に測る
 python bench/bench.py log rattle "変更の説明"    # いまの結果を記録に足し、グラフと表を描き直す
 python bench/bench.py log rattle "変更の説明" --reverted    # 良くならず、やめた変更も残す
+python bench/bench.py releases --keep          # ほかの3つだけを、版ごとに並べて測り、記録に足す
 python bench/bench.py check                    # グラフと表が記録と合っているか（verify.pyでも確かめる）
 ```
 
@@ -24,6 +25,27 @@ python bench/bench.py check                    # グラフと表が記録と合�
 - 履歴のグラフは、同じ回に測ったQuinnを100%とする。PCやその日の負荷が変わっても比べられるようにするため。
 - ほかのライブラリは、`--release`とThin LTOでビルドし、設定は既定のまま使う。Quinnとnoqとs2n-quicは、送るデータグラムを経路に合わせて大きくし、まとめて送受信する。RattleとBloodの版は1200バイトのまま1つずつ送る。この差も比較に含まれる。
 - 本物の回線での速さではない。遅れや損失のある回線での動きは`rattle/path_times.py`で見る。
+
+## ほかのライブラリの版ごとの速さ
+
+ほかの3つは、版が上がって速くなっているかも追う。測る版は`releases.json`、結果は`releases.jsonl`にある。
+
+どの版も同じ`peer`のプログラムを同じ設定でビルドし、同じ回に交互に測る。括弧の中は1つ前の行の版との差で、5回ずつの範囲が重ならないときだけ書く。Quinnの速さを決めるのは`quinn-proto`と`quinn-udp`なので、その版も当時のものにそろえる。暗号などほかのパッケージは、すべて今の版を使う。だから差は、ライブラリ自身の変更によるものになる。
+
+![Quinn、noq、s2n-quicの、版ごとの速さの棒グラフ。値は下の表と同じ](releases.svg)
+
+<!-- releases: python bench/bench.py releases --keep -->
+<!-- /releases -->
+
+速さのほかに、選ぶときに関わること。2026-12-29に、それぞれのいちばん新しい版のソースで確かめた。
+
+| | Quinn 0.11.12 | noq 1.7.0 | s2n-quic 1.94.0 |
+|---|---|---|---|
+| ライセンス | MITかApache-2.0 | MITかApache-2.0 | Apache-2.0 |
+| 複数経路（MPQUIC） | ない | ある | ない |
+| 必要なRust | 1.85 | 1.89 | 1.95 |
+
+この数字だけで決めない。測ったのは1台のWindowsのPCの中だけで、送受信のまとめ方はOSごとに違う。使うOSと回線に近い条件で、もう一度比べる。
 
 ## 変更の記録
 

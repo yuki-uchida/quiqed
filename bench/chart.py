@@ -1,4 +1,4 @@
-"""Draws the log of bench.py: two charts and the tables between the marks in README.md and bench/README.md.
+"""Draws the logs of bench.py: the charts, and the tables between the marks in README.md and bench/README.md.
 
 Computers differ, so the history shows each library beside Quinn, measured in the same rounds.
 """
@@ -13,7 +13,9 @@ from typing import Callable
 BENCH = Path(__file__).resolve().parent
 NAMES = {"rattle": "Rattle", "blood": "Blood", "quinn": "Quinn", "noq": "noq", "s2n-quic": "s2n-quic"}
 OWN = ["rattle", "blood"]
-START, END = "<!-- bench: python bench/bench.py draw -->", "<!-- /bench -->"
+# A table stands between two of these, by the log that it is made from.
+MARKS = {"log": ("<!-- bench: python bench/bench.py draw -->", "<!-- /bench -->"),
+         "releases": ("<!-- releases: python bench/bench.py releases --keep -->", "<!-- /releases -->")}
 
 
 @dataclass
@@ -59,13 +61,13 @@ STYLE = """
 .back { fill: #ffffff } text { font-family: system-ui, 'Segoe UI', 'Yu Gothic UI', 'Hiragino Sans', sans-serif; fill: #191919; font-size: 13px }
 .soft { fill: #666666; font-size: 12px } .head { font-weight: 600 } .grid { stroke: #e6e6e6 } .axis { stroke: #bdbdbd }
 .reference { stroke: #666666; stroke-width: 1.5; stroke-dasharray: 6 4 } .ring { stroke: #ffffff; stroke-width: 2 }
-.rattle { fill: #257de0 } .blood { fill: #f47230 } .other { fill: #b4b4b4 }
+.rattle { fill: #257de0 } .blood { fill: #f47230 } .other { fill: #b4b4b4 } .newest { fill: #6b6b6b }
 .line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round }
 .line.rattle, .open.rattle { stroke: #257de0 } .line.blood, .open.blood { stroke: #f47230 } .open { fill: #ffffff; stroke: #666666; stroke-width: 2 }
 .line.rattle, .line.blood { fill: none } .open.rattle, .open.blood { fill: #ffffff }
 @media (prefers-color-scheme: dark) {
 .back { fill: #191919 } text { fill: #efefef } .soft { fill: #9c9c9c } .grid { stroke: #303030 } .axis { stroke: #555555 }
-.reference, .open { stroke: #9c9c9c } .open { fill: #191919 } .ring { stroke: #191919 } .rattle { fill: #338ced } .blood { fill: #e76624 } .other { fill: #6e6e6e }
+.reference, .open { stroke: #9c9c9c } .open { fill: #191919 } .ring { stroke: #191919 } .rattle { fill: #338ced } .blood { fill: #e76624 } .other { fill: #6e6e6e } .newest { fill: #b0b0b0 }
 .line.rattle, .open.rattle { stroke: #338ced } .line.blood, .open.blood { stroke: #e76624 }
 .line.rattle, .line.blood { fill: none } .open.rattle, .open.blood { fill: #191919 }
 }"""
@@ -90,6 +92,19 @@ def values(entry, kind, value, name):
     return [value(run) for run in entry["samples"].get(kind, {}).get(name, [])]
 
 
+def bar(x, y, long, style, note):
+    """Square where it starts and round where it ends."""
+    long = max(0, long - 4)
+    return f'<path class="{style}" d="M{x} {y}h{long:.1f}q4 0 4 4v8q0 4 -4 4h-{long:.1f}z"><title>{escape(note)}</title></path>'
+
+
+def moved(old, new):
+    """How much faster the new runs are than the old ones, if the two do not overlap."""
+    if old and new and (max(old) < min(new) or max(new) < min(old)):
+        return f"{median(new) / median(old) - 1:+.0%}"
+    return ""
+
+
 def latest_chart(entry):
     parts = []
     for at, (title, unit, kind, value) in enumerate(PANELS):
@@ -100,10 +115,8 @@ def latest_chart(entry):
             y, long = top + 14 + row * 26, middle / max(middles.values()) * (PANEL - 150)
             style = name if name in OWN else "other"
             low, high = min(values(entry, kind, value, name)), max(values(entry, kind, value, name))
-            # Square where it starts and round where it ends.
-            bar = f"M{left + 72} {y}h{max(0, long - 4):.1f}q4 0 4 4v8q0 4 -4 4h-{max(0, long - 4):.1f}z"
             parts += [text(left + 64, y + 13, NAMES[name], "", "end"),
-                      f'<path class="{style}" d="{bar}"><title>{NAMES[name]} {shown(middle)}（{shown(low)}〜{shown(high)}）{unit}</title></path>',
+                      bar(left + 72, y, long, style, f"{NAMES[name]} {shown(middle)}（{shown(low)}〜{shown(high)}）{unit}"),
                       text(left + 72 + long + 8, y + 13, shown(middle), "soft")]
         parts.append(f'<line class="axis" x1="{left + 72}" x2="{left + 72}" y1="{top + 10}" y2="{top + 14 + len(middles) * 26 - 6}"/>')
     return svg(366, "RattleとBloodと、ほかのQUICライブラリの速さ", parts)
@@ -119,14 +132,11 @@ def effects(entry):
     names = OWN if entry["library"] == "both" else [entry["library"]]
     found = {}
     for title, _, kind, value in PANELS:
-        moved = []
-        for name in names:
-            old, new = values(entry, kind, value, f"{name} before"), values(entry, kind, value, name)
-            if old and new and (max(old) < min(new) or max(new) < min(old)):
-                moved.append(f"{NAMES[name] + ' ' if len(names) > 1 else ''}{median(new) / median(old) - 1:+.0%}")
+        changes = {name: moved(values(entry, kind, value, f"{name} before"), values(entry, kind, value, name)) for name in names}
+        changes = [f"{NAMES[name]} {change}" if len(names) > 1 else change for name, change in changes.items() if change]
         # How light a transfer is matters by itself only if it did not get faster or slower.
-        if moved and kind not in found:
-            found[kind] = f"{title.replace('の速さ', '')} {' '.join(moved)}"
+        if changes and kind not in found:
+            found[kind] = f"{title.replace('の速さ', '')} {' '.join(changes)}"
     compared = any(name.endswith("before") for name in entry["samples"]["bulk"])
     return "、".join(found.values()) or ("差は測れない" if compared else "")
 
@@ -211,6 +221,41 @@ def history_chart(entries):
     return svg(top + 24 + len(entries[first:]) * 22, "QuinnにくらべたRattleとBloodの速さの移り変わりと、行った変更", parts)
 
 
+def in_order(entry):
+    """The measured releases as (library, version, the version before it), by library and age."""
+    out = []
+    for name, _ in sorted(entry["dates"].items(), key=lambda known: (list(NAMES).index(known[0].split()[0]), known[1])):
+        library, version = name.split()
+        out.append((library, version, out[-1][1] if out and out[-1][0] == library else None))
+    return out
+
+
+def releases_chart(entry):
+    known = in_order(entry)
+    libraries = list(dict.fromkeys(library for library, *_ in known))
+    high = 60 + len(known) * 22 + len(libraries) * 28
+    parts = []
+    for at, (title, unit, kind, value) in enumerate(PANELS):
+        left, top = 10 + at % 2 * (PANEL + GAP - 20), 28 + at // 2 * high
+        parts += [text(left, top, title, "head"), text(left + 13 * len(title) + 12, top, unit, "soft")]
+        most = max(median(values(entry, kind, value, f"{library} {version}")) for library, version, _ in known)
+        y = top + 8
+        for row, (library, version, older) in enumerate(known):
+            if older is None:
+                y += 20 if row == 0 else 28
+                parts.append(text(left, y, NAMES[library]))
+                y += 8
+            found = values(entry, kind, value, f"{library} {version}")
+            middle, change = median(found), moved(values(entry, kind, value, f"{library} {older}"), found)
+            newest = row + 1 == len(known) or known[row + 1][0] != library
+            long = middle / most * (PANEL - 210)
+            note = f"{NAMES[library]} {version}（{entry['dates'][f'{library} {version}']}）{shown(middle)}（{shown(min(found))}〜{shown(max(found))}）{unit}"
+            parts += [text(left + 64, y + 13, version, "soft", "end"), bar(left + 72, y, long, "newest" if newest else "other", note),
+                      text(left + 80 + long, y + 13, shown(middle) + (f"（{change}）" if change else ""), "soft")]
+            y += 22
+    return svg(2 * high, "ほかのQUICライブラリの、版ごとの速さ", parts)
+
+
 def table(head, rows, numbers):
     line = "|" + "|".join("---:" if at in numbers else "---" for at in range(len(head))) + "|"
     return "\n".join(["| " + " | ".join(head) + " |", line, *("| " + " | ".join(row) + " |" for row in rows)])
@@ -238,22 +283,47 @@ def history_table(entries):
     return table(["番号", "測った日", "版", "対象", "変更", "前との差", *(title for title, *_ in PANELS)], rows, [0, 6, 7, 8, 9])
 
 
+def releases_table(entry):
+    rows = []
+    for library, version, older in in_order(entry):
+        row = [NAMES[library], version, entry["dates"][f"{library} {version}"]]
+        for _, _, kind, value in PANELS:
+            found = values(entry, kind, value, f"{library} {version}")
+            change = moved(values(entry, kind, value, f"{library} {older}"), found)
+            row.append(f"{shown(median(found))}{f'（{change}）' if change else ''}<br>{shown(min(found))}〜{shown(max(found))}")
+        rows.append(row)
+    return table(["ライブラリ", "版", "公開日", *(f"{title}（{unit}）" for title, unit, *_ in PANELS)], rows, range(3, 3 + len(PANELS)))
+
+
+def lines(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+
+def where(entry):
+    return f"測った日 {entry['measured'][:10]}、{entry['machine']}。測っている間、ほかのプログラムがCPUの{entry['others_load']:.0%}を使っていた。"
+
+
 def files(log):
     """Every drawn file and what belongs into it."""
-    entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    entries = lines(log)
     kept = [entry for entry in entries if entry["kept"]]
     if not kept:
         return {}
-    last = kept[-1]
-    out = {log.with_name(f"{log.stem}-latest.svg"): latest_chart(last), log.with_name(f"{log.stem}-history.svg"): history_chart(entries)}
-    where = f"測った日 {last['measured'][:10]}、{last['machine']}。測っている間、ほかのプログラムがCPUの{last['others_load']:.0%}を使っていた。"
-    tables = {BENCH.parent / "README.md": f"{latest_table(last)}\n\n{where}",
-              BENCH / "README.md": f"{history_table(entries)}"}
-    # Only the log of the computer on which the libraries are developed belongs into the text.
-    for path, made in tables.items() if log == BENCH / "log.jsonl" else ():
-        page = path.read_text(encoding="utf-8")
-        assert page.count(START) == page.count(END) == 1, path
-        out[path] = re.sub(f"{re.escape(START)}.*{re.escape(END)}", lambda _: f"{START}\n{made}\n{END}", page, flags=re.DOTALL)
+    out = {log.with_name(f"{log.stem}-latest.svg"): latest_chart(kept[-1]), log.with_name(f"{log.stem}-history.svg"): history_chart(entries)}
+    # Only what the computer measured on which the libraries are developed belongs into the text.
+    if log != BENCH / "log.jsonl":
+        return out
+    tables = {(BENCH.parent / "README.md", "log"): f"{latest_table(kept[-1])}\n\n{where(kept[-1])}",
+              (BENCH / "README.md", "log"): history_table(entries)}
+    releases = lines(BENCH / "releases.jsonl")[-1:]
+    for entry in releases:
+        out[BENCH / "releases.svg"] = releases_chart(entry)
+        tables[BENCH / "README.md", "releases"] = f"{releases_table(entry)}\n\n{where(entry)}"
+    for (path, name), made in tables.items():
+        start, end = MARKS[name]
+        page = out.get(path) or path.read_text(encoding="utf-8")
+        assert page.count(start) == page.count(end) == 1, (path, name)
+        out[path] = re.sub(f"{re.escape(start)}.*{re.escape(end)}", lambda _: f"{start}\n{made}\n{end}", page, flags=re.DOTALL)
     return out
 
 

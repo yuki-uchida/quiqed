@@ -21,7 +21,7 @@ BENCH = Path(__file__).resolve().parent
 sys.path[:0] = [str(BENCH.parent), str(BENCH.parent / "interop")]
 from bench import arguments, done
 from run import Server, certificates
-from toolchain import ROOT, TOOLS, WORK
+from toolchain import ROOT, TOOLS, WORK, copy_for_rustc
 
 AMOUNTS = {"bulk": 200 << 20, "requests": 40000, "connections": 500}
 kernel, dbghelp = ctypes.WinDLL("kernel32", use_last_error=True), ctypes.WinDLL("dbghelp")
@@ -99,11 +99,7 @@ def build(library, folder):
     if library == "blood":
         done([TOOLS / "bin/blood.exe", "build", "quiqed.peer.main", "--release", "--symbols", "-o", exe], ROOT / "blood")
         return exe
-    source = ROOT / "rattle"
-    for path in source.rglob("*.rt"):
-        copy = (folder / path.relative_to(source)).with_suffix(".rs")
-        copy.parent.mkdir(parents=True, exist_ok=True)
-        copy.write_text(path.read_text(encoding="utf-8").replace("#![dialect(Rust)]", "", 1), encoding="utf-8")
+    copy_for_rustc(ROOT / "rattle", folder)
     done(["rustc", "--edition=2021", "-Adead_code", "-O", "-g", "-Coverflow-checks=on", "-Ctarget-cpu=x86-64-v3", "peer.rs", "-o", exe], folder)
     return exe
 
