@@ -1,6 +1,6 @@
 """Lets the programs `peer` of docs/endpoint.md talk to each other: every client with every server.
 
-python interop/run.py [--servers rattle,blood,quinn] [--clients rattle,blood,quinn] [--only CASE,...]
+python interop/run.py [--servers rattle,blood,quinn,noq] [--clients rattle,blood,quinn,noq] [--only CASE,...]
 python interop/run.py --mutate    succeeds when programs that only pretend (interop/pretender.py) are found out
 
 Prints a table of the cases and ends with 1 if one failed. Between the two programs stands a relay. It counts
@@ -30,7 +30,8 @@ START = 10
 REFUSAL = 10
 # More than a handshake takes, so that the count of the relay shows whether the data came.
 SMALL = 100_000
-PURE = ["rattle", "blood"]
+# Those that can use several paths. Quinn cannot.
+MULTIPLE = ["rattle", "blood", "noq"]
 SUITES = ["AES_128_GCM", "AES_256_GCM", "CHACHA20"]
 GROUPS = ["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"]
 # Seconds of data that wait in front of a line of limited rate; what comes on top of them is lost.
@@ -44,12 +45,13 @@ def build(name, folder):
         done = build_blood("quiqed.peer.main", exe)
     else:
         command, cwd = {"rattle": ([RATTLE / "build.cmd", ROOT / "rattle/peer.rt", exe, "-O3"], ROOT),
-                        "quinn": (["cargo", "build", "--locked"], ROOT / "interop/quinn")}[name]
+                        "quinn": (["cargo", "build", "--locked"], ROOT / "interop/quinn"),
+                        "noq": (["cargo", "build", "--locked"], ROOT / "interop/noq")}[name]
         done = subprocess.run([str(c) for c in command], cwd=cwd, capture_output=True, encoding="utf-8", errors="replace")
     if done.returncode:
         sys.exit(f"{name} does not build\n{done.stdout[-3000:]}{done.stderr[-3000:]}")
-    if name == "quinn":
-        shutil.copy(ROOT / "interop/quinn/target/debug/quiqed-peer-quinn.exe", exe)
+    if name in ("quinn", "noq"):
+        shutil.copy(ROOT / f"interop/{name}/target/debug/quiqed-peer-{name}.exe", exe)
     return [str(exe)]
 
 
@@ -295,7 +297,7 @@ def forced(server, option, value):
 
 def cases(server, client_):
     yield from CASES.items()
-    if server in PURE and client_ in PURE:
+    if server in MULTIPLE and client_ in MULTIPLE:
         yield from MULTIPATH.items()
     if "quinn" in (server, client_):
         for value in SUITES:
@@ -340,7 +342,8 @@ def pretend(folder):
 
 
 def main():
-    present = [name for name, path in {"rattle": "rattle/peer.rt", "blood": "blood/peer/main.blood", "quinn": "interop/quinn"}.items()
+    present = [name for name, path in {"rattle": "rattle/peer.rt", "blood": "blood/peer/main.blood", "quinn": "interop/quinn",
+                                             "noq": "interop/noq"}.items()
                if (ROOT / path).exists()]
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--servers", default=",".join(present))

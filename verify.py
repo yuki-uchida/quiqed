@@ -58,6 +58,10 @@ CHECKS = {
         sys.executable, "interop/run.py", "--servers", "blood", "--clients", "blood,rattle,quinn"),
     "the Blood client with the Rattle and Quinn servers": lambda: run(
         sys.executable, "interop/run.py", "--servers", "rattle,quinn", "--clients", "blood"),
+    "noq, with several paths, talks to our servers": lambda: run(
+        sys.executable, "interop/run.py", "--servers", "rattle,blood", "--clients", "noq"),
+    "our clients, with several paths, talk to noq": lambda: run(
+        sys.executable, "interop/run.py", "--servers", "noq", "--clients", "rattle,blood"),
     "performance charts belong to the log": lambda: run(sys.executable, "bench/bench.py", "check"),
 }
 

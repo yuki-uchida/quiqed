@@ -1,10 +1,10 @@
 //! The program `peer` of docs/endpoint.md on Quinn and rustls, as the partner of the pure libraries. `../noq`
 //! builds it on noq, a fork of Quinn.
-//! Quinn has one path, so there is no `--paths` and no `--local`. `--suite NAME` and `--group NAME`
-//! leave only one cipher suite or key exchange, so that the other side has to use it.
+//! Quinn has one path, so `--paths` and `--local` work only on noq, with the feature `paths`. `--suite NAME`
+//! and `--group NAME` leave only one cipher suite or key exchange, so that the other side has to use it.
 
 use std::io::{Read, Write};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -40,6 +40,40 @@ fn pattern() -> Vec<u8> {
     (0..PERIOD + BLOCK).map(|i| (i % PERIOD) as u8).collect()
 }
 
+/// For so many paths at once.
+#[cfg(feature = "paths")]
+fn transport(paths: u32) -> Result<Arc<quinn::TransportConfig>> {
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_multipath_paths(paths);
+    // Without these, noq never gives up a path that was cut.
+    transport.default_path_max_idle_timeout(Some(std::time::Duration::from_secs(2)));
+    transport.default_path_keep_alive_interval(Some(std::time::Duration::from_millis(500)));
+    Ok(Arc::new(transport))
+}
+
+#[cfg(not(feature = "paths"))]
+fn transport(_paths: u32) -> Result<Arc<quinn::TransportConfig>> {
+    Err("Quinn has one path".into())
+}
+
+/// Another path to the same address, from another one of this computer.
+#[cfg(feature = "paths")]
+async fn open(connection: quinn::Connection, from: IpAddr) {
+    let Some(to) = connection.path(quinn::PathId::ZERO).and_then(|path| path.remote_address().ok()) else { return };
+    let to = quinn::FourTuple::new(to, Some(from));
+    // The connection IDs for it may still be under way.
+    for _ in 0..100 {
+        match connection.open_path(to, quinn::PathStatus::Available).await {
+            Ok(_) => return,
+            Err(error) => eprintln!("path from {from}: {error}"),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(not(feature = "paths"))]
+async fn open(_connection: quinn::Connection, _from: IpAddr) {}
+
 async fn answer(mut send: quinn::SendStream, mut recv: quinn::RecvStream, block: Arc<Vec<u8>>) -> Result<()> {
     let request = recv.read_to_end(1024).await?;
     let size: usize = std::str::from_utf8(&request)?.trim_end().strip_prefix("GET /").ok_or("no request")?.parse()?;
@@ -60,7 +94,7 @@ fn initial() -> Result<Suite> {
     Ok(suite.tls13().and_then(|s| s.quic_suite()).ok_or("no QUIC in rustls")?)
 }
 
-async fn server(provider: Arc<CryptoProvider>, listen: SocketAddr, certificates: &str, key: &str) -> Result<()> {
+async fn server(provider: Arc<CryptoProvider>, listen: SocketAddr, certificates: &str, key: &str, paths: u32) -> Result<()> {
     let chain = certificates.split(',').map(|path| Ok(CertificateDer::from(std::fs::read(path)?))).collect::<Result<Vec<_>>>()?;
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -68,7 +102,10 @@ async fn server(provider: Arc<CryptoProvider>, listen: SocketAddr, certificates:
         .with_single_cert(chain, PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(std::fs::read(key)?)))?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
     tls.ignore_client_order = true;
-    let config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::with_initial(Arc::new(tls), initial()?)?));
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::with_initial(Arc::new(tls), initial()?)?));
+    if paths > 1 {
+        config.transport_config(transport(paths)?);
+    }
     let endpoint = quinn::Endpoint::server(config, listen)?;
     println!("listening {}", endpoint.local_addr()?);
     std::io::stdout().flush()?;
@@ -108,7 +145,7 @@ fn stand_in() -> Result<SupportedCipherSuite> {
     }))))
 }
 
-async fn client(provider: Arc<CryptoProvider>, server: SocketAddr, name: &str, root: &str, streams: usize, size: usize, times: usize) -> Result<()> {
+async fn client(provider: Arc<CryptoProvider>, server: SocketAddr, name: &str, root: &str, streams: usize, size: usize, times: usize, locals: &[SocketAddr]) -> Result<()> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(std::fs::read(root)?))?;
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
@@ -116,12 +153,19 @@ async fn client(provider: Arc<CryptoProvider>, server: SocketAddr, name: &str, r
         .with_root_certificates(roots)
         .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
-    let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
-    let config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::with_initial(Arc::new(tls), initial()?)?));
+    // One socket serves all addresses.
+    let endpoint = quinn::Endpoint::client(if locals.is_empty() { "127.0.0.1:0" } else { "0.0.0.0:0" }.parse()?)?;
+    let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::with_initial(Arc::new(tls), initial()?)?));
+    if !locals.is_empty() {
+        config.transport_config(transport(1 + locals.len() as u32)?);
+    }
     let block = Arc::new(pattern());
     let start = Instant::now();
     for _ in 0..times {
         let connection = endpoint.connect_with(config.clone(), server, name)?.await?;
+        for from in locals {
+            tokio::spawn(open(connection.clone(), from.ip()));
+        }
         fetch(&connection, streams, size, &block).await?;
         connection.close(0u32.into(), b"");
     }
@@ -168,11 +212,16 @@ fn option(args: &mut Vec<String>, name: &str) -> String {
 async fn run(mut args: Vec<String>) -> Result<()> {
     let provider = provider(&option(&mut args, "--suite"), &option(&mut args, "--group"))?;
     let times = option(&mut args, "--times").parse().unwrap_or(1);
+    let paths = option(&mut args, "--paths").parse().unwrap_or(1);
+    let mut locals = Vec::new();
+    while args.iter().any(|arg| arg == "--local") {
+        locals.push(option(&mut args, "--local").parse::<SocketAddr>()?);
+    }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
-        ["server", listen, certificates, key] => server(provider, listen.parse()?, certificates, key).await,
+        ["server", listen, certificates, key] => server(provider, listen.parse()?, certificates, key, paths).await,
         ["client", address, name, root, streams, size] => {
-            client(provider, address.parse()?, name, root, streams.parse()?, size.parse()?, times).await
+            client(provider, address.parse()?, name, root, streams.parse()?, size.parse()?, times, &locals).await
         }
         _ => Err("wrong arguments, see docs/endpoint.md".into()),
     }

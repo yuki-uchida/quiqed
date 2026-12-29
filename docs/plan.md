@@ -12,7 +12,7 @@
 | 決定的シミュレーション | Blood | 両端をまるごと、遅延、損失、切断のある通信路で動かした結果。同じ番号で必ず再現する | 試さなかった番号の結果 |
 | 性質の試験（property-based testing） | Blood | でたらめな入力で性質が崩れる例。小さくして出す | 試さなかった入力 |
 | 仕様の問題（`spec/`） | 両方 | 仕様書と公開データの答えと一致する | データにない場合 |
-| 相互接続（`interop/`） | 両方 | 2つの版と、別の人が書いたQuinnが、互いに通信できる | 3つとも同じ誤りをした場合 |
+| 相互接続（`interop/`） | 両方 | 2つの版と、別の人が書いたQuinnとnoqが、互いに通信できる。複数経路はnoqだけ | すべてが同じ誤りをした場合 |
 
 片方で見つけた誤りは、両方で直し、同じ入力を`spec/`か相互接続の試験に足す。移植は誤りも写すので、一方の結果をもう一方の正解にしない。TLSは、片方を見ずに仕様書から別々に書く。
 
@@ -47,7 +47,7 @@
 
 | 条件 | 確かめ方 |
 |---|---|
-| 1、2 | `python interop/run.py`。9通りの組み合わせと、転送中に経路を切る試験。`--mutate`は、成功したふりをするプログラムを見破れるかを試す |
+| 1、2 | `python interop/run.py`。2つの版とQuinn、noqの16通りの組み合わせと、転送中に経路を切る試験（Quinn以外の9通り）。`--mutate`は、成功したふりをするプログラムを見破れるかを試す |
 | 3 | `python spec/check.py rattle blood`。同じでたらめな入力に対する2つの版の答えも比べる |
 | 4 | `blood test --release`（`blood/`で）。モデルは`blood/model/`、両端のシミュレーションは`blood/simulation/`。どのモデルにも、規則を1つ抜いた版で壊れる例が見つかることを確かめる試験がある。`python interop/compare_engines.py`は、2つの版の接続の処理が1行ずつ同じ動きをするかを比べる |
 | 5 | `python rattle/prove.py`と`antt check proof`。わざと誤らせる`python rattle/prove.py --mutate`は1時間ほどかかるので`verify.py`に入れず、`rattle/proved/`か証明を変えたときに動かす。2026-12-29は65個すべてを断った |
@@ -59,7 +59,6 @@
 上から順に進める。
 
 1. 速さ。手順は[スキル](../.agents/skills/tune-performance/SKILL.md)、記録は[bench/](../bench/README.md)。
-2. 複数経路の相互接続を、別の人が書いた実装とも行う。いまは2つの版どうしだけで、仕様を同じように読み違えていても気付けない。相手はnoqが候補（RFC 10069と同じ番号を使う）。
-3. まだない機能: MTU探索、ECN、Retry、0-RTT。
-4. Windows x86-64以外での確認。OSに頼るのは`rattle/net/`の`random`、`segments`、`wait`と、`blood/net/segments`だけ。
-5. 暗号の専門家による監査。それまでは本番に使わない。
+2. まだない機能: MTU探索、ECN、Retry、0-RTT。
+3. Windows x86-64以外での確認。OSに頼るのは`rattle/net/`の`random`、`segments`、`wait`と、`blood/net/segments`だけ。
+4. 暗号の専門家による監査。それまでは本番に使わない。
