@@ -1,6 +1,5 @@
 """Run every check of the repository. Independent checks run at the same time."""
 import concurrent.futures
-import os
 import subprocess
 import sys
 import time
@@ -12,15 +11,13 @@ class Skipped(Exception):
     """The check needs something that this computer does not have."""
 
 
-def run(*command, cwd=ROOT, skipped=None, **env):
-    done = subprocess.run([str(c) for c in command], cwd=cwd, env=dict(os.environ, **env),
+def run(*command, cwd=ROOT, skipped=None):
+    done = subprocess.run([str(c) for c in command], cwd=cwd,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=1800)
     if skipped and done.returncode == skipped:
         raise Skipped(done.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
     if done.returncode:
         raise RuntimeError(done.stdout.decode("utf-8", "replace")[-2000:])
-
-
 
 
 CHECKS = {

@@ -94,7 +94,7 @@ fn decide_early(&mut self, first: bool) -> Result<(), u64>; // 失敗はreadと�
 fn early_params(&self) -> Option<Vec<u8>>;              // クライアント: EarlySession::params
 ```
 
-0-RTTのない実装（rustls）は、`None`、何もしない、`None`を返す。
+0-RTTのない実装は、`None`、何もしない、`None`を返す。
 
 ## 接続の処理
 
