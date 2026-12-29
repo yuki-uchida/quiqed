@@ -20,7 +20,6 @@ import toolchain
 from toolchain import WORK
 
 RATTLE = toolchain.RATTLE / "build.cmd"
-DIALECT = "#![dialect(Rust)]"
 SOURCES = {path.relative_to(HERE).as_posix(): path for path in HERE.rglob("*.rt")}
 CHECKS = {Path(name).name.removesuffix("_check.rt"): name for name in sorted(SOURCES) if name.endswith("_check.rt")}
 
@@ -37,13 +36,7 @@ def check(module, compiler, mutation=None):
         if compiler == "rattle":
             built = run([RATTLE, SOURCES[CHECKS[module]], exe, "-O3"], cwd=HERE)
         else:
-            for name, source in SOURCES.items():
-                text = source.read_text(encoding="utf-8").replace(DIALECT, "", 1)
-                if mutation and name == mutation[0]:
-                    text = text.replace(mutation[1], mutation[2])
-                copy = (Path(td) / name).with_suffix(".rs")
-                copy.parent.mkdir(parents=True, exist_ok=True)
-                copy.write_text(text, encoding="utf-8")
+            toolchain.copy_for_rustc(HERE, Path(td), mutation)
             built = run(["rustc", "--edition=2021", "-Adead_code", "-Copt-level=1", "-Coverflow-checks=on",
                          Path(CHECKS[module]).with_suffix(".rs"), "-o", exe], cwd=td)
         if built.returncode:

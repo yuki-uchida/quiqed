@@ -1,5 +1,6 @@
 //! ChaCha20-Poly1305 (RFC 8439). The time depends on the lengths only.
 use super::constant_time::{equal, mask, select, wipe};
+use super::lanes::Lanes;
 
 fn quarter_round(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
     s[a] = s[a].wrapping_add(s[b]);
@@ -12,8 +13,8 @@ fn quarter_round(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
     s[b] = (s[b] ^ s[c]).rotate_left(7);
 }
 
-/// A block of the key stream. QUIC also protects its headers with it.
-pub fn block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+/// The state before the rounds.
+fn start(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u32; 16] {
     let mut input = [0u8; 64];
     input[..16].copy_from_slice(b"expand 32-byte k");
     input[16..48].copy_from_slice(key);
@@ -23,6 +24,12 @@ pub fn block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
     for i in 0..16 {
         start[i] = u32::from_le_bytes([input[4 * i], input[4 * i + 1], input[4 * i + 2], input[4 * i + 3]]);
     }
+    start
+}
+
+/// A block of the key stream. QUIC also protects its headers with it.
+pub fn block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+    let start = start(key, counter, nonce);
     let mut s = start;
     for _ in 0..10 {
         for i in 0..4 {
@@ -35,6 +42,48 @@ pub fn block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
     let mut out = [0; 64];
     for i in 0..16 {
         out[4 * i..4 * i + 4].copy_from_slice(&s[i].wrapping_add(start[i]).to_le_bytes());
+    }
+    out
+}
+
+/// The same for eight blocks at once.
+fn quarter_rounds(s: &mut [Lanes; 16], a: usize, b: usize, c: usize, d: usize) {
+    s[a] = s[a].add(s[b]);
+    s[d] = s[d].xor(s[a]).rotate_left(16);
+    s[c] = s[c].add(s[d]);
+    s[b] = s[b].xor(s[c]).rotate_left(12);
+    s[a] = s[a].add(s[b]);
+    s[d] = s[d].xor(s[a]).rotate_left(8);
+    s[c] = s[c].add(s[d]);
+    s[b] = s[b].xor(s[c]).rotate_left(7);
+}
+
+/// Eight blocks of the key stream, from this counter on, as 16 times 32 bytes.
+fn blocks(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [Lanes; 16] {
+    let start = start(key, counter, nonce);
+    let mut first = [Lanes::splat(0); 16];
+    for i in 0..16 {
+        first[i] = Lanes::splat(start[i]);
+    }
+    first[12] = first[12].add(Lanes::new([0, 1, 2, 3, 4, 5, 6, 7]));
+    let mut s = first;
+    for _ in 0..10 {
+        for i in 0..4 {
+            quarter_rounds(&mut s, i, i + 4, i + 8, i + 12);
+        }
+        for i in 0..4 {
+            quarter_rounds(&mut s, i, (i + 1) % 4 + 4, (i + 2) % 4 + 8, (i + 3) % 4 + 12);
+        }
+    }
+    // Lane j of number i is word i of block j. After this, half h of block j is `halves[h][j]`.
+    let mut halves = [[Lanes::splat(0); 8]; 2];
+    for i in 0..16 {
+        halves[i / 8][i % 8] = s[i].add(first[i]);
+    }
+    let halves = [Lanes::transpose(halves[0]), Lanes::transpose(halves[1])];
+    let mut out = [Lanes::splat(0); 16];
+    for i in 0..16 {
+        out[i] = halves[i % 2][i / 2];
     }
     out
 }
@@ -53,8 +102,7 @@ pub struct Poly1305 {
 }
 
 impl Poly1305 {
-    /// The key is the first half.
-    pub fn new(key: &[u8; 64]) -> Poly1305 {
+    pub fn new(key: &[u8; 32]) -> Poly1305 {
         let mut halves = [[0; 16]; 2];
         for i in 0..2 {
             halves[i].copy_from_slice(&key[16 * i..16 * i + 16]);
@@ -100,6 +148,16 @@ pub struct ChaCha20Poly1305 {
     key: [u8; 32],
 }
 
+/// Adds the start of the key stream to the data.
+fn add_stream(data: &mut [u8], stream: &[Lanes]) {
+    let mut block = [0; 32];
+    for (chunk, key) in data.chunks_mut(32).zip(stream) {
+        block[..chunk.len()].copy_from_slice(chunk);
+        Lanes::load(&block).xor(*key).store(&mut block);
+        chunk.copy_from_slice(&block[..chunk.len()]);
+    }
+}
+
 impl ChaCha20Poly1305 {
     /// `None` when the key has not 32 bytes.
     pub fn new(key: &[u8]) -> Option<ChaCha20Poly1305> {
@@ -116,38 +174,43 @@ impl ChaCha20Poly1305 {
         wipe(&mut self.key);
     }
 
-    fn tag(&self, nonce: &[u8; 12], aad: &[u8], data: &[u8]) -> [u8; 16] {
-        let mut poly = Poly1305::new(&block(&self.key, 0, nonce));
+    /// The first block of the key stream is the key of the tag.
+    fn tag(first: &[Lanes; 16], aad: &[u8], data: &[u8]) -> [u8; 16] {
+        let mut key = [0; 32];
+        first[0].store(&mut key);
+        let mut poly = Poly1305::new(&key);
         poly.update(aad);
         poly.update(data);
         poly.update(&(aad.len() as u128 | (data.len() as u128) << 64).to_le_bytes());
         poly.finish()
     }
 
-    /// Encrypts and decrypts.
-    fn crypt(&self, nonce: &[u8; 12], data: &mut [u8]) {
-        let mut counter = 1u32;
-        for chunk in data.chunks_mut(64) {
-            let stream = block(&self.key, counter, nonce);
-            for i in 0..chunk.len() {
-                chunk[i] ^= stream[i];
-            }
-            counter = counter.wrapping_add(1);
+    /// Encrypts and decrypts, from the second block of the key stream on.
+    fn crypt(&self, first: &[Lanes; 16], nonce: &[u8; 12], data: &mut [u8]) {
+        // Seven of the first eight blocks are left.
+        let (head, rest) = data.split_at_mut(data.len().min(448));
+        add_stream(head, &first[2..]);
+        let mut counter = 8u32;
+        for chunk in rest.chunks_mut(512) {
+            add_stream(chunk, &blocks(&self.key, counter, nonce));
+            counter = counter.wrapping_add(8);
         }
     }
 
     /// Encrypts the data and returns the tag.
     pub fn seal(&self, nonce: &[u8; 12], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
-        self.crypt(nonce, data);
-        self.tag(nonce, aad, data)
+        let first = blocks(&self.key, 0, nonce);
+        self.crypt(&first, nonce, data);
+        ChaCha20Poly1305::tag(&first, aad, data)
     }
 
     /// Decrypts the data. If the tag is wrong, zeros are left and the result is `false`.
     #[must_use]
     pub fn open(&self, nonce: &[u8; 12], aad: &[u8], data: &mut [u8], tag: &[u8]) -> bool {
-        let genuine = equal(&self.tag(nonce, aad, data), tag);
+        let first = blocks(&self.key, 0, nonce);
+        let genuine = equal(&ChaCha20Poly1305::tag(&first, aad, data), tag);
         if genuine {
-            self.crypt(nonce, data);
+            self.crypt(&first, nonce, data);
         } else {
             data.fill(0);
         }

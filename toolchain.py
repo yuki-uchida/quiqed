@@ -43,3 +43,17 @@ def build_blood(entry, exe, root=ROOT):
     with alone("blood-build"):
         return subprocess.run([str(TOOLS / "bin/blood.exe"), "build", entry, "--release", "-o", str(exe)], cwd=root / "blood",
                               capture_output=True, encoding="utf-8", errors="replace")
+
+
+def copy_for_rustc(source, folder, mutation=None):
+    """Copies the Rattle files below `source` as .rs files. What stable rustc does not have, such as vectors,
+    is written another way in `for_rustc`. `mutation` is a file, and what to replace in it by what."""
+    for path in source.rglob("*.rt"):
+        name = path.relative_to(source)
+        own = (source / "for_rustc" / name).with_suffix(".rs")
+        text = (own if own.exists() else path).read_text(encoding="utf-8").replace("#![dialect(Rust)]", "", 1)
+        if mutation and name.as_posix() == mutation[0]:
+            text = text.replace(mutation[1], mutation[2])
+        copy = (folder / name).with_suffix(".rs")
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_text(text, encoding="utf-8")
