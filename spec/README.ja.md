@@ -1,5 +1,7 @@
 # 仕様から作った問題
 
+[English](README.md)
+
 RattleとBloodのどちらにも同じ問題を出し、仕様書にある答えと比べる。一方の言語の結果を、もう一方の正解にはしない。移植では誤りも一緒に写るため。
 
 ```powershell
@@ -16,7 +18,7 @@ python spec/check.py rattle blood --random-handshake 8000 --seed 5   # ハンド
 
 `handshake.py`は、ハンドシェイクそのものへの問題を作る。相手の役はRFC 8446のとおりにPythonで演じ、実際に送るメッセージに署名してFinishedを計算する。変えた所は、署名が合わなくなることではなく、それを禁じる規則で断られる。期待する答えは終わりの状態で、アラートは本文が決めている所だけ書く。本文が何も決めていない問題は、2つの言語を比べるだけにする。2つの言語は、書くバイト列も同じでなければならない（同じレベルで続けて書いたものはつないで比べる）。本文が決めていない所のアラートの違いは、数えて表示する。`--random-handshake`は、正しいやり取りの1か所（バイト、長さ、拡張の削除・切り詰め・重複・移動、メッセージの順）を変えて比べる。ServerHelloから後を変えたものには署名し直す。
 
-こちら側が書くバイト列も、問題だけからPythonで求めて比べる: ClientHello、HelloRetryRequestへの2つ目、クライアントのFinished、サーバーのHelloRetryRequest、ServerHello、EncryptedExtensions、Certificate、CertificateVerify、Finished。根拠はRFC 8446とRFC 9001で、そこで決まらない所は[TLSの設計](../docs/tls.md)、ハイブリッドの鍵交換はdraft-ietf-tls-ecdhe-mlkem。拡張の順のように決まっていない所は項目ごとに比べ、署名が毎回同じにならない鍵（ECDSA、RSA-PSS）は検証する。食い違いは`written:`の行で表示する。ML-KEM-768は`fips203.py`にあり、`python spec/fips203.py`でWycheproofの試験データと比べる。
+こちら側が書くバイト列も、問題だけからPythonで求めて比べる: ClientHello、HelloRetryRequestへの2つ目、クライアントのFinished、サーバーのHelloRetryRequest、ServerHello、EncryptedExtensions、Certificate、CertificateVerify、Finished。根拠はRFC 8446とRFC 9001で、そこで決まらない所は[TLSの設計](../docs/tls.ja.md)、ハイブリッドの鍵交換はdraft-ietf-tls-ecdhe-mlkem。拡張の順のように決まっていない所は項目ごとに比べ、署名が毎回同じにならない鍵（ECDSA、RSA-PSS）は検証する。食い違いは`written:`の行で表示する。ML-KEM-768は`fips203.py`にあり、`python spec/fips203.py`でWycheproofの試験データと比べる。
 
 言語ごとに「答えるプログラム」を1つ書く（`rattle/answer.rt`、`blood/answer/`）。標準入力の1行が1つの問題で、標準出力に1行ずつ答える。3つ目の言語を足すときも、このプログラムを書けば同じ問題で確かめられる。
 
@@ -58,9 +60,9 @@ python spec/check.py rattle blood --random-handshake 8000 --seed 5   # ハンド
 | `tls-binder` | ハッシュ、PSK、binderの前までのハッシュ | 再開のbinder（`res binder`） |
 | `tls-ticket-secret` | ハッシュ、resumption master secret、`ticket_nonce` | そのチケットのPSK |
 | `tls-early` | ハッシュ、PSK、`ClientHello`全体のハッシュ | 0-RTTのデータを守る秘密（`c e traffic`） |
-| `tls-early-params` | サーバーのQUICのパラメーター | [0-RTTで覚えるパラメーター](../docs/early-data.md#覚えるパラメーター)。読めなければ`no` |
-| `tls-early-terms` | ALPN、サーバーのQUICのパラメーター | チケットに入れる[0-RTTの前提](../docs/early-data.md#tls)（32バイト）。パラメーターが読めなければ`no` |
-| `ticket-seal` | チケットの鍵（32バイト）、salt（16バイト）、暗号スイートの番号（4桁の16進）、作った時刻、`ticket_age_add`（どちらも10進）、PSK、0-RTTを許すときだけ前提（32バイト） | [チケット](../docs/tls.md#セッションの再開) |
+| `tls-early-params` | サーバーのQUICのパラメーター | [0-RTTで覚えるパラメーター](../docs/early-data.ja.md#覚えるパラメーター)。読めなければ`no` |
+| `tls-early-terms` | ALPN、サーバーのQUICのパラメーター | チケットに入れる[0-RTTの前提](../docs/early-data.ja.md#tls)（32バイト）。パラメーターが読めなければ`no` |
+| `ticket-seal` | チケットの鍵（32バイト）、salt（16バイト）、暗号スイートの番号（4桁の16進）、作った時刻、`ticket_age_add`（どちらも10進）、PSK、0-RTTを許すときだけ前提（32バイト） | [チケット](../docs/tls.ja.md#セッションの再開) |
 | `ticket-open` | チケットの鍵、チケット | `暗号スイート 時刻 ticket_age_add PSK`の4語。0-RTTを許すチケットなら前提が5語目になる。形は`ticket-seal`の引数と同じ。開かなければ`no` |
 | `quic-initial` | クライアントが最初に選んだ接続ID | Initialのクライアントとサーバーの秘密を並べたもの |
 | `quic-keys` | 暗号の種類（`seal`と同じ）、ハッシュ、秘密。ハッシュは、TLSの暗号スイートでその暗号と組になるもの。`quic-seal`と`quic-open`でも同じ | 鍵、IV、ヘッダー保護の鍵を並べたもの |

@@ -1,5 +1,7 @@
 # 純Rattle版と純Blood版の計画
 
+[English](plan.md)
+
 目標は、MPQUICに対応したQUICライブラリを、Rattleだけで書いたものとBloodだけで書いたものの2つ、同じ機能で保守すること。TLS 1.3と暗号も自作する。2つを持つのは、それぞれの言語が得意な方法で、相手が見つけられない誤りを見つけるため。
 
 ## 役割
@@ -59,7 +61,7 @@
 
 上から順に進める。
 
-1. 速さ。手順は[スキル](../.agents/skills/tune-performance/SKILL.md)、記録は[bench/](../bench/README.md)。
+1. 速さ。手順は[スキル](../.agents/skills/tune-performance/SKILL.ja.md)、記録は[bench/](../bench/README.ja.md)。
 2. まだない機能: ECN。止まっているのは、Windowsで届いた印を読む方法がBloodにまだないため。読むには`WSARecvMsg`が要り、これは`WSAIoctl`が返す関数ポインターからしか呼べない。機能は2つの版でそろえるので、Rattle版だけには足さない。
 3. Windows x86-64以外での確認。OSに頼るのは`rattle/net/`の`random`、`segments`、`wait`と、`blood/net/segments`だけ。
 4. 暗号の専門家による監査。それまでは本番に使わない。

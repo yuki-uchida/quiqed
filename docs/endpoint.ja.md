@@ -1,6 +1,8 @@
 # エンドポイントとUDPの設計
 
-`rattle/net/`と`blood/net/`の共通の設計。1つの接続の処理（`engine/`）の上に、複数の接続、複数のソケット、本物のUDPを載せる。[TLSの設計](tls.md)と同じく、名前と意味をここで決め、中身は互いのソースを見ずに書く。
+[English](endpoint.md)
+
+`rattle/net/`と`blood/net/`の共通の設計。1つの接続の処理（`engine/`）の上に、複数の接続、複数のソケット、本物のUDPを載せる。[TLSの設計](tls.ja.md)と同じく、名前と意味をここで決め、中身は互いのソースを見ずに書く。
 
 | モジュール | 受け持つこと |
 |---|---|
@@ -79,7 +81,7 @@ pub struct Attempt { pub params: Vec<u8>, pub original: Vec<u8>, pub peer: Addre
 
 - `Connection::receive_reset(now, datagram) -> bool`: 21バイト以上のデータグラムの末尾が、使っている接続IDのトークンなら、`Closed(Reason::Reset)`を出して排出期間に入る。`receive`も、最初のパケットがこの接続のものでないか復号できないときに、ヘッダーの形によらず同じ比べ方をする（RFC 9000 10.3、10.3.1）。
 - クライアントは、相手のパケットを1つも処理していないうちにRetryを受け取り、タグ（RFC 9001 5.8）が正しければ、そこで名乗られた接続IDから新しいInitialの鍵を作り、送ったものをトークンつきで初めから送り直す。パケット番号は続きを使う（RFC 9000 17.2.5.3）。2つ目のRetry、空のトークン、1,000バイトより長いトークン、自分が選んだ接続IDのままのRetryは無視する。サーバーがトランスポートパラメーターでRetryの接続IDを認めなければ、接続を終える（RFC 9000 7.3）。
-- 0-RTTは[early-data.md](early-data.md)のとおり。クライアントは`connect`のすぐ後からストリームを開いて書け、断られたら`Event::EarlyRefused`を受け取って初めからやり直す。サーバーは`Connected`の前に`Event::Early`を受け取り、`replayable`で、送り直しかもしれないストリームを見分ける。
+- 0-RTTは[early-data.md](early-data.ja.md)のとおり。クライアントは`connect`のすぐ後からストリームを開いて書け、断られたら`Event::EarlyRefused`を受け取って初めからやり直す。サーバーは`Connected`の前に`Event::Early`を受け取り、`replayable`で、送り直しかもしれないストリームを見分ける。
 - クライアントは、相手のパケットを1つも処理していないうちにバージョンネゴシエーションを受け取り、接続IDが自分の送ったものの逆で、一覧にv1がなければ、すぐに`Closed(Reason::VersionMismatch)`と`Drained`を出して終わる。何も送らない（RFC 9000 6.2、17.2.1）。
 
 ## `udp`

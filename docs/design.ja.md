@@ -1,6 +1,8 @@
 # 接続の処理の設計
 
-`rattle/engine/`と`blood/engine/`の構成と、仕様が実装に任せている点の決め方。全体の計画は[plan.md](plan.md)、TLSは[tls.md](tls.md)、UDPとの間は[endpoint.md](endpoint.md)にある。
+[English](design.md)
+
+`rattle/engine/`と`blood/engine/`の構成と、仕様が実装に任せている点の決め方。全体の計画は[plan.md](plan.ja.md)、TLSは[tls.md](tls.ja.md)、UDPとの間は[endpoint.md](endpoint.ja.md)にある。
 
 ## 構成
 
@@ -242,7 +244,7 @@ RFC 9001と9002が実装に任せている点、またはそのとおりでは�
 
 - 秘密の値で分岐せず、配列の添字にもしない。割り算もしない。選ぶときは`constant_time.rt`のマスクを使い、表は毎回すべて読む。
 - 秘密かどうかは、各ファイルの先頭に書く。検証だけに使う関数は、時間をそろえない。
-- 通信用に展開した鍵と、[TLSの設計](tls.md)に挙げた計算の途中の値は、使い終わったら上書きする。
+- 通信用に展開した鍵と、[TLSの設計](tls.ja.md)に挙げた計算の途中の値は、使い終わったら上書きする。
 - 種類ごとに関数を分けず、大きさや曲線を引数にする。`montgomery.rt`の1つの掛け算を、P-256からP-521までが使う。
 
 正しさは、Wycheproofの公開データ、2つの版のでたらめな入力での一致、桁上がりの境目での計算の法則（`rattle/crypto/*_check.rt`）で確かめる。時間から鍵が漏れないことは、書き方の約束だけに頼っていて、試験はない。
