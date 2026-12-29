@@ -5,6 +5,7 @@ python interop/compare_engines.py --mutate   plant each of MISTAKES in a copy of
                                    require that the comparison reports a difference
 """
 import concurrent.futures
+import re
 import shutil
 import subprocess
 import sys
@@ -26,12 +27,13 @@ GROUPS = (
     "recovery ",
     "acks ",
     "cids ",
+    "mtu ",
     "streams ",
     "packet ",
     "connection ",
     "peer ",
 )
-STATE_GROUPS = ("buffers ", "recovery ", "acks ", "cids ")
+STATE_GROUPS = ("buffers ", "recovery ", "acks ", "cids ", "mtu ")
 NEW_GROUP_MINIMUMS = {"streams ": 2500, "packet ": 300, "connection ": 6000, "peer ": 12000}
 CONNECTION_EVENT_KINDS = (
     "Connected",
@@ -101,6 +103,10 @@ MISTAKES = [
     ("taken over while the pacer holds", "engine/connection_send.blood",
      "if start > now { 0 } else { std.num.min(c.paths[best].congestion.available(), c.paths[best].credit(now)) }",
      "c.paths[best].congestion.available()"),
+    ("a question fills the window", "engine/connection_send.blood", "if eliciting && !asks { len }", "if eliciting { len }"),
+    ("a lost question is congestion", "engine/connection_receive.blood", "            if asked { continue }\n", ""),
+    ("silence says nothing about sizes", "engine/connection_send.blood", "c.paths[pi].mtu.start_over()", "c.paths[pi].resized()"),
+    ("the middle rounded down", "engine/mtu.blood", "(bound - m.size + 1) / 2", "(bound - m.size) / 2"),
 ]
 
 
@@ -164,6 +170,7 @@ def validate(lines):
         if not any(line.startswith(prefix) for line in connection):
             raise AssertionError(f"connection trace has no {prefix.strip()!r} lines")
     validate_choice(connection)
+    validate_sizes(connection)
     validate_peer(lines)
     return counts
 
@@ -181,6 +188,13 @@ def validate_choice(connection):
         held, took = sums.get(paths, (0, 0))
         if held < 500 or took < 50:
             raise AssertionError(f"max_paths={paths} scenes: data held back {held} times, {took} packets taken over")
+
+
+def validate_sizes(connection):
+    """Paths find the largest size and several in between."""
+    sizes = {int(size) for line in connection if line.startswith("connection paths ") for size in re.findall(r"mtu:(\d+)", line)}
+    if not {1200, 1452} < sizes or len(sizes) < 6:
+        raise AssertionError(f"datagram sizes of the paths: {sorted(sizes)}")
 
 
 def validate_peer(lines):

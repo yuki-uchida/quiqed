@@ -1018,7 +1018,7 @@ priv fn Connection.on_ack<C: quiqed.engine.crypto.Crypto>(
             } else {
                 c.paths[pi].congestion.window
             }
-            let margin = 3u64.saturating_mul(c.config.mtu)
+            let margin = c.paths[pi].mtu.size.saturating_mul(3)
             // RFC 9002 section 7.8: waiting for the pacer is no lack of data.
             c.paths[pi].paced_until.is_some() || c.paths[pi].congestion.in_flight.saturating_add(margin) >= bound
         }
@@ -1034,6 +1034,8 @@ priv fn Connection.on_ack<C: quiqed.engine.crypto.Crypto>(
         if space is .Path(path) {
             if c.path_index(path) is .Some(pi) {
                 c.paths[pi].last_received = now
+                c.paths[pi].mtu.arrived(pkt.pn, pkt.bytes, now)
+                c.paths[pi].resized()
                 if c.paths[pi].suspect && pkt.time >= c.paths[pi].suspect_since {
                     c.paths[pi].suspect = false
                     c.path_returned(now, path)
@@ -1170,6 +1172,12 @@ pub fn Connection.detect_lost<C: quiqed.engine.crypto.Crypto>(mut c: Connection<
         sent.push((pkt.payload.order, pkt.time, pkt.bytes > 0))
     }
     for pkt in lost {
+        if space is .Path(_) && c.path_space_index(space) is .Some(i) {
+            let asked = c.paths[i].mtu.missed(pkt.pn, pkt.bytes, now)
+            c.paths[i].resized()
+            // Too large for the path, most likely. That says nothing about how busy it is.
+            if asked { continue }
+        }
         c.stats.lost_packets = c.stats.lost_packets.saturating_add(1)
         c.stats.lost_bytes = c.stats.lost_bytes.saturating_add(pkt.bytes)
         match c.path_space_index(space) {
@@ -1267,9 +1275,12 @@ priv fn Connection.apply_peer_params<C: quiqed.engine.crypto.Crypto>(mut c: Conn
     }
     c.streams.set_peer(peer)
     c.config.mtu = lo(c.config.mtu, peer.max_udp_payload_size)
+    c.config.max_mtu = lo(c.config.max_mtu, peer.max_udp_payload_size)
     c.stats.mtu = c.config.mtu
     let i: u64 = 0
     while i < c.paths.len() {
+        c.paths[i].mtu = quiqed.engine.mtu.Mtu.new(c.config.mtu, c.config.max_mtu)
+        c.paths[i].resized()
         c.paths[i].local_ids.set_limit(peer.active_connection_id_limit)
         i += 1
     }

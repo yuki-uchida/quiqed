@@ -29,7 +29,10 @@ pub struct TransportError {
 
 pub struct Config {
     pub params: quiqed.engine.params.Params
+    // The size of full datagrams at first, and the largest that a path is asked for once it works. Ask for more
+    // than `mtu` only if the sockets never let a datagram be cut on its way (RFC 9000 section 14).
     pub mtu: u64
+    pub max_mtu: u64
     // A path that sends nothing for this many microseconds sends a PING; None disables that.
     pub keep_alive: Option<u64>
     pub send_window: u64
@@ -57,6 +60,7 @@ pub fn Config.new() -> Config {
     Config {
         params,
         mtu: 1200,
+        max_mtu: 1200,
         keep_alive: .None,
         send_window: 1 << 20,
         datagram_buffer: 65536,
@@ -146,6 +150,7 @@ pub struct PathStats {
     pub validated: bool
     pub suspect: bool
     pub backup: bool
+    pub mtu: u64
     pub rtt: u64
     pub window: u64
     pub bytes_sent: u64
@@ -295,6 +300,7 @@ pub struct Path {
     pub rtt: quiqed.engine.recovery.Rtt
     pub congestion: quiqed.engine.recovery.NewReno
     pub pacer: quiqed.engine.recovery.Pacer
+    pub mtu: quiqed.engine.mtu.Mtu
     // Until when only the pacer holds back what the path has to send.
     pub paced_until: Option<u64>
     pub first_rtt_sample: Option<u64>
@@ -351,6 +357,7 @@ pub fn Path.new(
         rtt: quiqed.engine.recovery.Rtt.new(config.initial_rtt),
         congestion: quiqed.engine.recovery.NewReno.new(config.mtu),
         pacer: quiqed.engine.recovery.Pacer.new(config.mtu),
+        mtu: quiqed.engine.mtu.Mtu.new(config.mtu, config.max_mtu),
         paced_until: .None,
         first_rtt_sample: .None,
         last_rtt_sample: now,
@@ -398,6 +405,12 @@ pub fn Path.usable(p: Path) -> bool {
         && !p.suspect
         && p.abandon_code.is_none()
         && p.remote_ids.current().is_some()
+}
+
+// Congestion control counts in full datagrams, which may have got another size.
+pub fn Path.resized(mut p: Path) {
+    p.congestion.resize(p.mtu.size)
+    p.pacer.resize(p.mtu.size)
 }
 
 // Bytes that the pacer lets go now.
@@ -535,6 +548,8 @@ pub struct Built {
     pub eliciting: bool
     // Sent to another route than the path's own, whose limits it does not touch.
     pub off_route: bool
+    // Asks whether the path carries its size.
+    pub asks: bool
     pub records: Vec<Record>
 }
 

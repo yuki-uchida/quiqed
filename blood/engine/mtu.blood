@@ -1,0 +1,128 @@
+namespace quiqed.engine.mtu
+
+// How large the datagrams of a path may be. No one says so, so the path is asked: a packet of padding, as large
+// as hoped for, whose acknowledgement shows that this size fits (RFC 8899, RFC 9000 section 14.3).
+
+// Lost this often, a size does not fit. A single loss may have other reasons.
+const TRIES: u8 = 3
+// Less than this is not worth another question.
+const STEP: u64 = 20
+// When a search that has ended asks for more again, in microseconds: the route may be another one by then.
+const REST: u64 = 600_000_000
+// When this many large packets are lost and later small ones arrive, large ones do not fit any more.
+const GONE: u8 = 6
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Mtu {
+    // What fits everywhere, and the most that is worth a question.
+    least: u64
+    most: u64
+    // The size of a full datagram: `least`, or one that has arrived.
+    pub size: u64
+    // Nothing larger fits, as far as is known.
+    pub bound: u64
+    // Number and size of the packet that asks, and when it was sent.
+    pub asked: Option<(u64, u64)>
+    asked_at: u64
+    // How often the size asked for was lost, and when the last question got its answer.
+    lost: u8
+    answered: u64
+    // A large packet with the number before this one has arrived. How many after it were lost.
+    after: u64
+    gone: u8
+}
+
+pub fn Mtu.new(least: u64, most: u64) -> Mtu {
+    let top = if most < least { least } else { most }
+    Mtu {
+        least,
+        most: top,
+        size: least,
+        bound: top,
+        asked: .None,
+        asked_at: 0,
+        lost: 0,
+        answered: 0,
+        after: 0,
+        gone: 0,
+    }
+}
+
+// The size to ask for next: first the largest, as most paths carry it, then the middle of what is left. A
+// question without an answer for as long as `patience` counts as lost, as nothing else may show that.
+pub fn Mtu.question(mut m: Mtu, now: u64, patience: u64) -> Option<u64> {
+    if m.asked is .Some(asked) {
+        if now.saturating_sub(m.asked_at) < patience {
+            return .None
+        }
+        let _ = m.missed(asked.0, 0, now)
+    }
+    let rested = now.saturating_sub(m.answered) >= REST
+    let bound = if rested { m.most } else { m.bound }
+    if bound - m.size < STEP {
+        .None
+    } else if bound == m.most {
+        .Some(bound)
+    } else {
+        .Some(m.size + (bound - m.size + 1) / 2)
+    }
+}
+
+// A packet of the size that `question` gave has been sent.
+pub fn Mtu.asks(mut m: Mtu, pn: u64, size: u64, now: u64) {
+    if size > m.bound {
+        m.bound = m.most
+        m.lost = 0
+    }
+    m.asked = .Some((pn, size))
+    m.asked_at = now
+}
+
+// A packet is acknowledged. `bytes` is what it counts in flight, which is nothing for one that asks.
+pub fn Mtu.arrived(mut m: Mtu, pn: u64, bytes: u64, now: u64) {
+    let large = bytes > m.least
+    if m.asked is .Some(asked) && asked.0 == pn {
+        m.asked = .None
+        m.lost = 0
+        m.answered = now
+        m.size = asked.1
+        large = true
+    }
+    if large {
+        m.after = std.num.max(m.after, pn.saturating_add(1))
+        m.gone = 0
+    }
+}
+
+// A packet is lost. True for the one that asks: its loss says nothing about how busy the path is.
+pub fn Mtu.missed(mut m: Mtu, pn: u64, bytes: u64, now: u64) -> bool {
+    if m.asked is .Some(asked) && asked.0 == pn {
+        m.asked = .None
+        m.answered = now
+        m.lost += 1
+        if m.lost == TRIES {
+            m.lost = 0
+            m.bound = asked.1 - 1
+        }
+        return true
+    }
+    if bytes > m.least && pn >= m.after {
+        if m.gone + 1 == GONE {
+            m.start_over()
+        } else {
+            m.gone += 1
+        }
+    }
+    false
+}
+
+// Nothing arrives any more, which may be for the size.
+pub fn Mtu.start_over(mut m: Mtu) {
+    m.gone = 0
+    if m.size > m.least {
+        m.size = m.least
+        m.bound = m.most
+        m.asked = .None
+        m.lost = 0
+    }
+}

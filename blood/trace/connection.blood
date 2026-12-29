@@ -289,6 +289,7 @@ priv fn conn_put_paths(mut t: Trace, now: u64, is_server: bool, conn: quiqed.eng
         let validated = conn.paths[i].validated
         let suspect = conn.paths[i].suspect
         let backup = conn.paths[i].backup()
+        let mtu = conn.paths[i].mtu.size
         let rtt = conn.paths[i].rtt.smoothed
         let window = conn.paths[i].congestion.window
         let bytes_sent = conn.paths[i].bytes_sent
@@ -309,6 +310,8 @@ priv fn conn_put_paths(mut t: Trace, now: u64, is_server: bool, conn: quiqed.eng
         t.boolean(suspect)
         t.text(",backup:")
         t.boolean(backup)
+        t.text(",mtu:")
+        t.num(mtu)
         t.text(",rtt:")
         t.num(rtt)
         t.text(",smoothed:")
@@ -469,6 +472,11 @@ priv struct ConnRunSpec {
     stall_from: u64
     stall_to: u64
     late: Option<(u64, u64, u64)>
+    max_mtu: u64
+    // The largest datagram that a link carries, 0 for any size, and what it is on the first from some time on.
+    limit0: u64
+    limit1: u64
+    shrink: Option<(u64, u64)>
 }
 
 priv fn conn_spec_for(index: u64) -> ConnRunSpec {
@@ -531,6 +539,10 @@ priv fn conn_spec_for(index: u64) -> ConnRunSpec {
         stall_from: 0,
         stall_to: 0,
         late: .None,
+        max_mtu: 1200,
+        limit0: 0,
+        limit1: 0,
+        shrink: .None,
     }
     if kind == 0 {
         s.window = if round % 2 == 0 { 1024 } else { 1 << 20 }
@@ -807,6 +819,48 @@ priv fn conn_spec_for(index: u64) -> ConnRunSpec {
         s.bw1 = 1_000_000
         s.late = .Some((600_000, 900_000, 60_000))
         s.until = 2_000_000
+    } else if kind >= 31 {
+        // Links that carry datagrams of some sizes only. Both sides look for the largest, and every other
+        // DATAGRAM frame fills one.
+        // Delay, bytes per second, loss and largest datagram of two ways.
+        let ways: [[u64; 8]; 8] = [
+            [10_000, 2_000_000, 0, 1500, 0, 0, 0, 0],
+            [8_000, 2_000_000, 0, 1300, 0, 0, 0, 0],
+            [8_000, 2_000_000, 15, 1400, 0, 0, 0, 0],
+            [10_000, 2_000_000, 0, 1500, 0, 0, 0, 0],
+            [10_000, 1_000_000, 0, 1500, 20_000, 1_000_000, 0, 1260],
+            [10_000, 1_000_000, 0, 1500, 25_000, 1_000_000, 0, 1340],
+            [10_000, 1_000_000, 5, 1500, 15_000, 800_000, 10, 1320],
+            [10_000, 1_000_000, 0, 1452, 15_000, 800_000, 0, 1452],
+        ]
+        let way = ways[kind - 31]
+        s.max_mtu = 1452
+        s.delay0 = way[0]
+        s.bw0 = way[1]
+        s.loss0 = way[2]
+        s.limit0 = way[3]
+        s.delay1 = way[4]
+        s.bw1 = way[5]
+        s.loss1 = way[6]
+        s.limit1 = way[7]
+        s.datagram_size = 65535
+        s.max_paths = if kind == 35 || kind >= 37 { 2 } else { 1 }
+        s.backup_path = kind == 35
+        s.app_interval = 50_000
+        s.write_chunk = 60_000
+        s.bidi_len = 600_000
+        s.uni_len = 200_000
+        s.until = 2_500_000
+        if kind == 34 || kind == 37 {
+            s.shrink = .Some((900_000, 1250))
+        } else if kind == 36 {
+            s.route_change = .Some((800_000, 1))
+        } else if kind == 38 {
+            s.link0_down = .Some(300_000)
+            s.link0_up = .Some(1_200_000)
+            s.link1_down = .Some(300_000)
+            s.link1_up = .Some(1_400_000)
+        }
     } else if kind >= 23 {
         // Transfers over paths that differ, written in bursts: at the end of each one a path
         // with nothing to send takes over, and in between data waits for a faster path.
@@ -877,6 +931,7 @@ priv struct ConnLink {
     free_to_client: u64
     down_at: Option<u64>
     up_at: Option<u64>
+    limit: u64
 }
 
 priv struct ConnFlight {
@@ -903,6 +958,7 @@ priv struct ConnNet {
     captured: Vec<Vec<u8>>
     inject_at: Option<u64>
     inject_step: u64
+    shrink: Option<(u64, u64)>
 }
 
 priv fn conn_net_new(spec: ConnRunSpec) -> ConnNet {
@@ -919,6 +975,7 @@ priv fn conn_net_new(spec: ConnRunSpec) -> ConnNet {
                 free_to_client: 0,
                 down_at: spec.link0_down,
                 up_at: spec.link0_up,
+                limit: spec.limit0,
             },
             ConnLink {
                 delay: spec.delay1,
@@ -931,6 +988,7 @@ priv fn conn_net_new(spec: ConnRunSpec) -> ConnNet {
                 free_to_client: 0,
                 down_at: spec.link1_down,
                 up_at: spec.link1_up,
+                limit: spec.limit1,
             },
             ConnLink {
                 delay: spec.delay2,
@@ -943,6 +1001,7 @@ priv fn conn_net_new(spec: ConnRunSpec) -> ConnNet {
                 free_to_client: 0,
                 down_at: .None,
                 up_at: .None,
+                limit: 0,
             },
         ],
         three_ways: spec.bw2 > 0,
@@ -958,6 +1017,7 @@ priv fn conn_net_new(spec: ConnRunSpec) -> ConnNet {
         captured: Vec.new(),
         inject_at: if spec.inject { .Some(420_000) } else { .None },
         inject_step: 0,
+        shrink: spec.shrink,
     }
 }
 
@@ -993,6 +1053,10 @@ priv fn conn_net_emit(
         return
     }
     let len = data.len()
+    let limit = net.links[idx].limit
+    if limit > 0 && len > limit {
+        return
+    }
     let bw = net.links[idx].bandwidth
     let serial = if bw > 0 { (len * 1_000_000 + bw - 1) / bw } else { 0 }
     let free = if from_server {
@@ -1093,6 +1157,10 @@ priv fn conn_net_emit(
 }
 
 priv fn conn_process_net_changes(mut t: Trace, now: u64, mut net: ConnNet) {
+    if net.shrink is .Some(change) && now >= change.0 {
+        net.links[0].limit = change.1
+        net.shrink = .None
+    }
     let i: u64 = 0
     while i < 2 {
         if net.links[i].up {
@@ -1224,6 +1292,8 @@ priv struct ConnApp {
     dgrams_sent: u64
     dgrams_got: u64
     dgram_seq: u64
+    // Every other DATAGRAM frame is as long as it may be.
+    fills: bool
     tag: u64
     extra_opens: u64
 }
@@ -1253,6 +1323,7 @@ priv fn conn_app_new(is_server: bool, spec: ConnRunSpec, seed: u64) -> ConnApp {
         dgrams_sent: 0,
         dgrams_got: 0,
         dgram_seq: 0,
+        fills: spec.max_mtu > 1200,
         tag: seed ^ side_tag ^ 0x0d000003,
         extra_opens: 0,
     }
@@ -1410,6 +1481,9 @@ priv fn conn_app_send_dgram(
     drop_oldest: bool,
 ) {
     let size = 24 + ((app.dgram_seq * 37) % 5) * 19
+    if app.fills && app.dgram_seq % 2 == 0 {
+        size = conn.max_datagram() ?? 0
+    }
     let tag = app.tag ^ app.dgram_seq.wrapping_mul(0x9e3779b9)
     let data = conn_make_payload(tag, size)
     let ok = true
@@ -1780,7 +1854,8 @@ priv fn conn_handed_back(conn: quiqed.engine.connection.Connection<quiqed.engine
 
 priv fn conn_has_room(conn: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>, now: u64) -> bool {
     for p in conn.paths {
-        if p.usable() && p.congestion.available() >= 1200 && p.credit(now) >= 1200 {
+        let full = p.mtu.size
+        if p.usable() && p.congestion.available() >= full && p.credit(now) >= full {
             return true
         }
     }
@@ -1851,6 +1926,7 @@ priv fn conn_make_config(spec: ConnRunSpec) -> quiqed.engine.connection.Config {
     c.params.max_datagram_frame_size = spec.datagram_size
     c.params.active_connection_id_limit = 4
     c.mtu = 1200
+    c.max_mtu = spec.max_mtu
     c.keep_alive = spec.keep_alive
     c.send_window = if spec.window < 8192 { spec.window * 2 } else { spec.window }
     c.datagram_buffer = spec.datagram_buffer
@@ -2106,7 +2182,7 @@ priv fn conn_run_one(mut t: Trace, index: u64) {
 
 pub fn Trace.trace_connection(mut t: Trace) {
     let index: u64 = 0
-    while index < 64 {
+    while index < 72 {
         conn_run_one(mut t, index)
         index += 1
     }

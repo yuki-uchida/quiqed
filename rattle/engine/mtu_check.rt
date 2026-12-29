@@ -1,0 +1,510 @@
+#![dialect(Rust)]
+mod acks;
+mod buffers;
+mod cids;
+mod connection;
+mod connection_net;
+mod connection_receive;
+mod connection_send;
+mod core;
+mod crypto;
+mod encode;
+mod fake_crypto;
+mod frames;
+mod mtu;
+mod packet;
+mod params;
+mod path_frames;
+mod ranges;
+mod recovery;
+mod stream;
+mod streams;
+
+use crate::connection::{Config, Connection};
+use crate::connection_net::*;
+use crate::fake_crypto::FakeCrypto;
+use crate::mtu::Mtu;
+use crate::streams::Dir;
+
+const LEAST: u64 = 1200;
+const MOST: u64 = 1452;
+const MINUTE: u64 = 60_000_000;
+const WAIT: u64 = 1_000_000;
+
+// Asks until no question is left, on a path that carries `limit` bytes. Returns how many it took.
+fn ask_all(mtu: &mut Mtu, limit: u64, pn: &mut u64, now: &mut u64) -> u64 {
+    let mut count = 0;
+    while let Some(size) = mtu.question(*now, WAIT) {
+        assert!(size > mtu.size && size <= MOST);
+        mtu.asks(*pn, size, *now);
+        assert!(mtu.question(*now, WAIT) == None, "one question at a time");
+        *now += 10_000;
+        let before = mtu.size;
+        if size <= limit {
+            mtu.arrived(*pn, 0, *now);
+            assert!(mtu.size == size);
+        } else {
+            assert!(mtu.missed(*pn, 0, *now));
+            assert!(mtu.size == before);
+        }
+        *pn += 1;
+        count += 1;
+        assert!(count < 100, "the search does not end");
+    }
+    count
+}
+
+// Every limit is found, but for a few bytes, and soon.
+fn every_limit_is_found() {
+    for limit in LEAST..=MOST + 10 {
+        let (mut pn, mut now) = (0, 0);
+        let mut mtu = Mtu::new(LEAST, MOST);
+        assert!(mtu.size == LEAST);
+        let count = ask_all(&mut mtu, limit, &mut pn, &mut now);
+        assert!(mtu.size <= limit && limit.min(MOST) - mtu.size < 20, "{} found for {}", mtu.size, limit);
+        assert!(count <= 15, "{} questions for {}", count, limit);
+        assert!(limit < MOST || count == 1, "most paths carry the largest: one question");
+        // Later the route may be a better one.
+        now += 9 * MINUTE;
+        assert!(limit >= MOST || mtu.question(now, WAIT) == None);
+        now += 2 * MINUTE;
+        ask_all(&mut mtu, MOST, &mut pn, &mut now);
+        assert!(MOST - mtu.size < 20, "{} after a rest", mtu.size);
+    }
+}
+
+fn nothing_to_ask() {
+    assert!(Mtu::new(1200, 1200).question(0, WAIT) == None);
+    assert!(Mtu::new(1200, 1219).question(0, WAIT) == None);
+    assert!(Mtu::new(1200, 1220).question(0, WAIT) == Some(1220));
+    // A limit below the least is none.
+    assert!(Mtu::new(1200, 0).question(0, WAIT) == None && Mtu::new(1200, 0).size == 1200);
+}
+
+// Two losses may have other reasons.
+fn a_lost_question_is_asked_again() {
+    let mut mtu = Mtu::new(LEAST, MOST);
+    for pn in 0..2 {
+        assert!(mtu.question(0, WAIT) == Some(MOST));
+        mtu.asks(pn, MOST, 0);
+        assert!(mtu.missed(pn, 0, 1));
+    }
+    mtu.asks(2, MOST, 0);
+    // An answer to another packet is no answer to this one.
+    mtu.arrived(1, 0, 2);
+    assert!(mtu.size == LEAST && !mtu.missed(1, 0, 2));
+    mtu.arrived(2, 0, 2);
+    assert!(mtu.size == MOST);
+}
+
+fn large(size: u64) -> Mtu {
+    let mut mtu = Mtu::new(LEAST, size);
+    mtu.asks(10, size, 0);
+    mtu.arrived(10, 0, 1);
+    assert!(mtu.size == size);
+    mtu
+}
+
+fn large_packets_that_stop_arriving() {
+    let mut mtu = large(MOST);
+    // Lost before a large one arrived, or small: no sign.
+    for pn in 0..11 {
+        assert!(!mtu.missed(pn, 1452, 2) && !mtu.missed(100 + pn, 1200, 2));
+    }
+    assert!(mtu.size == MOST);
+    for pn in 11..16 {
+        mtu.missed(pn, 1201, 2);
+    }
+    assert!(mtu.size == MOST, "five may be lost by a full queue");
+    mtu.arrived(16, 1201, 3);
+    for pn in 17..22 {
+        mtu.missed(pn, 1452, 3);
+        // A small one that arrives says nothing about large ones.
+        mtu.arrived(50 + pn, 1200, 3);
+    }
+    assert!(mtu.size == MOST);
+    mtu.missed(22, 1452, 3);
+    assert!(mtu.size == LEAST);
+    assert!(mtu.question(3, WAIT) == Some(MOST), "it looks again at once");
+    // The rest of what was under way does not stop the question.
+    mtu.asks(30, MOST, 0);
+    for pn in 23..30 {
+        mtu.missed(pn, 1452, 3);
+    }
+    mtu.arrived(30, 0, 4);
+    assert!(mtu.size == MOST);
+}
+
+// On a path where nothing else is sent, only time shows that a question was lost.
+fn an_answer_is_not_waited_for_without_end() {
+    let mut mtu = Mtu::new(LEAST, MOST);
+    for pn in 0..3 {
+        let now = pn * WAIT;
+        assert!(mtu.question(now, WAIT) == Some(MOST));
+        mtu.asks(pn, MOST, now);
+        assert!(mtu.question(now + WAIT - 1, WAIT) == None);
+    }
+    assert!(mtu.question(3 * WAIT, WAIT) == Some(1326), "the third loss");
+    mtu.arrived(2, 0, 3 * WAIT);
+    assert!(mtu.size == LEAST, "too late");
+}
+
+fn silence_starts_over() {
+    let mut mtu = large(MOST);
+    mtu.start_over();
+    assert!(mtu.size == LEAST && mtu.question(1, WAIT) == Some(MOST));
+    // At the least there is nothing to go back to, so a question under way goes on.
+    mtu.asks(20, MOST, 0);
+    mtu.start_over();
+    mtu.arrived(20, 0, 2);
+    assert!(mtu.size == MOST);
+}
+
+fn searching(max_paths: u32) -> Config {
+    let mut c = config(0);
+    c.max_mtu = MOST as usize;
+    c.max_paths = max_paths;
+    c.params.max_datagram_frame_size = 65535;
+    c
+}
+
+fn link(delay: u64, mtu: usize) -> Link {
+    let mut link = Link::new(delay, 30_000_000);
+    link.mtu = mtu;
+    link
+}
+
+fn net(mtu: usize) -> Net {
+    let mut net = Net::new(3);
+    net.links.insert(0, link(10_000, mtu));
+    net
+}
+
+// A download, and the size of full datagrams at its end.
+fn download(p: &mut Pair, net: &mut Net, now: &mut u64, len: usize, seed: u64) {
+    let mut app = BulkApp::new(0, len, seed);
+    app.client_stream = Some(u64::MAX);
+    let until = *now + 60_000_000;
+    while !app.client_done {
+        let step = *now + 5_000;
+        run_net(p, net, now, step, &mut app);
+        assert!(*now < until, "the download does not end");
+    }
+    assert!(app.client_got == app.server_data);
+}
+
+// Enough for a whole search. Each download ends before the server knows what became of its question, so
+// only every other one asks.
+fn many_downloads(p: &mut Pair, net: &mut Net, now: &mut u64) {
+    for i in 0..40 {
+        download(p, net, now, 60_000, 100 + i);
+    }
+}
+
+fn a_path_is_used_up() {
+    let mut p = pair_with(searching(1), searching(1), 1);
+    let mut net = net(1500);
+    let mut now = 0;
+    download(&mut p, &mut net, &mut now, 1_000_000, 1);
+    let stats = p.server.stats();
+    assert!(stats.mtu == 1452 && p.client.stats().mtu == 1200, "only who sends asks");
+    assert!(net.too_large == 0 && stats.lost_packets == 0);
+    assert!(stats.sent_packets < 1_000_000 / 1400 + 40, "{} packets", stats.sent_packets);
+    // Without the wish for more, none is larger.
+    let mut p = pair_with(config(0), config(0), 1);
+    let mut net = self::net(1200);
+    let mut now = 0;
+    download(&mut p, &mut net, &mut now, 100_000, 1);
+    assert!(net.too_large == 0 && p.server.stats().mtu == 1200);
+}
+
+fn a_question_that_is_lost_is_no_congestion() {
+    for limit in [1200, 1201, 1219, 1220, 1300, 1326, 1327, 1400, 1451] {
+        let mut p = pair_with(searching(1), searching(1), 2);
+        let mut net = net(limit);
+        let mut now = 0;
+        many_downloads(&mut p, &mut net, &mut now);
+        let stats = p.server.stats();
+        assert!(stats.mtu <= limit && limit - stats.mtu < 20, "{} on a link of {}", stats.mtu, limit);
+        assert!(net.too_large <= 15 && net.too_large >= 3, "{} too large", net.too_large);
+        assert!(stats.lost_packets == 0 && stats.congestion_events == 0 && stats.lost_bytes == 0);
+    }
+}
+
+// The route changes to one that carries less, and says nothing.
+fn a_path_that_shrinks() {
+    for (limit, queue) in [(1200, 0), (1250, 0), (1400, 0), (1250, 20_000)] {
+        let mut p = pair_with(searching(1), searching(1), 3);
+        let mut net = net(1500);
+        net.links.get_mut(&0).unwrap().queue = queue;
+        let mut now = 0;
+        download(&mut p, &mut net, &mut now, 500_000, 3);
+        assert!(p.server.stats().mtu == 1452);
+        net.links.get_mut(&0).unwrap().mtu = limit;
+        let start = now;
+        download(&mut p, &mut net, &mut now, 2_000_000, 4);
+        assert!(now - start < 3_000_000, "{} us for a link of {}", now - start, limit);
+        many_downloads(&mut p, &mut net, &mut now);
+        let size = p.server.stats().mtu;
+        assert!(size <= limit && limit - size < 20, "{} on a link of {}", size, limit);
+    }
+}
+
+// Small packets get through all the time, so there is no silence.
+fn a_path_that_shrinks_under_small_packets() {
+    let mut p = pair_with(searching(1), searching(1), 4);
+    let mut net = net(1500);
+    let mut now = 0;
+    download(&mut p, &mut net, &mut now, 200_000, 5);
+    net.links.get_mut(&0).unwrap().mtu = 1200;
+    let full = p.server.max_datagram().unwrap();
+    assert!(full > 1400);
+    let mut sent = 0;
+    for _ in 0..40 {
+        if p.server.max_datagram().unwrap() >= full {
+            p.server.send_datagram(vec![1; full], false).unwrap();
+            sent += 1;
+        }
+        settle(&mut p, &mut net, &mut now, 15_000);
+        for _ in 0..4 {
+            p.server.send_datagram(vec![2; 10], false).unwrap();
+            settle(&mut p, &mut net, &mut now, 1_000);
+        }
+    }
+    assert!(p.server.stats().mtu == 1200 && sent < 12, "{} were sent", sent);
+}
+
+fn paths_differ() {
+    let mut p = pair_with(searching(2), searching(2), 5);
+    let mut net = net(1500);
+    net.links.insert(1, link(10_000, 1300));
+    let mut now = 0;
+    settle(&mut p, &mut net, &mut now, 500_000);
+    download(&mut p, &mut net, &mut now, 300_000, 6);
+    // Waits for the congestion window while the second path opens.
+    let before = p.server.max_datagram().unwrap();
+    assert!(before > 1400);
+    let second = p.client.open_path(now, 1).unwrap();
+    settle(&mut p, &mut net, &mut now, 500_000);
+    assert!(p.server.max_datagram().unwrap() < 1200, "either path may take it");
+    many_downloads(&mut p, &mut net, &mut now);
+    let sizes: Vec<usize> = p.server.paths().iter().map(|path| path.mtu).collect();
+    assert!(sizes[0] == 1452 && sizes[1] > 1280 && sizes[1] <= 1300, "{:?}", sizes);
+    let after = p.server.max_datagram().unwrap();
+    assert!(after > 1230 && after < 1300, "{}", after);
+    assert!(p.server.stats().congestion_events == 0);
+    // The one that is left sets the size.
+    p.client.abandon_path(now, second, 0).unwrap();
+    settle(&mut p, &mut net, &mut now, 1_000_000);
+    assert!(p.server.max_datagram().unwrap() == before);
+}
+
+// A path that waits to take over is asked while the other one is busy, and a lost question does not make it
+// suspect.
+fn a_backup_is_asked_too() {
+    let mut p = pair_with(searching(2), searching(2), 14);
+    let mut net = net(1500);
+    net.links.insert(1, link(40_000, 1300));
+    let mut now = 0;
+    settle(&mut p, &mut net, &mut now, 500_000);
+    let second = p.client.open_path(now, 1).unwrap();
+    p.client.set_path_status(second, true).unwrap();
+    settle(&mut p, &mut net, &mut now, 500_000);
+    let mut app = BulkApp::new(0, 0, 14);
+    app.client_stream = Some(u64::MAX);
+    app.server_fin = true;
+    for i in 0..30_000 {
+        if i % 10 == 0 && app.server_data.len() < 20_000_000 {
+            app.server_data.extend(pattern(i, 20_000));
+        }
+        let step = now + 1_000;
+        run_net(&mut p, &mut net, &mut now, step, &mut app);
+        assert!(p.server.paths().iter().all(|path| !path.suspect), "after {} ms", i);
+        if p.server.paths().iter().all(|path| path.mtu > 1280) {
+            assert!(net.too_large >= 3);
+            return;
+        }
+    }
+    panic!("{:?}", p.server.paths());
+}
+
+// A datagram that only one of two paths can hold waits for that one, also when it is the slower one and the other
+// could soon send all there is.
+fn a_datagram_waits_for_the_larger_path(delay: u64, count: u8) {
+    let mut p = pair_with(searching(2), searching(2), 6);
+    let mut net = net(1500);
+    net.links.insert(0, link(delay, 1500));
+    net.links.insert(1, link(10_000, 1200));
+    let mut now = 0;
+    settle(&mut p, &mut net, &mut now, 500_000);
+    download(&mut p, &mut net, &mut now, 300_000, 8);
+    settle(&mut p, &mut net, &mut now, 100_000);
+    let full = p.server.max_datagram().unwrap();
+    // Only the second path may send, which cannot hold them.
+    p.server.paths.get_mut(&0).unwrap().congestion.window = 0;
+    for i in 0..count {
+        p.server.send_datagram(vec![i; full], false).unwrap();
+    }
+    let second = p.client.open_path(now, 1).unwrap();
+    settle(&mut p, &mut net, &mut now, 1_000_000);
+    assert!(p.server.paths[&second].usable() && p.client.receive_datagram().is_none());
+    p.server.paths.get_mut(&0).unwrap().congestion.window = 20_000;
+    settle(&mut p, &mut net, &mut now, 1_000_000);
+    let mut got = 0;
+    while let Some(d) = p.client.receive_datagram() {
+        assert!(d.len() == full);
+        got += 1;
+    }
+    assert!(got == count, "{} of {} arrived", got, count);
+}
+
+fn sent(c: &Connection<FakeCrypto>) -> (u64, u64) {
+    let stats = c.stats();
+    (stats.sent_packets, stats.sent_bytes)
+}
+
+// Nobody asks before there is something to gain, and a lost question sets no timer.
+fn an_idle_connection_stays_quiet() {
+    let mut p = pair_with(searching(1), searching(1), 7);
+    let mut net = net(1200);
+    let mut now = 0;
+    settle(&mut p, &mut net, &mut now, 1_000_000);
+    assert!(net.too_large == 0);
+    let id = p.client.streams().open(Dir::Uni).unwrap();
+    p.client.streams().write(id, b"a few bytes").unwrap();
+    settle(&mut p, &mut net, &mut now, 200_000);
+    assert!(net.too_large == 1);
+    let before = sent(&p.client);
+    settle(&mut p, &mut net, &mut now, 10_000_000);
+    assert!(sent(&p.client) == before && net.too_large == 1);
+}
+
+// Whoever says to be somewhere else gets three times what came from there at most, and no question.
+fn an_unknown_route_is_not_asked() {
+    let mut p = pair_with(searching(1), searching(1), 12);
+    let mut net = net(1500);
+    let mut now = 0;
+    settle(&mut p, &mut net, &mut now, 500_000);
+    let id = p.server.streams().open(Dir::Uni).unwrap();
+    p.server.streams().write(id, &[1; 50_000]).unwrap();
+    let id = p.client.streams().open(Dir::Uni).unwrap();
+    p.client.streams().write(id, &[2; 600]).unwrap();
+    let mut buf = Vec::new();
+    while buf.len() != 1452 {
+        p.client.transmit(now, &mut buf).unwrap();
+    }
+    p.client.transmit(now, &mut buf).unwrap();
+    let most = 3 * buf.len();
+    p.server.receive(now, 7, &mut buf);
+    let mut sent = 0;
+    while p.server.transmit(now, &mut buf).is_some() {
+        assert!(buf.len() <= 1200);
+        sent += buf.len();
+    }
+    assert!(sent > 0 && sent <= most, "{} bytes for {}", sent, most);
+}
+
+// Another route is asked again.
+fn a_new_route_starts_small() {
+    let mut p = pair_with(searching(1), searching(1), 8);
+    let mut net = net(1500);
+    net.links.insert(1, link(15_000, 1350));
+    let mut now = 0;
+    download(&mut p, &mut net, &mut now, 300_000, 9);
+    assert!(p.server.stats().mtu == 1452);
+    net.remap_at = Some((now, 0, 1));
+    let id = p.client.streams().open(Dir::Uni).unwrap();
+    p.client.streams().write(id, b"from elsewhere").unwrap();
+    settle(&mut p, &mut net, &mut now, 200_000);
+    assert!(p.server.stats().mtu == 1200, "{}", p.server.stats().mtu);
+    many_downloads(&mut p, &mut net, &mut now);
+    let size = p.server.stats().mtu;
+    assert!(size > 1330 && size <= 1350, "{}", size);
+}
+
+// The peer takes no more than it says.
+fn the_peer_sets_a_limit() {
+    let mut small = searching(1);
+    small.params.max_udp_payload_size = 1280;
+    let mut p = pair_with(small, searching(1), 9);
+    let mut net = net(1280);
+    let mut now = 0;
+    download(&mut p, &mut net, &mut now, 300_000, 11);
+    assert!(p.server.stats().mtu == 1280 && net.too_large == 0);
+}
+
+fn losses_do_not_stop_the_search() {
+    let mut found = 0;
+    for seed in 0..30 {
+        let mut p = pair_with(searching(1), searching(1), seed);
+        let mut net = net(1400);
+        net.rng = Rng::new(seed + 1);
+        let link = net.links.get_mut(&0).unwrap();
+        link.loss = 30;
+        link.jitter = 3_000;
+        link.dup = 20;
+        let mut now = 0;
+        many_downloads(&mut p, &mut net, &mut now);
+        let size = p.server.stats().mtu;
+        assert!(size <= 1400);
+        found += (size > 1380) as u32;
+    }
+    assert!(found >= 24, "{} of 30", found);
+}
+
+fn an_outage_says_nothing_about_sizes() {
+    let mut p = pair_with(searching(1), searching(1), 15);
+    let mut net = net(1500);
+    let mut now = 0;
+    settle(&mut p, &mut net, &mut now, 500_000);
+    net.links.get_mut(&0).unwrap().on(false);
+    let id = p.server.streams().open(Dir::Uni).unwrap();
+    for _ in 0..200 {
+        p.server.streams().write(id, &[3; 1000]).unwrap();
+        settle(&mut p, &mut net, &mut now, 100_000);
+    }
+    net.links.get_mut(&0).unwrap().on(true);
+    settle(&mut p, &mut net, &mut now, 20_000_000);
+    download(&mut p, &mut net, &mut now, 300_000, 16);
+    assert!(p.server.stats().mtu == 1452, "{}", p.server.stats().mtu);
+}
+
+// Large packets that a busy path drops among others that arrive say nothing about their size.
+fn ordinary_losses_change_nothing() {
+    let mut p = pair_with(searching(1), searching(1), 13);
+    let mut net = net(1500);
+    let mut now = 0;
+    download(&mut p, &mut net, &mut now, 300_000, 12);
+    net.links.get_mut(&0).unwrap().loss = 30;
+    // Each takes one of the 64 streams that the client allows.
+    for i in 0..60 {
+        download(&mut p, &mut net, &mut now, 200_000, i);
+        assert!(p.server.stats().mtu == 1452, "after {} downloads", i);
+    }
+    assert!(p.server.stats().lost_packets > 100);
+}
+
+fn main() {
+    ordinary_losses_change_nothing();
+    an_unknown_route_is_not_asked();
+    every_limit_is_found();
+    nothing_to_ask();
+    a_lost_question_is_asked_again();
+    large_packets_that_stop_arriving();
+    silence_starts_over();
+    a_path_is_used_up();
+    a_question_that_is_lost_is_no_congestion();
+    a_path_that_shrinks();
+    a_path_that_shrinks_under_small_packets();
+    paths_differ();
+    an_answer_is_not_waited_for_without_end();
+    an_outage_says_nothing_about_sizes();
+    a_backup_is_asked_too();
+    a_datagram_waits_for_the_larger_path(10_000, 40);
+    a_datagram_waits_for_the_larger_path(40_000, 5);
+    an_idle_connection_stays_quiet();
+    a_new_route_starts_small();
+    the_peer_sets_a_limit();
+    losses_do_not_stop_the_search();
+    println!("mtu ok");
+}

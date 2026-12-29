@@ -14,6 +14,8 @@ pub struct LineSpec {
     pub dup: u64
     // Bytes per second, 0 for no limit.
     pub rate: u64
+    // The largest datagram that it carries.
+    pub mtu: u64
 }
 
 @derive(Copy, Eq, Show)
@@ -32,6 +34,8 @@ pub enum Action {
     Cut { line: u64, way: u64, length: u64 }
     Lose { line: u64, way: u64, count: u64 }
     Rebind { line: u64 }
+    // From now on the line carries datagrams of this size at most, and says nothing.
+    Resize { line: u64, mtu: u64 }
     Close { server: bool }
 }
 
@@ -53,6 +57,8 @@ pub struct Scenario {
     pub keep_alive: Option<u64>
     pub initial_rtt: u64
     pub key_update_after: u64
+    // The largest datagram that both sides look for.
+    pub max_mtu: u64
     pub datagram_buffer: u64
     // How many extra paths the client opens by itself, on lines 1 and up.
     pub auto_paths: u64
@@ -76,6 +82,10 @@ pub fn pick_of(mut t: std.Tape, table: [u64]) -> u64 {
     table[t.pick(table.len())]
 }
 
+priv fn mtu_of(mut t: std.Tape) -> u64 {
+    pick_of(mut t, [1_500u64, 1_200, 1_300, 1_400, 1_451])
+}
+
 priv fn line_of(mut t: std.Tape) -> LineSpec {
     LineSpec {
         delay: pick_of(mut t, [10_000u64, 1_000, 30_000, 100_000]),
@@ -83,11 +93,12 @@ priv fn line_of(mut t: std.Tape) -> LineSpec {
         loss: pick_of(mut t, [0u64, 0, 10, 50, 150, 300]),
         dup: pick_of(mut t, [0u64, 0, 20, 200]),
         rate: pick_of(mut t, [0u64, 0, 2_000_000, 250_000]),
+        mtu: mtu_of(mut t),
     }
 }
 
 priv fn action_of(mut t: std.Tape) -> Action {
-    let kind = t.pick(32)
+    let kind = t.pick(35)
     let server = t.bool()
     if kind < 3 {
         .Open { server, uni: t.bool() }
@@ -119,6 +130,8 @@ priv fn action_of(mut t: std.Tape) -> Action {
         .Lose { line: t.pick(LINES), way: t.pick(3), count: 1 + t.pick(4) }
     } else if kind == 30 {
         .Rebind { line: t.pick(LINES) }
+    } else if kind < 34 {
+        .Resize { line: t.pick(LINES), mtu: mtu_of(mut t) }
     } else {
         .Close { server }
     }
@@ -140,6 +153,7 @@ pub fn draw(mut t: std.Tape) -> Scenario {
     let keep_alive_us = pick_of(mut t, [0u64, 0, 100_000, 500_000, 2_000_000])
     let initial_rtt = pick_of(mut t, [100_000u64, 333_000, 20_000])
     let key_update_after = pick_of(mut t, [8_388_608u64, 8_388_608, 10, 100])
+    let max_mtu = pick_of(mut t, [1_200u64, 1_452, 1_452])
     let datagram_buffer = pick_of(mut t, [65_536u64, 2_000])
     let auto_paths = t.pick(max_paths.to_u64())
     let lines = [line_of(mut t), line_of(mut t), line_of(mut t), line_of(mut t)]
@@ -156,6 +170,7 @@ pub fn draw(mut t: std.Tape) -> Scenario {
         keep_alive: if keep_alive_us == 0 { .None } else { .Some(keep_alive_us) },
         initial_rtt,
         key_update_after,
+        max_mtu,
         datagram_buffer,
         auto_paths,
         lines,
@@ -174,7 +189,7 @@ pub fn describe(s: Scenario) -> str {
     let out: str = "seed=${s.seed} max_paths=${s.max_paths} stream_window=${s.stream_window} "
     out.push("conn_window=${s.conn_window} send_window=${s.send_window} streams=${s.streams} ")
     out.push("idle_ms=${s.idle_ms} keep_alive=${s.keep_alive} initial_rtt=${s.initial_rtt} ")
-    out.push("key_update_after=${s.key_update_after} datagram_buffer=${s.datagram_buffer} ")
+    out.push("key_update_after=${s.key_update_after} max_mtu=${s.max_mtu} datagram_buffer=${s.datagram_buffer} ")
     out.push("auto_paths=${s.auto_paths} faults=${s.faults} blackout=${s.blackout} ")
     out.push("stay_cut=${s.stay_cut} second=${s.second_line}/${s.second_way} closer_server=${s.closer_server} cut_abandon=${s.cut_abandon}\n")
     for i in 0..LINES {

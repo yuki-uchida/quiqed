@@ -1,0 +1,384 @@
+namespace quiqed.model.mtu
+
+// The search for the size of datagrams, on a path that loses, delays and reorders, and that may carry less all
+// of a sudden, or more. The model takes its steps with the code itself, quiqed.engine.mtu, so there is nothing
+// to compare: only the path and the packets are made up. Rattle proves that the sizes stay in order, whatever
+// happens (rattle/proved/src/mtu.rt). Here every order of events shows what the search is for: it ends, with
+// the right size, from wherever it is.
+//
+// What is left out:
+// - How a loss is found. A packet that is lost is reported at once, or never.
+// - The connection: whether it asks at all, and when it calls `start_over`. Here any moment will do.
+
+const LEAST: u64 = 1200
+const MOST: u64 = 1452
+// As in the code: closer than this is close enough, and after such a rest the search asks for more again.
+const STEP: u64 = 20
+const REST: u64 = 600_000_000
+const PATIENCE: u64 = 1000
+const SLOTS: u64 = 3
+
+const BAD_LARGE: u8 = 1
+const BAD_TWO: u8 = 2
+const BAD_BACK: u8 = 4
+
+/// One planted mistake per law, in what the connection tells the search.
+@derive(Eq, Ord, Hash, Copy)
+pub enum Mistake {
+    Correct
+    // The size counts from the question on, not from its answer.
+    Hopes
+    // A question is asked although another one is under way.
+    Hurries
+    // Full datagrams that are lost are not reported.
+    Silent
+    // A lost datagram counts though later ones have arrived.
+    Unordered
+    // One loss of a question counts as all three.
+    OneLoss
+    // A question that no one reports as lost is waited for without end.
+    Patient
+}
+
+@derive(Copy)
+pub struct Search {
+    pub mistake: Mistake
+    // Packets in all, at a time, and those that get lost although they fit.
+    pub sends: u8
+    pub flight: u64
+    pub strays: u8
+    // How often the path changes, how often time passes, and how often nothing arrives any more.
+    pub changes: u8
+    pub waits: u8
+    pub outages: u8
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct Packet {
+    // 0 for none.
+    pub size: u64
+    pub pn: u64
+    pub asks: bool
+    // The question under way, unless the search has given up waiting or started over.
+    pub open: bool
+}
+
+const NONE: Packet = Packet { size: 0, pn: 0, asks: false, open: false }
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct State {
+    pub mtu: quiqed.engine.mtu.Mtu
+    // What the path carries now.
+    pub limit: u64
+    // In flight, the free places last.
+    pub net: [Packet; 3]
+    pub sent: u8
+    // The largest that has arrived.
+    pub seen: u64
+    pub now: u64
+    pub strays: u8
+    pub changes: u8
+    pub waits: u8
+    pub outages: u8
+    // Since the search began, or began again: losses of what fits, and whether the path changed.
+    pub since: u8
+    pub moved: bool
+    // Large datagrams that were lost after the last one that arrived, and the number of that one.
+    pub row: u8
+    pub top: u64
+    pub bad: u8
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum Act {
+    Ask
+    // A full datagram, or a small one.
+    Send { full: bool }
+    Arrive { slot: u64 }
+    // `known` when the connection finds out.
+    Lose { slot: u64, known: bool }
+    Change { limit: u64 }
+    Wait
+    Outage
+}
+
+const LIMITS: [u64; 5] = [1200, 1219, 1326, 1400, 1452]
+
+fn Search.question(m: Search, mut s: State) -> Option<u64> {
+    let patience = if m.mistake == .Patient { std.u64.MAX } else { PATIENCE }
+    if m.mistake == .Hurries {
+        // The search forgets what it has asked.
+        s.mtu.asked = .None
+    }
+    s.mtu.question(s.now, patience)
+}
+
+fn Search.asks(m: Search, mut s: State, pn: u64, size: u64) {
+    s.mtu.asks(pn, size, s.now)
+    if m.mistake == .Hopes { s.mtu.arrived(pn, 0, s.now) }
+}
+
+fn Search.arrived(_m: Search, mut s: State, p: Packet) {
+    if p.size > LEAST {
+        s.row = 0
+        s.top = std.num.max(s.top, p.pn)
+    }
+    s.seen = std.num.max(s.seen, p.size)
+    s.mtu.arrived(p.pn, if p.asks { 0 } else { p.size }, s.now)
+}
+
+fn Search.missed(m: Search, mut s: State, p: Packet) {
+    if p.asks {
+        let again = if m.mistake == .OneLoss { 3 } else { 1 }
+        for _: u64 in 0..again {
+            // The same question three times, as far as the search can tell.
+            if s.mtu.missed(p.pn, 0, s.now) && again > 1 { s.mtu.asks(p.pn, p.size, s.now) }
+        }
+        if again > 1 { s.mtu.asked = .None }
+        return
+    }
+    if p.size > LEAST && p.pn > s.top { s.row = s.row.saturating_add(1) }
+    if m.mistake == .Silent { return }
+    let pn = if m.mistake == .Unordered { std.u64.MAX - 1 } else { p.pn }
+    let _ = s.mtu.missed(pn, p.size, s.now)
+}
+
+fn put(mut s: State, p: Packet) {
+    for i: u64 in 0..SLOTS {
+        if s.net[i].size == 0 {
+            s.net[i] = p
+            return
+        }
+    }
+}
+
+fn take(mut s: State, slot: u64) -> Packet {
+    let p = s.net[slot]
+    for i: u64 in slot..SLOTS - 1 { s.net[i] = s.net[i + 1] }
+    s.net[SLOTS - 1] = NONE
+    p
+}
+
+fn forget(mut s: State) {
+    for i: u64 in 0..SLOTS { s.net[i].open = false }
+}
+
+/// What becomes of the search when nothing else goes wrong: what fits arrives and the rest is lost. Data goes
+/// on all the time, as without data there is no need to know. `rests` more times it is left alone for long.
+fn Search.settled(m: Search, s: State, rests: u64) -> State {
+    let t = s
+    while t.net[0].size > 0 {
+        let p = take(mut t, 0)
+        if p.size <= t.limit { m.arrived(mut t, p) } else { m.missed(mut t, p) }
+    }
+    let pn: u64 = 1000
+    for round: u64 in 0..rests + 1 {
+        if round > 0 { t.now += REST }
+        for _: u64 in 0..40 {
+            t.now += PATIENCE
+            if m.question(mut t) is .Some(size) {
+                t.mtu.asks(pn, size, t.now)
+                let p = Packet { size, pn, asks: true, open: true }
+                if size <= t.limit { m.arrived(mut t, p) } else { m.missed(mut t, p) }
+                pn += 1
+            }
+            let p = Packet { size: t.mtu.size, pn, asks: false, open: false }
+            if p.size <= t.limit { m.arrived(mut t, p) } else { m.missed(mut t, p) }
+            pn += 1
+        }
+    }
+    t
+}
+
+fn close_enough(s: State) -> bool {
+    s.mtu.size <= s.limit && s.limit - s.mtu.size < STEP
+}
+
+impl verify.Model<State, Act> for Search {
+    fn init(_m: Self, mut out: Vec<State>) {
+        for limit in LIMITS {
+            out.push(State {
+                mtu: quiqed.engine.mtu.Mtu.new(LEAST, MOST),
+                limit, net: [NONE; 3], sent: 0, seen: LEAST, now: 0, strays: 0, changes: 0, waits: 0, outages: 0,
+                since: 0, moved: false, row: 0, top: 0, bad: 0,
+            })
+        }
+    }
+
+    fn actions(m: Self, s: State, mut out: Vec<Act>) {
+        if s.sent < m.sends && s.net[m.flight - 1].size == 0 {
+            out.push(Act.Ask)
+            out.push(Act.Send { full: true })
+            if s.mtu.size > LEAST { out.push(Act.Send { full: false }) }
+        }
+        for slot: u64 in 0..SLOTS {
+            if s.net[slot].size == 0 { break }
+            out.push(Act.Arrive { slot })
+            out.push(Act.Lose { slot, known: true })
+            out.push(Act.Lose { slot, known: false })
+        }
+        if s.changes < m.changes {
+            for limit in LIMITS {
+                if limit != s.limit { out.push(Act.Change { limit }) }
+            }
+        }
+        if s.waits < m.waits { out.push(Act.Wait) }
+        if s.outages < m.outages { out.push(Act.Outage) }
+    }
+
+    fn step(m: Self, s: State, a: Act) -> Option<State> {
+        let t = s
+        match a {
+            .Ask => {
+                let .Some(size) = m.question(mut t) else { return .None }
+                for p in s.net {
+                    if p.open { t.bad |= BAD_TWO }
+                }
+                let pn = s.sent.to_u64()
+                m.asks(mut t, pn, size)
+                put(mut t, Packet { size, pn, asks: true, open: true })
+                t.sent += 1
+            }
+            .Send { full } => {
+                put(mut t, Packet { size: if full { s.mtu.size } else { LEAST }, pn: s.sent.to_u64(), asks: false, open: false })
+                t.sent += 1
+            }
+            .Arrive { slot } => {
+                if s.net[slot].size > s.limit { return .None }
+                let p = take(mut t, slot)
+                m.arrived(mut t, p)
+            }
+            .Lose { slot, known } => {
+                if s.net[slot].size <= s.limit {
+                    if s.strays == m.strays { return .None }
+                    t.strays += 1
+                    t.since += 1
+                }
+                let p = take(mut t, slot)
+                if known { m.missed(mut t, p) }
+            }
+            .Change { limit } => {
+                t.limit = limit
+                t.changes += 1
+                t.moved = true
+            }
+            .Wait => {
+                t.now += PATIENCE
+                // What takes too long counts as lost, too.
+                t.since += 1
+                t.waits += 1
+                forget(mut t)
+            }
+            .Outage => {
+                t.mtu.start_over()
+                t.outages += 1
+            }
+        }
+        if t.mtu.size > t.seen { t.bad |= BAD_LARGE }
+        if t.mtu.size < s.mtu.size {
+            if t.row < 6u8 && a != .Outage { t.bad |= BAD_BACK }
+            t.since = 0
+            t.moved = false
+            forget(mut t)
+        }
+        .Some(t)
+    }
+
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        let names = [
+            "datagrams are larger than any that has arrived",
+            "two questions are under way",
+            "datagrams get smaller though large ones arrive",
+        ]
+        for i: u8 in 0..3u8 {
+            if (s.bad & (1u8 << i)) != 0u8 {
+                broken.push(verify.FailureId.invariant(names[i.to_u64()], .Custom("law")))
+            }
+        }
+        if s.bad != 0u8 { return }
+        let soon = m.settled(s, 0)
+        if soon.mtu.size > soon.limit {
+            broken.push(verify.FailureId.invariant("datagrams stay too large for the path", .Custom("law")))
+        } else if !s.moved && s.since < 3u8 && !close_enough(soon) {
+            broken.push(verify.FailureId.invariant("a few losses hide what the path carries", .Custom("law")))
+        } else if !close_enough(m.settled(s, 1)) {
+            broken.push(verify.FailureId.invariant("the search never finds what the path carries", .Custom("law")))
+        }
+    }
+}
+
+impl verify.Named<Act> for Search {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Ask => "asks for the next size",
+            .Send { full } => if full { "sends a full datagram" } else { "sends a small datagram" },
+            .Arrive { slot } => "packet ${slot} in flight arrives",
+            .Lose { slot, known } => "packet ${slot} in flight is lost${if known { "" } else { " and nobody notices" }}",
+            .Change { limit } => "the path now carries ${limit} bytes",
+            .Wait => "time passes",
+            .Outage => "nothing arrives any more",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn model(mistake: Mistake) -> Search {
+    Search { mistake, sends: 6, flight: 2, strays: 2, changes: 1, waits: 1, outages: 1 }
+}
+
+fn explored(m: Search) -> verify.Proof<Act> {
+    let found = verify.spec<Search, State, Act>(m).try_explore(.{ name: "mtu" })
+    match found.verdict {
+        .Proved { stats: .Graph { states, edges, depth, .. } } => {
+            let _ = dbg("mtu ${m.sends} packets, ${m.flight} in flight: ${states} states, ${edges} edges, depth ${depth}")
+        }
+        .Violated { detail, witness, .. } => {
+            let _ = dbg(detail.clone())
+            if witness is .Trace { steps, .. } {
+                let _ = dbg("example of ${steps.len()} steps")
+                for a in steps { let _ = dbg(verify.Named.action_name(m, a)) }
+            }
+        }
+        _ => {}
+    }
+    found.verdict
+}
+
+@timeout(ms: 110_000)
+test "from every state the search ends with what the path carries" {
+    explored(model(.Correct)).assert_proved()
+}
+
+// More packets, of which as many get lost as it takes to give a size up.
+fn long(mistake: Mistake) -> Search {
+    Search { mistake, sends: 10, flight: 3, strays: 6, changes: 0, waits: 0, outages: 0 }
+}
+
+@timeout(ms: 110_000)
+test "a size is given up only when nothing of it arrives" {
+    explored(long(.Correct)).assert_proved()
+}
+
+// One packet at a time, but enough of them for most of a search before the path changes.
+@timeout(ms: 110_000)
+test "a search that starts over forgets what did not fit" {
+    let m = Search { mistake: .Correct, sends: 12, flight: 1, strays: 1, changes: 2, waits: 0, outages: 1 }
+    explored(m).assert_proved()
+}
+
+fn caught(m: Search, what: str) needs { std.test.Asserts } {
+    verify.breaks(what, explored(m), .{ op: .Some(what.clone()) }).assert_caught()
+}
+
+@timeout(ms: 110_000)
+test "each law of the search fails for its planted mistake" {
+    caught(model(.Hopes), "datagrams are larger than any that has arrived")
+    caught(model(.Hurries), "two questions are under way")
+    caught(model(.Silent), "datagrams stay too large for the path")
+    caught(model(.OneLoss), "a few losses hide what the path carries")
+    caught(model(.Patient), "a few losses hide what the path carries")
+    caught(long(.Unordered), "datagrams get smaller though large ones arrive")
+}

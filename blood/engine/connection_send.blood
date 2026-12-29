@@ -7,6 +7,9 @@ namespace quiqed.engine.connection
 // the longest ACK of one range and the tag.
 const ROOM_SHORT: u64 = 1 + 4 + 34 + 16
 const ROOM_LONG: u64 = 1 + 4 + 1 + 1 + 1 + 4 + 4 + 26 + 16
+// What a DATAGRAM frame needs beside its data and the connection ID: a short header with the longest packet
+// number, a type, a 4-byte length and the tag.
+const ROOM_DATAGRAM: u64 = 1 + 4 + 1 + 4 + 16
 // RFC 9000 section 14: what every path carries, and what datagrams that have to be padded are
 // padded to.
 const FULL: u64 = 1200
@@ -162,6 +165,10 @@ pub fn Connection.transmit<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>,
     if response_route is .Some(r) {
         return .Some(r)
     }
+    let question_route = c.transmit_question(now, mut out)
+    if question_route is .Some(r) {
+        return .Some(r)
+    }
     let handshake_alive = c.has_handshake && c.tls.ready(.Handshake)
     // A client discards Initial keys when it first sends a Handshake packet.
     let skip_initial = c.side == .Client && handshake_alive && c.level_due(.Handshake, now)
@@ -277,10 +284,65 @@ priv fn Connection.transmit_response<C: quiqed.engine.crypto.Crypto>(mut c: Conn
         // It is sent only once (RFC 9000 section 13.3): nothing to keep until an ACK comes.
         eliciting: false,
         off_route: true,
+        asks: false,
         records,
     }
     c.record_sent(id, now, built)
     .Some(response.route)
+}
+
+// Asks a path whether it carries larger datagrams, see mtu.blood, once there is data to fill them. A path that
+// waits to take over is asked too, as the smallest one sets the limit for DATAGRAM frames.
+priv fn Connection.transmit_question<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, now: u64, mut out: Vec<u8>) -> Option<u32> {
+    if !c.handshake_confirmed || c.streams.waiting() == 0 && c.datagrams_out.len() == 0 {
+        return .None
+    }
+    let delay = c.peer_max_ack_delay()
+    let found: Option<(u64, u64)> = .None
+    for i in 0..c.paths.len() {
+        // What is lost while nothing arrives says nothing about its size.
+        if !c.paths[i].usable() || c.paths[i].space.pto_count > 0 {
+            continue
+        }
+        let patience = c.paths[i].rtt.pto(delay).saturating_mul(3)
+        if c.paths[i].mtu.question(now, patience) is .Some(size) {
+            found = .Some((i, size))
+            break
+        }
+    }
+    let (pi, size) = match found {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let path = c.paths[pi].id
+    let id = SpaceId.Path(path)
+    let pkt = match c.start_packet(id, mut out, true) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let limit = size - 16
+    let crypto_path: Option<u32> = if c.multipath { .Some(path) } else { .None }
+    let ping: [u64; 1] = [0x01]
+    let written = quiqed.engine.encode.numbers(mut out, limit, ping)
+    out.resize_u8(limit, 0)
+    if !written || !c.seal_packet(.OneRtt, pkt, limit, mut out, crypto_path) {
+        out.clear()
+        return .None
+    }
+    c.paths[pi].mtu.asks(pkt.pn, size, now)
+    c.stats.sent_bytes = c.stats.sent_bytes.saturating_add(size)
+    let records: Vec<Record> = Vec.new()
+    let built = Built { pn: pkt.pn, len: out.len(), eliciting: true, off_route: false, asks: true, records }
+    c.record_sent(id, now, built)
+    c.route(path)
+}
+
+// The size of full datagrams.
+priv fn Connection.full_size<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, id: SpaceId) -> u64 {
+    match c.path_space_index(id) {
+        .Some(i) => c.paths[i].mtu.size,
+        .None => c.config.mtu,
+    }
 }
 
 priv fn Connection.try_send_space<C: quiqed.engine.crypto.Crypto>(
@@ -302,7 +364,7 @@ priv fn Connection.try_send_space<C: quiqed.engine.crypto.Crypto>(
         return .None
     }
     let start = out.len()
-    let room = c.config.mtu.saturating_sub(start)
+    let room = c.full_size(id).saturating_sub(start)
     let budget = c.anti_amplification_room(id)
     let full = lo(room, FULL.saturating_sub(start))
     let elicits = level == .Initial
@@ -355,7 +417,7 @@ priv fn Connection.try_send_space<C: quiqed.engine.crypto.Crypto>(
 // so does a packet that starts or continues the handshake when none is under way in its
 // space: the window may be full of probes that the peer cannot read before it has this one.
 priv fn Connection.window_open<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, id: SpaceId, packets: u64, now: u64) -> bool {
-    let need = packets * c.config.mtu
+    let need = packets * c.full_size(id)
     let alone = match id {
         .Initial => c.has_initial && c.initial.sent.last_eliciting().is_none(),
         .Handshake => c.has_handshake && c.handshake.sent.last_eliciting().is_none(),
@@ -370,8 +432,8 @@ priv fn Connection.window_open<C: quiqed.engine.crypto.Crypto>(c: Connection<C>,
     }
 }
 
-priv fn Connection.held_by_pacer<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, p: Path, now: u64) -> bool {
-    let need = c.config.mtu
+priv fn held_by_pacer(p: Path, now: u64) -> bool {
+    let need = p.mtu.size
     p.congestion.available() >= need && p.credit(now) < need
 }
 
@@ -390,7 +452,7 @@ priv fn Connection.wait_for_pacer<C: quiqed.engine.crypto.Crypto>(mut c: Connect
         let id = spaces[k]
         let pi = c.path_space_index(id)
         let held = match pi {
-            .Some(v) => c.held_by_pacer(c.paths[v], now),
+            .Some(v) => held_by_pacer(c.paths[v], now),
             .None => false,
         }
         if held && c.space_existing(id) {
@@ -475,13 +537,17 @@ priv fn Connection.takes_data<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, 
     }
     let rtt = c.paths[pi].rtt.smoothed
     let waiting = std.u64.saturating_add(c.streams.waiting(), c.datagram_bytes_out)
+    let first = if c.datagrams_out.front() is .Some(d) { ROOM_DATAGRAM + d.len() } else { 0 }
     let faster: u64 = 0
     let i: u64 = 0
     while i < c.paths.len() {
         let ahead = c.paths[i].rtt.smoothed
         // Nor is one to wait for that has not answered since its probe timeout ran out.
         let answers = c.paths[i].usable() && c.paths[i].space.pto_count == 0
-        if ahead < rtt && answers && c.carries_data(c.paths[i].id) {
+        // The first datagram may be too large for it.
+        let cid = if c.paths[i].remote_ids.current() is .Some(id) { id.len() } else { 0 }
+        let holds = first + cid <= c.paths[i].mtu.size
+        if ahead < rtt && answers && holds && c.carries_data(c.paths[i].id) {
             // What this one sends in the time by which its round trip is shorter.
             let divisor: u64 = if ahead > 1 { ahead } else { 1 }
             let sends = std.u64.saturating_mul(c.paths[i].congestion.window, rtt - ahead) / divisor
@@ -500,7 +566,6 @@ priv fn Connection.take_over<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C
     if c.paths.len() < 2 || c.streams.pending() || c.datagrams_out.len() > 0 {
         return
     }
-    let full = c.config.mtu
     let found = false
     let best: u64 = 0
     let rtt: u64 = 0
@@ -512,9 +577,9 @@ priv fn Connection.take_over<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C
             continue
         }
         let own = c.paths[i].rtt.smoothed
-        let able = if c.held_by_pacer(c.paths[i], now) {
+        let able = if held_by_pacer(c.paths[i], now) {
             c.paths[i].pacer.ready_at(c.paths[i].congestion.window, own)
-        } else if c.paths[i].congestion.available() < full {
+        } else if c.paths[i].congestion.available() < c.paths[i].mtu.size {
             std.u64.MAX
         } else {
             now
@@ -529,6 +594,7 @@ priv fn Connection.take_over<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C
     if !found || start == std.u64.MAX {
         return
     }
+    let full = c.paths[best].mtu.size
     let room = if start > now { 0 } else { std.num.min(c.paths[best].congestion.available(), c.paths[best].credit(now)) }
     let waits = false
     let records: Vec<Record> = Vec.new()
@@ -545,6 +611,14 @@ priv fn Connection.take_over<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C
         c.paths[best].paced_until = .Some(start)
     }
     c.requeue_records(records.view_of())
+}
+
+// Whether a path that may carry data has larger datagrams than this.
+priv fn Connection.larger_path<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, size: u64) -> bool {
+    for p in c.paths {
+        if p.mtu.size > size && c.carries_data(p.id) { return true }
+    }
+    false
 }
 
 // Whether another path has to send the ACKs of this one.
@@ -655,7 +729,9 @@ priv fn Connection.record_sent<C: quiqed.engine.crypto.Crypto>(mut c: Connection
     }
     let off_route = b.off_route
     let len: u64 = if b.off_route { 0 } else { b.len }
-    let bytes: u64 = if eliciting { len } else { 0 }
+    // A question does not wait for the congestion window, so it takes nothing of it (RFC 8899 section 3).
+    let asks = b.asks
+    let bytes: u64 = if eliciting && !asks { len } else { 0 }
     let pn = b.pn
     let records = b.records
     c.stats.sent_packets = c.stats.sent_packets.saturating_add(1)
@@ -714,7 +790,8 @@ priv fn Connection.record_sent<C: quiqed.engine.crypto.Crypto>(mut c: Connection
                         pn,
                         time: now,
                         bytes,
-                        eliciting: true,
+                        // No timer waits for the answer: silence is likely, and says nothing about the path.
+                        eliciting: !asks,
                         payload: Payload { records, requeued: false, order },
                     }
                     c.paths[pi].space.sent.record(move packet)
@@ -746,7 +823,7 @@ priv fn Connection.record_sent<C: quiqed.engine.crypto.Crypto>(mut c: Connection
         c.phase.note_start(path, pn)
         match c.path_index(path) {
             .Some(pi) => {
-                if eliciting {
+                if eliciting && !asks {
                     c.paths[pi].ping_due = false
                 }
                 if !off_route {
@@ -1018,8 +1095,9 @@ priv fn Connection.build<C: quiqed.engine.crypto.Crypto>(
             .Path(path) => c.takes_data(path),
             _ => true,
         }
-        // Longer than a packet can hold since the peer chose a longer connection ID.
-        let whole = !wrote && window_open && room == c.config.mtu
+        // Longer than any packet that may take it: the peer chose a longer connection ID, or full datagrams
+        // are smaller than they were.
+        let whole = !wrote && window_open && c.datagrams_out.len() > 0 && !c.larger_path(room)
         if content && c.write_datagrams(mut out, data_limit, whole) {
             eliciting = true
             wrote = true
@@ -1079,6 +1157,7 @@ priv fn Connection.build<C: quiqed.engine.crypto.Crypto>(
         len: out.len() - start,
         eliciting,
         off_route: false,
+        asks: false,
         records,
     })
 }
@@ -1497,6 +1576,10 @@ priv fn Connection.expire_pto<C: quiqed.engine.crypto.Crypto>(mut c: Connection<
             .Some(pi) => {
                 c.paths[pi].space.pto_count = c.paths[pi].space.pto_count.saturating_add(1)
                 c.paths[pi].space.probes = 2
+                if c.paths[pi].space.pto_count >= 2 {
+                    c.paths[pi].mtu.start_over()
+                    c.paths[pi].resized()
+                }
             }
             .None => {}
         },
@@ -1642,8 +1725,6 @@ pub fn Connection.on_timeout<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C
 }
 
 pub fn Connection.migrate<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, now: u64, path: u32, route: u32, received: u64) {
-    let initial_rtt = c.config.initial_rtt
-    let mtu = c.config.mtu
     let period = c.validation_period()
     let token = [0u8; 8]
     c.tls.random(mut token)
@@ -1655,7 +1736,7 @@ pub fn Connection.migrate<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, 
             if c.paths[pi].validated {
                 c.paths[pi].prev_route = .Some(c.paths[pi].route)
             }
-            c.paths[pi].reset_route(route, initial_rtt, mtu)
+            c.paths[pi].reset_route(route, c.config)
             c.paths[pi].validated = false
             c.paths[pi].suspect = false
             c.paths[pi].bytes_received = received
@@ -1691,8 +1772,6 @@ priv fn Connection.challenge_again<C: quiqed.engine.crypto.Crypto>(mut c: Connec
 }
 
 priv fn Connection.path_validation_failed<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, path: u32, now: u64) {
-    let initial_rtt = c.config.initial_rtt
-    let mtu = c.config.mtu
     let pi = match c.path_index(path) {
         .Some(v) => v,
         .None => return,
@@ -1702,7 +1781,7 @@ priv fn Connection.path_validation_failed<C: quiqed.engine.crypto.Crypto>(mut c:
     c.paths[pi].challenge_at = .None
     match c.paths[pi].prev_route {
         .Some(prev) => {
-            c.paths[pi].reset_route(prev, initial_rtt, mtu)
+            c.paths[pi].reset_route(prev, c.config)
             c.paths[pi].validated = true
             c.paths[pi].prev_route = .None
         }
@@ -1776,7 +1855,7 @@ priv fn Connection.transmit_close<C: quiqed.engine.crypto.Crypto>(mut c: Connect
 priv fn Connection.build_close_packet<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, id: SpaceId, close: Close, mut out: Vec<u8>) {
     let start = out.len()
     let budget = c.anti_amplification_room(id)
-    let room = lo(c.config.mtu.saturating_sub(start), budget)
+    let room = lo(c.full_size(id).saturating_sub(start), budget)
     if room < c.least_room(id) {
         return
     }
@@ -1870,9 +1949,14 @@ pub fn Connection.max_datagram<C: quiqed.engine.crypto.Crypto>(c: Connection<C>)
         }
         i += 1
     }
-    // Short header with the longest packet number, tag, and a 4-byte length.
-    let overhead = 1 + remote_cid + 4 + 16 + 1 + 4
-    let cap = lo(p, c.config.mtu.saturating_sub(overhead))
+    // Any path that carries data may take it.
+    let smallest: Option<u64> = .None
+    for path in c.paths {
+        if path.abandon_code.is_none() && (path.id == 0 || path.validated) {
+            smallest = .Some(lo(smallest ?? path.mtu.size, path.mtu.size))
+        }
+    }
+    let cap = lo(p, (smallest ?? c.config.mtu).saturating_sub(ROOM_DATAGRAM + remote_cid))
     if cap == 0 {
         .None
     } else {
@@ -2125,6 +2209,7 @@ pub fn Connection.paths<C: quiqed.engine.crypto.Crypto>(c: Connection<C>) -> Vec
             validated: p.validated,
             suspect: p.suspect,
             backup: p.backup(),
+            mtu: p.mtu.size,
             rtt: p.rtt.smoothed,
             window: p.congestion.window,
             bytes_sent: p.bytes_sent,
@@ -2280,6 +2365,7 @@ pub fn Connection.stats<C: quiqed.engine.crypto.Crypto>(c: Connection<C>) -> Sta
         if c.paths[i].abandon_code.is_none() {
             st.rtt = c.paths[i].rtt.smoothed
             st.min_rtt = c.paths[i].rtt.min
+            st.mtu = c.paths[i].mtu.size
             st.cwnd = c.paths[i].congestion.window
             st.in_flight = c.paths[i].congestion.in_flight
             break
@@ -2301,14 +2387,15 @@ priv fn copy_bytes(data: [u8]) -> Vec<u8> {
 
 // Moves a path to another route, whose congestion control and RTT start afresh. Packets
 // already sent on the old route no longer count (RFC 9000 section 9.4).
-priv fn Path.reset_route(mut p: Path, route: u32, initial_rtt: u64, mtu: u64) {
+priv fn Path.reset_route(mut p: Path, route: u32, config: Config) {
     p.route = route
     p.bytes_received = 0
     p.bytes_sent = 0
-    p.rtt = quiqed.engine.recovery.Rtt.new(initial_rtt)
+    p.rtt = quiqed.engine.recovery.Rtt.new(config.initial_rtt)
     p.first_rtt_sample = .None
-    p.congestion = quiqed.engine.recovery.NewReno.new(mtu)
-    p.pacer = quiqed.engine.recovery.Pacer.new(mtu)
+    p.congestion = quiqed.engine.recovery.NewReno.new(config.mtu)
+    p.pacer = quiqed.engine.recovery.Pacer.new(config.mtu)
+    p.mtu = quiqed.engine.mtu.Mtu.new(config.mtu, config.max_mtu)
     p.space.pto_count = 0
     p.space.probes = 0
     p.space.sent.clear_bytes()

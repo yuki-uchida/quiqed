@@ -7,7 +7,8 @@ use super::{params, streams};
 use std::collections::BTreeMap;
 
 // One link per route for multipath tests: delay, jitter, loss and duplication per thousand,
-// bytes per second, the longest queue in microseconds (0 means endless) and a switch per direction.
+// bytes per second, the longest queue in microseconds and the largest datagram (0 means endless), and a
+// switch per direction.
 #[derive(Clone)]
 pub struct Link {
     pub delay: u64,
@@ -16,6 +17,7 @@ pub struct Link {
     pub dup: u64,
     pub bandwidth: u64,
     pub queue: u64,
+    pub mtu: usize,
     pub to_server: bool,
     pub to_client: bool,
 }
@@ -29,6 +31,7 @@ impl Link {
             dup: 0,
             bandwidth,
             queue: 0,
+            mtu: 0,
             to_server: true,
             to_client: true,
         }
@@ -171,6 +174,8 @@ pub struct Net {
     pub free_to_server: BTreeMap<u32, u64>,
     pub free_to_client: BTreeMap<u32, u64>,
     pub remap_at: Option<(u64, u32, u32)>,
+    // How many datagrams were too large for their link.
+    pub too_large: u64,
 }
 
 impl Net {
@@ -211,6 +216,7 @@ impl Net {
             free_to_server: BTreeMap::new(),
             free_to_client: BTreeMap::new(),
             remap_at: None,
+            too_large: 0,
         }
     }
 
@@ -266,6 +272,10 @@ impl Net {
         }
         if from_server && self.dead_routes.contains(&wire_route) {
             self.emitted_dead += 1;
+            drop = true;
+        }
+        if link.mtu > 0 && data.len() > link.mtu {
+            self.too_large += 1;
             drop = true;
         }
         if drop {
@@ -508,8 +518,8 @@ pub fn wake(net: &mut Net, is_server: bool, now: u64) {
     }
 }
 
-// The bytes in flight are exactly those of the packets still tracked, and a suspect path has
-// a packet under way that can clear it.
+// The bytes in flight are exactly those of the packets still tracked, congestion control counts in the full
+// datagrams of the path, and a suspect path has a packet under way that can clear it.
 pub fn check_bookkeeping(conn: &mut Connection<FakeCrypto>) {
     let mut handshake_tracked = 0u64;
     for space in [conn.initial.as_mut(), conn.handshake.as_mut()] {
@@ -536,6 +546,8 @@ pub fn check_bookkeeping(conn: &mut Connection<FakeCrypto>) {
                 path.congestion.in_flight,
                 tracked
             );
+            let size = path.mtu.size;
+            assert!(path.congestion.mtu == size && path.pacer.mtu == size, "full datagrams of path {}", key);
             let since = path.suspect_since;
             assert!(
                 !path.suspect

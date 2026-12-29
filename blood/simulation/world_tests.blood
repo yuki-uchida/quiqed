@@ -29,6 +29,8 @@ namespace quiqed.simulation.world
 //   moves on; the receiver may then send its flow control update on the same line, as it has
 //   had nothing to lose there yet, and needs one PTO_x itself. If every other path was already
 //   suspect at the cut, nothing moves before one of them is probed: max(PTO, 1 s) more.
+// A line that carries less than before swallows full datagrams. The second probe timeout in a row makes them
+//   small again (mtu.blood), and the doubled one after it sends them: 3 PTO more.
 
 const A: u64 = 25_000
 const MAX_ROUNDS: u64 = 16
@@ -59,6 +61,9 @@ pub struct Seen {
     pub settled_quiet: bool
     pub cut_run: bool
     pub rebound: bool
+    // A path had larger datagrams than at the start, and lines swallowed this many.
+    pub larger: bool
+    pub too_large: u64
     pub resets: u64
     pub stops: u64
     pub bytes: u64
@@ -136,6 +141,8 @@ pub fn World.with_tls(move s: quiqed.simulation.scenario.Scenario, real: bool) -
             settled_quiet: false,
             cut_run: false,
             rebound: false,
+            larger: false,
+            too_large: 0,
             resets: 0,
             stops: 0,
             bytes: 0,
@@ -162,7 +169,7 @@ priv fn dump_host(h: quiqed.simulation.host.Host) -> str {
     for p in h.conn.paths {
         out.push("  path ${p.id} route=${p.route} validated=${p.validated} suspect=${p.suspect} ")
         out.push("abandon=${p.abandon_code} pto_count=${p.space.pto_count} srtt=${p.rtt.smoothed} ")
-        out.push("window=${p.congestion.window} in_flight=${p.congestion.in_flight} backup=${p.backup()} heard=${p.last_received}\n")
+        out.push("mtu=${p.mtu.size} window=${p.congestion.window} in_flight=${p.congestion.in_flight} backup=${p.backup()} heard=${p.last_received}\n")
     }
     for o in h.outs {
         out.push("  out ${o.id} written=${o.written} want=${o.want} finished=${o.finished} acked=${o.acked} ")
@@ -355,6 +362,7 @@ priv fn World.apply_step(mut w: World, step: quiqed.simulation.scenario.Step) {
                 w.seen.rebound = true
             }
         }
+        .Resize { line, mtu } => w.net.resize(line, mtu),
         .Open { server, .. }
         | .Write { server, .. }
         | .Finish { server, .. }
@@ -474,6 +482,26 @@ priv fn World.check_side(mut w: World, server: bool) {
     if problem is .Some(p) {
         w.fail(p.0, p.1)
     }
+    let paths = if server { w.server.conn.paths.clone() } else { w.client.conn.paths.clone() }
+    for p in paths {
+        let line = p.route.to_u64() % quiqed.simulation.scenario.LINES
+        let most = std.num.max(w.net.lines[line].spec.mtu, 1_200)
+        if p.mtu.size > 1_200 { w.seen.larger = true }
+        if p.mtu.size > w.s.max_mtu || (p.mtu.size > most && !w.net.lines[line].narrowed) {
+            w.fail("too large", "path ${p.id} has datagrams of ${p.mtu.size} bytes on a line of ${most}")
+        }
+        if p.congestion.mtu != p.mtu.size || p.pacer.mtu != p.mtu.size {
+            w.fail("sizes differ", "path ${p.id}: ${p.mtu.size}, congestion ${p.congestion.mtu}, pacer ${p.pacer.mtu}")
+        }
+    }
+}
+
+// How much longer it takes when a line may swallow full datagrams.
+priv fn World.swallowed(w: World) -> u64 {
+    for line in w.net.lines {
+        if line.narrowed && w.s.max_mtu > 1_200 { return 3 * w.pto() }
+    }
+    0
 }
 
 // What has to hold on one side at every moment.
@@ -865,7 +893,7 @@ priv fn World.enter_cut(mut w: World) -> bool {
     w.client.wanted[1].push(BULK)
     w.server.wanted[1].push(BULK)
     w.progress_at = w.now
-    w.stall = std.num.max(w.pto(), SECOND) + 4 * w.r()
+    w.stall = std.num.max(w.pto(), SECOND) + 4 * w.r() + w.swallowed()
     w.deadline = w.now + 120 * SECOND
     true
 }
@@ -902,7 +930,7 @@ priv fn World.cut_under_way(mut w: World) {
     } else if w.s.cut_abandon == 2 {
         w.server.abandon(w.now, chosen.0)
     }
-    w.stall = 2 * std.num.min(worst, w.pto()) + 4 * w.r()
+    w.stall = 2 * std.num.min(worst, w.pto()) + 4 * w.r() + w.swallowed()
     let sound = false
     for c in up {
         if c.0 != chosen.0 && !suspects(w.client, c.0) && !suspects(w.server, c.0) {
@@ -944,7 +972,7 @@ priv fn World.advance_phase(mut w: World) {
             w.phase = .Recover
             w.progress_at = w.now
             let wait = if w.several { std.num.max(w.pto(), SECOND) } else { w.now + 2 * w.pto() }
-            w.stall = wait + 4 * w.r()
+            w.stall = wait + 4 * w.r() + w.swallowed()
             w.deadline = w.now + 600 * SECOND
         }
         .Recover => {
@@ -1150,6 +1178,7 @@ priv fn World.note_seen(mut w: World) {
     w.seen.stops = stops
     w.seen.bytes = bytes
     w.seen.datagrams = w.net.sent
+    w.seen.too_large = w.net.too_large
     w.seen.virtual_us = w.now
 }
 

@@ -1,0 +1,133 @@
+// Made from rattle/proved/src/mtu.rt by rattle/prove.py. Edit that file, not this one.
+// How large the datagrams of a path may be. No one says so, so the path is asked: a packet of padding, as large
+// as hoped for, whose acknowledgement shows that this size fits (RFC 8899, RFC 9000 section 14.3).
+
+// Lost this often, a size does not fit. A single loss may have other reasons.
+const TRIES: u8 = 3;
+// Less than this is not worth another question.
+const STEP: u64 = 20;
+// When a search that has ended asks for more again, in microseconds: the route may be another one by then.
+const REST: u64 = 600_000_000;
+// When this many large packets are lost and later small ones arrive, large ones do not fit any more.
+const GONE: u8 = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mtu {
+    // What fits everywhere, and the most that is worth a question.
+    least: u64,
+    most: u64,
+    // The size of a full datagram: `least`, or one that has arrived.
+    pub size: u64,
+    // Nothing larger fits, as far as is known.
+    bound: u64,
+    // Number and size of the packet that asks, and when it was sent.
+    asked: Option<(u64, u64)>,
+    asked_at: u64,
+    // How often the size asked for was lost, and when the last question got its answer.
+    lost: u8,
+    answered: u64,
+    // A large packet with the number before this one has arrived. How many after it were lost.
+    after: u64,
+    gone: u8,
+}
+
+impl Mtu {
+    pub fn new(least: u64, most: u64) -> Self {
+        let most = if most < least { least } else { most };
+        Self {
+            least,
+            most,
+            size: least,
+            bound: most,
+            asked: None,
+            asked_at: 0,
+            lost: 0,
+            answered: 0,
+            after: 0,
+            gone: 0,
+        }
+    }
+
+    // The size to ask for next: first the largest, as most paths carry it, then the middle of what is left. A
+    // question without an answer for as long as `patience` counts as lost, as nothing else may show that.
+    pub fn question(&mut self, now: u64, patience: u64) -> Option<u64> {
+        if let Some((pn, _)) = self.asked {
+            if now.saturating_sub(self.asked_at) < patience {
+                return None;
+            }
+            self.missed(pn, 0, now);
+        }
+        let rested = now.saturating_sub(self.answered) >= REST;
+        let bound = if rested { self.most } else { self.bound };
+        if bound - self.size < STEP {
+            None
+        } else if bound == self.most {
+            Some(bound)
+        } else {
+            Some(self.size + (bound - self.size + 1) / 2)
+        }
+    }
+
+    // A packet of the size that `question` gave has been sent.
+    pub fn asks(&mut self, pn: u64, size: u64, now: u64) {
+        if size > self.bound {
+            self.bound = self.most;
+            self.lost = 0;
+        }
+        self.asked = Some((pn, size));
+        self.asked_at = now;
+    }
+
+    // A packet is acknowledged. `bytes` is what it counts in flight, which is nothing for one that asks.
+    pub fn arrived(&mut self, pn: u64, bytes: u64, now: u64) {
+        let mut large = bytes > self.least;
+        if let Some((asked, size)) = self.asked {
+            if asked == pn {
+                self.asked = None;
+                self.lost = 0;
+                self.answered = now;
+                self.size = size;
+                large = true;
+            }
+        }
+        if large {
+            self.after = self.after.max(pn.saturating_add(1));
+            self.gone = 0;
+        }
+    }
+
+    // A packet is lost. True for the one that asks: its loss says nothing about how busy the path is.
+    pub fn missed(&mut self, pn: u64, bytes: u64, now: u64) -> bool {
+        if let Some((asked, size)) = self.asked {
+            if asked == pn {
+                self.asked = None;
+                self.answered = now;
+                self.lost += 1;
+                if self.lost == TRIES {
+                    self.lost = 0;
+                    self.bound = size - 1;
+                }
+                return true;
+            }
+        }
+        if bytes > self.least && pn >= self.after {
+            if self.gone + 1 == GONE {
+                self.start_over();
+            } else {
+                self.gone += 1;
+            }
+        }
+        false
+    }
+
+    // Nothing arrives any more, which may be for the size.
+    pub fn start_over(&mut self) {
+        self.gone = 0;
+        if self.size > self.least {
+            self.size = self.least;
+            self.bound = self.most;
+            self.asked = None;
+            self.lost = 0;
+        }
+    }
+}

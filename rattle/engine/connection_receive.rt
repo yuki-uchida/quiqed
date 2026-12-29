@@ -3,6 +3,7 @@
 use super::connection::*;
 use super::crypto::{Crypto, Level, Side};
 use super::frames::{self, Frame};
+use super::mtu::Mtu;
 use super::packet::{self, PacketType};
 use super::params::{self};
 use super::path_frames::{self, PathFrame};
@@ -827,7 +828,7 @@ impl<C: Crypto> Connection<C> {
                 } else {
                     p.congestion.window
                 };
-                let margin = 3u64.saturating_mul(self.config.mtu as u64);
+                let margin = p.mtu.size.saturating_mul(3);
                 // RFC 9002 section 7.8: waiting for the pacer is no lack of data.
                 p.paced_until.is_some() || p.congestion.in_flight.saturating_add(margin) >= bound
             }
@@ -843,6 +844,8 @@ impl<C: Crypto> Connection<C> {
             if let SpaceId::Path(path) = space {
                 if let Some(p) = self.paths.get_mut(&path) {
                     p.last_received = now;
+                    p.mtu.arrived(pkt.pn, pkt.bytes, now);
+                    p.resized();
                     if p.suspect && pkt.time >= p.suspect_since {
                         p.suspect = false;
                         self.path_returned(now, path);
@@ -969,6 +972,14 @@ impl<C: Crypto> Connection<C> {
             .map(|pkt| (pkt.payload.order, pkt.time, pkt.bytes > 0))
             .collect();
         for pkt in lost {
+            if let (SpaceId::Path(_), Some(p)) = (space, self.path_of_mut(space)) {
+                let asked = p.mtu.missed(pkt.pn, pkt.bytes, now);
+                p.resized();
+                // Too large for the path, most likely. That says nothing about how busy it is.
+                if asked {
+                    continue;
+                }
+            }
             self.stats.lost_packets = self.stats.lost_packets.saturating_add(1);
             self.stats.lost_bytes = self.stats.lost_bytes.saturating_add(pkt.bytes);
             if let Some(p) = self.path_of_mut(space) {
@@ -1051,8 +1062,11 @@ impl<C: Crypto> Connection<C> {
         }
         self.streams.set_peer(&peer);
         self.config.mtu = self.config.mtu.min(peer.max_udp_payload_size as usize);
+        self.config.max_mtu = self.config.max_mtu.min(peer.max_udp_payload_size as usize);
         self.stats.mtu = self.config.mtu;
         for p in self.paths.values_mut() {
+            p.mtu = Mtu::new(self.config.mtu as u64, self.config.max_mtu as u64);
+            p.resized();
             p.local_ids.set_limit(peer.active_connection_id_limit);
         }
         if self.side == Side::Client {

@@ -197,6 +197,44 @@ test "what concerns the whole connection does not wait with the data" {
     assert client.streams.waiting() == 1_000
 }
 
+fn grown(mut p: Path) {
+    p.mtu = quiqed.engine.mtu.Mtu.new(1_200, 1_452)
+    p.mtu.asks(0, 1_452, 0)
+    p.mtu.arrived(0, 0, 0)
+    p.resized()
+}
+
+// A DATAGRAM that has become too large for one path waits for the other, and is dropped only when none holds it.
+test "a datagram waits for the path that can hold it" {
+    for other_holds in [true, false] {
+        let (client, now) = beside_a_full_path(1 << 20, false, 0)
+        client.paths[1].rtt.smoothed = 60_000
+        for i in 0..2 { grown(mut client.paths[i]) }
+        let data: Vec<u8> = Vec.filled(1_400, 1u8)
+        try { client.send_datagram(move data, false)? } catch { _ => assert false }
+        client.paths[0].mtu.start_over()
+        client.paths[0].resized()
+        if !other_holds {
+            client.paths[1].mtu.start_over()
+            client.paths[1].resized()
+        }
+        // As if both had been asked, so that no question goes out.
+        for i in 0..2 { client.paths[i].mtu.asks(1_000, 1_452, now) }
+        let out: Vec<u8> = Vec.new()
+        while client.transmit(now, mut out) is .Some(_) { assert out.len() <= 1_200 }
+        assert client.datagrams_out.len() == if other_holds { 1 } else { 0 }
+        client.paths[1].congestion.in_flight = 0
+        let sent: u64 = 0
+        while client.transmit(now, mut out) is .Some(route) {
+            if out.len() > 1_400 {
+                assert route == 1
+                sent += 1
+            }
+        }
+        assert sent == if other_holds { 1 } else { 0 }
+    }
+}
+
 // A packet of path 0 with the given payload: a short header with a packet number of 4 bytes.
 fn crafted(mut from: Connection<quiqed.engine.fake_crypto.FakeCrypto>, payload: [u8]) -> Vec<u8> {
     let packet: Vec<u8> = Vec.new()

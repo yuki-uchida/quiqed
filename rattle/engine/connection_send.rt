@@ -6,6 +6,7 @@ use super::connection::*;
 use super::core::MAX_VARINT;
 use super::crypto::{Crypto, Level, Side};
 use super::encode;
+use super::mtu::Mtu;
 use super::packet;
 use super::recovery::{NewReno, Pacer, Rtt, Sent};
 use super::streams::Streams;
@@ -14,6 +15,9 @@ use super::streams::Streams;
 // the longest ACK of one range and the tag.
 const ROOM_SHORT: usize = 1 + 4 + 34 + 16;
 const ROOM_LONG: usize = 1 + 4 + 1 + 1 + 1 + 4 + 4 + 26 + 16;
+// What a DATAGRAM frame needs beside its data and the connection ID: a short header with the longest packet
+// number, a type, a 4-byte length and the tag.
+const ROOM_DATAGRAM: usize = 1 + 4 + 1 + 4 + 16;
 // RFC 9000 section 14: what every path carries, and what datagrams that have to be padded are
 // padded to.
 const FULL: usize = 1200;
@@ -49,6 +53,9 @@ impl<C: Crypto> Connection<C> {
             p.paced_until = None;
         }
         if let Some(route) = self.transmit_response(now, out) {
+            return Some(route);
+        }
+        if let Some(route) = self.transmit_question(now, out) {
             return Some(route);
         }
         let handshake_alive = self.handshake.is_some() && self.tls.ready(Level::Handshake);
@@ -131,10 +138,57 @@ impl<C: Crypto> Connection<C> {
             // It is sent only once (RFC 9000 section 13.3): nothing to keep until an ACK comes.
             eliciting: false,
             off_route: true,
+            asks: false,
             records: Vec::new(),
         };
         self.record_sent(id, now, built);
         Some(response.route)
+    }
+
+    // Asks a path whether it carries larger datagrams, see mtu.rt, once there is data to fill them. A path that
+    // waits to take over is asked too, as the smallest one sets the limit for DATAGRAM frames.
+    fn transmit_question(&mut self, now: u64, out: &mut Vec<u8>) -> Option<u32> {
+        if !self.handshake_confirmed || self.streams.waiting() == 0 && self.datagrams_out.is_empty() {
+            return None;
+        }
+        let delay = self.peer_max_ack_delay();
+        let (path, size) = self.paths.iter_mut().find_map(|(id, p)| {
+            // What is lost while nothing arrives says nothing about its size.
+            if !p.usable() || p.space.pto_count > 0 {
+                return None;
+            }
+            let patience = p.rtt.pto(delay).saturating_mul(3);
+            p.mtu.question(now, patience).map(|size| (*id, size))
+        })?;
+        let id = SpaceId::Path(path);
+        let pkt = self.start_packet(id, out, true)?;
+        let limit = size as usize - 16;
+        let crypto_path = if self.multipath { Some(path) } else { None };
+        let written = encode::numbers(out, limit, &[0x01]);
+        out.resize(limit, 0);
+        if !written || !self.seal_packet(Level::OneRtt, &pkt, limit, out, crypto_path) {
+            out.clear();
+            return None;
+        }
+        if let Some(p) = self.paths.get_mut(&path) {
+            p.mtu.asks(pkt.pn, size, now);
+        }
+        self.stats.sent_bytes = self.stats.sent_bytes.saturating_add(size);
+        let built = Built {
+            pn: pkt.pn,
+            len: out.len(),
+            eliciting: true,
+            off_route: false,
+            asks: true,
+            records: Vec::new(),
+        };
+        self.record_sent(id, now, built);
+        self.route(path)
+    }
+
+    // The size of full datagrams.
+    fn full_size(&self, id: SpaceId) -> usize {
+        self.path_of(id).map_or(self.config.mtu, |p| p.mtu.size as usize)
     }
 
     fn try_send_space(
@@ -156,7 +210,7 @@ impl<C: Crypto> Connection<C> {
             return None;
         }
         let start = out.len();
-        let mut room = self.config.mtu.saturating_sub(start);
+        let mut room = self.full_size(id).saturating_sub(start);
         let budget = self.anti_amplification_room(id).min(usize::MAX as u64) as usize;
         let full = room.min(FULL.saturating_sub(start));
         let elicits = level == Level::Initial
@@ -201,7 +255,7 @@ impl<C: Crypto> Connection<C> {
     // so does a packet that starts or continues the handshake when none is under way in its
     // space: the window may be full of probes that the peer cannot read before it has this one.
     fn window_open(&self, id: SpaceId, packets: u64, now: u64) -> bool {
-        let need = packets * self.config.mtu as u64;
+        let need = packets * self.full_size(id) as u64;
         let alone =
             |s: &PacketSpace| id.level() != Level::OneRtt && s.sent.last_eliciting().is_none();
         self.space(id).map_or(false, |s| s.probes > 0 || alone(s))
@@ -210,8 +264,8 @@ impl<C: Crypto> Connection<C> {
             })
     }
 
-    fn held_by_pacer(&self, p: &Path, now: u64) -> bool {
-        let need = self.config.mtu as u64;
+    fn held_by_pacer(p: &Path, now: u64) -> bool {
+        let need = p.mtu.size;
         p.congestion.available() >= need && p.credit(now) < need
     }
 
@@ -222,7 +276,7 @@ impl<C: Crypto> Connection<C> {
         for id in spaces {
             let held = self
                 .path_of(id)
-                .map_or(false, |p| self.held_by_pacer(p, now));
+                .map_or(false, |p| Self::held_by_pacer(p, now));
             if !held || self.space(id).is_none() {
                 continue;
             }
@@ -278,12 +332,16 @@ impl<C: Crypto> Connection<C> {
             .streams
             .waiting()
             .saturating_add(self.datagram_bytes_out as u64);
+        let first = self.datagrams_out.front().map_or(0, |d| ROOM_DATAGRAM + d.len());
         let mut faster = 0u64;
         for (id, p) in &self.paths {
             let ahead = p.rtt.smoothed;
             // Nor is one to wait for that has not answered since its probe timeout ran out.
             let answers = p.usable() && p.space.pto_count == 0;
-            if ahead >= rtt || !answers || !self.carries_data(*id) {
+            // The first datagram may be too large for it.
+            let cid = p.remote_ids.current().map_or(0, |id| id.len());
+            let holds = first + cid <= p.mtu.size as usize;
+            if ahead >= rtt || !answers || !holds || !self.carries_data(*id) {
                 continue;
             }
             // What this one sends in the time by which its round trip is shorter.
@@ -301,7 +359,6 @@ impl<C: Crypto> Connection<C> {
         if self.paths.len() < 2 || self.streams.pending() || !self.datagrams_out.is_empty() {
             return;
         }
-        let full = self.config.mtu as u64;
         // Only the fastest: another would not send what `takes_data` leaves to that one. Of two that
         // are as fast, the one that can send first; one with a full window waits for an ACK.
         let mut best: Option<(u64, u64, u32)> = None;
@@ -309,9 +366,9 @@ impl<C: Crypto> Connection<C> {
             if !p.usable() || p.space.pto_count > 0 || !self.carries_data(*id) {
                 continue;
             }
-            let start = if self.held_by_pacer(p, now) {
+            let start = if Self::held_by_pacer(p, now) {
                 p.pacer.ready_at(p.congestion.window, p.rtt.smoothed)
-            } else if p.congestion.available() < full {
+            } else if p.congestion.available() < p.mtu.size {
                 u64::MAX
             } else {
                 now
@@ -326,6 +383,7 @@ impl<C: Crypto> Connection<C> {
             return;
         }
         let p = &self.paths[&path];
+        let full = p.mtu.size;
         let mut room = if start > now { 0 } else { p.congestion.available().min(p.credit(now)) };
         let mut waits = false;
         let mut records: Vec<Record> = Vec::new();
@@ -438,7 +496,8 @@ impl<C: Crypto> Connection<C> {
             self.sent_since_recv = true;
         }
         let len = if b.off_route { 0 } else { b.len as u64 };
-        let bytes = if b.eliciting { len } else { 0 };
+        // A question does not wait for the congestion window, so it takes nothing of it (RFC 8899 section 3).
+        let bytes = if b.eliciting && !b.asks { len } else { 0 };
         let pn = b.pn;
         self.stats.sent_packets = self.stats.sent_packets.saturating_add(1);
         if let Some(s) = self.space_mut(id) {
@@ -447,7 +506,8 @@ impl<C: Crypto> Connection<C> {
                     pn,
                     time: now,
                     bytes,
-                    eliciting: true,
+                    // No timer waits for the answer: silence is likely, and says nothing about the path.
+                    eliciting: !b.asks,
                     payload: Payload {
                         records: b.records,
                         requeued: false,
@@ -474,7 +534,7 @@ impl<C: Crypto> Connection<C> {
             self.phase.packets = self.phase.packets.saturating_add(1);
             self.phase.start.entry(path).or_insert(pn);
             if let Some(p) = self.paths.get_mut(&path) {
-                if b.eliciting {
+                if b.eliciting && !b.asks {
                     p.ping_due = false;
                 }
                 if !b.off_route {
@@ -716,8 +776,12 @@ impl<C: Crypto> Connection<C> {
                 SpaceId::Path(path) => self.takes_data(path),
                 _ => true,
             };
-            // Longer than a packet can hold since the peer chose a longer connection ID.
-            let whole = !wrote && window_open && room == self.config.mtu;
+            // Longer than any packet that may take it: the peer chose a longer connection ID, or full datagrams
+            // are smaller than they were.
+            let whole = !wrote
+                && window_open
+                && !self.datagrams_out.is_empty()
+                && !self.paths.iter().any(|(id, p)| p.mtu.size > room as u64 && self.carries_data(*id));
             if content && self.write_datagrams(out, data_limit, whole) {
                 eliciting = true;
                 wrote = true;
@@ -779,6 +843,7 @@ impl<C: Crypto> Connection<C> {
             len: out.len() - start,
             eliciting,
             off_route: false,
+            asks: false,
             records,
         })
     }
@@ -1088,6 +1153,10 @@ impl<C: Crypto> Connection<C> {
         }
         if let SpaceId::Path(path) = id {
             if let Some(p) = self.paths.get_mut(&path) {
+                if p.space.pto_count >= 2 {
+                    p.mtu.start_over();
+                    p.resized();
+                }
                 if suspect && !p.suspect {
                     p.suspect_since = now;
                 }
@@ -1209,8 +1278,6 @@ impl<C: Crypto> Connection<C> {
     }
 
     pub fn migrate(&mut self, now: u64, path: u32, route: u32, received: u64) {
-        let initial_rtt = self.config.initial_rtt;
-        let mtu = self.config.mtu as u64;
         let period = self.validation_period();
         let mut token = [0u8; 8];
         self.tls.random(&mut token);
@@ -1221,7 +1288,7 @@ impl<C: Crypto> Connection<C> {
             if p.validated {
                 p.prev_route = Some(p.route);
             }
-            reset_route(p, route, initial_rtt, mtu);
+            reset_route(p, route, &self.config);
             p.validated = false;
             p.suspect = false;
             p.bytes_received = received;
@@ -1249,8 +1316,6 @@ impl<C: Crypto> Connection<C> {
     }
 
     fn path_validation_failed(&mut self, path: u32, now: u64) {
-        let initial_rtt = self.config.initial_rtt;
-        let mtu = self.config.mtu as u64;
         let p = match self.paths.get_mut(&path) {
             Some(p) => p,
             None => return,
@@ -1259,7 +1324,7 @@ impl<C: Crypto> Connection<C> {
         p.challenge_due = false;
         p.challenge_at = None;
         if let Some(prev) = p.prev_route {
-            reset_route(p, prev, initial_rtt, mtu);
+            reset_route(p, prev, &self.config);
             p.validated = true;
             p.prev_route = None;
         } else {
@@ -1330,7 +1395,7 @@ impl<C: Crypto> Connection<C> {
     fn build_close_packet(&mut self, id: SpaceId, close: &Close, out: &mut Vec<u8>) {
         let start = out.len();
         let budget = self.anti_amplification_room(id).min(usize::MAX as u64) as usize;
-        let room = self.config.mtu.saturating_sub(start).min(budget);
+        let room = self.full_size(id).saturating_sub(start).min(budget);
         if room < self.least_room(id) {
             return;
         }
@@ -1409,9 +1474,15 @@ impl<C: Crypto> Connection<C> {
             .map(|id| id.len())
             .max()
             .unwrap_or(0);
-        // Short header with the longest packet number, tag, and a 4-byte length.
-        let overhead = 1 + remote_cid + 4 + 16 + 1 + 4;
-        let cap = (payload as usize).min(self.config.mtu.saturating_sub(overhead));
+        // Any path that carries data may take it.
+        let smallest = self
+            .paths
+            .values()
+            .filter(|p| p.abandon_code.is_none() && (p.id == 0 || p.validated))
+            .map(|p| p.mtu.size as usize)
+            .min()
+            .unwrap_or(self.config.mtu);
+        let cap = (payload as usize).min(smallest.saturating_sub(ROOM_DATAGRAM + remote_cid));
         if cap == 0 {
             None
         } else {
@@ -1627,6 +1698,7 @@ impl<C: Crypto> Connection<C> {
                 validated: p.validated,
                 suspect: p.suspect,
                 backup: p.backup(),
+                mtu: p.mtu.size as usize,
                 rtt: p.rtt.smoothed,
                 window: p.congestion.window,
                 bytes_sent: p.bytes_sent,
@@ -1761,6 +1833,7 @@ impl<C: Crypto> Connection<C> {
         if let Some(p) = open {
             stats.rtt = p.rtt.smoothed;
             stats.min_rtt = p.rtt.min;
+            stats.mtu = p.mtu.size as usize;
             stats.cwnd = p.congestion.window;
             stats.in_flight = p.congestion.in_flight;
         }
@@ -1772,14 +1845,15 @@ impl<C: Crypto> Connection<C> {
 
 // Moves a path to another route, whose congestion control and RTT start afresh. Packets
 // already sent on the old route no longer count (RFC 9000 section 9.4).
-fn reset_route(p: &mut Path, route: u32, initial_rtt: u64, mtu: u64) {
+fn reset_route(p: &mut Path, route: u32, config: &Config) {
     p.route = route;
     p.bytes_received = 0;
     p.bytes_sent = 0;
-    p.rtt = Rtt::new(initial_rtt);
+    p.rtt = Rtt::new(config.initial_rtt);
     p.first_rtt_sample = None;
-    p.congestion = NewReno::new(mtu);
-    p.pacer = Pacer::new(mtu);
+    p.congestion = NewReno::new(config.mtu as u64);
+    p.pacer = Pacer::new(config.mtu as u64);
+    p.mtu = Mtu::new(config.mtu as u64, config.max_mtu as u64);
     p.space.pto_count = 0;
     p.space.probes = 0;
     for packet in p.space.sent.in_flight() {
