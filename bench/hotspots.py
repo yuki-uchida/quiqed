@@ -1,10 +1,12 @@
 """Shows in which functions the server and the client of a library spend their processor time.
 
-python bench/hotspots.py {rattle|blood} [bulk|requests|connections] [--amount N] [--top 25]
+python bench/hotspots.py {rattle|blood} [bulk|requests|connections] [--amount N] [--top 25] [--lines]
 
-Looks about every millisecond where each thread is, and counts the cycles that it ran since the last look. Time in a
+Looks about every millisecond where each thread is, and counts the cycles that it ran since the last look, but not
+more than LATE: after a late look nobody knows where the thread was meanwhile. Two runs should agree. Time in a
 system call counts for the function of ntdll that made it. Rattle writes no names into a program for Windows yet, so
 its source is built with rustc here: the functions are the same, but how fast each one is differs from the real build.
+A function holds the time of those that the compiler built into it; --lines tells them apart.
 """
 import argparse
 import ctypes
@@ -23,6 +25,8 @@ from bench import arguments, done
 from run import Server, certificates
 from toolchain import ROOT, TOOLS, WORK, copy_for_rustc
 
+# About three milliseconds.
+LATE = 10_000_000
 AMOUNTS = {"bulk": 200 << 20, "requests": 40000, "connections": 500}
 kernel, dbghelp = ctypes.WinDLL("kernel32", use_last_error=True), ctypes.WinDLL("dbghelp")
 kernel.OpenThread.restype = kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
@@ -37,6 +41,11 @@ class Symbol(ctypes.Structure):
                 ("length", wintypes.ULONG), ("base", ctypes.c_uint64), ("flags", wintypes.ULONG), ("value", ctypes.c_uint64),
                 ("address", ctypes.c_uint64), ("register", wintypes.ULONG), ("scope", wintypes.ULONG), ("tag", wintypes.ULONG),
                 ("name_length", wintypes.ULONG), ("max_name", wintypes.ULONG), ("name", ctypes.c_char * 1024)]
+
+
+class Line(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("key", ctypes.c_void_p), ("number", wintypes.DWORD), ("file", ctypes.c_char_p),
+                ("address", ctypes.c_uint64)]
 
 
 class Watched:
@@ -76,7 +85,7 @@ class Watched:
                 continue
             ctypes.c_uint32.from_address(self.context + 0x30).value = 0x100001
             if kernel.GetThreadContext(thread, ctypes.c_void_p(self.context)):
-                self.seen[ctypes.c_uint64.from_address(self.context + 0xF8).value] += now - before
+                self.seen[ctypes.c_uint64.from_address(self.context + 0xF8).value] += min(now - before, LATE)
             kernel.ResumeThread(thread)
             known[1] = now
 
@@ -85,12 +94,16 @@ class Watched:
         dbghelp.SymSetOptions(0x2 | 0x10)
         dbghelp.SymInitializeW(self.handle, str(folder), True)
 
-    def names(self):
+    def names(self, lines):
         found = Counter()
         for address, cycles in self.seen.items():
             symbol = Symbol(size=88, max_name=1000)
             ok = dbghelp.SymFromAddr(self.handle, ctypes.c_uint64(address), None, ctypes.byref(symbol))
-            found[symbol.name.decode("utf-8", "replace") if ok else "?"] += cycles
+            name = re.sub(r"::h[0-9a-f]{16}$", "", symbol.name.decode("utf-8", "replace")) if ok else "?"
+            line, past = Line(size=ctypes.sizeof(Line)), wintypes.DWORD()
+            if lines and dbghelp.SymGetLineFromAddr64(self.handle, ctypes.c_uint64(address), ctypes.byref(past), ctypes.byref(line)):
+                name = f"{Path(line.file.decode('utf-8', 'replace')).name}:{line.number}  {name[:80]}"
+            found[name] += cycles
         return found
 
 
@@ -110,6 +123,7 @@ def main():
     parser.add_argument("kind", nargs="?", choices=AMOUNTS, default="bulk")
     parser.add_argument("--amount", type=int)
     parser.add_argument("--top", type=int, default=25)
+    parser.add_argument("--lines", action="store_true")
     options = parser.parse_args()
     (WORK / "bench").mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=WORK / "bench", ignore_cleanup_errors=True) as folder:
@@ -122,8 +136,9 @@ def main():
         client = subprocess.Popen([str(c) for c in command], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         watched = {"server": Watched(server.process), "client": Watched(client)}
         time.sleep(0.05)
-        # Without it a sleep takes 16 ms. It holds for this process only.
+        # Without these a sleep takes 16 ms, or longer on a busy computer. They hold for this process only.
         ctypes.WinDLL("winmm").timeBeginPeriod(1)
+        kernel.SetPriorityClass(wintypes.HANDLE(-1), 0x80)
         for each in watched.values():
             each.load(folder)
         start, looks = time.perf_counter(), 0
@@ -138,11 +153,11 @@ def main():
         server.close()
         print(f"{out.decode().strip()} {errors.decode().strip()}, {looks} looks in {time.perf_counter() - start:.1f} s")
         for end, each in watched.items():
-            found = each.names()
+            found = each.names(options.lines)
             total = sum(found.values())
             print(f"\n{end}")
             for name, cycles in found.most_common(options.top):
-                print(f"  {cycles / total:6.1%}  {re.sub(r'::h[0-9a-f]{16}$', '', name)}")
+                print(f"  {cycles / total:6.1%}  {name}")
 
 
 if __name__ == "__main__":
