@@ -2,21 +2,23 @@
 // loss recovery and the handshake.
 use super::connection::*;
 use super::connection_send::reset_route;
-use super::crypto::{Crypto, Level, Side};
+use super::crypto::{Crypto, Early, Level, Side};
 use super::frames::{self, Frame};
 use super::mtu::Mtu;
 use super::packet::{self, PacketType, RETRY_TAG_LEN};
-use super::params::{self};
+use super::params::{self, Params};
 use super::path_frames::{self, PathFrame};
 use super::ranges::RangeSet;
 use super::recovery::{persistent_congestion, Rtt};
 use super::retry::{self, MAX_TOKEN};
+use super::streams::Streams;
 
 // RFC 9000 section 10.3: no datagram shorter than this is a stateless reset.
 const MIN_RESET_LEN: usize = 21;
 
 impl<C: Crypto> Connection<C> {
     pub fn receive(&mut self, now: u64, route: u32, datagram: &mut [u8]) {
+        self.answer_early(now, false);
         let n = datagram.len();
         if n == 0 {
             return;
@@ -37,11 +39,10 @@ impl<C: Crypto> Connection<C> {
         if self.side == Side::Client && !self.paths.values().any(|p| p.route == route) {
             return;
         }
-        let local_cid_len = self.ids.local.len();
         // RFC 9000 section 8.1: all bytes count, even those of packets that cannot be used.
         let owner = match datagram.first() {
             Some(first) if first & 0x80 == 0 => datagram
-                .get(1..1 + local_cid_len)
+                .get(1..1 + self.ids.local.len())
                 .and_then(|id| self.local_cids.get(id))
                 .copied(),
             _ => Some(0),
@@ -56,8 +57,30 @@ impl<C: Crypto> Connection<C> {
         if n >= MIN_RESET_LEN {
             tail.copy_from_slice(&datagram[n - 16..]);
         }
-        let mut processed = false;
-        let mut start = 0usize;
+        self.receive_packets(now, route, datagram, 0, tail);
+    }
+
+    // Of a server whose `Crypto::early` is Asked: whether this ClientHello is the first of its kind. Nothing else goes
+    // on before the answer, and without one it is no.
+    pub fn answer_early(&mut self, now: u64, first: bool) {
+        let Some(mut rest) = self.waiting.take() else { return };
+        // The application may have closed the connection since.
+        if !matches!(self.state, State::Handshaking) {
+            return;
+        }
+        let done = self.tls.decide_early(first);
+        self.drain_crypto();
+        if let Err(code) = done.and_then(|()| self.poll_handshake()) {
+            self.fail(now, code, 0);
+            return;
+        }
+        self.receive_packets(now, rest.route, &mut rest.datagram, rest.start, rest.tail);
+    }
+
+    fn receive_packets(&mut self, now: u64, route: u32, datagram: &mut [u8], mut start: usize, tail: [u8; 16]) {
+        let n = datagram.len();
+        let local_cid_len = self.ids.local.len();
+        let mut processed = start > 0;
         while start < datagram.len() {
             // A close or a reset ends the connection in the middle of a datagram.
             match &self.state {
@@ -75,6 +98,8 @@ impl<C: Crypto> Connection<C> {
                 PacketType::Initial => Level::Initial,
                 PacketType::Handshake => Level::Handshake,
                 PacketType::Short => Level::OneRtt,
+                // One that comes too early or too late is sent again.
+                PacketType::ZeroRtt if self.takes_early_packets() => Level::ZeroRtt,
                 PacketType::VersionNegotiation if pstart == 0 => {
                     let versions = 7 + header.dcid.len() + header.scid.len();
                     self.on_version_negotiation(header.dcid, header.scid, &datagram[versions..]);
@@ -145,12 +170,20 @@ impl<C: Crypto> Connection<C> {
                     self.pump_stream_events();
                 }
             }
+            if let Early::Asked(_) = self.tls.early() {
+                self.waiting = Some(Waiting { route, datagram: datagram.to_vec(), start, tail });
+                return;
+            }
         }
         // RFC 9000 section 10.3.1: a first packet that is not ours to read may be a reset,
         // whatever its header looks like.
         if !processed && n >= MIN_RESET_LEN {
             self.on_reset_token(now, &tail);
         }
+    }
+
+    fn takes_early_packets(&self) -> bool {
+        self.side == Side::Server && !self.handshake_complete && self.tls.early() == Early::Accepted
     }
 
     // A datagram that may be a stateless reset, such as one with an unknown connection ID.
@@ -226,6 +259,7 @@ impl<C: Crypto> Connection<C> {
         self.sent_since_recv = false;
         // The server has forgotten what we sent. It all goes out again, in packets with new numbers.
         let mut sent = Vec::new();
+        let mut early = Vec::new();
         let mut repeated = false;
         if let Some(space) = &mut self.initial {
             sent = space.sent.take_all();
@@ -233,6 +267,7 @@ impl<C: Crypto> Connection<C> {
             space.pto_count = 0;
         }
         if let Some(p) = self.paths.get_mut(&0) {
+            early = p.space.sent.take_all();
             let route = p.route;
             reset_route(p, route, &self.config);
             // RFC 9002 section 6.2.2. Nothing tells which of several packets was answered.
@@ -240,7 +275,7 @@ impl<C: Crypto> Connection<C> {
                 p.rtt.update(now.saturating_sub(first.time), 0);
             }
         }
-        for packet in sent {
+        for packet in sent.iter().chain(&early) {
             self.requeue_records(&packet.payload.records);
         }
     }
@@ -261,7 +296,7 @@ impl<C: Crypto> Connection<C> {
         if self.local_cids.get(dcid) == Some(&0) {
             return Some(0);
         }
-        if level == Level::Initial
+        if (level == Level::Initial || level == Level::ZeroRtt)
             && self.side == Side::Server
             && dcid == self.ids.retry.as_ref().unwrap_or(&self.ids.original).as_slice()
         {
@@ -394,6 +429,9 @@ impl<C: Crypto> Connection<C> {
                 return Err(FRAME_ENCODING_ERROR);
             }
             rest = &rest[used..];
+            if level == Level::ZeroRtt && !goes_early(&frame) {
+                return Err(PROTOCOL_VIOLATION);
+            }
             let probing = match &frame {
                 Frame::Padding | Frame::PathChallenge(_) | Frame::PathResponse(_) => true,
                 Frame::NewConnectionId { .. } => true,
@@ -446,10 +484,9 @@ impl<C: Crypto> Connection<C> {
                 pn,
                 eliciting,
                 now,
-                if level == Level::OneRtt {
-                    local_ack_delay
-                } else {
-                    0
+                match space_id {
+                    SpaceId::Path(_) => local_ack_delay,
+                    _ => 0,
                 },
             );
             s.base = now;
@@ -465,7 +502,10 @@ impl<C: Crypto> Connection<C> {
                 }
             }
         }
-        self.poll_handshake(now)?;
+        if level == Level::ZeroRtt {
+            self.replayable = self.streams.opened_by_peer();
+        }
+        self.poll_handshake()?;
         Ok(Some(PacketInfo {
             space: space_id,
             highest,
@@ -819,6 +859,10 @@ impl<C: Crypto> Connection<C> {
         ranges: &RangeSet,
         now: u64,
     ) -> Result<(), u64> {
+        // RFC 9001 section 4.6.2: the server cannot have read what it refused.
+        if space == SpaceId::Path(0) && ranges.get(0).map_or(false, |(first, _)| first < self.refused_before) {
+            return Err(PROTOCOL_VIOLATION);
+        }
         let acked = self
             .space_mut(space)
             .ok_or(PROTOCOL_VIOLATION)?
@@ -1075,8 +1119,13 @@ impl<C: Crypto> Connection<C> {
         }
     }
 
-    fn poll_handshake(&mut self, _now: u64) -> Result<(), u64> {
+    fn poll_handshake(&mut self) -> Result<(), u64> {
         if self.tls.handshaking() {
+            // The binder covers the client's parameters, so that they hold already.
+            if self.side == Side::Server && self.peer_params.is_none() && self.tls.early() == Early::Accepted {
+                self.apply_peer_params()?;
+                self.events.push_back(Event::Early);
+            }
             return Ok(());
         }
         if self.peer_params.is_none() {
@@ -1084,6 +1133,7 @@ impl<C: Crypto> Connection<C> {
         }
         if !self.handshake_complete {
             self.handshake_complete = true;
+            self.tls.discard(Level::ZeroRtt);
             self.state = State::Connected;
             self.events.push_back(Event::Connected);
             if self.side == Side::Server {
@@ -1116,7 +1166,19 @@ impl<C: Crypto> Connection<C> {
                 return Err(TRANSPORT_PARAMETER_ERROR);
             }
         }
-        self.streams.set_peer(&peer);
+        match self.remembered.take() {
+            Some(old) if self.tls.early() == Early::Accepted => {
+                if !keeps_limits(&old, &peer) {
+                    return Err(PROTOCOL_VIOLATION);
+                }
+                self.streams.raise_peer(&peer)?;
+            }
+            Some(_) => {
+                self.forget_early();
+                self.streams.set_peer(&peer);
+            }
+            None => self.streams.set_peer(&peer),
+        }
         self.config.mtu = self.config.mtu.min(peer.max_udp_payload_size as usize);
         self.config.max_mtu = self.config.max_mtu.min(peer.max_udp_payload_size as usize);
         self.stats.mtu = self.config.mtu;
@@ -1166,6 +1228,22 @@ impl<C: Crypto> Connection<C> {
         }
         self.issue_ids();
         Ok(())
+    }
+
+    // The server has seen nothing of the early data, and the application starts again.
+    fn forget_early(&mut self) {
+        if let Some(p) = self.paths.get_mut(&0) {
+            for packet in p.space.sent.take_all() {
+                p.congestion.forget(packet.bytes);
+            }
+            self.refused_before = p.space.sent.next_pn().unwrap_or(u64::MAX);
+        }
+        self.streams = Streams::new(self.side, &self.local_params, self.config.send_window as u64);
+        self.events.retain(|event| !matches!(event, Event::Stream(_) | Event::DatagramsUnblocked));
+        self.datagrams_out.clear();
+        self.datagram_bytes_out = 0;
+        self.datagrams_blocked = false;
+        self.events.push_back(Event::EarlyRefused);
     }
 
     fn fail(&mut self, now: u64, code: u64, frame_type: u64) {
@@ -1240,6 +1318,36 @@ impl<C: Crypto> Connection<C> {
             }
         }
     }
+}
+
+// RFC 9000 section 12.4, table 3.
+fn goes_early(frame: &Frame<'_>) -> bool {
+    !matches!(
+        frame,
+        Frame::Ack(_)
+            | Frame::Crypto { .. }
+            | Frame::NewToken { .. }
+            | Frame::RetireConnectionId(_)
+            | Frame::PathResponse(_)
+            | Frame::HandshakeDone
+    )
+}
+
+// RFC 9000 section 7.4.1 and RFC 9221 section 3: a server that takes early data lowers no limit it relied on.
+fn keeps_limits(old: &Params, new: &Params) -> bool {
+    let limits = |p: &Params| {
+        [
+            p.active_connection_id_limit,
+            p.initial_max_data,
+            p.initial_max_stream_data_bidi_local,
+            p.initial_max_stream_data_bidi_remote,
+            p.initial_max_stream_data_uni,
+            p.initial_max_streams_bidi,
+            p.initial_max_streams_uni,
+            p.max_datagram_frame_size,
+        ]
+    };
+    limits(old).iter().zip(limits(new)).all(|(old, new)| *old <= new)
 }
 
 fn ack_ranges(ack: &frames::Ack<'_>) -> Result<RangeSet, u64> {

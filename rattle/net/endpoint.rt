@@ -4,10 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::engine::connection::{Close, Config, Connection, Event, Ids, PathError, Reason, State};
-use crate::engine::crypto::{Crypto, Side};
+use crate::engine::crypto::{Crypto, Early, Side};
 use crate::engine::packet::{self, PacketType, MAX_CID_LEN, VERSION_1};
 use crate::engine::params;
 use crate::engine::retry::{self, Token};
+use crate::engine::seen::Seen;
 
 // Attempts that are not accepted yet, and what is kept for each of them.
 pub const MAX_ATTEMPTS: usize = 1024;
@@ -228,6 +229,8 @@ pub struct Endpoint<C: Crypto> {
     // A random key, by which a server knows the tokens of its Retry packets again. Without it, `retry` does
     // nothing and tokens mean nothing.
     pub token_key: Option<[u8; 32]>,
+    // The early data that connections of this endpoint have taken.
+    seen: Seen,
 }
 
 impl<C: Crypto> Endpoint<C> {
@@ -252,6 +255,7 @@ impl<C: Crypto> Endpoint<C> {
             handed_out: 0,
             max_mtu: 0,
             token_key: None,
+            seen: Seen::new(),
         }
     }
 
@@ -571,6 +575,10 @@ impl<C: Crypto> Endpoint<C> {
         if let Some(entry) = self.connections.get_mut(&handle) {
             let route = entry.route(handle, socket, peer, &mut self.addresses);
             entry.conn.receive(now, route, datagram);
+            if let Early::Asked(id) = entry.conn.tls.early() {
+                let first = self.seen.first(&id, now);
+                entry.conn.answer_early(now, first);
+            }
         }
         self.look_at(handle);
     }

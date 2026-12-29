@@ -1,6 +1,6 @@
 // This is NOT cryptography. It is a deterministic stand-in for TLS, used only
 // to exercise the QUIC connection engine's tests.
-use super::crypto::{Crypto, Level, Opened, Side};
+use super::crypto::{Crypto, Early, Level, Opened, Side};
 use super::packet;
 use std::collections::VecDeque;
 
@@ -19,6 +19,7 @@ const TYPE_TICKET: u8 = 5;
 const LEVEL_INITIAL: u64 = 0;
 const LEVEL_HANDSHAKE: u64 = 1;
 const LEVEL_ONE_RTT: u64 = 2;
+const LEVEL_ZERO_RTT: u64 = 3;
 
 const INITIAL_DOMAIN: u64 = 0x494E_4954_4941_4C01;
 const RAND_DOMAIN: u64 = 0x5241_4E44_4F4D_0002;
@@ -101,7 +102,8 @@ fn padded(mut body: Vec<u8>, min_total: usize) -> Vec<u8> {
     body
 }
 
-fn make_client_hello(random: &[u8], params: &[u8]) -> Vec<u8> {
+// `early` is a 1 behind the parameters, where there is padding or nothing otherwise, in both directions.
+fn make_client_hello(random: &[u8], params: &[u8], early: bool) -> Vec<u8> {
     let mut body: Vec<u8> = Vec::new();
     body.extend_from_slice(random);
     let n = params.len() as u32;
@@ -110,6 +112,9 @@ fn make_client_hello(random: &[u8], params: &[u8]) -> Vec<u8> {
     body.push((n >> 8) as u8);
     body.push(n as u8);
     body.extend_from_slice(params);
+    if early {
+        body.push(1);
+    }
     message(TYPE_CLIENT_HELLO, &padded(body, 300))
 }
 
@@ -117,7 +122,7 @@ fn make_server_hello(random: &[u8], min_total: usize) -> Vec<u8> {
     message(TYPE_SERVER_HELLO, &padded(random.to_vec(), min_total))
 }
 
-fn make_server_flight(params: &[u8]) -> Vec<u8> {
+fn make_server_flight(params: &[u8], early: bool) -> Vec<u8> {
     let mut body: Vec<u8> = Vec::new();
     let n = params.len() as u32;
     body.push((n >> 24) as u8);
@@ -125,6 +130,9 @@ fn make_server_flight(params: &[u8]) -> Vec<u8> {
     body.push((n >> 8) as u8);
     body.push(n as u8);
     body.extend_from_slice(params);
+    if early {
+        body.push(1);
+    }
     message(TYPE_SERVER_FLIGHT, &padded(body, 3000))
 }
 
@@ -136,7 +144,7 @@ fn make_ticket() -> Vec<u8> {
     message(TYPE_TICKET, &padded(Vec::new(), 100))
 }
 
-fn parse_client_hello(body: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+fn parse_client_hello(body: &[u8]) -> Option<(Vec<u8>, Vec<u8>, bool)> {
     if body.len() < 36 {
         return None;
     }
@@ -145,7 +153,7 @@ fn parse_client_hello(body: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     if plen > body.len() - 36 {
         return None;
     }
-    Some((random, body[36..36 + plen].to_vec()))
+    Some((random, body[36..36 + plen].to_vec(), body.get(36 + plen) == Some(&1)))
 }
 
 fn parse_server_hello(body: &[u8]) -> Option<Vec<u8>> {
@@ -155,12 +163,12 @@ fn parse_server_hello(body: &[u8]) -> Option<Vec<u8>> {
     Some(body[0..32].to_vec())
 }
 
-fn parse_server_flight(body: &[u8]) -> Option<Vec<u8>> {
+fn parse_server_flight(body: &[u8]) -> Option<(Vec<u8>, bool)> {
     let plen = read_u32_be(body, 0)? as usize;
     if plen > body.len() - 4 {
         return None;
     }
-    Some(body[4..4 + plen].to_vec())
+    Some((body[4..4 + plen].to_vec(), body.get(4 + plen) == Some(&1)))
 }
 
 struct DirKeys {
@@ -216,7 +224,7 @@ pub struct FakeCrypto {
     side: Side,
     params: Vec<u8>,
     rng: u64,
-    client_random: Vec<u8>,
+    pub client_random: Vec<u8>,
     server_random: Vec<u8>,
     hello_seed: u64,
     peer_params: Option<Vec<u8>>,
@@ -228,10 +236,19 @@ pub struct FakeCrypto {
     fail_next: bool,
     // Makes the ServerHello as long as one with a large key share.
     pub server_hello_len: usize,
+    // Whether a server asks for early data to be let in.
+    pub takes_early: bool,
+    early: Early,
+    early_key: Option<u64>,
+    early_params: Option<Vec<u8>>,
     pending: VecDeque<(Level, Vec<u8>)>,
     buf_initial: Vec<u8>,
     buf_handshake: Vec<u8>,
     buf_one_rtt: Vec<u8>,
+}
+
+fn early_key(client_random: &[u8]) -> u64 {
+    derive_key(hash_bytes(client_random, RAND_DOMAIN), LEVEL_ZERO_RTT, dir_of(Side::Client), 0)
 }
 
 fn initial_keys(side: Side, dcid: &[u8]) -> DirKeys {
@@ -269,7 +286,7 @@ impl FakeCrypto {
         if side == Side::Client {
             pending.push_back((
                 Level::Initial,
-                make_client_hello(&own_random, &params),
+                make_client_hello(&own_random, &params, false),
             ));
         }
         Self {
@@ -287,11 +304,31 @@ impl FakeCrypto {
             handshaking: true,
             fail_next: false,
             server_hello_len: 0,
+            takes_early: false,
+            early: Early::None,
+            early_key: None,
+            early_params: None,
             pending,
             buf_initial: Vec::new(),
             buf_handshake: Vec::new(),
             buf_one_rtt: Vec::new(),
         }
+    }
+
+    // A client that sends early data to a server of which it remembers these transport parameters.
+    pub fn offer_early(&mut self, params: Vec<u8>) {
+        self.early = Early::Offered;
+        self.early_params = Some(params);
+        self.early_key = Some(early_key(&self.client_random));
+        let hello = make_client_hello(&self.client_random, &self.params, true);
+        self.pending = VecDeque::from([(Level::Initial, hello)]);
+    }
+
+    // What follows the ClientHello.
+    fn answer(&mut self) {
+        let accepted = self.early == Early::Accepted;
+        self.pending.push_back((Level::Initial, make_server_hello(&self.server_random, self.server_hello_len)));
+        self.pending.push_back((Level::Handshake, make_server_flight(&self.params, accepted)));
     }
 
     pub fn fail_handshake(&mut self) {
@@ -366,9 +403,15 @@ impl FakeCrypto {
                     if level != Level::Handshake || typ != TYPE_SERVER_FLIGHT {
                         return Err(ALERT_UNEXPECTED);
                     }
-                    let params = match parse_server_flight(body) {
+                    let (params, accepted) = match parse_server_flight(body) {
                         Some(p) => p,
                         None => return Err(ALERT_UNEXPECTED),
+                    };
+                    self.early = match (self.early, accepted) {
+                        (Early::Offered, true) => Early::Accepted,
+                        (Early::Offered, false) => Early::Refused,
+                        (_, true) => return Err(ALERT_UNEXPECTED),
+                        (other, false) => other,
                     };
                     self.peer_params = Some(params);
                     self.install_one_rtt();
@@ -393,20 +436,24 @@ impl FakeCrypto {
                     if level != Level::Initial || typ != TYPE_CLIENT_HELLO {
                         return Err(ALERT_UNEXPECTED);
                     }
-                    let (random, params) = match parse_client_hello(body) {
+                    let (random, params, early) = match parse_client_hello(body) {
                         Some(pair) => pair,
                         None => return Err(ALERT_UNEXPECTED),
                     };
                     self.client_random = random;
                     self.peer_params = Some(params);
                     self.derive_hello();
-                    self.pending.push_back((
-                        Level::Initial,
-                        make_server_hello(&self.server_random, self.server_hello_len),
-                    ));
-                    self.pending
-                        .push_back((Level::Handshake, make_server_flight(&self.params)));
                     self.stage = 1;
+                    if early && self.takes_early {
+                        let mut id = [0; 32];
+                        id.copy_from_slice(&self.client_random);
+                        self.early = Early::Asked(id);
+                        return Ok(());
+                    }
+                    if early {
+                        self.early = Early::Refused;
+                    }
+                    self.answer();
                     Ok(())
                 }
                 1 => {
@@ -530,6 +577,7 @@ impl Crypto for FakeCrypto {
         }
         let mut buf = match level {
             Level::Initial => std::mem::take(&mut self.buf_initial),
+            Level::ZeroRtt => return Err(ALERT_UNEXPECTED),
             Level::Handshake => std::mem::take(&mut self.buf_handshake),
             Level::OneRtt => std::mem::take(&mut self.buf_one_rtt),
         };
@@ -556,7 +604,7 @@ impl Crypto for FakeCrypto {
             }
         }
         match level {
-            Level::Initial => self.buf_initial = buf,
+            Level::Initial | Level::ZeroRtt => self.buf_initial = buf,
             Level::Handshake => self.buf_handshake = buf,
             Level::OneRtt => self.buf_one_rtt = buf,
         }
@@ -587,9 +635,27 @@ impl Crypto for FakeCrypto {
         self.peer_params.clone()
     }
 
+    fn early(&self) -> Early {
+        self.early
+    }
+
+    fn decide_early(&mut self, first: bool) -> Result<(), u64> {
+        if let Early::Asked(_) = self.early {
+            self.early = if first { Early::Accepted } else { Early::Refused };
+            self.early_key = first.then(|| early_key(&self.client_random));
+            self.answer();
+        }
+        Ok(())
+    }
+
+    fn early_params(&self) -> Option<Vec<u8>> {
+        self.early_params.clone()
+    }
+
     fn ready(&self, level: Level) -> bool {
         match level {
             Level::Initial => self.initial.is_some(),
+            Level::ZeroRtt => self.early_key.is_some(),
             Level::Handshake => self.handshake.is_some(),
             Level::OneRtt => self.one_rtt.is_some(),
         }
@@ -622,6 +688,7 @@ impl Crypto for FakeCrypto {
     fn discard(&mut self, level: Level) {
         match level {
             Level::Initial => self.initial = None,
+            Level::ZeroRtt => self.early_key = None,
             Level::Handshake => self.handshake = None,
             Level::OneRtt => self.one_rtt = None,
         }
@@ -655,6 +722,10 @@ impl Crypto for FakeCrypto {
             Level::Initial => match &self.initial {
                 Some(k) => k.local,
                 None => return false,
+            },
+            Level::ZeroRtt => match (self.side, self.early_key) {
+                (Side::Client, Some(k)) => k,
+                _ => return false,
             },
             Level::Handshake => match &self.handshake {
                 Some(k) => k.local,
@@ -746,6 +817,11 @@ impl Crypto for FakeCrypto {
                     return None;
                 }
             }
+            Level::ZeroRtt => {
+                if self.side == Side::Client || self.early_key.is_none() {
+                    return None;
+                }
+            }
             Level::Handshake => {
                 if self.handshake.is_none() {
                     return None;
@@ -787,6 +863,7 @@ impl Crypto for FakeCrypto {
                 };
                 try_open(key, path, pn, header_end, first, packet)
             }
+            Level::ZeroRtt => try_open(self.early_key?, path, pn, header_end, first, packet),
             Level::Handshake => {
                 let key = match &self.handshake {
                     Some(k) => k.remote,

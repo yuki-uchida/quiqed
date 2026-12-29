@@ -13,6 +13,7 @@ mod engine {
     mod connection_send;
     pub mod core;
     pub mod crypto;
+    pub mod early;
     pub mod encode;
     pub mod fake_crypto;
     pub mod frames;
@@ -23,24 +24,28 @@ mod engine {
     pub mod ranges;
     pub mod recovery;
     pub mod retry;
+    pub mod seen;
     pub mod stream;
     pub mod streams;
 }
 mod net;
 
 use crate::engine::cids::LocalIds;
-use crate::engine::connection::{Close, Config, Event, PathError, Reason};
+use crate::engine::connection::{Close, Config, Event, Ids, PathError, Reason};
 use crate::engine::connection_net::{pattern, Rng};
 use crate::engine::crypto::{Crypto, Level, Side};
+use crate::engine::early::remembered;
 use crate::engine::fake_crypto::FakeCrypto;
 use crate::engine::packet;
+use crate::engine::params;
 use crate::engine::retry;
+use crate::engine::seen::Seen;
 use crate::engine::streams::{Dir, Read, StreamEvent};
 use crate::net::endpoint::{
     Address, Attempt, Endpoint, Handle, MAX_ATTEMPTS, MAX_ATTEMPT_BYTES, MAX_ATTEMPT_DATAGRAMS,
     MAX_REPLIES,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const SERVER: usize = 0;
 const SECOND: u64 = 1_000_000;
@@ -57,6 +62,12 @@ fn server_endpoint() -> Endpoint<FakeCrypto> {
     let mut server = Endpoint::new(Some(config()));
     server.token_key = Some([7; 32]);
     server
+}
+
+// The client remembers a server like ours.
+fn offer_early(crypto: &mut FakeCrypto) {
+    let ids = Ids { local: vec![1; 8], original: vec![2; 8], retry: None, peer: None };
+    crypto.offer_early(remembered(&params::encode(&config().params_for(Side::Server, &ids))).unwrap());
 }
 
 fn address(node: usize, socket: u32) -> Address {
@@ -145,6 +156,19 @@ struct Node {
     attempts: usize,
 }
 
+impl Node {
+    // A client opens its streams.
+    fn ask(&mut self, handle: Handle, node: usize) {
+        let conn = self.endpoint.connection(handle).unwrap();
+        let talk = self.talks.get_mut(&handle.0).unwrap();
+        for i in 0..self.streams {
+            let id = conn.streams().open(Dir::Bi).expect("a stream");
+            let data = pattern(handle.0 * 31 + i as u64 + node as u64 * 977, self.size);
+            talk.flows.insert(id, Flow::new(data));
+        }
+    }
+}
+
 struct Flight {
     to: usize,
     socket: u32,
@@ -170,6 +194,11 @@ struct Sim {
     // The first datagrams that arrived, for the check of damaged ones.
     captured: Vec<(usize, u32, Address, Vec<u8>)>,
     server_bytes: u64,
+    // Clients offer early data, and the server takes it.
+    early: (bool, bool),
+    // The connections that had some, by what stands for their ClientHello.
+    taken: BTreeSet<Vec<u8>>,
+    refused: usize,
     // Steps since the time last moved.
     stuck: u32,
 }
@@ -191,6 +220,9 @@ impl Sim {
             nat: None,
             captured: Vec::new(),
             server_bytes: 0,
+            early: (false, false),
+            taken: BTreeSet::new(),
+            refused: 0,
             stuck: 0,
         };
         sim.add(true, 0, 0);
@@ -224,18 +256,24 @@ impl Sim {
         let original = self.cid();
         self.seeds += 1;
         let start = Endpoint::<FakeCrypto>::prepare(&config(), local, original);
-        let crypto = FakeCrypto::new(
+        let mut crypto = FakeCrypto::new(
             Side::Client,
             start.params.clone(),
             &start.original,
             self.seeds,
         );
+        if self.early.0 {
+            offer_early(&mut crypto);
+        }
         let now = self.now;
         let n = &mut self.nodes[node];
         let handle = n
             .endpoint
             .connect(config(), start, crypto, 0, address(SERVER, 0), now);
         n.talks.insert(handle.0, Talk::new());
+        if self.early.0 {
+            n.ask(handle, node);
+        }
         handle
     }
 
@@ -261,12 +299,13 @@ impl Sim {
                 if n.policy == Policy::Ignore {
                     continue;
                 }
-                let crypto = FakeCrypto::new(
+                let mut crypto = FakeCrypto::new(
                     Side::Server,
                     attempt.params.clone(),
                     &attempt.original,
                     seed,
                 );
+                crypto.takes_early = self.early.1;
                 if n.policy == Policy::Refuse {
                     n.endpoint.refuse(attempt, crypto, now);
                 } else {
@@ -284,15 +323,19 @@ impl Sim {
             match event {
                 Event::Connected => {
                     talk.connected = true;
-                    if !n.server {
-                        let conn = n.endpoint.connection(handle).unwrap();
-                        for i in 0..n.streams {
-                            let id = conn.streams().open(Dir::Bi).expect("a stream");
-                            let data =
-                                pattern(handle.0 * 31 + i as u64 + node as u64 * 977, n.size);
-                            talk.flows.insert(id, Flow::new(data));
-                        }
+                    if !n.server && talk.flows.is_empty() {
+                        n.ask(handle, node);
                     }
+                }
+                Event::Early => {
+                    assert!(!talk.connected);
+                    let conn = n.endpoint.connection(handle).unwrap();
+                    assert!(self.taken.insert(conn.tls.client_random.clone()), "the same early data twice");
+                }
+                Event::EarlyRefused => {
+                    assert!(!talk.connected);
+                    talk.flows.clear();
+                    self.refused += 1;
                 }
                 Event::Closed(reason) => talk.reason = Some(reason),
                 Event::Drained => {
@@ -315,6 +358,7 @@ impl Sim {
                 }
                 _ => {}
             }
+            let talk = n.talks.get_mut(&handle.0).unwrap();
             let conn = match n.endpoint.connection(handle) {
                 Some(conn) => conn,
                 None => continue,
@@ -556,6 +600,92 @@ fn many_clients() {
 }
 
 // A connection that has much to send does not keep another one waiting.
+fn early_data() {
+    for (takes, seed) in [(true, 12), (false, 13)] {
+        let mut sim = Sim::new(seed);
+        sim.early = (true, takes);
+        sim.loss = 20;
+        for _ in 0..50 {
+            let client = sim.add(false, 2, 5_000);
+            sim.connect(client);
+        }
+        assert!(sim.run(60, Sim::transferred));
+        assert!(sim.taken.len() == if takes { 50 } else { 0 });
+        assert!(sim.refused == if takes { 0 } else { 50 });
+        sim.finish();
+    }
+}
+
+// Somebody keeps the first datagrams of a client and sends them again, from another address, once the server has
+// forgotten the connection.
+fn replayed() {
+    let (mut c, _) = asked();
+    let start = Endpoint::<FakeCrypto>::prepare(&config(), c.local.clone(), c.original.clone());
+    let mut crypto = FakeCrypto::new(Side::Client, start.params.clone(), &start.original, 3);
+    offer_early(&mut crypto);
+    c.client = Endpoint::new(None);
+    c.handle = c.client.connect(config(), start, crypto, 0, address(SERVER, 0), 0);
+    let conn = c.client.connection(c.handle).unwrap();
+    let id = conn.streams().open(Dir::Bi).unwrap();
+    assert!(conn.streams().write(id, b"pay") == Ok(3));
+    let mut sent = Vec::new();
+    let mut out = Vec::new();
+    while c.client.transmit(0, &mut out).is_some() {
+        sent.push(out.clone());
+    }
+    assert!(sent.len() == 2);
+    let mut server = server_endpoint();
+    let mut other = server_endpoint();
+    let mut serve = |server: &mut Endpoint<FakeCrypto>, now: u64, from: usize| {
+        for datagram in &sent {
+            server.receive(now, 0, address(from, 0), &mut datagram.clone());
+        }
+        let attempt = server.incoming(vec![5; 8]).unwrap();
+        let mut crypto = FakeCrypto::new(Side::Server, attempt.params.clone(), &attempt.original, 2);
+        crypto.takes_early = true;
+        let handle = server.accept(attempt, crypto, now);
+        let mut paid = 0;
+        while let Some((_, event)) = server.event() {
+            if let Event::Stream(StreamEvent::Opened(_)) = event {
+                paid += 1;
+            }
+        }
+        server.connection(handle).unwrap().close(now, 0, b"");
+        let mut out = Vec::new();
+        while server.len() > 0 {
+            while server.transmit(now, &mut out).is_some() {}
+            let at = server.timeout().unwrap();
+            server.on_timeout(at);
+            while server.event().is_some() {}
+        }
+        paid
+    };
+    assert!(serve(&mut server, 0, 1) == 1);
+    assert!(serve(&mut server, SECOND, 1) == 0);
+    assert!(serve(&mut server, 20 * SECOND, 2) == 0);
+    // What another server saw nobody knows here: it does not share the key of the tickets, or takes no early data.
+    assert!(serve(&mut other, SECOND, 1) == 1);
+}
+
+fn seen() {
+    let id = |part: u8, n: u32| {
+        let mut id = [0; 32];
+        id[0] = part;
+        id[28..].copy_from_slice(&n.to_be_bytes());
+        id
+    };
+    let mut seen = Seen::new();
+    assert!(seen.first(&id(1, 1), 0) && !seen.first(&id(1, 1), 0) && seen.first(&id(1, 2), 5));
+    assert!(!seen.first(&id(1, 1), 21 * SECOND - 1) && seen.first(&id(1, 1), 21 * SECOND));
+    // A question does not make it last longer, and with no room everything is refused, not forgotten.
+    let mut seen = Seen::new();
+    for n in 0..512 {
+        assert!(seen.first(&id(7, n), n as u64));
+    }
+    assert!(!seen.first(&id(7, 512), 1000) && !seen.first(&id(7, 0), 1000) && seen.first(&id(8, 0), 1000));
+    assert!(seen.first(&id(7, 512), 21 * SECOND) && !seen.first(&id(7, 513), 21 * SECOND));
+}
+
 fn turns() {
     let mut sim = Sim::new(2);
     let a = sim.add(false, 0, 0);
@@ -1525,6 +1655,7 @@ fn anything(seed: u64) {
     sim.jitter = r.range(20_000);
     sim.loss = r.range(150);
     sim.dup = r.range(100);
+    sim.early = (seed % 2 == 0, seed % 8 != 0);
     let mut handles = Vec::new();
     for _ in 0..1 + r.range(3) {
         let node = sim.add(false, 1 + r.range(2) as usize, 1 + r.range(100_000) as usize);
@@ -1625,6 +1756,9 @@ fn main() {
     forged_retry();
     long_first_flight();
     retried();
+    early_data();
+    replayed();
+    seen();
     damaged();
     own_timers();
     for seed in 1..=SEEDS {

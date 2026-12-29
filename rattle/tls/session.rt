@@ -7,7 +7,7 @@ use super::retry;
 use super::server::Server;
 use super::signature::{Random, SigningKey};
 use super::x509::{Name, Trust};
-use crate::engine::crypto::{Crypto, Level, Opened, Side};
+use crate::engine::crypto::{Crypto, Early, Level, Opened, Side};
 use std::collections::VecDeque;
 
 pub struct ClientConfig {
@@ -19,6 +19,8 @@ pub struct ClientConfig {
     pub now: u64,
     /// One of an earlier connection to this server, and the milliseconds since it came.
     pub session: Option<(Session, u64)>,
+    /// Whether to send early data with it, if the server takes any. It may reach the application twice.
+    pub early: bool,
 }
 
 pub struct ServerConfig {
@@ -55,11 +57,15 @@ pub struct Tls<R: Random> {
     failed: Option<u64>,
 }
 
+/// What a step of the handshake gives out at most.
+const STEPS: usize = 5;
+
 fn order(level: Level) -> u8 {
     match level {
         Level::Initial => 0,
-        Level::Handshake => 1,
-        Level::OneRtt => 2,
+        Level::ZeroRtt => 1,
+        Level::Handshake => 2,
+        Level::OneRtt => 3,
     }
 }
 
@@ -157,6 +163,17 @@ impl<R: Random> Tls<R> {
         }
     }
 
+    /// Nothing of a handshake outlives its failure but the keys.
+    fn settle(&mut self, result: Result<(), u64>) -> Result<(), u64> {
+        if let Err(error) = result {
+            self.failed = Some(error);
+            self.handshake.abandon();
+            self.received = Vec::new();
+            self.out.clear();
+        }
+        result
+    }
+
     fn take(&mut self, level: Level, data: &[u8]) -> Result<(), u64> {
         if data.is_empty() {
             return Ok(());
@@ -184,13 +201,16 @@ impl<R: Random> Tls<R> {
             }
             let message = &self.received[at..at + 4 + len];
             // As many as a step gives at most: a list that grew would leave secrets behind.
-            let mut steps = Vec::with_capacity(4);
+            let mut steps = Vec::with_capacity(STEPS);
             match &mut self.handshake {
                 Handshake::Client(client) => client.handle(message, &mut self.random, &mut steps)?,
                 Handshake::Server(server) => server.handle(message, &mut self.random, &mut steps)?,
             }
             at += 4 + len;
             self.apply(steps);
+            if self.early() == Early::Refused {
+                self.protection.discard(Level::ZeroRtt);
+            }
             // No message may follow another across a change of keys (RFC 9001, 4.1.3).
             if self.level() != expected && at < self.received.len() {
                 return Err(PROTOCOL_VIOLATION);
@@ -207,13 +227,7 @@ impl<R: Random> Crypto for Tls<R> {
             return Err(error);
         }
         let result = self.take(level, data);
-        if let Err(error) = result {
-            self.failed = Some(error);
-            self.handshake.abandon();
-            self.received = Vec::new();
-            self.out.clear();
-        }
-        result
+        self.settle(result)
     }
 
     fn write(&mut self) -> Option<(Level, Vec<u8>)> {
@@ -235,6 +249,34 @@ impl<R: Random> Crypto for Tls<R> {
         match &self.handshake {
             Handshake::Client(client) => client.peer_params.clone(),
             Handshake::Server(server) => server.peer_params.clone(),
+        }
+    }
+
+    fn early(&self) -> Early {
+        match &self.handshake {
+            _ if self.failed.is_some() => Early::None,
+            Handshake::Client(client) => client.early,
+            Handshake::Server(server) => server.early,
+        }
+    }
+
+    fn decide_early(&mut self, first: bool) -> Result<(), u64> {
+        if let Some(error) = self.failed {
+            return Err(error);
+        }
+        let mut steps = Vec::with_capacity(STEPS);
+        let result = match &mut self.handshake {
+            Handshake::Client(_) => Ok(()),
+            Handshake::Server(server) => server.decide_early(first, &mut self.random, &mut steps),
+        };
+        self.apply(steps);
+        self.settle(result)
+    }
+
+    fn early_params(&self) -> Option<Vec<u8>> {
+        match &self.handshake {
+            Handshake::Client(client) => client.assumed.as_ref().map(|(_, early)| early.params.clone()),
+            Handshake::Server(_) => None,
         }
     }
 

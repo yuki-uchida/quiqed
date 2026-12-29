@@ -1,8 +1,8 @@
 #![dialect(Rust)]
 // The program of docs/endpoint.md that the interoperability runner starts: the whole library over UDP.
 //
-//   peer server 127.0.0.1:0 CERTIFICATE.der[,ISSUER.der...] KEY.der [--paths N] [--retry]
-//   peer client 127.0.0.1:PORT NAME ROOT.der STREAMS SIZE [--local ADDRESS]... [--times N] [--resume]
+//   peer server 127.0.0.1:0 CERTIFICATE.der[,ISSUER.der...] KEY.der [--paths N] [--retry] [--early | --early-refused]
+//   peer client 127.0.0.1:PORT NAME ROOT.der STREAMS SIZE [--local ADDRESS]... [--times N] [--resume | --early | --early-refused]
 
 mod crypto;
 mod engine;
@@ -16,6 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::engine::connection::{Config, Event, PathError, Reason};
+use crate::engine::crypto::{Crypto, Early};
 use crate::engine::streams::{Dir, Read, StreamEvent};
 use crate::net::endpoint::{Address, Endpoint, Handle};
 use crate::net::random;
@@ -141,7 +142,7 @@ fn since_1970() -> Result<Duration, String> {
     SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "the clock is before 1970".to_string())
 }
 
-fn server(listen: &str, certificates: &str, key: &str, paths: u32, retry: bool) -> Result<(), String> {
+fn server(listen: &str, certificates: &str, key: &str, paths: u32, retry: bool, early: Option<Wish>) -> Result<(), String> {
     let chain = certificates
         .split(',')
         .map(read_file)
@@ -149,11 +150,15 @@ fn server(listen: &str, certificates: &str, key: &str, paths: u32, retry: bool) 
     let key = SigningKey::from_pkcs8(&read_file(key)?).ok_or_else(|| format!("{key}: no key that can sign"))?;
     let mut ticket_key = [0; 32];
     random::fill(&mut ticket_key);
+    // The clock of the tickets goes on from here, whatever becomes of the system's.
+    let (began, start) = (since_1970()?.as_millis() as u64, Instant::now());
+    // As if this server had started after it gave its tickets, it takes no early data that comes with them.
+    let since = |wish| if wish == Wish::Refused { u64::MAX } else { began };
     let mut tls = ServerConfig {
         chain,
         key,
         alpn: vec![ALPN.to_vec()],
-        tickets: Some(Tickets { key: ticket_key, now: 0 }),
+        tickets: Some(Tickets { key: ticket_key, now: began, early: early.map(since) }),
     };
     let mut config = Config::new();
     config.max_paths = paths;
@@ -186,7 +191,7 @@ fn server(listen: &str, certificates: &str, key: &str, paths: u32, retry: bool) 
                 None => continue,
             };
             if let Some(tickets) = &mut tls.tickets {
-                tickets.now = since_1970()?.as_millis() as u64;
+                tickets.now = began + start.elapsed().as_millis() as u64;
             }
             let session = Tls::server(&tls, attempt.params.clone(), &attempt.original, OsRandom);
             endpoint.accept(attempt, session, now);
@@ -231,6 +236,16 @@ struct Request<'a> {
     times: usize,
     // From the second connection on, the ticket of the one before has to do for the certificate.
     resume: bool,
+    // And the requests go out before the server has answered.
+    early: Option<Wish>,
+}
+
+// What has to become of early data.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wish {
+    Accepted,
+    // The client says that its ticket is an hour older than it is. A server takes that for a repetition.
+    Refused,
 }
 
 fn client(wanted: &Request<'_>) -> Result<(), String> {
@@ -245,6 +260,7 @@ fn client(wanted: &Request<'_>) -> Result<(), String> {
         alpn: vec![ALPN.to_vec()],
         now: since_1970()?.as_secs(),
         session: None,
+        early: wanted.early.is_some(),
     };
     let mut driver: Driver<Tls<OsRandom>> = Driver::new(Endpoint::new(None));
     // Socket 0 carries the first path, socket `i` the path from the i-th --local.
@@ -261,7 +277,9 @@ fn client(wanted: &Request<'_>) -> Result<(), String> {
         if wanted.resume {
             let session = session.ok_or("the server gave no ticket")?;
             // Counted from the start of the connection, so a little more than the ticket's real age.
-            tls.session = Some((session, came.elapsed().as_millis() as u64));
+            let age = came.elapsed().as_millis() as u64;
+            let wrong = if wanted.early == Some(Wish::Refused) { 3_600_000 } else { 0 };
+            tls.session = Some((session, age + wrong));
         }
     }
     println!("ok {} {}", wanted.times * wanted.streams * wanted.size, start.elapsed().as_millis());
@@ -286,14 +304,28 @@ fn fetch(wanted: &Request<'_>, tls: &ClientConfig, block: &[u8], driver: &mut Dr
     let mut finished = 0;
     let mut downloads: Vec<Download> = Vec::new();
     let mut buffer = vec![0u8; READ];
+    let offers = |driver: &mut Driver<Tls<OsRandom>>| {
+        driver.endpoint().connection(handle).map_or(false, |conn| conn.tls.early() == Early::Offered)
+    };
+    let mut early = offers(driver);
+    if tls.session.is_some() && tls.early && !early {
+        return Err("the ticket allows no early data".to_string());
+    }
     while finished < wanted.streams {
-        step(driver)?;
+        // Early data goes out with the first datagrams.
+        if requested > 0 || !early {
+            step(driver)?;
+        }
         let now = driver.now();
         let endpoint = driver.endpoint();
         while let Some((from, event)) = endpoint.event() {
             match event {
                 _ if from != handle => {}
                 Event::Connected => connected = true,
+                Event::EarlyRefused => {
+                    downloads.clear();
+                    (early, requested, finished) = (false, 0, 0);
+                }
                 // As many as the server allows: what it does not, the other paths carry.
                 Event::PathAvailable if asked < wanted.locals.len() => {
                     match endpoint.open_path(now, handle, asked as u32 + 1, server) {
@@ -310,15 +342,19 @@ fn fetch(wanted: &Request<'_>, tls: &ClientConfig, block: &[u8], driver: &mut Dr
                 _ => {}
             }
         }
-        if !connected {
+        if !connected && !early {
             continue;
         }
         let conn = match endpoint.connection(handle) {
             Some(conn) => conn,
             None => return Err("the connection is gone".to_string()),
         };
-        if tls.session.is_some() && !conn.tls.resumed() {
+        if connected && tls.session.is_some() && !conn.tls.resumed() {
             return Err("the server did not resume".to_string());
+        }
+        let hoped = if wanted.early == Some(Wish::Refused) { Early::Refused } else { Early::Accepted };
+        if connected && tls.session.is_some() && tls.early && conn.tls.early() != hoped {
+            return Err(format!("early data: {:?}", conn.tls.early()));
         }
         let streams = conn.streams();
         while requested < wanted.streams {
@@ -375,6 +411,11 @@ fn run(args: &[&str]) -> Result<(), String> {
     let usage = || "wrong arguments, see docs/endpoint.md".to_string();
     match args {
         ["server", listen, certificates, key, options @ ..] => {
+            let (early, options) = match options {
+                [options @ .., "--early"] => (Some(Wish::Accepted), options),
+                [options @ .., "--early-refused"] => (Some(Wish::Refused), options),
+                _ => (None, options),
+            };
             let (retry, options) = match options {
                 [options @ .., "--retry"] => (true, options),
                 _ => (false, options),
@@ -384,12 +425,14 @@ fn run(args: &[&str]) -> Result<(), String> {
                 ["--paths", n] => number(n)? as u32,
                 _ => return Err(usage()),
             };
-            server(listen, certificates, key, paths, retry)
+            server(listen, certificates, key, paths, retry, early)
         }
         ["client", address, name, root, streams, size, options @ ..] => {
-            let (resume, options) = match options {
-                [options @ .., "--resume"] => (true, options),
-                _ => (false, options),
+            let (resume, early, options) = match options {
+                [options @ .., "--resume"] => (true, None, options),
+                [options @ .., "--early"] => (true, Some(Wish::Accepted), options),
+                [options @ .., "--early-refused"] => (true, Some(Wish::Refused), options),
+                _ => (false, None, options),
             };
             let mut locals = Vec::new();
             let mut times = 1;
@@ -409,6 +452,7 @@ fn run(args: &[&str]) -> Result<(), String> {
                 locals,
                 times,
                 resume,
+                early,
             })
         }
         _ => Err(usage()),

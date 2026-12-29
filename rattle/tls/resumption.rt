@@ -5,6 +5,7 @@ use crate::crypto::chacha::ChaCha20Poly1305;
 use crate::crypto::constant_time::wipe;
 use crate::crypto::hash::{Alg, Digest, Hasher};
 use crate::crypto::hkdf;
+use crate::engine::early::remembered;
 
 /// How long a server takes its tickets, in seconds.
 pub const LIFETIME: u32 = 86_400;
@@ -25,14 +26,27 @@ pub struct Session {
     pub lifetime: u32,
     /// The certificates that the server showed. They are judged again before every use.
     pub chain: Vec<Vec<u8>>,
+    /// If the server takes early data, what it relies on.
+    pub early: Option<EarlySession>,
+}
+
+/// What the client assumes when it sends early data (docs/early-data.md).
+#[derive(Clone)]
+pub struct EarlySession {
+    pub alpn: Vec<u8>,
+    /// The server's transport parameters, as `remembered` gives them.
+    pub params: Vec<u8>,
 }
 
 /// What a server seals its tickets with. All servers that share the key take each other's tickets.
 #[derive(Clone)]
 pub struct Tickets {
     pub key: [u8; 32],
-    /// Milliseconds since 1970.
+    /// Milliseconds since 1970, from a clock that is never set back.
     pub now: u64,
+    /// Early data is taken with tickets from this time on, when the endpoint began to remember what it took.
+    /// Without it none is taken.
+    pub early: Option<u64>,
 }
 
 impl Drop for Tickets {
@@ -48,6 +62,20 @@ pub struct Content {
     pub issued: u64,
     pub age_add: u32,
     pub secret: Box<Secret>,
+    /// If early data may come with it, the `terms` it relies on.
+    pub terms: Option<[u8; 32]>,
+}
+
+/// What early data relies on besides the PSK: the protocol, and what the client may send. None for parameters
+/// that nobody can read.
+pub fn terms(alpn: &[u8], params: &[u8]) -> Option<[u8; 32]> {
+    let mut hash = Hasher::new(Alg::Sha256);
+    hash.update(&[alpn.len() as u8]);
+    hash.update(alpn);
+    hash.update(&remembered(params)?);
+    let mut out = [0; 32];
+    out.copy_from_slice(hash.finish().as_slice());
+    Some(out)
 }
 
 const FORM: u8 = 1;
@@ -70,13 +98,16 @@ fn cipher(key: &[u8; 32], salt: &[u8]) -> Option<(ChaCha20Poly1305, [u8; 12])> {
 pub fn seal(key: &[u8; 32], salt: &[u8; SALT], content: &Content) -> Option<Vec<u8>> {
     let (cipher, nonce) = cipher(key, salt)?;
     // At its full length: a list that grew would leave the PSK behind.
-    let mut out = Vec::with_capacity(SALT + HEAD + 64 + TAG);
+    let mut out = Vec::with_capacity(SALT + HEAD + 64 + 32 + TAG);
     out.extend_from_slice(salt);
     out.push(FORM);
     out.extend_from_slice(&content.suite.code().to_be_bytes());
     out.extend_from_slice(&content.issued.to_be_bytes());
     out.extend_from_slice(&content.age_add.to_be_bytes());
     out.extend_from_slice(content.secret.as_slice());
+    if let Some(terms) = &content.terms {
+        out.extend_from_slice(terms);
+    }
     let tag = cipher.seal(&nonce, &[], &mut out[SALT..]);
     out.extend_from_slice(&tag);
     Some(out)
@@ -97,9 +128,14 @@ pub fn open(key: &[u8; 32], ticket: &[u8]) -> Option<Content> {
 }
 
 fn read(data: &[u8]) -> Option<Content> {
-    let (head, psk) = data.split_at_checked(HEAD)?;
+    let (head, rest) = data.split_at_checked(HEAD)?;
     let suite = Suite::from_code(u16::from_be_bytes([head[1], head[2]]))?;
-    if head[0] != FORM || psk.len() != suite.hash().len() {
+    let (psk, rest) = rest.split_at_checked(suite.hash().len())?;
+    let terms = match rest.len() {
+        0 => None,
+        _ => Some(rest.try_into().ok()?),
+    };
+    if head[0] != FORM {
         return None;
     }
     let mut issued = [0; 8];
@@ -109,12 +145,15 @@ fn read(data: &[u8]) -> Option<Content> {
         issued: u64::from_be_bytes(issued),
         age_add: u32::from_be_bytes([head[11], head[12], head[13], head[14]]),
         secret: Box::new(Secret::new(Digest::from_slice(psk)?)),
+        terms,
     })
 }
 
 /// The content of `pre_shared_key` in a ClientHello, whose form `messages` has checked.
 pub struct Offer<'a> {
     pub identities: Vec<&'a [u8]>,
+    /// The obfuscated age of each.
+    pub ages: Vec<u32>,
     pub binders: Vec<&'a [u8]>,
     /// Bytes of the list of binders with its length: the end of the ClientHello that the binders leave out.
     pub tail: usize,
@@ -129,11 +168,13 @@ impl<'a> Offer<'a> {
         let end = 2 + length(data, 0);
         let mut at = 2;
         let mut identities = Vec::new();
+        let mut ages = Vec::new();
         while at < end {
             let len = length(data, at);
-            identities.push(&data[at + 2..at + 2 + len]);
-            // The age behind it matters for early data only.
-            at += 2 + len + 4;
+            at += 2 + len;
+            identities.push(&data[at - len..at]);
+            ages.push(u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]));
+            at += 4;
         }
         let tail = data.len() - end;
         at = end + 2;
@@ -143,7 +184,7 @@ impl<'a> Offer<'a> {
             binders.push(&data[at + 1..at + 1 + len]);
             at += 1 + len;
         }
-        Offer { identities, binders, tail }
+        Offer { identities, ages, binders, tail }
     }
 }
 

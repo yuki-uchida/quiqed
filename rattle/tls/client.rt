@@ -1,17 +1,18 @@
 //! The handshake of a client (RFC 8446, sections 2 and 4), and what both sides share of one: the
 //! key exchange, what a side offers and what a step gives out.
 use super::messages::*;
-use super::resumption::{self, Session, LONGEST, MAX_TICKET};
+use super::resumption::{self, EarlySession, Session, LONGEST, MAX_TICKET};
 use super::schedule::{self, Schedule, Secret, Secrets, Suite};
 use super::session::ClientConfig;
 use super::signature::{self, PublicKey, Random};
 use super::x509::{self, Name, Trust};
 use crate::crypto::constant_time::{equal, wipe};
 use crate::crypto::curve25519::{x25519, x25519_public};
-use crate::crypto::hash::{Alg, Hasher};
+use crate::crypto::hash::{digest, Alg, Hasher};
 use crate::crypto::mlkem::{encaps, DecapsKey, Size};
 use crate::crypto::nist_curves::{ecdh, public, Curve};
-use crate::engine::crypto::Level;
+use crate::engine::crypto::{Early, Level};
+use crate::engine::early::remembered;
 use std::collections::VecDeque;
 
 pub const X25519MLKEM768: u16 = 0x11ec;
@@ -227,6 +228,9 @@ pub struct Client {
     /// What the ClientHello offers to resume, until the server has answered.
     session: Option<Session>,
     pub resumed: bool,
+    pub early: Early,
+    /// What early data assumes, if it was offered: the suite and the rest.
+    pub assumed: Option<(Suite, EarlySession)>,
     /// The server's certificates, in this connection or in the one that it resumes.
     chain: Vec<Vec<u8>>,
     /// What the secrets of the tickets come from.
@@ -298,6 +302,14 @@ fn resumable(config: &ClientConfig, choices: &Choices) -> Option<(Session, Exten
     good.then(|| (session.clone(), Extension::Other(PRE_SHARED_KEY, resumption::offer(session, *age))))
 }
 
+/// What early data with this session relies on, if the application wants to send any and this client can: with
+/// the very suite of the session, and a protocol that it offers again.
+fn assumed(config: &ClientConfig, choices: &Choices, session: &Session) -> Option<(Suite, EarlySession)> {
+    let early = session.early.as_ref()?;
+    let fits = config.early && choices.suites.contains(&session.suite) && config.alpn.contains(&early.alpn);
+    fits.then(|| (session.suite, early.clone()))
+}
+
 impl Client {
     pub fn new<R: Random>(
         config: &ClientConfig,
@@ -319,10 +331,24 @@ impl Client {
             let bytes = encode(&Message::ClientHello(hello.clone()));
             return Client::start(config, hello, bytes, shares, None, out);
         };
+        let assumed = assumed(config, choices, &session);
+        if assumed.is_some() {
+            hello.extensions.push(Extension::Other(EARLY_DATA, Vec::new()));
+        }
         hello.extensions.push(offer);
         let mut bytes = encode(&Message::ClientHello(hello.clone()));
-        resumption::bind(&session, &Hasher::new(session.suite.hash()), &mut bytes);
-        Client::start(config, hello, bytes, shares, Some(session), out)
+        let (alg, suite) = (session.suite.hash(), session.suite);
+        resumption::bind(&session, &Hasher::new(alg), &mut bytes);
+        let secret = assumed.as_ref().map(|_| {
+            Schedule::resuming(alg, session.secret.as_slice()).early(digest(alg, &bytes).as_slice())
+        });
+        let mut client = Client::start(config, hello, bytes, shares, Some(session), out);
+        if let Some(secret) = secret {
+            out.push(Output::Keys(Level::ZeroRtt, suite, Secrets { client: secret.clone(), server: secret }));
+            client.early = Early::Offered;
+            client.assumed = assumed;
+        }
+        client
     }
 
     /// With a ClientHello that was made elsewhere, as those of the traces of RFC 8448.
@@ -368,6 +394,8 @@ impl Client {
             requested: false,
             session,
             resumed: false,
+            early: Early::None,
+            assumed: None,
             chain: Vec::new(),
             resumption: None,
             sessions: VecDeque::new(),
@@ -556,6 +584,11 @@ impl Client {
         let mut next = self.hello.clone();
         // Stays the last one, or goes with a suite whose hash is another (RFC 8446, 4.1.4).
         let mut offer = next.extensions.pop_if(|last| last.kind() == PRE_SHARED_KEY);
+        // No early data after a HelloRetryRequest (4.2.10).
+        if self.early == Early::Offered {
+            next.extensions.retain(|extension| extension.kind() != EARLY_DATA);
+            self.early = Early::Refused;
+        }
         if self.session.as_ref().map_or(false, |session| session.suite.hash() != suite.hash()) {
             offer = None;
             self.session = None;
@@ -603,8 +636,15 @@ impl Client {
         if list.iter().any(|extension| !self.offered(extension.kind())) {
             return Err(UNSUPPORTED_EXTENSION);
         }
+        let mut accepted = false;
         for extension in list {
             match extension {
+                Extension::Other(EARLY_DATA, data) => {
+                    if !data.is_empty() {
+                        return Err(DECODE_ERROR);
+                    }
+                    accepted = true;
+                }
                 Extension::Alpn(mut names) => {
                     if names.len() != 1 {
                         return Err(ILLEGAL_PARAMETER);
@@ -629,6 +669,16 @@ impl Client {
         }
         if self.peer_params.is_none() {
             return Err(MISSING_EXTENSION);
+        }
+        if accepted {
+            // Nothing that the early data assumes may have changed (RFC 8446, 4.2.10).
+            let holds = |(suite, early): &(Suite, EarlySession)| *suite == self.suite && Some(&early.alpn) == self.alpn.as_ref();
+            if !self.resumed || !self.assumed.as_ref().map_or(false, holds) {
+                return Err(ILLEGAL_PARAMETER);
+            }
+            self.early = Early::Accepted;
+        } else if self.early == Early::Offered {
+            self.early = Early::Refused;
         }
         self.transcript.update(bytes);
         // A server that resumes has nothing more to show (RFC 8446, 2.2 and 4.3.2).
@@ -740,8 +790,10 @@ impl Client {
 
     /// Makes a session of a ticket, for the application to keep.
     fn ticket(&mut self, ticket: Ticket) -> Result<(), u64> {
+        let mut takes_early = false;
         for extension in &ticket.extensions {
             if let Extension::Other(EARLY_DATA, size) = extension {
+                takes_early = true;
                 // RFC 9001, 4.6.1.
                 if size.iter().any(|byte| *byte != 0xff) {
                     return Err(PROTOCOL_VIOLATION);
@@ -750,6 +802,10 @@ impl Client {
         }
         if ticket.lifetime == 0 || ticket.ticket.len() > MAX_TICKET {
             return Ok(());
+        }
+        let mut early = None;
+        if let (true, Some(alpn), Some(params)) = (takes_early, &self.alpn, &self.peer_params) {
+            early = remembered(params).map(|params| EarlySession { alpn: alpn.clone(), params });
         }
         let resumption = self.resumption.as_ref().ok_or(INTERNAL_ERROR)?;
         if self.sessions.len() == SESSIONS {
@@ -762,6 +818,7 @@ impl Client {
             age_add: ticket.age_add,
             lifetime: ticket.lifetime,
             chain: self.chain.clone(),
+            early,
         });
         Ok(())
     }
