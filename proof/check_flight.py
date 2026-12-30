@@ -1,4 +1,4 @@
-"""Test Rattle SentPackets<u64> and NewReno against the AnTT Flight model.
+"""Test Rattle SentPackets<u64>, NewReno and CUBIC against the AnTT Flight model.
 
 The AnTT model in proof/src/Flight.antt tracks, for one path (one packet
 number space): next packet number, list of tracked packets (number and size),
@@ -7,18 +7,20 @@ Events are send, probe, skip, ack, lose, congestion, collapse, reroute, and
 discard.
 
 This script transcribes the Flight model in Python and derives the ack window
-growth `g` and the moment of `congestion` independently from the rules of
-RFC 9002 section 7 (slow start, congestion avoidance, recovery period, minimum
-window 2 * mtu, persistent congestion). It runs at least 20,000 deterministic
+growth `g`, the moment of `congestion` and what it leaves of the window
+independently from the rules of RFC 9002 section 7 (slow start, congestion
+avoidance, recovery period, minimum window 2 * mtu, persistent congestion) and,
+for CUBIC, of RFC 9438 section 4, rounded as cubic.rt rounds. For each of the two
+it runs at least 20,000 deterministic
 pseudo-random events across many short runs starting from a fresh state against
-both the Python model and `SentPackets<u64>` + `Congestion` with NewReno from
+both the Python model and `SentPackets<u64>` + `Congestion` from
 rattle/engine/recovery.rt and recovery/, compiled with Rattle, driven the way connection_send.rt,
 connection_receive.rt, and connection.rt drive them:
 - `send`: gated on `in_flight < window`, records in SentPackets and calls on_sent;
 - `probe`: ignores window (RFC 9002 section 7.5);
 - `skip`: advances next packet number without tracking;
 - `ack`: multi-range RangeSet, updates largest/loss_time, calls on_acked with
-  the engine's app-limited check (or rejects Unsent with no state change);
+  the engine's app-limited check and then on_ack (or rejects Unsent with no state change);
 - `detect_lost`: uses an Rtt estimator with times triggering both packet
   threshold and time threshold losses, calls on_lost and on_congestion per
   lost packet with bytes > 0;
@@ -31,7 +33,8 @@ After every event it compares: `in_flight`, `window`, the numbers returned as
 acknowledged or lost (or Unsent error), the numbers still tracked, and
 `next_pn`.
 
-PROVED in proof/src/Flight.antt (for every start and every finite event list):
+PROVED in proof/src/Flight.antt (for every start and every finite event list, for
+any growth and any reduction, so whichever algorithm chooses them):
 - inFlight equals the sum of sizes of tracked packets (no leak);
 - every number occurs at most once across tracked and ghost lists;
 - tracked packets stay tracked until entered into the ghost list;
@@ -41,20 +44,21 @@ PROVED in proof/src/Flight.antt (for every start and every finite event list):
 - send tracks a packet only when inFlight < window, leaving inFlight < window + b.
 
 ONLY TESTED here (NOT proved):
-- that SentPackets<u64> and Congestion with NewReno match the model;
-- the exact RFC 9002 section 7 slow-start/congestion-avoidance growth `g` and
-  recovery-start gating;
+- that SentPackets<u64> and Congestion with NewReno and CUBIC match the model;
+- the exact slow-start/congestion-avoidance growth `g`, the reductions to 1/2 and
+  7/10, and recovery-start gating;
 - RangeSet multi-range decoding, Rtt::loss_delay arithmetic, and u64
   saturation / MAX_PN bounds.
 No number is left unused here (SentPackets::omit is never called), so the packet
 threshold counts plain packet numbers.
 
-`--mutate` breaks a temporary copy of these files in four ways, one
+`--mutate` breaks a temporary copy of these files in five ways, one
 after the other, and succeeds only if every mutation is detected:
   (a) on_lost does not reduce in_flight;
   (b) on_congestion forgets the 2 * mtu floor;
   (c) skip does not use up a packet number;
-  (d) ack drops an unacknowledged packet without returning it.
+  (d) ack drops an unacknowledged packet without returning it;
+  (e) CUBIC halves the window.
 """
 from __future__ import annotations
 
@@ -84,8 +88,9 @@ MAX_PN = 4_611_686_018_427_387_903
 MTU_CHOICES = (1200, 1280, 1452)
 START_CLOCK = 0  # the first packets are younger than the loss delay
 
-RUNS = 100
-OPS_PER_RUN = 220  # 22,000 total events
+ALGORITHMS = ("newreno", "cubic")
+RUNS = 100  # for each of them
+OPS_PER_RUN = 220  # 22,000 events for each of them
 
 OP_RESET = 0
 OP_SEND = 1
@@ -139,7 +144,8 @@ fn print_state(tag: &str, cc: &Congestion, sent: &mut SentPackets<u64>, ret: &[u
 
 fn main() {
     let mut mtu: u64 = 1200;
-    let mut cc = Congestion::new(Algorithm::NewReno, mtu);
+    let mut algorithm = Algorithm::NewReno;
+    let mut cc = Congestion::new(algorithm, mtu);
     let mut sent: SentPackets<u64> = SentPackets::new(__PKT_THRESH__);
     let mut rtt = Rtt::new(100_000);
     rtt.update(100_000, 0);
@@ -161,9 +167,10 @@ fn main() {
         let mut err = false;
 
         if op == 0 {
-            // RESET: a = mtu, b = rtt_us
+            // RESET: a = mtu, b = rtt_us, c = algorithm
             mtu = a;
-            cc = Congestion::new(Algorithm::NewReno, mtu);
+            algorithm = if c == 0 { Algorithm::NewReno } else { Algorithm::Cubic };
+            cc = Congestion::new(algorithm, mtu);
             sent = SentPackets::new(__PKT_THRESH__);
             rtt = Rtt::new(b);
             rtt.update(b, 0);
@@ -208,6 +215,7 @@ fn main() {
                             cc.on_acked(&pkt, limited);
                         }
                     }
+                    cc.on_ack(now, &rtt);
                 }
                 Err(_) => {
                     err = true;
@@ -229,7 +237,7 @@ fn main() {
             cc.on_persistent();
         } else if op == 7 {
             // REROUTE: exact logic of reset_route in connection_send.rt
-            cc = Congestion::new(Algorithm::NewReno, mtu);
+            cc = Congestion::new(algorithm, mtu);
             for pkt in sent.in_flight() {
                 pkt.bytes = 0;
             }
@@ -272,18 +280,79 @@ def loss_delay(rtt_us: int) -> int:
     return max(GRANULARITY, rtt_us + rtt_us // 8)
 
 
+class CubicModel:
+    """RFC 9438 section 4, in bytes and microseconds."""
+
+    def __init__(self) -> None:
+        self.w_max = 0
+        self.cwnd_prior = 0
+        self.epoch: dict[str, int] | None = None
+
+    @staticmethod
+    def _rise(us: int, mtu: int) -> int:
+        # C * t^3 with C = 0.4, by way of millionths of a square and of a cubic second.
+        us = min(us, 260_000_000)
+        return us * us // 10**6 * us // 10**6 * 2 * mtu // 5_000_000
+
+    def _w_cubic(self, us: int, mtu: int) -> int:
+        assert self.epoch is not None
+        k = self.epoch["k"]
+        return max(0, self.w_max - self._rise(k - us, mtu)) if us < k else self.w_max + self._rise(us - k, mtu)
+
+    def reduce(self, cwnd: int, stats: Counter) -> int:
+        if cwnd < self.w_max:
+            stats["cubic_fast_convergence"] += 1
+        self.w_max = cwnd * 17 // 20 if cwnd < self.w_max else cwnd
+        self.cwnd_prior = cwnd
+        self.epoch = None
+        return cwnd * 7 // 10
+
+    def timeout(self) -> None:
+        self.w_max = 0
+        self.epoch = None
+
+    def pause(self, now: int) -> None:
+        if self.epoch:
+            self.epoch["updated"] = now
+
+    def growth(self, acked: int, now: int, rtt_us: int, cwnd: int, mtu: int, stats: Counter) -> int:
+        if acked == 0:
+            self.pause(now)
+            return 0
+        if self.epoch is None:
+            self.w_max = max(self.w_max, cwnd)
+            k = 0
+            for bit in reversed(range(28)):
+                if self._rise(k + (1 << bit) - 1, mtu) < self.w_max - cwnd:
+                    k += 1 << bit
+            self.epoch = {"k": k, "t": 0, "updated": now, "w_est": cwnd, "acked": 0}
+        e = self.epoch
+        e["t"] += now - e["updated"]
+        e["updated"] = now
+        e["acked"] += acked * (9 if e["w_est"] < self.cwnd_prior else 17)
+        e["w_est"] += e["acked"] // (17 * cwnd) * mtu
+        e["acked"] %= 17 * cwnd
+        if self._w_cubic(e["t"], mtu) < e["w_est"]:
+            stats["cubic_reno_friendly"] += 1
+            return max(0, e["w_est"] - cwnd)
+        stats["cubic_curve"] += 1
+        target = self._w_cubic(e["t"] + rtt_us, mtu)
+        return min(max(0, target - cwnd), cwnd // 2) * acked // cwnd
+
+
 class FlightModel:
     """Direct transcription of proof/src/Flight.antt plus independent RFC 9002 s7 rules."""
 
     __slots__ = (
         "next_pn", "tracked", "in_flight", "window", "mtu", "ghost",
         # Independent RFC 9002 section 7 state (computes `g` and `congestion` moment)
-        "ssthresh", "recovery_start", "bytes_acked",
+        "ssthresh", "recovery_start", "bytes_acked", "cubic",
         # Packet metadata needed for RFC 9002 loss detection / recovery period
         "sent_times", "largest_acked", "rtt_us", "now", "skipped", "lost_pns", "rerouted_pns",
     )
 
-    def __init__(self, mtu: int, rtt_us: int) -> None:
+    def __init__(self, algorithm: str, mtu: int, rtt_us: int) -> None:
+        self.cubic = CubicModel() if algorithm == "cubic" else None
         self.next_pn = 0
         self.tracked: list[tuple[int, int]] = []  # (pn, bytes), ascending
         self.in_flight = 0
@@ -323,24 +392,33 @@ class FlightModel:
             return size
         # Congestion avoidance: accumulate bytes_acked; once >= window, grow by mtu.
         self.bytes_acked += size
+        if self.cubic:
+            return 0  # Once for the whole ACK, in step_ack.
         if self.bytes_acked >= self.window:
             self.bytes_acked -= self.window
             return self.mtu
         return 0
 
-    def _rfc9002_congestion(self, sent_at: int, now: int) -> bool:
+    def _rfc9002_congestion(self, sent_at: int, now: int, stats: Counter) -> bool:
         # RFC 9002 section 7.3.2: enter recovery only if packet sent after recovery_start.
         if self.recovery_start is not None and sent_at <= self.recovery_start:
             return False
-        half = self.window // 2
-        self.ssthresh = half
-        self.window = max(half, 2 * self.mtu)
+        left = self.cubic.reduce(self.window, stats) if self.cubic else self.window // 2
+        self.ssthresh = left
+        # Flight.antt `congestion w`: window = max(w, 2 * mtu).
+        self.window = max(left, 2 * self.mtu)
         self.recovery_start = now
         self.bytes_acked = 0
         return True
 
+    def _wake(self) -> None:
+        # RFC 9438 section 5.8: time with nothing in flight does not count.
+        if self.cubic and self.in_flight == 0:
+            self.cubic.pause(self.now)
+
     def step_send(self, size: int, stats: Counter) -> None:
         if self.in_flight < self.window:
+            self._wake()
             pn = self.next_pn
             self.next_pn = pn + 1
             self.tracked.append((pn, size))
@@ -353,6 +431,7 @@ class FlightModel:
     def step_probe(self, size: int, stats: Counter) -> None:
         if self.in_flight >= self.window:
             stats["probe_above_window"] += 1
+        self._wake()
         pn = self.next_pn
         self.next_pn = pn + 1
         self.tracked.append((pn, size))
@@ -402,6 +481,9 @@ class FlightModel:
             g = self._rfc9002_ack_growth(sz, self.sent_times[pn], limited)
             self.window += g
             acked.append(pn)
+        if self.cubic and any(sz > 0 for _pn, sz in hits):
+            self.window += self.cubic.growth(self.bytes_acked, self.now, self.rtt_us, self.window, self.mtu, stats)
+            self.bytes_acked = 0
         if acked:
             stats["ack_hit_packets"] += len(acked)
         return acked, False
@@ -437,7 +519,7 @@ class FlightModel:
             lost_pns.append(pn)
             if sz > 0:
                 nonzero_losses += 1
-                if self._rfc9002_congestion(self.sent_times[pn], self.now):
+                if self._rfc9002_congestion(self.sent_times[pn], self.now, stats):
                     events_this_call += 1
                     stats["congestion_events"] += 1
                     if self.window == 2 * self.mtu:
@@ -448,6 +530,8 @@ class FlightModel:
 
     def step_persistent(self, stats: Counter) -> None:
         self.window = 2 * self.mtu
+        if self.cubic:
+            self.cubic.timeout()
         self.recovery_start = None
         self.bytes_acked = 0
         stats["persistent_ops"] += 1
@@ -466,6 +550,8 @@ class FlightModel:
         self.ssthresh = None
         self.recovery_start = None
         self.bytes_acked = 0
+        if self.cubic:
+            self.cubic = CubicModel()
         stats["reroute_ops"] += 1
 
     def step_discard(self, stats: Counter) -> list[int]:
@@ -519,16 +605,18 @@ def generate_and_simulate() -> tuple[list[tuple[int, ...]], list[str], Counter]:
                  "t", str(len(tracked)), *(str(x) for x in tracked)]
         expected.append(" ".join(parts))
 
-    for run_idx in range(RUNS):
+    for run_idx in range(RUNS * len(ALGORITHMS)):
+        algorithm = run_idx // RUNS
         mtu = MTU_CHOICES[run_idx % len(MTU_CHOICES)]
         rtt_us = 40_000 + draw(80_000)
-        m = FlightModel(mtu, rtt_us)
-        op = (OP_RESET, mtu, rtt_us, 0, 0, 0, 0, 0)
+        m = FlightModel(ALGORITHMS[algorithm], mtu, rtt_us)
+        op = (OP_RESET, mtu, rtt_us, algorithm, 0, 0, 0, 0)
         ops.append(op)
         record_expected(m, [], False)
 
         for step_idx in range(OPS_PER_RUN - 1):
             stats["events"] += 1
+            stats[f"{ALGORITHMS[algorithm]}_events"] += 1
             r = draw(100)
             if r < 34:
                 # SEND with realistic sizes including full-MTU and small packets
@@ -632,9 +720,13 @@ def generate_and_simulate() -> tuple[list[tuple[int, ...]], list[str], Counter]:
         "ack_multi_range",
         "discard_ops",
         "persistent_ops",
+        "cubic_fast_convergence",
+        "cubic_reno_friendly",
+        "cubic_curve",
     )
-    if stats["events"] < 20_000:
-        raise CheckError(f"need at least 20000 events, got {stats['events']}")
+    for algorithm in ALGORITHMS:
+        if stats[f"{algorithm}_events"] < 20_000:
+            raise CheckError(f"need at least 20000 events of {algorithm}, got {stats[f'{algorithm}_events']}")
     for key in required:
         if stats[key] == 0:
             raise CheckError(f"required situation did not occur: {key}")
@@ -697,6 +789,10 @@ def apply_mutation(sources: dict[str, str], kind: str) -> None:
             "            }\n"
         )
         label = "ack drops an unacknowledged packet without returning it"
+    elif kind == "e":
+        old = "        window.saturating_mul(7) / 10\n"
+        new = "        window / 2\n"
+        label = "CUBIC halves the window"
     else:
         raise SetupError(f"unknown mutation: {kind}")
     found = [name for name, source in sources.items() for _ in range(source.count(old))]
@@ -792,6 +888,9 @@ def print_stats(stats: Counter) -> None:
         "reroute_with_in_flight",
         "ack_after_reroute",
         "discard_ops",
+        "cubic_fast_convergence",
+        "cubic_reno_friendly",
+        "cubic_curve",
     ):
         print(f"  {key}: {stats[key]}")
 
@@ -807,6 +906,7 @@ def main() -> int:
             ("b", "on_congestion forgets the floor"),
             ("c", "skip does not use up a number"),
             ("d", "ack drops an unacknowledged packet without returning it"),
+            ("e", "CUBIC halves the window"),
         )
         for kind, label in mutations:
             try:
@@ -829,7 +929,7 @@ def main() -> int:
     except CheckError as exc:
         print(f"check_flight failed: {exc}", file=sys.stderr)
         return 1
-    print(f"flight model matches Rattle: {stats['events']} events across {RUNS} runs")
+    print(f"flight model matches Rattle: {stats['events']} events across {RUNS * len(ALGORITHMS)} runs")
     print_stats(stats)
     return 0
 
