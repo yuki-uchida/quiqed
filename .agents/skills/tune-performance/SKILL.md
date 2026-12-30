@@ -62,7 +62,7 @@ We also follow whether the others get faster from release to release. When you l
 ## Adding libraries or kinds of work
 
 - A library: write the `peer` of `docs/endpoint.md` in `interop/<name>/`, and add it to `OTHERS` in `bench.py` and `NAMES` in `chart.py`. Check the contents and size the read buffer (64 KiB) like the others.
-- A kind of work: add it to `KINDS` and `arguments` in `bench.py` and to `KINDS` and `PANELS` in `chart.py`. Old entries of the log do not have the value, so the line in the chart starts in the middle.
+- A kind of work: add it to `KINDS` and `arguments` in `bench.py` and to `KINDS` and `PANELS` in `chart.py`. Old entries of the log do not have the value, so the line in the chart starts in the middle. `draw` works again only after `releases --keep` has run on both systems.
 
 ## CI
 

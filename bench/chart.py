@@ -2,7 +2,8 @@
 and of their Japanese versions.
 
 Every chart is drawn in English (log-latest.svg) and in Japanese (log-latest.ja.svg), as the pages that show them are named.
-Computers differ, so the history shows each library beside Quinn, measured in the same rounds. A Mac has a log of its own.
+The load of a computer differs from day to day, so the history shows each library beside Quinn, measured in the same rounds.
+Between computers even that differs, so a Mac has a log of its own.
 """
 import json
 import re
@@ -389,7 +390,7 @@ def releases_table(entry, words):
 
 
 def systems_table(entries, words):
-    """The newest measurement of each system. Computers differ, so what can be compared is the part beside Quinn."""
+    """The newest measurement of each system. The part beside Quinn shows how far the picture differs."""
     rows = []
     for (kind, value), (title, _, unit) in zip(PANELS, words.panels):
         for at, (system, entry) in enumerate(entries.items()):

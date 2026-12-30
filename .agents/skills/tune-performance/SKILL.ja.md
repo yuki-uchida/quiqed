@@ -62,7 +62,7 @@ description: quiqedのRattle版とBlood版の速さを、Quinnなどほかのラ
 ## 比べる相手や、測る種類を増やす
 
 - 相手: `interop/<名前>/`に`docs/endpoint.md`の`peer`を書き、`bench.py`の`OTHERS`と`chart.py`の`NAMES`に足す。中身の確かめ方と、読み取りに使うバッファの大きさ（64 KiB）を、ほかと同じにする。
-- 種類: `bench.py`の`KINDS`と`arguments`、`chart.py`の`KINDS`と`PANELS`に足す。古い記録にはその値がなく、グラフの線は途中から始まる。
+- 種類: `bench.py`の`KINDS`と`arguments`、`chart.py`の`KINDS`と`PANELS`に足す。古い記録にはその値がなく、グラフの線は途中から始まる。`draw`は、両方のOSで`releases --keep`を動かし直すまで使えない。
 
 ## CI
 

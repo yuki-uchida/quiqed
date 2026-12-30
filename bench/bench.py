@@ -185,7 +185,7 @@ def compare(programs, folder, rounds):
         order = list(taken)
         for round_ in range(rounds):
             at = round_ % max(1, len(order))
-            # On a Mac it also matters which program ran before: in a fixed order, the same program differed by 4% from itself.
+            # On a Mac the program that ran before seems to matter too: in a fixed order, the same one differed by 4% from itself.
             turns = random.sample(order, len(order)) if MACOS else order[at:] + order[:at]
             while True:
                 start = time.monotonic()
