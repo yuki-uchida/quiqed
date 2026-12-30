@@ -91,7 +91,7 @@ python verify.py                                             # every check, abou
 
 ### Mac
 
-You need a Mac with Apple silicon, the command line tools of Xcode, and Python 3.10 or newer or [uv](https://docs.astral.sh/uv/). `setup.sh` also gets Rust and OpenSSL if they are missing.
+You need a Mac with Apple silicon, the command line tools of Xcode, and Python 3.10 or newer or [uv](https://docs.astral.sh/uv/). `setup.sh` also gets Rust and OpenSSL if they are missing or too old.
 
 ```sh
 ./setup.sh                                                             # puts everything into .tools, changes no PATH

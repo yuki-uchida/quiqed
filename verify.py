@@ -12,12 +12,15 @@ class Skipped(Exception):
 
 
 def run(*command, cwd=ROOT, skipped=None):
+    """Returns the lines in which a check that passed says what it left out."""
     done = subprocess.run([str(c) for c in command], cwd=cwd,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=1800)
+    output = done.stdout.decode("utf-8", "replace")
     if skipped and done.returncode == skipped:
-        raise Skipped(done.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+        raise Skipped(output.strip().splitlines()[-1])
     if done.returncode:
-        raise RuntimeError(done.stdout.decode("utf-8", "replace")[-2000:])
+        raise RuntimeError(output[-2000:])
+    return [line for line in output.splitlines() if line.startswith("skip ")]
 
 
 CHECKS = {
@@ -67,22 +70,23 @@ CHECKS = {
 def timed(check):
     start = time.perf_counter()
     try:
-        check()
-        return None, time.perf_counter() - start
+        return None, check(), time.perf_counter() - start
     except Exception as error:
-        return error, time.perf_counter() - start
+        return error, [], time.perf_counter() - start
 
 
 def main():
     WORK.mkdir(exist_ok=True)
     failed = False
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
-        for name, (error, seconds) in zip(CHECKS, pool.map(timed, CHECKS.values())):
+        for name, (error, left_out, seconds) in zip(CHECKS, pool.map(timed, CHECKS.values())):
             skipped = isinstance(error, Skipped)
             print(f"{'skip' if skipped else 'FAIL' if error else 'ok':4} {seconds:5.1f}s  {name}")
             if error:
                 failed |= not skipped
                 print(error)
+            for line in left_out:
+                print(f"      {line}")
     sys.exit(failed)
 
 
