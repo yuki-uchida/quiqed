@@ -23,7 +23,7 @@ Every program is the `peer` of [docs/endpoint.md](../docs/endpoint.md), with the
 | New connections | Connect, receive 1,000 bytes, close. One after another, and the certificate is checked again each time |
 
 - The amount is chosen for each library so that one run takes about 0.6 seconds (the medians in the log are between 0.15 and 0.76 seconds). Each is measured 5 times, taking turns in changing order, and the median and the range are given.
-- On a Mac the amount is adjusted 4 times before the samples, not once, and the order of the programs is mixed in each round. A program there is slow at first: Quinn made 426 connections per second in runs of 20 connections, and 2,809 in runs of 2,400. It also matters which program ran before. Without these two rules a version compared with itself seemed to be 7.5% slower, and with only the first one 4.3% faster. With both, the largest difference was 1.4%, and all ranges overlapped.
+- On a Mac the amount is adjusted 4 times before the samples, not once, and the order of the programs is mixed in each round. A program there is slow at first: Quinn made 426 connections per second in runs of 20 connections, and 2,809 in runs of 2,400. It also matters which program ran before. Without these two rules a version compared with itself seemed to be 7.5% slower, and with only the first one 4.3% faster. With both, the largest difference in three comparisons was 3.0%, and all ranges overlapped. It was in the new connections of Rattle, where each run has one of two speeds that are about 3% apart.
 - "Effect" is written only if the ranges of the 5 runs before and the 5 runs after do not overlap. If they do, it says "No measurable difference".
 - In the chart over time, Quinn in the same rounds is 100%. This way results can be compared even if the computer or its load on that day was different.
 - The other libraries are built with `--release` and thin LTO and keep their default settings, except for the one in the next point. Every library makes its datagrams as large as the path allows.
@@ -64,12 +64,12 @@ What is the same:
 What is not:
 
 - **Large transfer: the lead of Rattle and Blood is gone.** Windows takes a run of datagrams with one call, which made Rattle 171% and Blood 76% faster (number 4 in the log). macOS has no public call for that, so every library sends its datagrams one by one. There, system calls take 75% of the processor time of Quinn, 81% of that of s2n-quic, and half of that of Rattle and Blood. A build of Quinn that uses a private call of Apple for several datagrams (`fast-apple-datapath`, off by default) went from 394 to 520 MiB/s.
-- **New connections: the order is reversed.** From the Windows computer to the Mac, the processor time for one connection fell to about a half with Rattle and Blood, but to between a sixth and an eighth with the other three. These use aws-lc, whose source turns on its fast assembly for X25519 and ML-KEM only on systems such as Linux and macOS, not on Windows. We did not test whether this is the whole reason.
+- **New connections: Rattle and Blood fall far behind.** From the Windows computer to the Mac, the processor time for one connection fell to about a half with them, but to between a sixth and an eighth with the other three. Part of it is the amount: a run on the Mac makes many more connections, and a program there is slow at first. With the amounts of the Windows run the gap is smaller, but it stays (see below). The other three also use aws-lc, whose source turns on its fast assembly for X25519 and ML-KEM only on systems such as Linux and macOS, not on Windows. We did not test how much that explains.
 
 What to keep in mind:
 
 - On the Mac, rustc builds the Rattle version, without the vectors that stable Rust does not have. With them the large transfer went from 345 to 376 MiB/s, still behind Quinn. New connections stayed the same.
-- The Mac did more work in each run, because the amount follows the time. With exactly the amounts of the Windows run, Rattle / Blood came to 106% / 108% in the large transfer, 543% / 514% in small requests and 82% / 57% in new connections. The numbers move, but the picture is the same: about as fast as Quinn, far ahead, behind.
+- The Mac did more work in each run, because the amount follows the time. With exactly the amounts of the Windows run, Rattle / Blood came to 106% / 108% in the large transfer, 543% / 514% in small requests and 82% / 57% in new connections. The numbers move, but the picture is the same: near Quinn, far ahead, behind.
 - The two computers differ in more than the system. The ratios contain the processors too.
 
 So a change for speed has to be measured on both systems. The trials with other builds and amounts are not in the log.
@@ -98,7 +98,7 @@ Every version is built as the same `peer` program with the same settings and mea
 Measured on 2026-12-29, Intel Core i7-10700F. In three quarters of the samples other programs used 13% of the CPU or less.
 <!-- /releases -->
 
-The same on the Mac. The order of the three in speed is the same as on Windows, but s2n-quic, which uses the most processor time for a large transfer there, uses the least here:
+The same on the Mac. On both systems s2n-quic is the slowest of the three in the large transfer and the fastest in the other two, and Quinn and noq are close to each other. But for a large transfer s2n-quic uses the most processor time on Windows, and the least on the Mac:
 
 ![Bar charts of the speed of Quinn, noq and s2n-quic by release, on a Mac](mac-releases.svg)
 
@@ -116,7 +116,7 @@ Do not decide by these numbers alone. Everything was measured inside one compute
 
 ## The log of changes
 
-The percentages are the values of Rattle / Blood, with Quinn in the same rounds as 100%.
+The percentages are the values of Rattle / Blood, with Quinn in the same rounds as 100%. This is the log of Windows. The changes measured on the Mac are listed in the chart below the table.
 
 <!-- bench: python bench/bench.py draw -->
 | Number | Measured | Version | Library | Change | Effect | Large transfer | Large transfer, efficiency | Small requests | New connections |
@@ -132,3 +132,5 @@ The percentages are the values of Rattle / Blood, with Quinn in the same rounds 
 | 9 | 2026-12-29 | d89a109 | both | Search for the datagram size that the path carries, and grow from 1,200 to 1,452 bytes | New connections Blood -3% | 141% / 122% | 199% / 155% | 796% / 527% | 149% / 97% |
 | 10 | 2026-12-29 | 2541f13 | both | Send and accept 0-RTT | No measurable difference | 141% / 126% | 185% / 159% | 791% / 528% | 155% / 103% |
 <!-- /bench -->
+
+![The speed of Rattle and Blood beside Quinn over time on a Mac, with a list of the changes](mac-history.svg)

@@ -394,7 +394,9 @@ def systems_table(entries, words):
     for (kind, value), (title, _, unit) in zip(PANELS, words.panels):
         for at, (system, entry) in enumerate(entries.items()):
             row = ["" if at else title + words.about.format(unit), system]
-            row += [f"{shown(median(values(entry, kind, value, name)))}<br>{beside_quinn(entry, kind, value, name):.0f}%" for name in NAMES]
+            for name in NAMES:
+                found, ratio = values(entry, kind, value, name), beside_quinn(entry, kind, value, name)
+                row.append((shown(median(found)) if found else "") + (f"<br>{ratio:.0f}%" if ratio else ""))
             rows.append(row)
     return table([*words.systems_columns, *NAMES.values()], rows, range(2, 2 + len(NAMES)))
 
@@ -420,8 +422,9 @@ def files():
                 out[path.with_name(f"{path.stem}-history{words.mark}.svg")] = history_chart(entries, words)
     for words in ENGLISH, JAPANESE:
         page = BENCH / f"README{words.mark}.md"
-        tables[BENCH.parent / page.name, "log"] = f"{latest_table(newest['Windows'], words)}\n\n{where(newest['Windows'], words)}"
-        tables[page, "log"] = history_table(lines(LOGS["Windows"]), words)
+        if entry := newest.get("Windows"):
+            tables[BENCH.parent / page.name, "log"] = f"{latest_table(entry, words)}\n\n{where(entry, words)}"
+            tables[page, "log"] = history_table(lines(LOGS["Windows"]), words)
         tables[page, "systems"] = "\n\n".join([systems_table(newest, words), *(where(entry, words) for entry in newest.values())])
         for system, path in RELEASES.items():
             for entry in lines(path)[-1:]:

@@ -7,7 +7,7 @@ description: quiqedのRattle版とBlood版の速さを、Quinnなどほかのラ
 
 # 速さを測り、改善し、記録に残す
 
-道具は`bench/bench.py`、測るものと読み方は[bench/README.ja.md](../../../bench/README.ja.md)、これまでの変更と結果は`bench/log.jsonl`とそこから作る表にある。始める前に表を読み、試してやめたものを繰り返さない。
+道具は`bench/bench.py`、測るものと読み方は[bench/README.ja.md](../../../bench/README.ja.md)、これまでの変更と結果は`bench/log.jsonl`（Macは`bench/mac.jsonl`）と、そこから作る表とグラフにある。始める前に両方を読み、試してやめたものを繰り返さない。
 
 ## 進め方
 
@@ -19,7 +19,7 @@ description: quiqedのRattle版とBlood版の速さを、Quinnなどほかのラ
    - 残す: 目標の種類で変更前と範囲が重ならずに良くなり、ほかの種類が悪くなっていない。または、速さは同じでコードが短くなった。
    - やめる: それ以外。変更を全部戻す。「効くはず」では残さない。
 6. **どちらでも記録に足す。** `python bench/bench.py log {rattle|blood|both} "変更の説明" "The change in English" [--reverted]`。説明は、日本語は30字ほど、英語も同じ中身で、何をどう変えたかを書く（「高速化」ではなく「ChaCha20を8ブロックずつSIMDで計算する」）。
-7. **下の検査を通し、変更、`bench/log.jsonl`、描き直されたグラフと表を同じコミットに入れる。**
+7. **下の検査を通し、変更、記録、描き直されたグラフと表を同じコミットに入れる。**
 8. **もう片方の言語にも同じ手が効くか調べる。** 同じ機能で保守する2つなので、片方だけの改善で終わりにしない。言語の都合でできなければ、その理由を`docs/design.md`と`docs/design.ja.md`に書く。
 
 3回続けてやめたら、同じ種類の工夫をやめ、2に戻って測り直す。

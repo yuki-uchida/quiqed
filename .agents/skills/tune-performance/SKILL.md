@@ -7,7 +7,7 @@ description: How to measure the speed of the Rattle and Blood versions of quiqed
 
 # Measure speed, improve it, keep a record
 
-The tool is `bench/bench.py`. [bench/README.md](../../../bench/README.md) says what is measured and how to read it. Earlier changes and results are in `bench/log.jsonl` and the table made from it. Read the table before you start, and do not repeat what was tried and taken back.
+The tool is `bench/bench.py`. [bench/README.md](../../../bench/README.md) says what is measured and how to read it. Earlier changes and results are in `bench/log.jsonl`, for the Mac in `bench/mac.jsonl`, and in the table and the chart made from them. Read both before you start, and do not repeat what was tried and taken back.
 
 ## Steps
 
@@ -19,7 +19,7 @@ The tool is `bench/bench.py`. [bench/README.md](../../../bench/README.md) says w
    - Keep it if the goal got better without overlap with the range before, and nothing else got worse. Or if the speed is the same and the code got shorter.
    - Otherwise take it back completely. "It should help" is no reason to keep it.
 6. **Add it to the log in both cases.** `python bench/bench.py log {rattle|blood|both} "変更の説明" "The change in English" [--reverted]`. The description, in about 30 characters of Japanese and the same in English, says what was changed and how ("compute ChaCha20 eight blocks at a time with SIMD", not "speedup").
-7. **Let the checks below pass, and put the change, `bench/log.jsonl` and the redrawn charts and tables into one commit.**
+7. **Let the checks below pass, and put the change, the log and the redrawn charts and tables into one commit.**
 8. **See whether the same idea helps the other language.** Both are maintained with the same features, so do not stop after improving one. If the language makes it impossible, write the reason into `docs/design.md` and `docs/design.ja.md`.
 
 After taking back three changes in a row, stop that kind of idea, go back to 2 and measure again.

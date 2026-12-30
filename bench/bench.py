@@ -46,8 +46,8 @@ OTHERS = {"quinn": "quinn", "noq": "noq", "s2n-quic": "s2n"}
 # What a sample is about to take, in seconds, and the least and the first amount of each kind of work.
 SAMPLE = 0.6
 KINDS = {"bulk": 16 << 20, "requests": 1000, "connections": 20}
-# How many runs before the samples lead to the amount. A Mac needs a while to give a program its fast cores, so that the
-# small first amount says little. Windows keeps the one that its log was made with, or the points would not connect.
+# How many runs before the samples lead to the amount. On a Mac a program is slow at first, so that the small first
+# amount says little. Windows keeps the one that its log was made with, or the points would not connect.
 TRIES = 4 if MACOS else 1
 SMALL = 1000
 TIMEOUT = 60
@@ -186,7 +186,7 @@ def compare(programs, folder, rounds):
         for round_ in range(rounds):
             at = round_ % max(1, len(order))
             # On a Mac it also matters which program ran before: in a fixed order, the same program differed by 4% from itself.
-            turns = random.Random(round_).sample(order, len(order)) if MACOS else order[at:] + order[:at]
+            turns = random.sample(order, len(order)) if MACOS else order[at:] + order[:at]
             while True:
                 start = time.monotonic()
                 results = {name: sample(programs[name], kind, amounts[name], folder) for name in turns}
