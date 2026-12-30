@@ -79,7 +79,7 @@ Smaller ones, by area:
 | Datagrams | hearing whether one arrived or was lost, priorities, an expiry time |
 | Loss recovery | HyStart++ (RFC 9406), control of the ACK frequency (draft), restoring the window when a packet that counted as lost arrives after all, starting with the RTT and window of an earlier connection, setting the initial window, sending handshake data again early, proportional rate reduction |
 | TLS | OCSP stapling, verifying certificates in the application, reading the certificates of the peer (a client finds them only in the session it gets for resumption), certificate compression (RFC 8879), Encrypted Client Hello (RFC 9849), several ticket keys at once, a key update on request |
-| Protection and operation | skipping packet numbers, padding that hides sizes, a PING on request, DSCP, an event when the address of the peer changes, detailed statistics |
+| Protection and operation | padding that hides sizes, a PING on request, DSCP, an event when the address of the peer changes, detailed statistics |
 | Of little use to most | the spin bit, greasing (RFC 9287, reserved transport parameters), P-521, Ed448, AES-CCM, timestamps (draft) |
 
 ## Performance

@@ -46,6 +46,8 @@ ONLY TESTED here (NOT proved):
   recovery-start gating;
 - RangeSet multi-range decoding, Rtt::loss_delay arithmetic, and u64
   saturation / MAX_PN bounds.
+No number is left unused here (SentPackets::omit is never called), so the packet
+threshold counts plain packet numbers.
 
 `--mutate` breaks a temporary copy of rattle/engine/recovery.rt in four ways, one
 after the other, and succeeds only if every mutation is detected:
