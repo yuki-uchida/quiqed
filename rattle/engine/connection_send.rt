@@ -368,7 +368,7 @@ impl<C: Crypto> Connection<C> {
         let waiting = self
             .streams
             .waiting()
-            .saturating_add(self.datagram_bytes_out as u64);
+            .saturating_add((self.datagram_bytes_out - self.datagrams_out.len() * DATAGRAM_COST) as u64);
         let first = self.datagrams_out.front().map_or(0, |d| ROOM_DATAGRAM + d.len());
         let mut faster = 0u64;
         for (id, p) in &self.paths {
@@ -993,7 +993,7 @@ impl<C: Crypto> Connection<C> {
             } else if !whole || wrote {
                 break;
             }
-            self.datagram_bytes_out = self.datagram_bytes_out.saturating_sub(d.len());
+            self.datagram_bytes_out = self.datagram_bytes_out.saturating_sub(queued_size(d));
             self.datagrams_out.pop_front();
             popped = true;
         }
@@ -1138,15 +1138,18 @@ impl<C: Crypto> Connection<C> {
             best = include_min(best, p.paced_until);
         }
         for id in [SpaceId::Initial, SpaceId::Handshake] {
-            best = include_min(best, self.space_deadline(id));
+            if self.addressed(id) {
+                best = include_min(best, self.space_deadline(id));
+            }
         }
         // Others answer for a closed path, and get what was lost on it, unless they have to wait
         // for the peer themselves.
-        let carried = (self.paths.keys())
-            .any(|path| self.carries_data(*path) && !self.held_by_peer(SpaceId::Path(*path)));
+        let carried = self.paths.keys().any(|path| {
+            let id = SpaceId::Path(*path);
+            self.carries_data(*path) && self.addressed(id) && !self.held_by_peer(id)
+        });
         for (path, p) in &self.paths {
-            let open = p.abandon_code.is_none() && p.remote_ids.current().is_some();
-            if open || (p.abandon_code.is_some() && carried) {
+            if self.addressed(SpaceId::Path(*path)) || (p.abandon_code.is_some() && carried) {
                 best = include_min(best, self.space_deadline(SpaceId::Path(*path)));
                 best = include_min(best, p.challenge.as_ref().map(|c| c.at));
                 best = include_min(best, p.probe.as_ref().map(|(_, c)| c.at));
@@ -1154,6 +1157,13 @@ impl<C: Crypto> Connection<C> {
             best = include_min(best, p.abandon_deadline);
         }
         best
+    }
+
+    // Whether there is a connection ID to send to. A path whose IDs the peer has taken back waits for another one,
+    // and a closed one, which may have been the path of the handshake, has none. Until the server answers, a client
+    // sends to the ID that it made up. Without one no packet starts, and what is due stays due.
+    fn addressed(&self, id: SpaceId) -> bool {
+        self.peer_scid.is_none() || self.path_of(id).map_or(false, |p| p.remote_ids.current().is_some())
     }
 
     fn space_deadline(&self, id: SpaceId) -> Option<u64> {
@@ -1565,7 +1575,10 @@ impl<C: Crypto> Connection<C> {
             .map(|p| (p.suspect, p.mtu.size as usize))
             .min()
             .map_or(self.config.mtu, |(_, size)| size);
-        let cap = (payload as usize).min(smallest.saturating_sub(ROOM_DATAGRAM + remote_cid + early));
+        let cap = (payload as usize)
+            .min(smallest.saturating_sub(ROOM_DATAGRAM + remote_cid + early))
+            // One that the queue can never hold would wait for room for ever.
+            .min(self.config.datagram_buffer.saturating_sub(DATAGRAM_COST));
         if cap == 0 {
             None
         } else {
@@ -1585,21 +1598,23 @@ impl<C: Crypto> Connection<C> {
         if data.len() > cap {
             return Err(DatagramError::TooLarge);
         }
+        let size = queued_size(&data);
         while drop_oldest
-            && self.datagram_bytes_out.saturating_add(data.len()) > self.config.datagram_buffer
+            && self.datagram_bytes_out.saturating_add(size) > self.config.datagram_buffer
         {
             match self.datagrams_out.pop_front() {
                 Some(old) => {
-                    self.datagram_bytes_out = self.datagram_bytes_out.saturating_sub(old.len())
+                    self.datagram_bytes_out =
+                        self.datagram_bytes_out.saturating_sub(queued_size(&old))
                 }
                 None => break,
             }
         }
-        if self.datagram_bytes_out.saturating_add(data.len()) > self.config.datagram_buffer {
+        if self.datagram_bytes_out.saturating_add(size) > self.config.datagram_buffer {
             self.datagrams_blocked = true;
             return Err(DatagramError::Full);
         }
-        self.datagram_bytes_out = self.datagram_bytes_out.saturating_add(data.len());
+        self.datagram_bytes_out = self.datagram_bytes_out.saturating_add(size);
         self.datagrams_out.push_back(data);
         Ok(())
     }
@@ -1856,6 +1871,7 @@ impl<C: Crypto> Connection<C> {
             self.events.push_back(Event::CidRetired(id));
         }
         self.phase.start.remove(&path);
+        self.tls.forget_path(path);
         if p.opened || p.requested {
             let code = p.abandon_code.unwrap_or(0);
             self.events.push_back(Event::PathClosed { path, code });

@@ -564,7 +564,7 @@ priv fn Connection.takes_data<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, 
         .None => return false,
     }
     let rtt = c.paths[pi].rtt.smoothed
-    let waiting = std.u64.saturating_add(c.streams.waiting(), c.datagram_bytes_out)
+    let waiting = std.u64.saturating_add(c.streams.waiting(), c.datagram_bytes_out - c.datagrams_out.len() * DATAGRAM_COST)
     let first = if c.datagrams_out.front() is .Some(d) { ROOM_DATAGRAM + d.len() } else { 0 }
     let faster: u64 = 0
     let i: u64 = 0
@@ -1362,7 +1362,7 @@ priv fn Connection.write_datagrams<C: quiqed.engine.crypto.Crypto>(mut c: Connec
             c.datagrams_out.push_front(d)
             break
         }
-        c.datagram_bytes_out = c.datagram_bytes_out.saturating_sub(len)
+        c.datagram_bytes_out = c.datagram_bytes_out.saturating_sub(len + DATAGRAM_COST)
         popped = true
     }
     if popped && c.datagrams_blocked && c.datagram_bytes_out < c.config.datagram_buffer {
@@ -1549,7 +1549,7 @@ pub fn Connection.timeout<C: quiqed.engine.crypto.Crypto>(c: Connection<C>) -> O
     let hs: [SpaceId; 2] = [.Initial, .Handshake]
     let h: u64 = 0
     while h < 2 {
-        best = include_min(best, c.space_deadline(hs[h]))
+        if c.addressed(hs[h]) { best = include_min(best, c.space_deadline(hs[h])) }
         h += 1
     }
     // Others answer for a closed path, and get what was lost on it, unless they have to wait for
@@ -1557,7 +1557,8 @@ pub fn Connection.timeout<C: quiqed.engine.crypto.Crypto>(c: Connection<C>) -> O
     let carried = false
     let i: u64 = 0
     while i < c.paths.len() {
-        if c.carries_data(c.paths[i].id) && !c.held_by_peer(SpaceId.Path(c.paths[i].id)) {
+        let id = SpaceId.Path(c.paths[i].id)
+        if c.carries_data(c.paths[i].id) && c.addressed(id) && !c.held_by_peer(id) {
             carried = true
             break
         }
@@ -1565,8 +1566,7 @@ pub fn Connection.timeout<C: quiqed.engine.crypto.Crypto>(c: Connection<C>) -> O
     }
     let j: u64 = 0
     while j < c.paths.len() {
-        let open = c.paths[j].abandon_code.is_none() && c.paths[j].remote_ids.current().is_some()
-        if open || (c.paths[j].abandon_code.is_some() && carried) {
+        if c.addressed(SpaceId.Path(c.paths[j].id)) || (c.paths[j].abandon_code.is_some() && carried) {
             best = include_min(best, c.space_deadline(SpaceId.Path(c.paths[j].id)))
             if c.paths[j].challenge is .Some(challenge) { best = include_min(best, .Some(challenge.at)) }
             if c.paths[j].probe is .Some(probe) { best = include_min(best, .Some(probe.challenge.at)) }
@@ -1575,6 +1575,17 @@ pub fn Connection.timeout<C: quiqed.engine.crypto.Crypto>(c: Connection<C>) -> O
         j += 1
     }
     best
+}
+
+// Whether there is a connection ID to send to. A path whose IDs the peer has taken back waits for another one,
+// and a closed one, which may have been the path of the handshake, has none. Until the server answers, a client
+// sends to the ID that it made up. Without one no packet starts, and what is due stays due.
+priv fn Connection.addressed<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, id: SpaceId) -> bool {
+    if c.peer_scid.is_none() { return true }
+    match c.path_space_index(id) {
+        .Some(i) => c.paths[i].remote_ids.current_len().is_some(),
+        .None => false,
+    }
 }
 
 priv fn Connection.space_deadline<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, id: SpaceId) -> Option<u64> {
@@ -2059,7 +2070,9 @@ pub fn Connection.max_datagram<C: quiqed.engine.crypto.Crypto>(c: Connection<C>)
             }
         }
     }
-    let cap = lo(p, (smallest ?? silent ?? c.config.mtu).saturating_sub(ROOM_DATAGRAM + remote_cid + long))
+    let fits = lo(p, (smallest ?? silent ?? c.config.mtu).saturating_sub(ROOM_DATAGRAM + remote_cid + long))
+    // One that the queue can never hold would wait for room for ever.
+    let cap = lo(fits, c.config.datagram_buffer.saturating_sub(DATAGRAM_COST))
     if cap == 0 {
         .None
     } else {
@@ -2080,19 +2093,20 @@ pub fn Connection.send_datagram<C: quiqed.engine.crypto.Crypto>(mut c: Connectio
     if data.len() > cap {
         fail .TooLarge
     }
-    while drop_oldest && c.datagram_bytes_out.saturating_add(data.len()) > c.config.datagram_buffer {
+    let size = queued_size(data.view_of())
+    while drop_oldest && c.datagram_bytes_out.saturating_add(size) > c.config.datagram_buffer {
         match c.datagrams_out.pop_front() {
             .Some(old) => {
-                c.datagram_bytes_out = c.datagram_bytes_out.saturating_sub(old.len())
+                c.datagram_bytes_out = c.datagram_bytes_out.saturating_sub(queued_size(old.view_of()))
             }
             .None => break,
         }
     }
-    if c.datagram_bytes_out.saturating_add(data.len()) > c.config.datagram_buffer {
+    if c.datagram_bytes_out.saturating_add(size) > c.config.datagram_buffer {
         c.datagrams_blocked = true
         fail .Full
     }
-    c.datagram_bytes_out = c.datagram_bytes_out.saturating_add(data.len())
+    c.datagram_bytes_out = c.datagram_bytes_out.saturating_add(size)
     c.datagrams_out.push_back(data)
 }
 
@@ -2397,6 +2411,7 @@ priv fn Connection.finalize_path<C: quiqed.engine.crypto.Crypto>(mut c: Connecti
         c.events.push_back(Event.CidRetired(id))
     }
     c.phase.remove_start(path)
+    c.tls.forget_path(path)
     if p.opened || p.requested {
         let code = match p.abandon_code {
             .Some(v) => v,

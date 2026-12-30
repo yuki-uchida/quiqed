@@ -64,6 +64,9 @@ impl RecvBuffer {
     pub fn insert(&mut self, offset: u64, data: &[u8], fin: bool) -> Result<u64, StreamError>; // growth of the highest offset
     pub fn reset(&mut self, final_size: u64) -> Result<u64, StreamError>;
     pub fn read(&mut self, out: &mut [u8]) -> usize;
+    pub fn trim(&mut self, room: usize); // gives back empty room beyond this
+    pub fn discard(&mut self);      // frees what nobody will read
+    pub fn allocated(&self) -> usize; // bytes of memory held
     pub fn readable(&self) -> usize;
     pub fn offset(&self) -> u64;    // read up to here
     pub fn highest(&self) -> u64;
@@ -142,6 +145,7 @@ impl Streams {
     pub fn read(&mut self, id: u64, out: &mut [u8]) -> Result<Read, ReadError>;
     pub fn stop(&mut self, id: u64, code: u64) -> Result<(), ReadError>;
     pub fn readable(&self, id: u64) -> usize;           // bytes that can be read now
+    pub fn allocated(&self) -> usize;                   // bytes of memory that received data holds
     pub fn stop_code(&self, id: u64) -> Option<u64>;    // the reason in the STOP_SENDING of the peer
     pub fn event(&mut self) -> Option<StreamEvent>;
     // For the packets
@@ -165,7 +169,8 @@ impl<C: Crypto> Connection<C> {
     pub fn on_timeout(&mut self, now: u64);
     pub fn event(&mut self) -> Option<Event>;
     pub fn streams(&mut self) -> &mut Streams;
-    // When the send queue is full, true drops the oldest first and false returns Err(Full)
+    // When the send queue is full, true drops the oldest first and false returns Err(Full).
+    // Each datagram takes 64 bytes more than it holds of `datagram_buffer`
     pub fn send_datagram(&mut self, data: Vec<u8>, drop_oldest: bool) -> Result<(), DatagramError>;
     pub fn receive_datagram(&mut self) -> Option<Vec<u8>>;
     pub fn max_datagram(&self) -> Option<usize>;
@@ -203,7 +208,7 @@ The implementation started from draft-21, which became [RFC 10069](https://www.r
 | Probe interval | With 2 or more paths, doubling the PTO never makes the gap longer than 1 second (or the PTO itself if that is more than 1 second). So whichever link returns first is noticed within about 1 second |
 | Keep-alive | `keep_alive` is counted per path, and each usable path sends its PING. Without it, a waiting path that is dead is noticed only when it is used next. A path that is suspect before it is needed is not chosen to switch to |
 | Closing by itself | When another usable path exists, the client closes a path with `PATH_UNSTABLE_OR_POOR` after no answer for as long as the idle timeout, counted from when it became suspect (or from its last answer after that). The silence of a path that was asked nothing does not count. The server never closes a path by itself and keeps validating. If both sides closed paths, then with two links that are each dead in one direction, each side could close the path that the other uses, and the connection would end (the model in `blood/model/`, with one frame in flight at a time, confirms that no order of events leads there when only one side does it) |
-| How a path closes | `PATH_ABANDON` goes on another path. After the `PATH_ABANDON` of the peer arrives, the path still receives for 3 PTOs. The content of packets that wait for an answer goes to other paths after 1 PTO of silence, so that closing a path on a dead link is no slower than leaving it open. If the one of the peer never comes, the path is removed 3 PTOs after our own `PATH_ABANDON` is acknowledged. After the period the state of the path is dropped and its connection IDs are given back with `CidRetired`. When a path begins to close, the doubled PTOs of the remaining paths are reset. A path that was silent may now have to carry the data and does not inherit that wait. If there is no other validated path, `abandon_path` returns `LastPath`. If the peer closes the last path, the connection closes |
+| How a path closes | `PATH_ABANDON` goes on another path. After the `PATH_ABANDON` of the peer arrives, the path still receives for 3 PTOs. The content of packets that wait for an answer goes to other paths after 1 PTO of silence, so that closing a path on a dead link is no slower than leaving it open. If the one of the peer never comes, the path is removed 3 PTOs after our own `PATH_ABANDON` is acknowledged. After the period the state of the path is dropped, also in the packet protection, and its connection IDs are given back with `CidRetired`. The protection keeps only the closed IDs, as ranges, and refuses to seal anything on them. When a path begins to close, the doubled PTOs of the remaining paths are reset. A path that was silent may now have to carry the data and does not inherit that wait. If there is no other validated path, `abandon_path` returns `LastPath`. If the peer closes the last path, the connection closes |
 | Closing the connection | `CONNECTION_CLOSE` is sent on all open paths, so that the peer gets it even if one of them is dead |
 | Pacing | Each path is held to 5/4 of a window per RTT. At most 20 ms' worth goes out at once (10 to 256 packets). RFC 9002 7.7 recommends no more than the initial window (10 packets). It is more here because a wait on Windows ends only at a tick of 15.6 ms, and with less the window could not be used up. In exchange, links with shallow buffers are slower (1.93 seconds, against 1.67 seconds with at most 10 packets, for a simulated transfer of 4 MB with a round trip of 40 ms and a buffer of 32 kB). A fast path that is only waiting for pacing still counts as a faster path in the scheduling rule, so the wait alone moves no data to a slow path |
 | Datagram size | Each path starts at 1200 bytes and searches for whether it can go up to `max_mtu` (RFC 8899, RFC 9000 14.3). Once the handshake is confirmed and data is waiting, it sends one PING padded to the size in question. When the ACK arrives, it sends at that size from then on. It asks for the largest first and, if that fails, for the middle of the range that is left. It stops when less than 20 bytes are left and starts again from the largest 10 minutes later. A size is not given up until it has been lost 3 times. The packet that asks does not use the congestion window, its loss is not taken as congestion, and it does not start the PTO. Without an answer for 3 PTOs it counts as lost. RFC 8899 5.1.1 asks to wait at least 1 second, which QUIC does not need because it measures the RTT. When the size grows, the initial value and the minimum of the congestion window (2 datagrams) grow with it. RFC 8899 3 says not to increase the window, but this follows RFC 9002 7.2, because with a window of less than one datagram nothing could ever be sent again. Backup paths are asked too, because the smallest path sets the limit for DATAGRAM frames. When the size that a path carries becomes smaller later, only the large packets vanish, silently. When 6 large packets are lost and no large one arrives in between, or when the PTO expires 2 times in a row, the path goes back to 1200 bytes and searches again. The same happens when the address of the path changes. With a socket whose datagrams are cut on the way, an arrival proves nothing, and cutting is not allowed either (RFC 9000 14), so the engine does not search by default. Whoever provides a socket that does not let datagrams be cut raises `max_mtu` |
@@ -234,6 +239,8 @@ The spare path ID is there so that a path can be opened on a link that works eve
 
 There is one more case of waiting. If the server uses up the anti-amplification limit of 3 times on a path before it has validated it, and the address of the client changes in that time, the server can send nothing on that path. It goes on when the client sends something there. If the client has nothing to send and does not use `keep_alive`, the path keeps waiting for as long as other paths hold the connection.
 
+No timer runs for what cannot be sent. If a path has no connection ID of the peer left, its ACKs and probes, and the ACKs of closed paths that only it could carry, wait until the peer gives another ID, and then go at once. A `NEW_CONNECTION_ID` that leaves none is not an error, because a correct peer may repeat one for an ID that is already used up. Handshake packets belong to path 0, so when that is closed before `HANDSHAKE_DONE` arrives, their timers end with it.
+
 There are 2 differences from draft-21. `PATHS_BLOCKED` and `PATH_CIDS_BLOCKED` are received and checked but never sent. A frame with a path ID too large to read is answered with `FRAME_ENCODING_ERROR`, where the draft has `PROTOCOL_VIOLATION`.
 
 The resending of "suspect paths" together with "a late ACK" is part of what is proved: in `proof/src/Send.antt`, `lose`, `abandon` and `acknowledge` may happen in any order.
@@ -247,6 +254,9 @@ These are the rules where RFC 9001 and 9002 leave the choice to the implementati
 - A packet with padding but nothing that asks for an ACK, such as an answer to a `PATH_CHALLENGE`, does not count as in flight. RFC 9002 2 counts it. The peer need not acknowledge it, so it would later count as lost and shrink the window although nothing was lost.
 - After a key update, the previous keys are kept until the next update. RFC 9001 recommends dropping them after about 3 PTOs. A packet is accepted with the new keys only if its number is higher than any seen so far. If a packet with the previous keys has a number above one that already had the current keys, the connection closes with `KEY_UPDATE_ERROR` (RFC 9001 6.4).
 - The next update may start once an ACK for a packet sent with the current keys has arrived on any one path. The ACK of a path that is being closed counts too, that of a path whose record is gone does not. The specification recommends waiting 3 times the largest PTO after that ACK (Multipath extension 2.5, SHOULD). There is no wait because an update comes by default about every 8.4 million packets, and 3 PTOs pass in that time. With a small `key_update_after`, old packets of a slow path may be dropped unopened. They count as lost and are sent again.
+- When a stream is reset or stopped, its unread bytes give their flow control window back and are freed at once. Of what still comes for it, only the offsets and the final size are checked and counted. A stream that was read to its end keeps no buffer either.
+- A receive buffer that was read keeps at most the connection window divided by the number of streams open at that time, or a few times what still waits in it. So a stream alone does not allocate again and again, and streams that wait for their next bytes do not hold a whole window each.
+- In both queues of DATAGRAM frames, each one counts with 64 bytes more than its data. That stands for its place in the queue and its allocation, so `datagram_buffer` bounds the memory also when they are short or empty. `max_datagram` is never more than `datagram_buffer` less these 64 bytes, because a larger one would wait for room for ever. An incoming one that can never fit is dropped, and those that wait stay.
 
 ## Cryptography
 
