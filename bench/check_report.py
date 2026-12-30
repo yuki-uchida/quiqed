@@ -38,7 +38,7 @@ def simulated(number, algorithms):
             results.setdefault(algorithm, {})[scenario] = {name: round(value, 2) for name, value in found.items() if name not in own}
     return {"revision": f"{number:07x}", "changed": False, "algorithms": algorithms, "results": results,
             "scenarios": [dict(zip(("id", "name", "name_ja", "rate", "rtt_ms", "buffer_ms", "loss_permille", "flows"), one), about=f"Made up: {one[1]}",
-                               about_ja=f"作りもの：{one[2]}") for one in SCENARIOS],
+                               about_ja=f"作りもの：{one[2]}", run=["one", 20, 120, 4, 0]) for one in SCENARIOS],
             "metrics": {name: dict(zip(("name", "name_ja", "unit", "better"), about)) for name, about in METRICS.items()}}
 
 
@@ -118,12 +118,16 @@ def check_pages(folder):
     page = check_page("only-congestion", [{key: value for key, value in history[-1].items() if key != "bench"}], folder)
     assert 'id="congestion"' in page and report.TEXT[""]["ci_none"] in page
 
-    # Another rate is another question, so the numbers from before are not compared with those from now.
+    # Another rate is another question, and so are other seconds or seeds, so the numbers from before are not compared with those from now.
     other = copy.deepcopy(history[-2:])
     other[0]["congestion"]["results"]["newreno"]["steady"]["goodput"] = 12345
     assert "(was 12,345, worse)" in check_page("same-scenario", other, folder)
-    other[1]["congestion"]["scenarios"][0]["rate"] *= 2
-    assert "(was 12,345, worse)" not in check_page("other-scenario", other, folder)
+    for key, value in ("rate", 1), ("run", ["one", 20, 200, 1, 0]), ("run", ["one", 20, 120, 4, 100]):
+        changed = copy.deepcopy(other)
+        changed[0]["congestion"]["scenarios"][0][key] = value
+        assert "(was 12,345" not in check_page("other-scenario", changed, folder), (key, value)
+    other[0]["congestion"]["scenarios"][0]["about"] = "Said in other words"
+    assert "(was 12,345, worse)" in check_page("other-words", other, folder)
 
     # A run on a busy computer is in the table, but not in the charts.
     busy = copy.deepcopy(history[-3:])

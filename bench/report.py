@@ -413,9 +413,12 @@ def congestion(entries, words, text):
     newest, local = results[-1], words.mark.replace(".", "_")
 
     def value(result, algorithm, scenario, metric):
-        """Only from the scenario as it is now: with another rate or delay it would be another question."""
+        """Only from the scenario as it is now: with another rate, other seconds or other seeds it would be another question."""
+        def question(one):
+            return {key: its for key, its in one.items() if not key.startswith(("name", "about"))}
+
         there = next((one for one in result["scenarios"] if one["id"] == scenario["id"]), {})
-        if any(there.get(key) != scenario.get(key) for key in ("rate", "rtt_ms", "buffer_ms", "loss_permille", "flows")):
+        if question(there) != question(scenario):
             return None
         return result["results"].get(algorithm, {}).get(scenario["id"], {}).get(metric)
 
