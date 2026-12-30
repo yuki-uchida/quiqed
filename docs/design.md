@@ -353,9 +353,9 @@ Both versions are one module, `bbr.rt` and `bbr.blood`, which follows the drafts
 | Startup ends by loss | With 3 gaps in a round. It sets no limit | With 6 lost packets in a round. What was in flight becomes a limit |
 | Drain | Until the queue is empty | At most 3 rounds |
 | The search for more (Up) ends | After one round trip, with 1.25 times in flight what the path holds | When the rate has stopped growing |
-| Window during the search | Twice | 2.25 times what the path holds |
+| Window during the search | Twice what the path holds | 2.25 times |
 | After a search that lost too much | Nothing special | The next one stops as soon as it reaches the limit. If that goes well, another one follows at once |
-| Too much loss is noticed | Also when one is acknowledged | When a packet is lost |
+| Too much loss is noticed | When a packet is lost, and when one is acknowledged | Only when a packet is lost |
 | A round for losses starts | One after the other. With the first loss only in Startup | With the first loss |
 | The loss that ended a search | Also lowers the rate of the round that follows | Has no other effect |
 | Least in flight for 200 ms, to find a lower round trip | Every 5 seconds | Every 10 seconds. No more than half of what the path held by the old round trip |
