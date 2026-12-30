@@ -64,6 +64,9 @@ impl RecvBuffer {
     pub fn insert(&mut self, offset: u64, data: &[u8], fin: bool) -> Result<u64, StreamError>; // growth of the highest offset
     pub fn reset(&mut self, final_size: u64) -> Result<u64, StreamError>;
     pub fn read(&mut self, out: &mut [u8]) -> usize;
+    pub fn trim(&mut self, room: usize); // gives back empty room beyond this
+    pub fn discard(&mut self);      // frees what nobody will read
+    pub fn allocated(&self) -> usize; // bytes of memory held
     pub fn readable(&self) -> usize;
     pub fn offset(&self) -> u64;    // read up to here
     pub fn highest(&self) -> u64;
@@ -141,6 +144,7 @@ impl Streams {
     pub fn read(&mut self, id: u64, out: &mut [u8]) -> Result<Read, ReadError>;
     pub fn stop(&mut self, id: u64, code: u64) -> Result<(), ReadError>;
     pub fn readable(&self, id: u64) -> usize;           // bytes that can be read now
+    pub fn allocated(&self) -> usize;                   // bytes of memory that received data holds
     pub fn stop_code(&self, id: u64) -> Option<u64>;    // the reason in the STOP_SENDING of the peer
     pub fn event(&mut self) -> Option<StreamEvent>;
     // For the packets
@@ -164,7 +168,8 @@ impl<C: Crypto> Connection<C> {
     pub fn on_timeout(&mut self, now: u64);
     pub fn event(&mut self) -> Option<Event>;
     pub fn streams(&mut self) -> &mut Streams;
-    // When the send queue is full, true drops the oldest first and false returns Err(Full)
+    // When the send queue is full, true drops the oldest first and false returns Err(Full).
+    // Each datagram takes 64 bytes more than it holds of `datagram_buffer`
     pub fn send_datagram(&mut self, data: Vec<u8>, drop_oldest: bool) -> Result<(), DatagramError>;
     pub fn receive_datagram(&mut self) -> Option<Vec<u8>>;
     pub fn max_datagram(&self) -> Option<usize>;
@@ -248,6 +253,9 @@ These are the rules where RFC 9001 and 9002 leave the choice to the implementati
 - A packet with padding but nothing that asks for an ACK, such as an answer to a `PATH_CHALLENGE`, does not count as in flight. RFC 9002 2 counts it. The peer need not acknowledge it, so it would later count as lost and shrink the window although nothing was lost.
 - After a key update, the previous keys are kept until the next update. RFC 9001 recommends dropping them after about 3 PTOs. A packet is accepted with the new keys only if its number is higher than any seen so far. If a packet with the previous keys has a number above one that already had the current keys, the connection closes with `KEY_UPDATE_ERROR` (RFC 9001 6.4).
 - The next update may start once an ACK for a packet sent with the current keys has arrived on any one path. The ACK of a path that is being closed counts too, that of a path whose record is gone does not. The specification recommends waiting 3 times the largest PTO after that ACK (Multipath extension 2.5, SHOULD). There is no wait because an update comes by default about every 8.4 million packets, and 3 PTOs pass in that time. With a small `key_update_after`, old packets of a slow path may be dropped unopened. They count as lost and are sent again.
+- When a stream is reset or stopped, its unread bytes give their flow control window back and are freed at once. Of what still comes for it, only the offsets and the final size are checked and counted. A stream that was read to its end keeps no buffer either.
+- A receive buffer that was read keeps at most the connection window divided by the number of streams open at that time, or a few times what still waits in it. So a stream alone does not allocate again and again, and streams that wait for their next bytes do not hold a whole window each.
+- In both queues of DATAGRAM frames, each one counts with 64 bytes more than its data. That stands for its place in the queue and its allocation, so `datagram_buffer` bounds the memory also when they are short or empty. `max_datagram` is never more than `datagram_buffer` less these 64 bytes, because a larger one would wait for room for ever. An incoming one that can never fit is dropped, and those that wait stay.
 
 ## Cryptography
 

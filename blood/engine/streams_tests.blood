@@ -1,0 +1,113 @@
+namespace quiqed.engine.streams
+
+// The memory of received data. How the streams behave otherwise is compared with Rattle.
+
+priv const WINDOW: u64 = 1 << 16
+
+// A server that takes WINDOW bytes on the connection and on each stream of the client. The stream
+// with number `n` is 4 * n.
+priv fn one_window() -> Streams {
+    let p = quiqed.engine.params.Params.new()
+    p.initial_max_data = WINDOW
+    p.initial_max_stream_data_bidi_remote = WINDOW
+    p.initial_max_streams_bidi = 32
+    Streams.new(.Server, p, 1000)
+}
+
+priv fn allocated(s: Streams) -> u64 {
+    let sum: u64 = 0
+    for i in 0..s.streams.len() {
+        sum += s.streams[i].recv.buffer.data.cap() + 8 * s.streams[i].recv.buffer.beyond.cap()
+    }
+    sum
+}
+
+// Sends what is due, and with it the new limits.
+priv fn flush(mut s: Streams) {
+    while s.pending() {
+        let out: Vec<u8> = Vec.new()
+        let records: Vec<StreamRecord> = Vec.new()
+        s.fill(mut out, 1000, mut records)
+    }
+}
+
+// 0 or the code of the error.
+priv fn arrives(mut s: Streams, id: u64, offset: u64, data: [u8], fin: bool) -> u64 {
+    try {
+        if s.on_frame(.Stream(quiqed.engine.stream.StreamFrame { id, offset, data, fin }))? { 0 } else { 1 }
+    } catch {
+        e => e.code
+    }
+}
+
+// Whoever gets the window back for bytes that nobody will read must not leave them in memory.
+test "unread bytes are freed when their window is given back" {
+    let last = WINDOW - 1
+    for stopped in [false, true] {
+        let s = one_window()
+        for n in 0..32 {
+            let id: u64 = 4 * n
+            assert arrives(mut s, id, last - 1, [1], false) == 0
+            assert allocated(s) >= WINDOW - 1
+            if stopped {
+                try { s.stop(id, 1)? } catch { _ => assert false }
+            } else {
+                try { assert s.on_frame(.ResetStream { id, code: 1, final_size: last + 1 })? } catch { _ => assert false }
+                assert s.readable(id) == 0
+            }
+            assert allocated(s) == 0
+            flush(mut s)
+            // What still comes is counted, but not kept.
+            assert arrives(mut s, id, 5, [1, 2, 3, 4], false) == 0
+            assert arrives(mut s, id, last, [1], stopped) == 0
+            assert allocated(s) == 0
+            // The end holds as on any other stream.
+            assert arrives(mut s, id, 0, [1], true) == 0x06
+            assert arrives(mut s, id, last + 1, [1], false) == 0x06
+            flush(mut s)
+        }
+    }
+    let s = one_window()
+    assert arrives(mut s, 0, 0, [1], false) == 0
+    try { s.stop(0, 1)? } catch { _ => assert false }
+    assert arrives(mut s, 0, last + 1, [1], false) == 0x03
+}
+
+test "receive buffers give memory back once they are read" {
+    let data = Vec.filled(WINDOW, 7u8)
+    // Without and with a gap.
+    for whole in [WINDOW, WINDOW - 1000] {
+        let s = one_window()
+        for n in 0..32 {
+            let id: u64 = 4 * n
+            assert arrives(mut s, id, 0, data.view_of()[..whole], false) == 0
+            if whole < WINDOW { assert arrives(mut s, id, whole + 1, [1], false) == 0 }
+            let out: Vec<u8> = Vec.filled(WINDOW, 0u8)
+            let read = try { s.read(id, mut out)? } catch { _ => Read.Blocked }
+            assert read is .Data(got) && got == whole
+            flush(mut s)
+            // A stream alone keeps its room for the next bytes.
+            assert n > 0 || allocated(s) >= WINDOW
+        }
+        // The nth stream keeps an nth of the window.
+        assert allocated(s) > 4 * WINDOW && allocated(s) < 6 * WINDOW
+    }
+}
+
+test "a stream that was read to its end keeps no buffer" {
+    let data = Vec.filled(WINDOW, 7u8)
+    let s = one_window()
+    assert arrives(mut s, 0, 0, data.view_of(), true) == 0
+    let out: Vec<u8> = Vec.filled(WINDOW, 0u8)
+    let first = try { s.read(0, mut out)? } catch { _ => Read.Blocked }
+    assert first is .Data(got) && got == WINDOW
+    assert allocated(s) >= WINDOW
+    let second = try { s.read(0, mut out)? } catch { _ => Read.Blocked }
+    assert second is .Finished
+    assert allocated(s) == 0
+    assert arrives(mut s, 0, 0, data.view_of(), true) == 0
+    assert arrives(mut s, 0, WINDOW - 1, [1], false) == 0
+    assert arrives(mut s, 0, 0, [1], true) == 0x06
+    // Our own side is still open.
+    assert s.active() == 1 && allocated(s) == 0 && s.readable(0) == 0
+}

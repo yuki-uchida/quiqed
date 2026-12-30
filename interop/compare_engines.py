@@ -69,7 +69,7 @@ MISTAKES = [
      "        eliciting: true,\n        off_route: true,"),
     ("room of a short packet", "engine/connection_send.blood", "ROOM_SHORT + dcid", "28 + dcid"),
     ("room of a long packet", "engine/connection_send.blood", "ROOM_LONG + dcid", "8 + dcid"),
-    ("empty datagrams", "engine/connection.blood", "if datagram.len() == 0 { 1 } else { datagram.len() }", "datagram.len()"),
+    ("empty datagrams", "engine/connection.blood", "DATAGRAM_COST: u64 = 64", "DATAGRAM_COST: u64 = 1"),
     ("any PATH_RESPONSE", "engine/connection_receive.blood",
      "{ answered = challenge.answered(data) }",
      "{ answered = .Some(true) }"),

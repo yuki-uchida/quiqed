@@ -64,6 +64,9 @@ impl RecvBuffer {
     pub fn insert(&mut self, offset: u64, data: &[u8], fin: bool) -> Result<u64, StreamError>; // 最大位置の増分
     pub fn reset(&mut self, final_size: u64) -> Result<u64, StreamError>;
     pub fn read(&mut self, out: &mut [u8]) -> usize;
+    pub fn trim(&mut self, room: usize); // これを超える空きを返す
+    pub fn discard(&mut self);      // もう読まれないものを解放する
+    pub fn allocated(&self) -> usize; // 使っているメモリのバイト数
     pub fn readable(&self) -> usize;
     pub fn offset(&self) -> u64;    // 読み終えた位置
     pub fn highest(&self) -> u64;
@@ -141,6 +144,7 @@ impl Streams {
     pub fn read(&mut self, id: u64, out: &mut [u8]) -> Result<Read, ReadError>;
     pub fn stop(&mut self, id: u64, code: u64) -> Result<(), ReadError>;
     pub fn readable(&self, id: u64) -> usize;           // いま読めるバイト数
+    pub fn allocated(&self) -> usize;                   // 受信したデータが使っているメモリのバイト数
     pub fn stop_code(&self, id: u64) -> Option<u64>;    // 相手のSTOP_SENDINGの理由
     pub fn event(&mut self) -> Option<StreamEvent>;
     // パケット側
@@ -164,7 +168,8 @@ impl<C: Crypto> Connection<C> {
     pub fn on_timeout(&mut self, now: u64);
     pub fn event(&mut self) -> Option<Event>;
     pub fn streams(&mut self) -> &mut Streams;
-    // 送信待ちがいっぱいのとき、trueなら古いものから捨て、falseならErr(Full)を返す
+    // 送信待ちがいっぱいのとき、trueなら古いものから捨て、falseならErr(Full)を返す。
+    // どのデータグラムも、`datagram_buffer`を中身より64バイト多く使う
     pub fn send_datagram(&mut self, data: Vec<u8>, drop_oldest: bool) -> Result<(), DatagramError>;
     pub fn receive_datagram(&mut self) -> Option<Vec<u8>>;
     pub fn max_datagram(&self) -> Option<usize>;
@@ -248,6 +253,9 @@ RFC 9001と9002が実装に任せている点、またはそのとおりでは�
 - 詰め物はあるがACKを求めるものがないパケット（`PATH_CHALLENGE`への応答など）は、送信中の量に数えない。RFC 9002 2は数えるとしている。相手には確認する義務がないので、数えると後で損失とみなし、何も失われていないのにウィンドウを縮めることになる。
 - 鍵の更新では、1つ前の鍵を次の更新まで持つ。RFC 9001は3 PTOほどで捨てるよう勧めている。新しい鍵のパケットとして受け取るのは、まだ見ていない大きい番号のものだけ。今の鍵で届いた番号より大きい番号のパケットが前の鍵で届いたら、`KEY_UPDATE_ERROR`で接続を閉じる（RFC 9001 6.4）。
 - 次の更新は、今の鍵で送ったパケットのACKがどれか1本の経路で届けば始めてよい。閉じている途中の経路のACKも数え、記録を消した経路のものは数えない。仕様は、そのACKから最大のPTOの3倍を待つよう勧めている（マルチパス拡張 2.5、SHOULD）。待たないのは、更新の間隔が既定で約840万パケットあり、その間に3 PTOが過ぎるため。`key_update_after`を小さくすると、遅い経路の古いパケットを開けずに捨てることがある。捨てたパケットは損失として送り直す。
+- ストリームがリセットされるか止められたら、読んでいないバイトのぶんのフロー制御のウィンドウを返し、そのバイトをすぐに解放する。その後に届いたものは、位置と最終サイズを確かめて数えるだけにする。終わりまで読んだストリームも、バッファを残さない。
+- 読み終えた受信バッファが持ち続ける領域は、接続のウィンドウをそのとき開いているストリームの数で割った大きさか、まだ残っているデータの数倍まで。1本だけのストリームは領域を何度も確保し直さずに済み、次のデータを待つストリームがそれぞれウィンドウ1つぶんを抱えることもない。
+- DATAGRAMの送信待ちと受信待ちでは、どちらも1つにつき中身より64バイト多く数える。待ち行列の場所と領域の確保のぶんで、短いものや空のものばかりでも`datagram_buffer`がメモリの上限になる。`max_datagram`は、`datagram_buffer`からこの64バイトを引いた大きさを超えない。それより大きいと、空きをいつまでも待つことになるため。届いたものが決して入らない大きさなら、それだけを捨て、待っているものは残す。
 
 ## 暗号
 
