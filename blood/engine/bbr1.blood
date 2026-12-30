@@ -49,8 +49,6 @@ pub struct Bbr1 {
     min_rtt: Option<u64>
     min_rtt_at: u64
     rtt_seen: bool
-    // Whether something in this round was sent with the path full, for all that is known.
-    round_counts: bool
     // Whether Startup has found the bandwidth, and in how many rounds it has hardly grown.
     filled: bool
     full_bandwidth: u64
@@ -86,7 +84,6 @@ pub fn Bbr1.new(mtu: u64) -> Bbr1 {
         min_rtt: .None,
         min_rtt_at: 0,
         rtt_seen: false,
-        round_counts: false,
         filled: false,
         full_bandwidth: 0,
         full_rounds: 0,
@@ -181,21 +178,14 @@ pub fn Bbr1.on_ack(
         b.round_ends = rate.delivered
         b.round = b.round.saturating_add(1)
     }
-    // With more in flight than the path holds, a rate says what the path can do, whatever kept the sender from
-    // sending even more.
-    let limited = stamp.limited && stamp.in_flight <= b.inflight(ONE, mtu)
-    b.round_counts = b.round_counts || !limited
     if sample is .Some(sample) {
-        b.update_bandwidth(sample, limited)
+        b.update_bandwidth(sample)
     }
     if b.state == .ProbeBw && b.phase_over(now, mtu) {
         b.next_phase(now)
     }
-    if round_start {
-        if b.round_counts {
-            b.check_full_pipe()
-        }
-        b.round_counts = false
+    if round_start && !stamp.limited {
+        b.check_full_pipe()
     }
     if b.state == .Startup && b.filled {
         b.enter(.Drain, DRAIN_GAIN, HIGH_GAIN)
@@ -238,9 +228,9 @@ priv fn Bbr1.enter(mut b: Bbr1, state: State, pacing_gain: u64, window_gain: u64
 }
 
 // Section 4.1.1.5.
-priv fn Bbr1.update_bandwidth(mut b: Bbr1, sample: quiqed.engine.rate.Sample, limited: bool) {
+priv fn Bbr1.update_bandwidth(mut b: Bbr1, sample: quiqed.engine.rate.Sample) {
     let rate = sample.rate()
-    if rate < b.bandwidth && limited {
+    if rate < b.bandwidth && sample.stamp.limited {
         return
     }
     let passed = std.num.min(b.round - b.rates_round, BANDWIDTH_ROUNDS)

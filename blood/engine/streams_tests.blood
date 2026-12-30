@@ -201,6 +201,61 @@ test "a stream that is gone waits for nothing" {
     assert order == expected
 }
 
+// Whether a limit holds data back while some is on its way, for each kind of limit.
+test "data held back flows only with some on its way" {
+    let peer = params(10, 1000)
+    peer.initial_max_stream_data_bidi_remote = 50
+    let s = Streams.new(.Client, params(10, 1000), 1000)
+    s.set_peer(peer)
+    // The limit of a stream. What another one sends does not count.
+    let ids = opened(mut s, 2)
+    let (a, b) = (ids[0], ids[1])
+    assert wrote(mut s, a, 60) == 50 && wrote(mut s, a, 10) == 0
+    assert !s.flowing()
+    let sent = data_of(mut s)
+    assert s.flowing()
+    s.lost(sent[0])
+    assert !s.flowing()
+    let again = data_of(mut s)
+    assert s.flowing()
+    assert wrote(mut s, b, 5) == 5 && data_of(mut s).len() == 1
+    s.acked(again[0])
+    assert !s.flowing()
+    // The peer allows more, and the application writes more, or has no more.
+    assert takes(mut s, .MaxStreamData { id: a, limit: 100 })
+    assert wrote(mut s, a, 60) == 50 && data_of(mut s).len() == 1 && !s.flowing()
+    assert wrote(mut s, a, 10) == 0 && s.flowing()
+    assert takes(mut s, .MaxStreamData { id: a, limit: 101 })
+    assert !s.flowing()
+    assert wrote(mut s, a, 2) == 1 && data_of(mut s).len() == 1 && wrote(mut s, a, 1) == 0 && s.flowing()
+    try { s.finish(a)? } catch { _ => assert false }
+    assert !s.flowing()
+    assert wrote(mut s, b, 45) == 45 && data_of(mut s).len() == 2 && wrote(mut s, b, 1) == 0 && s.flowing()
+    try { s.reset(b, 1)? } catch { _ => assert false }
+    assert !s.flowing()
+    // The limit of the connection, and the send window.
+    for (data, window, takes_all) in [(100u64, 1000u64, true), (1000, 100, false)] {
+        let s = server(10, data, window)
+        let id = opened(mut s, 1)[0]
+        assert wrote(mut s, id, 150) == if takes_all { 150u64 } else { 100 }
+        assert takes_all || wrote(mut s, id, 1) == 0
+        assert !s.flowing()
+        let sent = data_of(mut s)
+        assert s.flowing()
+        s.acked(sent[0])
+        assert !s.flowing()
+    }
+}
+
+// Sends all it can, and gives the records of the data.
+priv fn data_of(mut s: Streams) -> Vec<StreamRecord> {
+    let data: Vec<StreamRecord> = []
+    for record in filled(mut s) {
+        if record is .Stream { .. } { data.push(record) }
+    }
+    data
+}
+
 // A frame finds its stream without a walk through the others.
 test "a frame costs the same however many streams there are" {
     let count: u64 = 100000

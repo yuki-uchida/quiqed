@@ -51,8 +51,6 @@ pub struct Bbr1 {
     min_rtt: Option<u64>,
     min_rtt_at: u64,
     rtt_seen: bool,
-    // Whether something in this round was sent with the path full, for all that is known.
-    round_counts: bool,
     // Whether Startup has found the bandwidth, and in how many rounds it has hardly grown.
     filled: bool,
     full_bandwidth: u64,
@@ -89,7 +87,6 @@ impl Bbr1 {
             min_rtt: None,
             min_rtt_at: 0,
             rtt_seen: false,
-            round_counts: false,
             filled: false,
             full_bandwidth: 0,
             full_rounds: 0,
@@ -184,21 +181,14 @@ impl Bbr1 {
             self.round_ends = rate.delivered;
             self.round = self.round.saturating_add(1);
         }
-        // With more in flight than the path holds, a rate says what the path can do, whatever kept the sender from
-        // sending even more.
-        let limited = stamp.limited && stamp.in_flight <= self.inflight(ONE, mtu);
-        self.round_counts |= !limited;
         if let Some(sample) = sample {
-            self.update_bandwidth(sample, limited);
+            self.update_bandwidth(sample);
         }
         if self.state == State::ProbeBw && self.phase_over(now, mtu) {
             self.next_phase(now);
         }
-        if round_start {
-            if self.round_counts {
-                self.check_full_pipe();
-            }
-            self.round_counts = false;
+        if round_start && !stamp.limited {
+            self.check_full_pipe();
         }
         if self.state == State::Startup && self.filled {
             self.enter(State::Drain, DRAIN_GAIN, HIGH_GAIN);
@@ -240,9 +230,9 @@ impl Bbr1 {
     }
 
     // Section 4.1.1.5.
-    fn update_bandwidth(&mut self, sample: Sample, limited: bool) {
+    fn update_bandwidth(&mut self, sample: Sample) {
         let rate = sample.rate();
-        if rate < self.bandwidth && limited {
+        if rate < self.bandwidth && sample.stamp.limited {
             return;
         }
         let passed = (self.round - self.rates_round).min(BANDWIDTH_ROUNDS as u64);

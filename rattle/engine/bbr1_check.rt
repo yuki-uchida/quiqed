@@ -24,9 +24,6 @@ struct Path {
     gather: u64,
     // Bytes that the application still has.
     data: u64,
-    // What the peer's flow control allows, and up to where it did so last. It does so again after half of it.
-    allows: u64,
-    limit: u64,
     now: u64,
     free_at: u64,
     arriving: VecDeque<(u64, u64)>,
@@ -74,8 +71,6 @@ impl Path {
             loses: 0,
             gather: TICK,
             data: u64::MAX,
-            allows: u64::MAX,
-            limit: u64::MAX,
             now: 0,
             free_at: 0,
             arriving: VecDeque::new(),
@@ -122,11 +117,7 @@ impl Path {
     fn send(&mut self) {
         while self.cc.available() >= MTU {
             let pn = self.sent.next_pn().unwrap_or(0);
-            let settled = pn * MTU - self.cc.in_flight;
-            if self.limit - settled <= self.allows / 2 {
-                self.limit = settled + self.allows;
-            }
-            if self.data < MTU || (pn + 1) * MTU > self.limit {
+            if self.data < MTU {
                 return self.cc.idle();
             }
             let pace = self.cc.pace(self.rtt.smoothed);
@@ -317,17 +308,26 @@ fn test_acks() {
     }
 }
 
-// The peer's flow control allows 1 MiB, more than the path holds. So each round ends with a pause, but a path that was
-// full before it is no reason to go on looking for more.
-fn test_flow_control() {
-    for (rate, delay, buffer) in [(5_000_000, 100_000, 250_000), (10_000_000, 50_000, 250_000), (5_000_000, 100_000, 5_000_000)] {
-        let mut p = bbr(rate, delay, buffer);
-        p.allows = 1 << 20;
-        p.limit = 1 << 20;
-        p.run_to("probe-bw", 3_000_000);
-        let (before, lost) = (p.arrived, p.cc.events);
-        p.run(3_000_000);
-        assert!(p.arrived - before > rate * 3 * 9 / 10 && p.cc.events - lost < 10, "{} and {}", p.arrived - before, p.cc.events - lost);
+// The rate of an application that sends in bursts, or always a little, is below that of the path, also while the path
+// gets longer. The transfer that follows still has to find the bandwidth.
+fn test_little_data() {
+    let cases = [
+        (10_000_000, 100_000, 100_000, 500_000, 0),
+        (20_000_000, 100_000, 300_000, 1_000_000, 0),
+        (20_000_000, 200_000, 300_000, 1_000_000, 0),
+        (3_125_000, 40_000, 4_000, 20_000, 60_000),
+        (3_125_000, 40_000, 20_000, 100_000, 60_000),
+    ];
+    for (rate, delay, bytes, pause, longer) in cases {
+        let mut p = bbr(rate, delay, 1_000_000);
+        p.data = 0;
+        while p.now < 8_000_000 {
+            p.delay = delay + longer * p.now / 8_000_000;
+            p.data += bytes;
+            assert!(p.run(pause).state == "startup");
+        }
+        p.data = u64::MAX;
+        p.run_to("probe-bw", 5_000_000);
         assert!(close(seen(&p.cc).bandwidth, rate, 5));
     }
 }
@@ -513,7 +513,7 @@ fn main() {
     test_first_rate();
     test_recovery();
     test_persistent();
-    test_flow_control();
+    test_little_data();
     test_bulk();
     test_cycle();
     test_probe_rtt();

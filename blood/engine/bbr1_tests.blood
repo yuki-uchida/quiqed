@@ -17,9 +17,6 @@ priv struct Path {
     gather: u64
     // Bytes that the application still has.
     data: u64
-    // What the peer's flow control allows, and up to where it did so last. It does so again after half of it.
-    allows: u64
-    limit: u64
     now: u64
     free_at: u64
     arriving: std.VecDeque<(u64, u64)>
@@ -61,8 +58,6 @@ priv fn path(algorithm: quiqed.engine.congestion.Algorithm, rate: u64, delay: u6
         loses: 0,
         gather: TICK,
         data: std.u64.MAX,
-        allows: std.u64.MAX,
-        limit: std.u64.MAX,
         now: 0,
         free_at: 0,
         arriving: std.VecDeque.new(),
@@ -112,11 +107,7 @@ priv fn Path.receive(mut p: Path) {
 priv fn Path.send(mut p: Path) {
     while p.cc.available() >= MTU {
         let pn = p.sent.next_pn() ?? 0
-        let settled = pn * MTU - p.cc.in_flight
-        if p.limit - settled <= p.allows / 2 {
-            p.limit = settled + p.allows
-        }
-        if p.data < MTU || (pn + 1) * MTU > p.limit {
+        if p.data < MTU {
             p.cc.idle()
             return
         }
@@ -296,19 +287,27 @@ test "only what arrives counts, however many packets an ACK is for, and one that
     }
 }
 
-// The peer's flow control allows 1 MiB, more than the path holds. So each round ends with a pause, but a path that was
-// full before it is no reason to go on looking for more.
-test "Startup ends although the peer's flow control stops every round" {
-    for (rate, delay, buffer) in [(5_000_000u64, 100_000u64, 250_000u64), (10_000_000, 50_000, 250_000), (5_000_000, 100_000, 5_000_000)] {
-        let p = bbr(rate, delay, buffer)
-        p.allows = 1 << 20
-        p.limit = 1 << 20
-        let _ = p.run_to("probe-bw", 3_000_000)
-        let before = p.arrived
-        let events = p.cc.events
-        let s = p.run(3_000_000)
-        assert p.arrived - before > rate * 3 * 9 / 10 && p.cc.events - events < 10
-        assert close(s.bandwidth, rate, 5)
+// The rate of an application that sends in bursts, or always a little, is below that of the path, also while the path
+// gets longer. The transfer that follows still has to find the bandwidth.
+test "Startup goes on while the application has little to send" {
+    let cases: [(u64, u64, u64, u64, u64); 5] = [
+        (10_000_000, 100_000, 100_000, 500_000, 0),
+        (20_000_000, 100_000, 300_000, 1_000_000, 0),
+        (20_000_000, 200_000, 300_000, 1_000_000, 0),
+        (3_125_000, 40_000, 4_000, 20_000, 60_000),
+        (3_125_000, 40_000, 20_000, 100_000, 60_000),
+    ]
+    for (rate, delay, bytes, pause, longer) in cases {
+        let p = bbr(rate, delay, 1_000_000)
+        p.data = 0
+        while p.now < 8_000_000 {
+            p.delay = delay + longer * p.now / 8_000_000
+            p.data += bytes
+            assert p.run(pause).state == "startup"
+        }
+        p.data = std.u64.MAX
+        let _ = p.run_to("probe-bw", 5_000_000)
+        assert close(seen(p.cc).bandwidth, rate, 5)
     }
 }
 

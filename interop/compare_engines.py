@@ -198,7 +198,7 @@ MISTAKES = [
      "std.num.max(window, rtt.saturating_mul(LEAST_PACE) / 1_000_000)", "window"),
     ("BBRv1 keeps every bandwidth", "engine/bbr1.blood", "        b.rates[(b.round - back) % BANDWIDTH_ROUNDS] = 0\n", "        let _ = back\n"),
     ("BBRv1 takes the pauses of the application for a slow path", "engine/bbr1.blood",
-     "if rate < b.bandwidth && limited {", "if false {"),
+     "if rate < b.bandwidth && sample.stamp.limited {", "if false {"),
     ("BBRv1 starts the cycle anywhere", "engine/bbr1.blood", "now % 7", "now % 8"),
     ("BBRv1 pauses and measures the round trip all the same", "engine/bbr1.blood", "        b.idle_restart = true\n", ""),
     ("BBRv1 does not hold back after a loss", "engine/bbr1.blood", "    b.recovery = .Conserve\n", ""),
