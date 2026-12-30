@@ -12,8 +12,9 @@ Every change goes in through a PR. Never push to main directly. Push the working
    - **Everything else**: do not call CodeRabbit. Let an agent that did not write the change read the diff. Here belong documents, settings, CI, tools for measuring, tests, and fixes that keep the design. If you are not sure, the change belongs here.
 3. **Deal with the findings.** Check each one against the code and the specifications, and fix it if it is right.
 4. **If you changed something, have the fix reviewed.** Let the checks of 1 pass, push, and let an agent that did not write the fix read it. Call CodeRabbit again only if the fix alters the design. Repeat until nothing is left to fix.
-5. **Merge.** Merge as soon as all of these are true.
-   - The newest commit of the PR is reviewed as 2 and 4 say
+5. **Record the tokens.** Run `python usage/usage.py <number>`, commit `usage/<number>.json` and push. It also shows the numbers in a comment on the PR. [The skill record-usage](.agents/skills/record-usage/SKILL.md) says what to do in other cases.
+6. **Merge.** Merge as soon as all of these are true.
+   - The newest commit of the PR is reviewed as 2 and 4 say. Commits that only add the record of 5 need no review
    - No finding that should be fixed and no unresolved thread is left
    - All other checks, if there are any, have passed
    - There is no conflict with main. After resolving one, run the checks again and have that part reviewed as in 4
