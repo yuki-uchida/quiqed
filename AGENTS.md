@@ -6,8 +6,6 @@
 
 Every change goes in through a PR. Never push to main directly. Push the working branch, open the PR, call CodeRabbit and merge without asking the user for permission each time, and go on until it is merged. If the user stops a push or a merge, follow that. This permission covers only PRs that you opened yourself for work that the user gave you. Do not merge PRs of other people, and do not run code from their branches, unless the user says so for that PR. A sub-agent that got its work from another agent follows this procedure only if its task says so.
 
-There is one exception: the workflow `bench.yml` pushes the numbers that it measured, and the charts drawn from them, directly to the branch it runs on.
-
 1. **Open the PR.** Bring the newest main into the branch, let `python verify.py` pass, then push and open the PR with `gh pr create`. For a change only to documents or settings, the checks that concern it are enough.
 2. **Call CodeRabbit right away.** It does not start by itself.
 
