@@ -7,7 +7,7 @@ description: How to measure the speed of the Rattle and Blood versions of quiqed
 
 # Measure speed, improve it, keep a record
 
-The tool is `bench/bench.py`. [bench/README.md](../../../bench/README.md) says what is measured and how to read it. Earlier changes and results are in `bench/log.jsonl` and the table made from it. Read the table before you start, and do not repeat what was tried and taken back.
+The tool is `bench/bench.py`. [bench/README.md](../../../bench/README.md) says what is measured and how to read it. Earlier changes and results are in `bench/log.jsonl`, for the Mac in `bench/mac.jsonl`, and in the table and the chart made from them. Read both before you start, and do not repeat what was tried and taken back.
 
 ## Steps
 
@@ -19,13 +19,14 @@ The tool is `bench/bench.py`. [bench/README.md](../../../bench/README.md) says w
    - Keep it if the goal got better without overlap with the range before, and nothing else got worse. Or if the speed is the same and the code got shorter.
    - Otherwise take it back completely. "It should help" is no reason to keep it.
 6. **Add it to the log in both cases.** `python bench/bench.py log {rattle|blood|both} "変更の説明" "The change in English" [--reverted]`. The description, in about 30 characters of Japanese and the same in English, says what was changed and how ("compute ChaCha20 eight blocks at a time with SIMD", not "speedup").
-7. **Let the checks below pass, and put the change, `bench/log.jsonl` and the redrawn charts and tables into one commit.**
+7. **Let the checks below pass, and put the change, the log and the redrawn charts and tables into one commit.**
 8. **See whether the same idea helps the other language.** Both are maintained with the same features, so do not stop after improving one. If the language makes it impossible, write the reason into `docs/design.md` and `docs/design.ja.md`.
 
 After taking back three changes in a row, stop that kind of idea, go back to 2 and measure again.
 
 ## When to believe a number
 
+- Windows and macOS have a log each, `bench/log.jsonl` and `bench/mac.jsonl`, and `log` takes the one of the system it runs on. A change can help on one and not on the other ("Windows and macOS" in [bench/README.md](../../../bench/README.md#windows-and-macos)). Say on which one you measured, and do not conclude from one to the other.
 - `measure` repeats the rounds in which others used more than 30% of the computer, for up to about 5 minutes. If it still says `TOO BUSY`, measure again later (`log` refuses it too). Wait for builds and proofs that you started. Do not stop the processes of other people or other sessions.
 - Do not compare with absolute values of another day. Compare only before and after in the same rounds, and the ratio to Quinn in the same rounds.
 - After a change to the way of measuring (`KINDS`, `arguments`, what `peer` does), the points no longer connect to the earlier ones. Measure the version before in the new way as well, and add a line that says the way of measuring changed.
@@ -33,7 +34,7 @@ After taking back three changes in a row, stop that kind of idea, go back to 2 a
 
 ## Finding the place
 
-- `python bench/hotspots.py {rattle|blood} [bulk|requests|connections]` shows the functions that take the time, for the server and for the client. `blood profile --sample` does not work on Windows.
+- `python bench/hotspots.py {rattle|blood} [bulk|requests|connections]` shows the functions that take the time, for the server and for the client. `blood profile --sample` does not work on Windows. `hotspots.py` runs only on Windows. On a Mac, `sample <process> 1` shows the functions of a process that runs.
 - To make one function faster, write a small program in `.work/` that calls only this function tens of thousands of times, make it faster there, and then bring it into the repository. Whether it stays is always decided by `measure`.
 - "processor per GiB" in the output of `measure` shows whether the server or the client is the limit. If one side used 1 second of CPU in a transfer of 1 second, that side is the limit.
 
@@ -56,12 +57,12 @@ We also follow whether the others get faster from release to release. When you l
 4. Add it to the log of changes as well with `python bench/bench.py measure` and `python bench/bench.py log quinn "Quinnを0.11.13に上げる" "Update Quinn to 0.11.13"`. Quinn is the 100%, so raising it moves the ratios of Rattle and Blood. The log should show why.
 5. Check the table of licenses, multiple paths and the required Rust in `bench/README.md` and `bench/README.ja.md` against the source of the new version, and correct it.
 
-"Faster" and "slower" may be written only if they were measured in the same rounds and the ranges do not overlap. If someone asks which one to choose, do not answer with speed alone. Give them this table too, and say that everything was measured inside one Windows computer.
+"Faster" and "slower" may be written only if they were measured in the same rounds and the ranges do not overlap. If someone asks which one to choose, do not answer with speed alone. Give them this table too, and say that everything was measured inside one computer for each system. How far the libraries are apart differs between Windows and macOS, so ask which system it is for.
 
 ## Adding libraries or kinds of work
 
 - A library: write the `peer` of `docs/endpoint.md` in `interop/<name>/`, and add it to `OTHERS` in `bench.py` and `NAMES` in `chart.py`. Check the contents and size the read buffer (64 KiB) like the others.
-- A kind of work: add it to `KINDS` and `arguments` in `bench.py` and to `KINDS` and `PANELS` in `chart.py`. Old entries of the log do not have the value, so the line in the chart starts in the middle.
+- A kind of work: add it to `KINDS` and `arguments` in `bench.py` and to `KINDS` and `PANELS` in `chart.py`. Old entries of the log do not have the value, so the line in the chart starts in the middle. `draw` works again only after `releases --keep` has run on both systems.
 
 ## CI
 

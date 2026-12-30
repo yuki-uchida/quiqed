@@ -7,7 +7,7 @@ description: quiqedのRattle版とBlood版の速さを、Quinnなどほかのラ
 
 # 速さを測り、改善し、記録に残す
 
-道具は`bench/bench.py`、測るものと読み方は[bench/README.ja.md](../../../bench/README.ja.md)、これまでの変更と結果は`bench/log.jsonl`とそこから作る表にある。始める前に表を読み、試してやめたものを繰り返さない。
+道具は`bench/bench.py`、測るものと読み方は[bench/README.ja.md](../../../bench/README.ja.md)、これまでの変更と結果は`bench/log.jsonl`（Macは`bench/mac.jsonl`）と、そこから作る表とグラフにある。始める前に両方を読み、試してやめたものを繰り返さない。
 
 ## 進め方
 
@@ -19,13 +19,14 @@ description: quiqedのRattle版とBlood版の速さを、Quinnなどほかのラ
    - 残す: 目標の種類で変更前と範囲が重ならずに良くなり、ほかの種類が悪くなっていない。または、速さは同じでコードが短くなった。
    - やめる: それ以外。変更を全部戻す。「効くはず」では残さない。
 6. **どちらでも記録に足す。** `python bench/bench.py log {rattle|blood|both} "変更の説明" "The change in English" [--reverted]`。説明は、日本語は30字ほど、英語も同じ中身で、何をどう変えたかを書く（「高速化」ではなく「ChaCha20を8ブロックずつSIMDで計算する」）。
-7. **下の検査を通し、変更、`bench/log.jsonl`、描き直されたグラフと表を同じコミットに入れる。**
+7. **下の検査を通し、変更、記録、描き直されたグラフと表を同じコミットに入れる。**
 8. **もう片方の言語にも同じ手が効くか調べる。** 同じ機能で保守する2つなので、片方だけの改善で終わりにしない。言語の都合でできなければ、その理由を`docs/design.md`と`docs/design.ja.md`に書く。
 
 3回続けてやめたら、同じ種類の工夫をやめ、2に戻って測り直す。
 
 ## 数字を信じる条件
 
+- 記録はWindowsとmacOSで分かれていて（`bench/log.jsonl`と`bench/mac.jsonl`）、`log`は動かしたOSのほうに足す。片方だけで効く変更もある（[bench/README.ja.md](../../../bench/README.ja.md#windowsとmacos)の「WindowsとmacOS」）。どちらで測ったかを書き、片方の結果からもう片方を推し量らない。
 - `measure`は、ほかのプログラムがPCの30%より多くを使った周を、合わせて5分ほどまで測り直す。それでも`TOO BUSY`と出たら、時間をおいて測り直す（`log`も断る）。自分が始めたビルドや証明は終わるまで待つ。ほかの人やほかのセッションのプロセスは止めない。
 - 別の日の絶対値と比べない。比べてよいのは、同じ回に測った変更前と変更後、同じ回のQuinnとの割合だけ。
 - 測り方（`KINDS`、`arguments`、`peer`の動き）を変えたら、そのあとの点は前とつながらない。変える前の版も新しい測り方で測り直し、「測り方を変えた」と1行足す。
@@ -33,7 +34,7 @@ description: quiqedのRattle版とBlood版の速さを、Quinnなどほかのラ
 
 ## 場所の調べ方
 
-- `python bench/hotspots.py {rattle|blood} [bulk|requests|connections]`で、サーバーとクライアントそれぞれの、時間を使っている関数を見られる。`blood profile --sample`はWindowsでは動かない。
+- `python bench/hotspots.py {rattle|blood} [bulk|requests|connections]`で、サーバーとクライアントそれぞれの、時間を使っている関数を見られる。`blood profile --sample`はWindowsでは動かない。`hotspots.py`が動くのはWindowsだけ。Macでは、`sample <プロセス> 1`で動いているプロセスの関数を見られる。
 - 1つの関数を速くするときは、それだけを何万回も呼ぶ小さなプログラムを`.work/`に作り、そこで速くしてからリポジトリに入れる。残すかどうかは、必ず`measure`で決める。
 - サーバーとクライアントのどちらが詰まっているかは、`measure`が出す「processor per GiB」で分かる。1秒の転送で片側がCPUを1秒使っていれば、そちらが上限になっている。
 
@@ -56,12 +57,12 @@ description: quiqedのRattle版とBlood版の速さを、Quinnなどほかのラ
 4. `python bench/bench.py measure`と`python bench/bench.py log quinn "Quinnを0.11.13に上げる" "Update Quinn to 0.11.13"`で、変更の記録にも足す。Quinnは100%の基準なので、上げるとRattleとBloodの割合も動く。その理由が記録に残るようにする。
 5. `bench/README.md`と`bench/README.ja.md`の、ライセンス、複数経路への対応、必要なRustの表を、新しい版のソースで確かめて直す。
 
-「速くなった」「遅くなった」と書けるのは、同じ回に測って範囲が重ならないときだけ。選ぶ相談を受けたら、速さだけで答えず、この表と、測ったのがWindowsの1台の中だけであることも伝える。
+「速くなった」「遅くなった」と書けるのは、同じ回に測って範囲が重ならないときだけ。選ぶ相談を受けたら、速さだけで答えず、この表と、測ったのがOSごとに1台のPCの中だけであることも伝える。ライブラリの間の差はWindowsとmacOSで違うので、どちらで使うのかを聞く。
 
 ## 比べる相手や、測る種類を増やす
 
 - 相手: `interop/<名前>/`に`docs/endpoint.md`の`peer`を書き、`bench.py`の`OTHERS`と`chart.py`の`NAMES`に足す。中身の確かめ方と、読み取りに使うバッファの大きさ（64 KiB）を、ほかと同じにする。
-- 種類: `bench.py`の`KINDS`と`arguments`、`chart.py`の`KINDS`と`PANELS`に足す。古い記録にはその値がなく、グラフの線は途中から始まる。
+- 種類: `bench.py`の`KINDS`と`arguments`、`chart.py`の`KINDS`と`PANELS`に足す。古い記録にはその値がなく、グラフの線は途中から始まる。`draw`は、両方のOSで`releases --keep`を動かし直すまで使えない。
 
 ## CI
 
