@@ -1,0 +1,139 @@
+namespace quiqed.engine.cubic
+
+// CUBIC, RFC 9438: after a loss the window returns along a cubic curve to where it was, stays near it for a while
+// and then looks for more. The curve depends on time, not on round trips. Windows are bytes, times microseconds.
+
+// Beta, by which a loss reduces the window, is 7/10. What follows from it, over 17: the additive increase of a flow
+// that is as fast as Reno (section 4.3), 3 * (1 - beta) / (1 + beta), and that of Reno itself.
+const FRIENDLY: u64 = 9
+const RENO: u64 = 17
+
+// More would not fit into 64 bits. The curve then is 7 million datagrams above its plateau.
+const LONGEST: u64 = 260_000_000
+
+// A stage of congestion avoidance, from one congestion event to the next.
+@derive(Copy, Eq, Show)
+priv struct Stage {
+    // How long the curve takes to its plateau, K in the RFC.
+    rise: u64
+    // How long the window could grow, up to the last ACK.
+    elapsed: u64
+    updated: u64
+    // The window that Reno would have, W_est in the RFC.
+    reno: u64
+    // Bytes acknowledged, times the increase, that have not yet widened it.
+    credit: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Cubic {
+    // The plateau of the curve, W_max in the RFC, and the window before the last reduction.
+    plateau: u64
+    prior: u64
+    // Bytes of the current ACK that may widen the window.
+    acked: u64
+    stage: Option<Stage>
+}
+
+pub fn Cubic.new() -> Cubic {
+    Cubic { plateau: 0, prior: 0, acked: 0, stage: .None }
+}
+
+// A packet leaves while no other is in flight: the time before it does not count (section 5.8).
+pub fn Cubic.wake(mut c: Cubic, now: u64) {
+    if c.stage is .Some(stage) {
+        c.stage = .Some(Stage { updated: now, ..stage })
+    }
+}
+
+// In congestion avoidance, when the window limits what is sent.
+pub fn Cubic.on_acked(mut c: Cubic, bytes: u64) {
+    c.acked = c.acked.saturating_add(bytes)
+}
+
+// Returns the new window.
+pub fn Cubic.on_ack(mut c: Cubic, now: u64, rtt: u64, window: u64, mtu: u64) -> u64 {
+    let acked = c.acked
+    c.acked = 0
+    if acked == 0 {
+        c.wake(now)
+        return window
+    }
+    let stage = match c.stage {
+        .Some(stage) => stage,
+        .None => {
+            // Above the plateau there is nothing to return to: the curve starts there (section 4.8).
+            c.plateau = std.num.max(c.plateau, window)
+            let rise = time_of(c.plateau - window, mtu)
+            Stage { rise, elapsed: 0, updated: now, reno: window, credit: 0 }
+        }
+    }
+    stage.elapsed = stage.elapsed.saturating_add(now.saturating_sub(stage.updated))
+    stage.updated = now
+
+    let increase = if stage.reno < c.prior { FRIENDLY } else { RENO }
+    stage.credit = stage.credit.saturating_add(acked.saturating_mul(increase))
+    let round = std.num.max(window.saturating_mul(RENO), 1)
+    stage.reno = stage.reno.saturating_add((stage.credit / round).saturating_mul(mtu))
+    stage.credit = stage.credit % round
+
+    let next = if c.curve(stage, stage.elapsed, mtu) < stage.reno {
+        std.num.max(window, stage.reno)
+    } else {
+        // At most half a window more per round trip (section 4.2).
+        let target = c.curve(stage, stage.elapsed.saturating_add(rtt), mtu)
+        let missing = std.num.min(target.saturating_sub(window), window / 2)
+        window.saturating_add(missing.saturating_mul(acked) / std.num.max(window, 1))
+    }
+    c.stage = .Some(stage)
+    next
+}
+
+// Returns the threshold that the window falls to.
+pub fn Cubic.on_congestion(mut c: Cubic, window: u64) -> u64 {
+    // Fast convergence, section 4.7: a window that did not get back to where it was leaves room for others.
+    c.plateau = if window < c.plateau { window.saturating_mul(17) / 20 } else { window }
+    c.prior = window
+    c.acked = 0
+    c.stage = .None
+    window.saturating_mul(7) / 10
+}
+
+// The next stage starts at its plateau (section 4.8).
+pub fn Cubic.on_persistent(mut c: Cubic) {
+    c.plateau = 0
+    c.acked = 0
+    c.stage = .None
+}
+
+// W_cubic(time), section 4.2.
+priv fn Cubic.curve(c: Cubic, stage: Stage, time: u64, mtu: u64) -> u64 {
+    if time < stage.rise {
+        c.plateau.saturating_sub(distance(stage.rise - time, mtu))
+    } else {
+        c.plateau.saturating_add(distance(time - stage.rise, mtu))
+    }
+}
+
+// How far the curve is from its plateau so long before or after it: C * time^3 datagrams with time in seconds and C = 0.4.
+priv fn distance(time: u64, mtu: u64) -> u64 {
+    let time = std.num.min(time, LONGEST)
+    // In millionths of a cubic second.
+    let cube = time * time / 1_000_000 * time / 1_000_000
+    cube.saturating_mul(2).saturating_mul(mtu) / 5_000_000
+}
+
+// The shortest time in which the curve goes this far. The cube root of the RFC, without fractions.
+priv fn time_of(bytes: u64, mtu: u64) -> u64 {
+    let low: u64 = 0
+    let high = LONGEST
+    while low < high {
+        let middle = low + (high - low) / 2
+        if distance(middle, mtu) < bytes {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}

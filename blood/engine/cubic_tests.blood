@@ -1,0 +1,156 @@
+namespace quiqed.engine.congestion
+
+// CUBIC against the formulas of RFC 9438.
+
+priv fn sized(bytes: u64, time: u64) -> quiqed.engine.recovery.Sent<u64> {
+    quiqed.engine.recovery.Sent { pn: 0, time, bytes, eliciting: true, stamp: quiqed.engine.rate.Stamp.default(), payload: 0 }
+}
+
+// CUBIC with datagrams of 1,000 bytes and so many of them in window and in flight.
+priv fn cubic(window: u64) -> Congestion {
+    let cc = Congestion.new(.Cubic, 1000)
+    cc.on_acked(sized(window * 1000 - cc.window, 0), true)
+    let _ = cc.on_sent(cc.window, 0)
+    cc
+}
+
+// Acknowledges a window per round trip in so many parts, and sends as much again, for some time. Returns the time
+// after it.
+priv fn Congestion.go_on(mut cc: Congestion, from: u64, time: u64, rtt: u64, parts: u64, limited: bool) -> u64 {
+    let estimate = quiqed.engine.recovery.Rtt.new(rtt)
+    let now = from
+    while now < from + time {
+        now += rtt / parts
+        let bytes = cc.window / parts
+        cc.on_acked(sized(bytes, now), limited)
+        cc.on_ack(now, estimate)
+        let _ = cc.on_sent(bytes, now)
+    }
+    now
+}
+
+priv fn near(window: u64, right: u64) -> bool {
+    window <= right + right / 250 && window + right / 250 >= right
+}
+
+// Sections 4.2 and 4.6: 1000 + 0.4 * (t - K)^3 datagrams, where K is the cube root of 300 / 0.4, 9.09 seconds.
+test "after a loss the window follows the cubic curve" {
+    for parts in [10u64, 2000] {
+        let cc = cubic(1000)
+        cc.on_congestion(1, 1)
+        assert cc.window == 700_000 && cc.threshold == .Some(700_000)
+        // An ACK that shows a loss does not widen the window as well.
+        let again = cc
+        again.on_acked(sized(100_000, 2), true)
+        again.on_congestion(2, 2)
+        again.on_ack(2, quiqed.engine.recovery.Rtt.new(100_000))
+        assert again.window == 490_000
+        let now: u64 = 1
+        let from: u64 = 0
+        for (second, right) in [(2u64, 857_705u64), (4, 947_388), (6, 988_249), (9, 1_000_000), (12, 1_009_902), (15, 1_082_754)] {
+            now = cc.go_on(now, (second - from) * 1_000_000, 100_000, parts, true)
+            from = second
+            assert near(cc.window, right)
+        }
+    }
+}
+
+// Section 4.3: 9/17 of a datagram more per round trip, and a whole one from the old window on.
+test "on a short path CUBIC is as fast as Reno" {
+    let cc = cubic(100)
+    cc.on_congestion(1, 1)
+    let now = cc.go_on(1, 340_000, 10_000, 10, true)
+    assert cc.window >= 87_000 && cc.window <= 88_000
+    now = cc.go_on(now, 230_000, 10_000, 10, true)
+    assert cc.window >= 99_000 && cc.window <= 101_000
+    let _ = cc.go_on(now, 200_000, 10_000, 10, true)
+    assert cc.window >= 118_000 && cc.window <= 121_000
+}
+
+// Section 4.7: the second loss comes before the window is back, so the curve levels off at 0.85 * 700 datagrams, after
+// 6.4 seconds. A loss above the old window changes nothing.
+test "a second loss below the old window makes room for others" {
+    let cc = cubic(1000)
+    cc.on_congestion(1, 1)
+    cc.on_congestion(2, 2)
+    assert cc.window == 490_000
+    let now = cc.go_on(2, 6_400_000, 100_000, 10, true)
+    assert near(cc.window, 595_000)
+    now = cc.go_on(now, 5_000_000, 100_000, 10, true)
+    let before = cc.window
+    assert before > 640_000
+    cc.on_congestion(now, now)
+    let _ = cc.go_on(now, 8_000_000, 100_000, 10, true)
+    assert near(cc.window, before)
+}
+
+// Sections 4.2 and 5.8.
+test "time in which the application does not fill the window moves nothing along the curve" {
+    let start = cubic(1000)
+    start.on_congestion(1, 1)
+    let now = start.go_on(1, 9_000_000, 100_000, 10, true)
+
+    let cc = start
+    let time = cc.go_on(now, 60_000_000, 100_000, 10, false)
+    assert cc.window == start.window
+    let _ = cc.go_on(time, 100_000, 100_000, 10, true)
+    assert near(cc.window, start.window)
+
+    cc = start
+    cc.forget(cc.in_flight)
+    let _ = cc.on_sent(cc.window, now + 60_000_000)
+    let _ = cc.go_on(now + 60_000_000, 100_000, 100_000, 10, true)
+    assert near(cc.window, start.window)
+
+    // The path itself was silent for a minute. The window goes for the curve, by half of itself for each window
+    // acknowledged: 1.05^10.
+    cc = start
+    let _ = cc.go_on(now + 60_000_000, 100_000, 100_000, 10, true)
+    assert near(cc.window, start.window * 163 / 100)
+}
+
+// Section 4.8: slow start up to the threshold, and from there the curve without its first half.
+test "after persistent congestion the curve starts at its plateau" {
+    let cc = cubic(1000)
+    cc.on_congestion(1, 1)
+    cc.on_acked(sized(100_000, 2), true)
+    cc.on_persistent()
+    cc.on_ack(2, quiqed.engine.recovery.Rtt.new(100_000))
+    assert cc.window == 2000 && cc.slow_start()
+    cc.on_acked(sized(698_000, 2), true)
+    assert cc.window == 700_000 && !cc.slow_start()
+    let _ = cc.go_on(2, 5_000_000, 100_000, 10, true)
+    assert near(cc.window, 750_000)
+}
+
+// Of any length in bits, and the largest now and then.
+priv fn any(mut t: std.Tape) -> u64 {
+    let bits = t.pick(65)
+    if bits == 64 { std.u64.MAX } else { t.draw<u64>() >> bits }
+}
+
+test "whatever the times and sizes, nothing overflows and the window keeps its floor" {
+    verify.property(seed: 9438, trials: 500) { mut t =>
+        let mtu = 1200 + t.pick(64_000)
+        let cc = Congestion.new(.Cubic, mtu)
+        for _ in 0..200 {
+            let now = any(mut t)
+            let bytes = any(mut t)
+            let kind = t.pick(16)
+            let before = cc.window
+            if kind == 0 {
+                cc.on_congestion(any(mut t), now)
+            } else if kind == 1 {
+                cc.on_persistent()
+            } else if kind < 6 {
+                let _ = cc.on_sent(bytes, now)
+            } else {
+                cc.on_acked(sized(bytes, now), t.pick(8) != 0)
+                cc.on_ack(any(mut t), quiqed.engine.recovery.Rtt.new(any(mut t)))
+                if cc.window < before { return false }
+            }
+            if cc.window < 2 * mtu { return false }
+        }
+        true
+    }
+}

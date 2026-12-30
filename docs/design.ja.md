@@ -76,7 +76,7 @@ impl RecvBuffer {
 
 // recovery.rt
 impl Rtt { new(initial), update(latest, ack_delay), restart(latest, ack_delay), pto(max_ack_delay) -> u64 }
-pub enum Algorithm { NewReno }  // ALL, name(), from_name(name)
+pub enum Algorithm { NewReno, Cubic }  // ALL, name(), from_name(name)
 impl Congestion { new(algorithm, mtu), resize(mtu), on_sent(bytes, now) -> Stamp, on_acked, on_ack(now, rtt), on_lost, on_congestion(sent_at, now), on_persistent, forget, idle, slow_start() -> bool, available() -> u64 }
 impl Pacer { new(mtu), resize(mtu), on_sent, credit(now, window, rtt) -> u64, ready_at(window, rtt) -> u64 }
 pub struct Sent<T> { pub pn: u64, pub time: u64, pub bytes: u64, pub eliciting: bool, pub stamp: Stamp, pub payload: T }
@@ -270,6 +270,7 @@ RFC 9001と9002が実装に任せている点、またはそのとおりでは�
 | 名前 | 仕様 | 仕組み |
 |---|---|---|
 | `newreno`（既定） | RFC 9002 7章 | 損失のあとウィンドウを半分にし、その後は1往復に1データグラムずつ広げる |
+| `cubic` | RFC 9438 | 損失のあとウィンドウを7/10にし、時間の3次曲線に沿って元の大きさまで戻し、しばらくその近くにとどまってから、さらに広げる。短い経路ではRenoと同じ速さになる |
 
 どのアルゴリズムにも要るものは`Congestion`が持つ。送信中のバイト数、回復期間、2データグラムというウィンドウの下限、最初のしきい値を探す段階（スロースタート）。それを使って何をするかは、アルゴリズムごとの`Control`にある。接続の処理は次のことを知らせる。
 
@@ -282,6 +283,15 @@ RFC 9001と9002が実装に任せている点、またはそのとおりでは�
 | `idle` | ウィンドウもペーシングも空いているのに、送るものがないとき |
 
 `Stamp`から経路ごとの配送レート（draft-ietf-ccwg-bbr-07 4.1章）が分かり、`PathStats::delivery_rate`に出る。届いたバイト数を、送るのにかかった時間と確認にかかった時間の長い方で割ったもの。最小のRTTより短い測定は捨てる。
+
+CUBICで、RFC 9438が選択に任せているところと、整数で計算するために決めたところは次のとおり。
+
+- 曲線はマイクロ秒とバイトで計算する。平らなところまでの時間Kは、損失のあとに1回、曲線そのものを使った二分探索で求める。そのためKと曲線は食い違わない。260秒を過ぎると曲線は止まり、平らなところより700万データグラム上になる。
+- ウィンドウを広げるのはパケットごとではなく、ACKごとに1回。損失を知らせるACKでは広げない。Renoの見積もりの方が小さくても、ウィンドウは縮めない。
+- 時間は、ウィンドウが使われていると分かったACKまでのぶんだけを数える。送信中のものがない時間は数えない（5.8章）。同じ理由で、減らすときは送信中のバイト数ではなくウィンドウを元にする（4.6章）。
+- fast convergenceは常に使う。経路を使っているのが自分だけかどうかは、端末には分からないため（4.7章）。
+- 持続的輻輳のあとは、最後の損失で決めたしきい値を残す。曲線は平らなところから始まる（4.8章）。
+- 入れていないもの：4.10章が勧めるHyStart++（RFC 9406）。そのためスロースタートは、NewRenoと同じく損失でしか終わらない。HyStart++には、往復の区切りとそれぞれの最小のRTTを追う処理が要り、どのアルゴリズムでも使えるものになる。ほかに、損失が誤りだったときにウィンドウを戻すこと（4.9章、任意）と、quiqedにないECNも入れていない。
 
 アルゴリズムを足すには、両方の言語で`Algorithm`と`Control`に加える。2つの版の比較と、試験用プログラムの`--congestion`は、それだけで新しいものも対象にする。
 

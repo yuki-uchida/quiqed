@@ -7,6 +7,7 @@ use super::recovery::{persistent_congestion, Algorithm, Congestion, Pacer, Rtt, 
 use super::ranges::RangeSet;
 use super::stream::StreamError;
 use super::{put_bool, put_hex, put_opt_u64, put_set, put_u64, Lcg};
+use std::collections::VecDeque;
 
 fn error_name(e: StreamError) -> &'static str {
     match e {
@@ -703,10 +704,100 @@ fn trace_recovery_group(out: &mut String, lcg: &mut Lcg) {
     for algorithm in Algorithm::ALL {
         trace_recovery(out, lcg, *algorithm);
     }
+    for algorithm in Algorithm::ALL.iter().filter(|a| **a != Algorithm::NewReno) {
+        trace_path(out, *algorithm);
+    }
     trace_persistent(out, lcg);
     trace_first_loss(out);
     trace_restart(out);
     trace_pacer(out);
+}
+
+// A path of 10, then 5 and at last, over a shorter way, 40 Mbit/s with a buffer of 60 ms. In between the application is
+// silent for a while and then has less to send than may be in flight, the path holds everything back for 20 seconds,
+// and persistent congestion comes once.
+fn trace_path(out: &mut String, algorithm: Algorithm) {
+    let mut cc = Congestion::new(algorithm, 1_200);
+    let mut rtt = Rtt::new(50_000);
+    let mut sent: VecDeque<Sent<(u64, bool)>> = VecDeque::new();
+    let mut now = 0u64;
+    let mut free = 0u64;
+    let mut silent = false;
+    let mut pn = 0u64;
+    while pn < 24_000 {
+        let (time, delay) = if pn < 12_000 {
+            (960, 50_000)
+        } else if pn < 20_000 {
+            (1_920, 50_000)
+        } else {
+            (240, 2_000)
+        };
+        let few = pn >= 8_000 && pn < 9_000;
+        let room = if silent {
+            0
+        } else if few {
+            cc.window.min(12_000)
+        } else {
+            cc.window
+        };
+        while cc.in_flight + 1_200 <= room {
+            let start = free.max(now);
+            let lost = start - now > 60_000;
+            if !lost {
+                free = start + time;
+            }
+            let stamp = cc.on_sent(1_200, now);
+            let payload = (start + time + delay, lost);
+            sent.push_back(Sent { pn, time: now, bytes: 1_200, eliciting: true, stamp, payload });
+            pn += 1;
+            if pn == 5_000 {
+                silent = true;
+                break;
+            }
+        }
+        let packet = match sent.pop_front() {
+            Some(packet) => packet,
+            None => {
+                now += 3_000_000;
+                silent = false;
+                continue;
+            }
+        };
+        let (arrival, lost) = packet.payload;
+        now = now.max(arrival);
+        if packet.pn == 10_000 {
+            now += 20_000_000;
+        }
+        if lost {
+            cc.on_lost(&packet);
+            cc.on_congestion(packet.time, now);
+        } else {
+            rtt.update(now - packet.time, 0);
+            let limited = cc.in_flight + 3_600 >= cc.window;
+            cc.on_acked(&packet, limited);
+        }
+        cc.on_ack(now, &rtt);
+        if packet.pn == 16_000 {
+            cc.on_persistent();
+        }
+        if packet.pn % 40 == 0 {
+            out.push_str("recovery path ");
+            out.push_str(algorithm.name());
+            out.push_str(" pn=");
+            put_u64(out, packet.pn);
+            out.push_str(" now=");
+            put_u64(out, now);
+            out.push_str(" cc=");
+            put_u64(out, cc.window);
+            out.push(',');
+            put_u64(out, cc.in_flight);
+            out.push(',');
+            put_opt_u64(out, cc.threshold);
+            out.push(',');
+            put_u64(out, cc.events);
+            out.push('\n');
+        }
+    }
 }
 
 // A packet sent at time zero, looked at just before and just after its loss delay.

@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 // Congestion control of one path: how many bytes may be in flight. What every algorithm needs is here, what it
 // does with that is its own (docs/design.md). Times are microseconds.
+use super::cubic::Cubic;
 use super::rate::{Rate, Stamp};
 use super::{Rtt, Sent};
 
@@ -10,14 +11,17 @@ const INITIAL_WINDOW_FLOOR: u64 = 14_720;
 pub enum Algorithm {
     // RFC 9002 section 7.
     NewReno,
+    // RFC 9438.
+    Cubic,
 }
 
 impl Algorithm {
-    pub const ALL: &'static [Algorithm] = &[Algorithm::NewReno];
+    pub const ALL: &'static [Algorithm] = &[Algorithm::NewReno, Algorithm::Cubic];
 
     pub fn name(&self) -> &'static str {
         match self {
             Algorithm::NewReno => "newreno",
+            Algorithm::Cubic => "cubic",
         }
     }
 
@@ -31,6 +35,7 @@ impl Algorithm {
 enum Control {
     // Bytes acknowledged that have not yet widened the window.
     NewReno { credit: u64 },
+    Cubic(Cubic),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +65,7 @@ impl Congestion {
             rate: Rate::new(),
             control: match algorithm {
                 Algorithm::NewReno => Control::NewReno { credit: 0 },
+                Algorithm::Cubic => Control::Cubic(Cubic::new()),
             },
         }
     }
@@ -67,6 +73,11 @@ impl Congestion {
     // Returns what the packet has to keep until it is acknowledged or lost.
     pub fn on_sent(&mut self, bytes: u64, now: u64) -> Stamp {
         let stamp = self.rate.on_sent(bytes, now, self.in_flight);
+        if self.in_flight == 0 {
+            if let Control::Cubic(cubic) = &mut self.control {
+                cubic.wake(now);
+            }
+        }
         self.in_flight = self.in_flight.saturating_add(bytes);
         stamp
     }
@@ -90,6 +101,7 @@ impl Congestion {
                     self.window = self.window.saturating_add(self.mtu);
                 }
             }
+            Control::Cubic(cubic) => cubic.on_acked(packet.bytes),
         }
     }
 
@@ -97,6 +109,9 @@ impl Congestion {
     pub fn on_ack(&mut self, now: u64, rtt: &Rtt) {
         if let Some(sample) = self.rate.sample(now, rtt.min) {
             self.delivery_rate = sample.rate();
+        }
+        if let Control::Cubic(cubic) = &mut self.control {
+            self.window = cubic.on_ack(now, rtt.smoothed, self.window, self.mtu);
         }
     }
 
@@ -115,6 +130,7 @@ impl Congestion {
                 *credit = 0;
                 self.window / 2
             }
+            Control::Cubic(cubic) => cubic.on_congestion(self.window),
         };
         self.threshold = Some(reduced);
         self.window = reduced.max(least_window(self.mtu));
@@ -123,12 +139,13 @@ impl Congestion {
     }
 
     // Keeps the threshold of the preceding congestion event, so slow start
-    // ends at half of the window that failed.
+    // ends well below the window that failed.
     pub fn on_persistent(&mut self) {
         self.window = least_window(self.mtu);
         self.recovery_start = None;
         match &mut self.control {
             Control::NewReno { credit } => *credit = 0,
+            Control::Cubic(cubic) => cubic.on_persistent(),
         }
     }
 
