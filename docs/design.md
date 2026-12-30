@@ -233,6 +233,8 @@ The spare path ID is there so that a path can be opened on a link that works eve
 
 There is one more case of waiting. If the server uses up the anti-amplification limit of 3 times on a path before it has validated it, and the address of the client changes in that time, the server can send nothing on that path. It goes on when the client sends something there. If the client has nothing to send and does not use `keep_alive`, the path keeps waiting for as long as other paths hold the connection.
 
+No timer runs for what cannot be sent. If a path has no connection ID of the peer left, its ACKs and probes, and the ACKs of closed paths that only it could carry, wait until the peer gives another ID, and then go at once. A `NEW_CONNECTION_ID` that leaves none is not an error, because a correct peer may repeat one for an ID that is already used up. Handshake packets belong to path 0, so when that is closed before `HANDSHAKE_DONE` arrives, their timers end with it.
+
 There are 2 differences from draft-21. `PATHS_BLOCKED` and `PATH_CIDS_BLOCKED` are received and checked but never sent. A frame with a path ID too large to read is answered with `FRAME_ENCODING_ERROR`, where the draft has `PROTOCOL_VIOLATION`.
 
 The resending of "suspect paths" together with "a late ACK" is part of what is proved: in `proof/src/Send.antt`, `lose`, `abandon` and `acknowledge` may happen in any order.

@@ -1082,3 +1082,137 @@ test "after a refusal an acknowledgement of early data is not believed" {
     client.receive(now, 0, mut packet)
     assert closed_with(mut client) == .Some(0xa)
 }
+
+// A packet with a packet number of 4 bytes: a Handshake packet of the server, or one with a short header on any path.
+fn crafted_on(mut from: Connection<quiqed.engine.fake_crypto.FakeCrypto>, space: SpaceId, payload: [u8]) -> Vec<u8> {
+    let packet: Vec<u8> = Vec.new()
+    let .Some(pn) = from.space_next_pn(space) else { assert false; return packet }
+    let .Some(at) = from.path_space_index(space) else { assert false; return packet }
+    match space {
+        .Path(_) => from.paths[at].space.sent.skip(),
+        _ => from.handshake.sent.skip(),
+    }
+    let .Some(dcid) = from.paths[at].remote_ids.current() else { assert false; return packet }
+    let path: Option<u32> = .None
+    if space is .Path(id) {
+        if from.multipath { path = .Some(id) }
+        packet.push(if from.tls.key_phase() { 0x47u8 } else { 0x43u8 })
+        packet.push_bytes(dcid.view_of())
+    } else {
+        packet.push_bytes([0xe3u8, 0, 0, 0, 1, dcid.len().to_u8()])
+        packet.push_bytes(dcid.view_of())
+        packet.push(from.ids.local.len().to_u8())
+        packet.push_bytes(from.ids.local.view_of())
+        packet.push((4 + payload.len() + 16).to_u8())
+    }
+    let pn_offset = packet.len()
+    for shift: u64 in [24u64, 16, 8, 0] { packet.push((pn >> shift).to_u8()) }
+    packet.push_bytes(payload)
+    assert from.tls.seal(space.level(), path, pn, pn_offset, mut packet)
+    packet
+}
+
+fn send_all(mut conn: Connection<quiqed.engine.fake_crypto.FakeCrypto>, now: u64) {
+    let out: Vec<u8> = Vec.new()
+    while conn.transmit(now, mut out) is .Some(_) {}
+}
+
+fn is_due(at: Option<u64>, now: u64) -> bool {
+    match at {
+        .Some(t) => t <= now,
+        .None => false,
+    }
+}
+
+// Sends all that can be sent and handles the timers. Whatever is due after that would never be done, and the caller
+// would turn in a circle.
+fn rests(mut conn: Connection<quiqed.engine.fake_crypto.FakeCrypto>, now: u64) -> bool {
+    send_all(mut conn, now)
+    conn.on_timeout(now)
+    send_all(mut conn, now)
+    !is_due(conn.timeout(), now)
+}
+
+// A line without delay or loss for each route, except that HANDSHAKE_DONE is lost every time.
+fn talk(mut client: Connection<quiqed.engine.fake_crypto.FakeCrypto>, mut server: Connection<quiqed.engine.fake_crypto.FakeCrypto>, mut now: u64) {
+    let out: Vec<u8> = Vec.new()
+    for _ in 0..10 {
+        now += 1_000
+        while client.transmit(now, mut out) is .Some(route) { server.receive(now, route, mut out) }
+        server.handshake_done_due = false
+        while server.transmit(now, mut out) is .Some(route) { client.receive(now, route, mut out) }
+    }
+}
+
+// The peer may take back the last ID of the path that is left. The ACK of a closed path then waits for another ID.
+test "an ACK of a closed path waits for an ID" {
+    let config = Config.new()
+    config.max_paths = 2
+    let (client, server) = pair(config, config, 0)
+    let now: u64 = 0
+    talk(mut client, mut server, mut now)
+    try { let _ = client.open_path(now, 1)? } catch { _ => assert false }
+    talk(mut client, mut server, mut now)
+    server.paths[0].remote_ids = quiqed.engine.cids.RemoteIds.new(.None, 4)
+    let payload: Vec<u8> = Vec.new()
+    assert quiqed.engine.encode.numbers(mut payload, 100, [0x3e75u64, 1, 0])
+    let packet = crafted_on(mut client, .Path(1), payload.view_of())
+    server.receive(now, 1, mut packet)
+    assert server.paths[1].abandon_code.is_some()
+    now += 30_000
+    assert rests(mut server, now)
+    assert is_due(server.paths[1].space.received.deadline(), now)
+
+    payload.clear()
+    assert quiqed.engine.encode.new_connection_id(mut payload, 100, .Some(0), 4, 0, id(5).view_of(), [9u8; 16])
+    packet = crafted_on(mut client, .Path(0), payload.view_of())
+    server.receive(now, 0, mut packet)
+    assert is_due(server.timeout(), now)
+    assert rests(mut server, now)
+    assert !server.paths[1].space.received.pending()
+}
+
+// Path 0 may be closed before the client knows that the handshake is confirmed. No other path carries Handshake
+// packets, so neither their ACKs nor their losses are waited for any more.
+test "no handshake timer outlives path 0" {
+    let config = Config.new()
+    config.max_paths = 2
+    let (client, server) = pair(config, config, 0)
+    let now: u64 = 0
+    let out: Vec<u8> = Vec.new()
+    assert client.transmit(now, mut out).is_some()
+    server.receive(now, 0, mut out)
+    let ping = crafted_on(mut server, .Handshake, [1u8, 0, 0, 0])
+    // The last of three packets.
+    let ack = crafted_on(mut server, .Handshake, [2u8, 2, 0, 0, 0])
+    talk(mut client, mut server, mut now)
+    try { let _ = client.open_path(now, 1)? } catch { _ => assert false }
+    talk(mut client, mut server, mut now)
+    for _ in 0..10 {
+        let .Some(next) = client.space_next_pn(.Handshake) else { assert false; return }
+        if next >= 3 { break }
+        let .Some(at) = client.timeout() else { assert false; return }
+        now = at
+        client.on_timeout(now)
+        send_all(mut client, now)
+    }
+    client.receive(now + 1_000, 0, mut ack)
+    try { server.abandon_path(now, 0, 0)? } catch { _ => assert false }
+    talk(mut client, mut server, mut now)
+    assert client.paths[0].abandon_code.is_some()
+    client.receive(now, 0, mut ping)
+    assert is_due(client.space_ack_deadline(.Handshake), now) && client.space_loss_time(.Handshake).is_some()
+    send_all(mut client, now)
+    assert !is_due(client.timeout(), now)
+
+    // The caller comes so late that the path goes before its losses are looked for.
+    let .Some(gone) = client.paths[0].abandon_deadline else { assert false; return }
+    now = gone
+    assert rests(mut client, now)
+    assert client.path_index(0).is_none() && client.space_loss_time(.Handshake).is_some()
+    assert !client.handshake_confirmed && client.space_existing(.Handshake)
+    let done = crafted_on(mut server, .Path(1), [0x1eu8, 0, 0, 0])
+    client.receive(now, 1, mut done)
+    assert client.handshake_confirmed && !client.space_existing(.Handshake)
+    assert rests(mut client, now)
+}

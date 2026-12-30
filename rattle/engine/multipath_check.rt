@@ -2448,6 +2448,92 @@ fn random_networks_are_no_slower_than_the_best_way() {
     assert!(worst <= 165 && sum / 20 <= 105, "worst {} mean {}", worst, sum / 20);
 }
 
+// Sends all that can be sent and handles the timers. Whatever is due after that would never be done, and the caller
+// would turn in a circle.
+fn assert_rests(conn: &mut Connection<FakeCrypto>, now: u64, what: &str) {
+    let mut buf = Vec::new();
+    while conn.transmit(now, &mut buf).is_some() {}
+    conn.on_timeout(now);
+    while conn.transmit(now, &mut buf).is_some() {}
+    assert!(conn.timeout().map_or(true, |at| at > now), "{}: a timer stays due", what);
+}
+
+// The peer may take back the last ID of the path that is left. The ACK of a closed path then waits for another ID.
+fn an_ack_of_a_closed_path_waits_for_an_id() {
+    let (mut p, _net, mut now) = two_path_net(221, 5_000, 1_000_000, 5_000, 1_000_000);
+    p.server.paths.get_mut(&0).unwrap().remote_ids = RemoteIds::new(None, 4);
+    let mut payload = Vec::new();
+    assert!(encode::numbers(&mut payload, 100, &[0x3e75, 1, 0]));
+    let mut packet = crafted_path(&mut p.client, 1, &payload);
+    p.server.receive(now, 1, &mut packet);
+    assert!(p.server.paths[&1].abandon_code.is_some());
+    now += 30_000;
+    assert_rests(&mut p.server, now, "without an ID");
+    assert!(p.server.paths[&1].space.received.deadline().map_or(false, |at| at <= now));
+
+    let mut payload = Vec::new();
+    assert!(encode::new_connection_id(&mut payload, 100, Some(0), 4, 0, &[9; 8], &[9; 16]));
+    let mut packet = crafted_path(&mut p.client, 0, &payload);
+    p.server.receive(now, 0, &mut packet);
+    assert!(p.server.timeout().unwrap() <= now);
+    assert_rests(&mut p.server, now, "with an ID");
+    assert!(!p.server.paths[&1].space.received.pending());
+}
+
+// Path 0 may be closed before the client knows that the handshake is confirmed. No other path carries Handshake
+// packets, so neither their ACKs nor their losses are waited for any more.
+fn no_handshake_timer_outlives_path_zero() {
+    let mut p = pair_with(mp_config(2), mp_config(2), 222);
+    let mut now = 0u64;
+    let mut buf = Vec::new();
+    assert!(p.client.transmit(now, &mut buf) == Some(0));
+    p.server.receive(now, 0, &mut buf);
+    let mut ping = crafted(&mut p.server, Level::Handshake, &[], &[1, 0, 0, 0]);
+    // The last of three packets.
+    let mut ack = crafted(&mut p.server, Level::Handshake, &[], &[2, 2, 0, 0, 0]);
+    // HANDSHAKE_DONE is lost every time.
+    let talk = |p: &mut Pair, now: &mut u64| {
+        let mut buf = Vec::new();
+        for _ in 0..10 {
+            *now += 1_000;
+            while let Some(route) = p.client.transmit(*now, &mut buf) {
+                p.server.receive(*now, route, &mut buf);
+            }
+            p.server.handshake_done_due = false;
+            while let Some(route) = p.server.transmit(*now, &mut buf) {
+                p.client.receive(*now, route, &mut buf);
+            }
+        }
+    };
+    talk(&mut p, &mut now);
+    assert!(p.client.open_path(now, 1) == Ok(1));
+    talk(&mut p, &mut now);
+    while p.client.handshake.as_ref().unwrap().sent.next_pn().unwrap() < 3 {
+        now = p.client.timeout().unwrap();
+        p.client.on_timeout(now);
+        while p.client.transmit(now, &mut buf).is_some() {}
+    }
+    p.client.receive(now + 1_000, 0, &mut ack);
+    assert!(p.server.abandon_path(now, 0, 0) == Ok(()));
+    talk(&mut p, &mut now);
+    assert!(p.client.paths[&0].abandon_code.is_some());
+    p.client.receive(now, 0, &mut ping);
+    let handshake = p.client.handshake.as_ref().unwrap();
+    assert!(handshake.received.deadline() == Some(now) && handshake.sent.loss_time().is_some());
+    while p.client.transmit(now, &mut buf).is_some() {}
+    assert!(p.client.timeout().unwrap() > now);
+
+    // The caller comes so late that the path goes before its losses are looked for.
+    now = p.client.paths[&0].abandon_deadline.unwrap();
+    assert_rests(&mut p.client, now, "path 0 is gone");
+    assert!(!p.client.paths.contains_key(&0) && !p.client.handshake_confirmed);
+    assert!(p.client.handshake.as_ref().unwrap().sent.loss_time().is_some());
+    let mut packet = crafted_path(&mut p.server, 1, &[0x1e, 0, 0, 0]);
+    p.client.receive(now, 1, &mut packet);
+    assert!(p.client.handshake_confirmed && p.client.handshake.is_none());
+    assert_rests(&mut p.client, now, "confirmed");
+}
+
 fn main() {
     random_networks_are_no_slower_than_the_best_way();
     a_small_fast_path_does_not_stop_a_large_one();
@@ -2516,6 +2602,8 @@ fn main() {
     nothing_goes_twice_while_the_fast_path_is_held();
     what_is_not_taken_over_yet_is_sent_again_when_lost();
     an_ack_for_a_path_never_used();
+    an_ack_of_a_closed_path_waits_for_an_id();
+    no_handshake_timer_outlives_path_zero();
     control_frames_pass_a_transfer();
     closing_a_dead_path_is_no_delay();
     println!("multipath ok");
