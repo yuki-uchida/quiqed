@@ -1,4 +1,4 @@
-// What `rattle/net/random.rt` does, on macOS.
+// What `rattle/net/random.rt` does, on Linux and macOS.
 unsafe extern "C" {
     // Fills `len` bytes, 256 at most. 0 if it did.
     fn getentropy(data: *mut u8, len: usize) -> i32;

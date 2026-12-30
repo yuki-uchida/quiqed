@@ -1,5 +1,4 @@
-"""Builds a program of the Rattle version with rustc. It takes the place of Rattle's build.cmd on macOS, for which there
-is no Rattle compiler yet.
+"""Builds a program of the Rattle version with rustc. It takes the place of Rattle's build.cmd on Linux and macOS.
 
 python rattle/rustc.py SOURCE.rt PROGRAM [-O3]
 """

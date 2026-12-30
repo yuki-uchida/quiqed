@@ -1,14 +1,30 @@
-// What `rattle/net/segments.rt` does, on macOS, which has no public way to send several datagrams with one call.
+// What `rattle/net/segments.rt` does, on Linux and macOS.
 use std::net::{SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 
 const IPPROTO_IP: i32 = 0;
 const IPPROTO_IPV6: i32 = 41;
-const IP_DONTFRAG: i32 = 28;
-const IPV6_DONTFRAG: i32 = 62;
-const SOL_SOCKET: i32 = 0xffff;
-const SO_SNDBUF: i32 = 0x1001;
-const SO_RCVBUF: i32 = 0x1002;
+#[cfg(target_os = "linux")]
+mod options {
+    pub const SOL_SOCKET: i32 = 1;
+    pub const SO_SNDBUF: i32 = 7;
+    pub const SO_RCVBUF: i32 = 8;
+    pub const IP_MTU_DISCOVER: i32 = 10;
+    pub const IPV6_MTU_DISCOVER: i32 = 23;
+    // Set DF and let QUIC probe above a cached path MTU.
+    pub const IP_PMTUDISC_PROBE: u32 = 3;
+}
+
+#[cfg(target_os = "macos")]
+mod options {
+    pub const SOL_SOCKET: i32 = 0xffff;
+    pub const SO_SNDBUF: i32 = 0x1001;
+    pub const SO_RCVBUF: i32 = 0x1002;
+    pub const IP_DONTFRAG: i32 = 28;
+    pub const IPV6_DONTFRAG: i32 = 62;
+}
+
+use options::*;
 // Bytes that may wait in a socket, in each direction.
 const ROOM: u32 = 4 << 20;
 
@@ -28,6 +44,16 @@ pub fn widen(udp: &UdpSocket) -> bool {
 }
 
 /// From now on a datagram that is too large for a link on its way is lost, not cut.
+#[cfg(target_os = "linux")]
+pub fn keep_whole(udp: &UdpSocket, ipv4: bool) -> bool {
+    if ipv4 {
+        set(udp, IPPROTO_IP, IP_MTU_DISCOVER, IP_PMTUDISC_PROBE)
+    } else {
+        set(udp, IPPROTO_IPV6, IPV6_MTU_DISCOVER, IP_PMTUDISC_PROBE)
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub fn keep_whole(udp: &UdpSocket, ipv4: bool) -> bool {
     if ipv4 {
         set(udp, IPPROTO_IP, IP_DONTFRAG, 1)

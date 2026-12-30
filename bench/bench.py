@@ -33,11 +33,11 @@ sys.path[:0] = [str(BENCH.parent), str(BENCH.parent / "interop")]
 import chart
 from chart import BUSY
 from run import Server, certificates
-from toolchain import EXE, MACOS, RATTLE_BUILD, ROOT, WORK, build_blood
+from toolchain import EXE, MACOS, WINDOWS, RATTLE_BUILD, ROOT, WORK, build_blood
 
 if MACOS:
     from on_macos import ended_time, process_time, processor, system_time
-else:
+elif WINDOWS:
     from on_windows import ended_time, process_time, processor, system_time
 
 SYSTEM = "macOS" if MACOS else "Windows"
@@ -76,7 +76,7 @@ def build_own(folder, names, revision=None):
         root = folder / "source"
         archive = subprocess.run(["git", "archive", revision, "rattle", "blood"], cwd=ROOT, capture_output=True, check=True)
         tarfile.open(fileobj=io.BytesIO(archive.stdout)).extractall(root)
-        if MACOS and not (root / "rattle/for_macos").exists():
+        if MACOS and not any((root / "rattle" / name).exists() for name in ("for_unix", "for_macos")):
             sys.exit(f"{revision} is from before quiqed ran on macOS")
     programs = {}
     for name in names:
@@ -306,6 +306,8 @@ def main():
     commands.add_parser("draw")
     commands.add_parser("check")
     options = parser.parse_args()
+    if not (MACOS or WINDOWS) and options.command not in ("check", "draw"):
+        parser.error("Measurements require Windows or macOS")
     if options.command == "measure":
         measure(options)
     elif options.command == "releases":
