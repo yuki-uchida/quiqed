@@ -230,15 +230,16 @@ pub fn Bbr.on_ack(mut b: Bbr, ack: Ack, mut path: Path, mut rate: quiqed.engine.
         path.window = std.num.max(path.window, b.prior_window)
     }
     b.update_latest_delivery(ack, rate)
-    b.update_max_bw(ack, rate)
+    let limited = b.limited(ack, path)
+    b.update_max_bw(ack, limited, rate)
     if b.loss_round_start {
         b.adapt_shortterm(path)
     }
     b.update_extra_acked(acked, path)
-    b.check_full_bw(ack)
+    b.check_full_bw(ack, limited)
     b.check_startup_done(ack, path, rate)
     b.check_drain_done(path, rate)
-    if b.full_bw_reached && !b.adapt_longterm(acked, ack, path, rate) {
+    if b.full_bw_reached && !b.adapt_longterm(acked, ack, limited, path, rate) {
         b.update_phase(acked, ack, path, rate)
     }
     b.update_min_rtt(ack.rtt, path)
@@ -352,15 +353,21 @@ priv fn Bbr.update_latest_delivery(mut b: Bbr, ack: Ack, rate: quiqed.engine.rat
     }
 }
 
+// Whether the rate of this ACK says little about the path. If more was in flight than the path holds, it does say
+// something, even if the peer's receive window allowed no more.
+priv fn Bbr.limited(b: Bbr, ack: Ack, path: Path) -> bool {
+    ack.stamp.limited && ack.stamp.in_flight <= b.inflight(b.max_bw, 100, path)
+}
+
 // UpdateRound and UpdateMaxBw, sections 5.5.1 and 5.5.5.
-priv fn Bbr.update_max_bw(mut b: Bbr, ack: Ack, rate: quiqed.engine.rate.Rate) {
+priv fn Bbr.update_max_bw(mut b: Bbr, ack: Ack, limited: bool, rate: quiqed.engine.rate.Rate) {
     b.round_start = ack.stamp.delivered >= b.next_round
     if b.round_start {
         b.start_round(rate)
         b.round_count += 1
         b.rounds_since_probe += 1
     }
-    if ack.rate > 0 && (ack.rate >= b.max_bw || !ack.stamp.limited) {
+    if ack.rate > 0 && (ack.rate >= b.max_bw || !limited) {
         b.bw_samples[1] = std.num.max(b.bw_samples[1], ack.rate)
         b.max_bw = std.num.max(b.bw_samples[0], b.bw_samples[1])
     }
@@ -408,8 +415,8 @@ priv fn Bbr.update_extra_acked(mut b: Bbr, acked: u64, path: Path) {
 }
 
 // CheckFullBWReached, section 5.3.1.2.
-priv fn Bbr.check_full_bw(mut b: Bbr, ack: Ack) {
-    if b.full_bw_now || !b.round_start || ack.stamp.limited {
+priv fn Bbr.check_full_bw(mut b: Bbr, ack: Ack, limited: bool) {
+    if b.full_bw_now || !b.round_start || limited {
         return
     }
     let bw = match b.version {
@@ -591,12 +598,12 @@ priv fn Bbr.raise_longterm(mut b: Bbr, acked: u64, ack: Ack, path: Path) {
 }
 
 // AdaptLongTermModel, section 5.3.3.9. Whether it has chosen the next state.
-priv fn Bbr.adapt_longterm(mut b: Bbr, acked: u64, ack: Ack, path: Path, rate: quiqed.engine.rate.Rate) -> bool {
+priv fn Bbr.adapt_longterm(mut b: Bbr, acked: u64, ack: Ack, limited: bool, path: Path, rate: quiqed.engine.rate.Rate) -> bool {
     if b.probe_stopping && b.round_start {
         b.check_probe_loss = false
         b.probe_stopping = false
         // A cycle without a measurement does not push out the one before.
-        if b.probes_bw() && !ack.stamp.limited && b.bw_samples[1] > 0 {
+        if b.probes_bw() && !limited && b.bw_samples[1] > 0 {
             b.bw_samples = [b.bw_samples[1], 0]
         }
         if b.probes_bw() && b.probe_precautionary && !b.probe_too_high {

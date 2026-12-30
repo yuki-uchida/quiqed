@@ -232,15 +232,16 @@ impl Bbr {
             path.window = path.window.max(self.prior_window);
         }
         self.update_latest_delivery(ack, rate);
-        self.update_max_bw(ack, rate);
+        let limited = self.limited(ack, path);
+        self.update_max_bw(ack, limited, rate);
         if self.loss_round_start {
             self.adapt_shortterm(path);
         }
         self.update_extra_acked(acked, path);
-        self.check_full_bw(ack);
+        self.check_full_bw(ack, limited);
         self.check_startup_done(ack, path, rate);
         self.check_drain_done(path, rate);
-        if self.full_bw_reached && !self.adapt_longterm(acked, ack, path, rate) {
+        if self.full_bw_reached && !self.adapt_longterm(acked, ack, limited, path, rate) {
             self.update_phase(acked, ack, path, rate);
         }
         self.update_min_rtt(ack.rtt, path);
@@ -350,15 +351,21 @@ impl Bbr {
         }
     }
 
+    // Whether the rate of this ACK says little about the path. If more was in flight than the path holds, it does say
+    // something, even if the peer's receive window allowed no more.
+    fn limited(&self, ack: &Ack, path: &Path) -> bool {
+        ack.stamp.limited && ack.stamp.in_flight <= self.inflight(self.max_bw, 100, path)
+    }
+
     // UpdateRound and UpdateMaxBw, sections 5.5.1 and 5.5.5.
-    fn update_max_bw(&mut self, ack: &Ack, rate: &Rate) {
+    fn update_max_bw(&mut self, ack: &Ack, limited: bool, rate: &Rate) {
         self.round_start = ack.stamp.delivered >= self.next_round;
         if self.round_start {
             self.start_round(rate);
             self.round_count += 1;
             self.rounds_since_probe += 1;
         }
-        if ack.rate > 0 && (ack.rate >= self.max_bw || !ack.stamp.limited) {
+        if ack.rate > 0 && (ack.rate >= self.max_bw || !limited) {
             self.bw_samples[1] = self.bw_samples[1].max(ack.rate);
             self.max_bw = self.bw_samples[0].max(self.bw_samples[1]);
         }
@@ -406,8 +413,8 @@ impl Bbr {
     }
 
     // CheckFullBWReached, section 5.3.1.2.
-    fn check_full_bw(&mut self, ack: &Ack) {
-        if self.full_bw_now || !self.round_start || ack.stamp.limited {
+    fn check_full_bw(&mut self, ack: &Ack, limited: bool) {
+        if self.full_bw_now || !self.round_start || limited {
             return;
         }
         let bw = match self.version {
@@ -586,12 +593,12 @@ impl Bbr {
     }
 
     // AdaptLongTermModel, section 5.3.3.9. Whether it has chosen the next state.
-    fn adapt_longterm(&mut self, acked: u64, ack: &Ack, path: &Path, rate: &Rate) -> bool {
+    fn adapt_longterm(&mut self, acked: u64, ack: &Ack, limited: bool, path: &Path, rate: &Rate) -> bool {
         if self.probe_stopping && self.round_start {
             self.check_probe_loss = false;
             self.probe_stopping = false;
             // A cycle without a measurement does not push out the one before.
-            if self.probes_bw() && !ack.stamp.limited && self.bw_samples[1] > 0 {
+            if self.probes_bw() && !limited && self.bw_samples[1] > 0 {
                 self.bw_samples = [self.bw_samples[1], 0];
             }
             if self.probes_bw() && self.probe_precautionary && !self.probe_too_high {
