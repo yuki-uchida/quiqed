@@ -28,6 +28,10 @@
 
    `bench/log.jsonl`がコミットの番号を記録しているので、squashやrebaseでマージしない。
 
+## 性能レポート
+
+https://yuki-uchida.github.io/quiqed/ を出し続ける。新しい種類の測定、ライブラリ、アルゴリズムは、必ずそこに載せる。ワークフローかページが壊れたら、先に直す。やり方は[スキルperformance-report](.agents/skills/performance-report/SKILL.ja.md)にある。
+
 ## 日英の文書
 
 文書はすべて英語（`X.md`）と日本語（`X.ja.md`）がある。同じコミットで両方を直す。2つの形がそろっていることと、リンクが切れていないことは、`python docs/check.py`が確かめる。判断の記録（`decisions.tsv`と`decisions.ja.tsv`）にも、同じ行を両方に足す。1つしかないのは、ライセンスと表示、別のファイルを指すだけのファイル。

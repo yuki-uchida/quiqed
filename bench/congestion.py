@@ -144,7 +144,9 @@ def main():
     options.json.write_text(json.dumps({
         "revision": done("git", "rev-parse", "--short=7", "HEAD").strip(),
         "changed": bool(done("git", "status", "--porcelain", "rattle", "bench/congestion.py").strip()),
-        "algorithms": algorithms, "scenarios": SCENARIOS, "metrics": METRICS, "results": results,
+        "algorithms": algorithms, "metrics": METRICS, "results": results,
+        # With other seconds or seeds the same engine gives other numbers, so whoever compares two results needs these.
+        "scenarios": [{**one, "run": [*RUNS[one["id"]], options.seed]} for one in SCENARIOS],
     }, ensure_ascii=False, indent=1), encoding="utf-8")
 
 

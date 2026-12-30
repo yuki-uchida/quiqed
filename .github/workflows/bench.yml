@@ -1,16 +1,22 @@
-# Compares the speed before and after a change on GitHub's computers. These differ from run to run, so the numbers
-# stay on the page of the run and do not go into the log and the charts of bench/.
+# Compares the speed before and after a change on GitHub's computers. These differ from run to run, so the numbers do not
+# go into the log and the charts of bench/. They go into a history of their own, from which report.yml makes the report.
 name: bench
 on:
-  push: { branches: [main], paths: [rattle/**, blood/**, interop/**, bench/*.py] }
+  push:
+    branches: [main]
+    # The scripts of the report change no number.
+    paths: [rattle/**, blood/**, interop/**, bench/*.py, "!bench/report.py", "!bench/check_report.py", .github/workflows/bench.yml]
+  schedule:
+    - cron: "23 4 * * 1"
   workflow_dispatch:
-permissions:
-  contents: read
+permissions: {}
 jobs:
   measure:
     # On windows-latest (2025), Windows Update and Defender used up to 59% of the processors about 10 minutes after the start.
     runs-on: windows-2022
     timeout-minutes: 45
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0, persist-credentials: false }
@@ -28,3 +34,57 @@ jobs:
           # More rounds than the usual 5: here a program can be a fifth faster or slower from one start to the next.
           python bench/bench.py measure --rounds 20 --before ${{ github.event.before || 'HEAD~1' }} | tee measured.txt
           { echo '```'; cat measured.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          mkdir measured
+          cp .work/bench/last.json measured/bench.json
+      - uses: actions/upload-artifact@v7
+        with: { name: measured-bench, path: measured, overwrite: true }
+  congestion:
+    # On a computer of its own, so that neither takes processor time from the other. Its numbers are the same on every one.
+    runs-on: windows-2022
+    # Six algorithms took 353 seconds here, with other checks beside them.
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - id: simulation
+        shell: bash
+        run: |
+          due=$(python bench/report.py due)
+          echo "due=$due" | tee -a "$GITHUB_OUTPUT"
+      - if: steps.simulation.outputs.due == 'true'
+        run: .\setup.ps1
+      - if: steps.simulation.outputs.due == 'true'
+        shell: bash
+        run: |
+          mkdir measured
+          python bench/congestion.py --json measured/congestion.json
+      - if: steps.simulation.outputs.due == 'true'
+        uses: actions/upload-artifact@v7
+        with: { name: measured-congestion, path: measured, overwrite: true }
+  record:
+    # The only job that may write, and it runs nothing that was built.
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    needs: [measure, congestion]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/download-artifact@v8
+        with: { pattern: measured-*, path: measured, merge-multiple: true }
+      - run: python bench/report.py record measured
+  report:
+    if: ${{ !cancelled() }}
+    needs: record
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/report.yml
