@@ -1138,15 +1138,18 @@ impl<C: Crypto> Connection<C> {
             best = include_min(best, p.paced_until);
         }
         for id in [SpaceId::Initial, SpaceId::Handshake] {
-            best = include_min(best, self.space_deadline(id));
+            if self.addressed(id) {
+                best = include_min(best, self.space_deadline(id));
+            }
         }
         // Others answer for a closed path, and get what was lost on it, unless they have to wait
         // for the peer themselves.
-        let carried = (self.paths.keys())
-            .any(|path| self.carries_data(*path) && !self.held_by_peer(SpaceId::Path(*path)));
+        let carried = self.paths.keys().any(|path| {
+            let id = SpaceId::Path(*path);
+            self.carries_data(*path) && self.addressed(id) && !self.held_by_peer(id)
+        });
         for (path, p) in &self.paths {
-            let open = p.abandon_code.is_none() && p.remote_ids.current().is_some();
-            if open || (p.abandon_code.is_some() && carried) {
+            if self.addressed(SpaceId::Path(*path)) || (p.abandon_code.is_some() && carried) {
                 best = include_min(best, self.space_deadline(SpaceId::Path(*path)));
                 best = include_min(best, p.challenge.as_ref().map(|c| c.at));
                 best = include_min(best, p.probe.as_ref().map(|(_, c)| c.at));
@@ -1154,6 +1157,13 @@ impl<C: Crypto> Connection<C> {
             best = include_min(best, p.abandon_deadline);
         }
         best
+    }
+
+    // Whether there is a connection ID to send to. A path whose IDs the peer has taken back waits for another one,
+    // and a closed one, which may have been the path of the handshake, has none. Until the server answers, a client
+    // sends to the ID that it made up. Without one no packet starts, and what is due stays due.
+    fn addressed(&self, id: SpaceId) -> bool {
+        self.peer_scid.is_none() || self.path_of(id).map_or(false, |p| p.remote_ids.current().is_some())
     }
 
     fn space_deadline(&self, id: SpaceId) -> Option<u64> {
