@@ -1,0 +1,92 @@
+namespace quiqed.engine.rate
+
+// How fast a path delivers, draft-ietf-ccwg-bbr-07 section 4.1: what arrived between two moments, over the time
+// that sending or acknowledging it took, whichever was longer. Times are microseconds.
+
+// What a packet keeps of the moment when it was sent.
+@derive(Copy, Eq, Show, Default)
+pub struct Stamp {
+    pub delivered: u64
+    pub delivered_at: u64
+    pub first_sent: u64
+    // With the packet itself.
+    pub in_flight: u64
+    pub lost: u64
+    // The application had not enough to send, so that the rate says little about the path.
+    pub limited: bool
+}
+
+// What the packets of one ACK say.
+@derive(Copy, Eq, Show)
+pub struct Sample {
+    // The newest packet that the ACK is for.
+    pub stamp: Stamp
+    pub sent_at: u64
+    // Bytes delivered since that packet was sent, and in what time.
+    pub delivered: u64
+    pub interval: u64
+}
+
+// Bytes per second.
+pub fn Sample.rate(s: Sample) -> u64 {
+    s.delivered.saturating_mul(1_000_000) / std.num.max(s.interval, 1)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rate {
+    pub delivered: u64
+    pub lost: u64
+    delivered_at: u64
+    first_sent: u64
+    // Packets are limited until this much is delivered.
+    limited_until: Option<u64>
+    newest: Option<(Stamp, u64)>
+}
+
+pub fn Rate.new() -> Rate {
+    Rate { delivered: 0, lost: 0, delivered_at: 0, first_sent: 0, limited_until: .None, newest: .None }
+}
+
+// `in_flight` is without the packet.
+pub fn Rate.on_sent(mut r: Rate, bytes: u64, now: u64, in_flight: u64) -> Stamp {
+    if in_flight == 0 {
+        r.first_sent = now
+        r.delivered_at = now
+    }
+    Stamp {
+        delivered: r.delivered,
+        delivered_at: r.delivered_at,
+        first_sent: r.first_sent,
+        in_flight: in_flight.saturating_add(bytes),
+        lost: r.lost,
+        limited: r.limited_until.is_some(),
+    }
+}
+
+// The packets of an ACK come in the order in which they were sent.
+pub fn Rate.on_acked(mut r: Rate, bytes: u64, sent_at: u64, stamp: Stamp) {
+    r.delivered = r.delivered.saturating_add(bytes)
+    r.newest = .Some((stamp, sent_at))
+}
+
+// After all packets of an ACK. None if nothing arrived, or in less time than the path can take.
+pub fn Rate.sample(mut r: Rate, now: u64, min_rtt: u64) -> Option<Sample> {
+    if r.limited_until is .Some(until) && r.delivered > until {
+        r.limited_until = .None
+    }
+    let .Some(newest) = r.newest else { return .None }
+    let (stamp, sent_at) = newest
+    r.newest = .None
+    r.delivered_at = now
+    r.first_sent = sent_at
+    let interval = std.num.max(sent_at.saturating_sub(stamp.first_sent), now.saturating_sub(stamp.delivered_at))
+    if interval < std.num.max(min_rtt, 1) {
+        return .None
+    }
+    .Some(Sample { stamp, sent_at, delivered: r.delivered - stamp.delivered, interval })
+}
+
+// There was nothing to send although more could be in flight.
+pub fn Rate.idle(mut r: Rate, in_flight: u64) {
+    r.limited_until = .Some(r.delivered.saturating_add(in_flight))
+}

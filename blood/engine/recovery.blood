@@ -1,10 +1,9 @@
 namespace quiqed.engine.recovery
 
-// RFC 9002 loss recovery and congestion control. Times are microseconds.
+// RFC 9002 loss recovery, and the pacer. Times are microseconds.
 pub const GRANULARITY: u64 = 1_000
 
 const MAX_PN: u64 = 4_611_686_018_427_387_903
-const INITIAL_WINDOW_FLOOR: u64 = 14_720
 
 priv fn lo(a: u64, b: u64) -> u64 {
     if a < b { a } else { b }
@@ -73,110 +72,13 @@ pub fn Rtt.loss_delay(rtt: Rtt) -> u64 {
     hi(scaled, GRANULARITY)
 }
 
-// NewReno congestion controller, RFC 9002 section 7.
-@derive(Copy, Eq, Show)
-pub struct NewReno {
-    pub window: u64
-    pub in_flight: u64
-    pub threshold: Option<u64>
-    pub events: u64
-    pub mtu: u64
-    recovery_start: Option<u64>
-    credit: u64
-}
-
-pub fn NewReno.new(mtu: u64) -> NewReno {
-    let cap = hi(INITIAL_WINDOW_FLOOR, std.u64.saturating_mul(mtu, 2))
-    NewReno {
-        window: lo(std.u64.saturating_mul(mtu, 10), cap),
-        in_flight: 0,
-        threshold: .None,
-        events: 0,
-        mtu,
-        recovery_start: .None,
-        credit: 0,
-    }
-}
-
-pub fn NewReno.on_sent(mut cc: NewReno, bytes: u64) {
-    cc.in_flight = std.u64.saturating_add(cc.in_flight, bytes)
-}
-
-pub fn NewReno.on_acked(mut cc: NewReno, bytes: u64, sent_at: u64, limited: bool) {
-    cc.in_flight = std.u64.saturating_sub(cc.in_flight, bytes)
-    if !limited {
-        return
-    }
-    if cc.recovery_start is .Some(start) {
-        if sent_at <= start {
-            return
-        }
-    }
-    let slow = match cc.threshold {
-        .Some(threshold) => cc.window < threshold,
-        .None => true,
-    }
-    if slow {
-        cc.window = std.u64.saturating_add(cc.window, bytes)
-        return
-    }
-    cc.credit = std.u64.saturating_add(cc.credit, bytes)
-    if cc.credit >= cc.window {
-        cc.credit -= cc.window
-        cc.window = std.u64.saturating_add(cc.window, cc.mtu)
-    }
-}
-
-pub fn NewReno.on_lost(mut cc: NewReno, bytes: u64) {
-    cc.in_flight = std.u64.saturating_sub(cc.in_flight, bytes)
-}
-
-pub fn NewReno.on_congestion(mut cc: NewReno, sent_at: u64, now: u64) {
-    if cc.recovery_start is .Some(start) {
-        if sent_at <= start {
-            return
-        }
-    }
-    let floor = std.u64.saturating_mul(cc.mtu, 2)
-    let reduced = cc.window / 2
-    cc.threshold = .Some(reduced)
-    cc.window = hi(reduced, floor)
-    cc.recovery_start = .Some(now)
-    cc.credit = 0
-    cc.events = std.u64.saturating_add(cc.events, 1)
-}
-
-// Keeps the threshold of the preceding congestion event, so slow start
-// ends at half of the window that failed.
-pub fn NewReno.on_persistent(mut cc: NewReno) {
-    cc.window = std.u64.saturating_mul(cc.mtu, 2)
-    cc.recovery_start = .None
-    cc.credit = 0
-}
-
-pub fn NewReno.forget(mut cc: NewReno, bytes: u64) {
-    cc.in_flight = std.u64.saturating_sub(cc.in_flight, bytes)
-}
-
-pub fn NewReno.available(cc: NewReno) -> u64 {
-    std.u64.saturating_sub(cc.window, cc.in_flight)
-}
-
-// Datagrams have another size from now on. The initial window follows it, and so does the smallest one
-// (RFC 9002 section 7.2): with less than a datagram nothing would ever be sent again.
-pub fn NewReno.resize(mut cc: NewReno, mtu: u64) {
-    if mtu != cc.mtu {
-        let least = if cc.threshold.is_some() { std.u64.saturating_mul(mtu, 2) } else { NewReno.new(mtu).window }
-        cc.window = hi(cc.window, least)
-    }
-    cc.mtu = mtu
-}
-
 pub struct Sent<T> {
     pub pn: u64
     pub time: u64
     pub bytes: u64
     pub eliciting: bool
+    // For congestion control.
+    pub stamp: quiqed.engine.rate.Stamp
     pub payload: T
 }
 

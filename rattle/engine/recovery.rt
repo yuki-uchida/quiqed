@@ -1,11 +1,16 @@
 // RFC 9002 loss recovery and congestion control. Times are microseconds.
+mod congestion;
+mod rate;
+
 use super::ranges::RangeSet;
 use std::collections::VecDeque;
+
+pub use congestion::{Algorithm, Congestion};
+pub use rate::Stamp;
 
 pub const GRANULARITY: u64 = 1_000;
 
 const MAX_PN: u64 = 4_611_686_018_427_387_903;
-const INITIAL_WINDOW_FLOOR: u64 = 14_720;
 
 // RTT estimator, RFC 9002 section 5.  Each path owns one; one path may share it
 // across its Initial, Handshake and 1-RTT spaces.
@@ -87,110 +92,6 @@ impl Rtt {
     }
 }
 
-// NewReno congestion controller, RFC 9002 section 7.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewReno {
-    pub window: u64,
-    pub in_flight: u64,
-    pub threshold: Option<u64>,
-    pub events: u64,
-    pub mtu: u64,
-    recovery_start: Option<u64>,
-    credit: u64,
-}
-
-impl NewReno {
-    pub fn new(mtu: u64) -> Self {
-        let cap = INITIAL_WINDOW_FLOOR.max(mtu.saturating_mul(2));
-        Self {
-            window: mtu.saturating_mul(10).min(cap),
-            in_flight: 0,
-            threshold: None,
-            events: 0,
-            mtu,
-            recovery_start: None,
-            credit: 0,
-        }
-    }
-
-    pub fn on_sent(&mut self, bytes: u64) {
-        self.in_flight = self.in_flight.saturating_add(bytes);
-    }
-
-    pub fn on_acked(&mut self, bytes: u64, sent_at: u64, limited: bool) {
-        self.in_flight = self.in_flight.saturating_sub(bytes);
-        if !limited {
-            return;
-        }
-        if let Some(start) = self.recovery_start {
-            if sent_at <= start {
-                return;
-            }
-        }
-        let slow = match self.threshold {
-            Some(threshold) => self.window < threshold,
-            None => true,
-        };
-        if slow {
-            self.window = self.window.saturating_add(bytes);
-            return;
-        }
-        self.credit = self.credit.saturating_add(bytes);
-        if self.credit >= self.window {
-            self.credit -= self.window;
-            self.window = self.window.saturating_add(self.mtu);
-        }
-    }
-
-    pub fn on_lost(&mut self, bytes: u64) {
-        self.in_flight = self.in_flight.saturating_sub(bytes);
-    }
-
-    pub fn on_congestion(&mut self, sent_at: u64, now: u64) {
-        if let Some(start) = self.recovery_start {
-            if sent_at <= start {
-                return;
-            }
-        }
-        let floor = self.mtu.saturating_mul(2);
-        let reduced = self.window / 2;
-        self.threshold = Some(reduced);
-        self.window = reduced.max(floor);
-        self.recovery_start = Some(now);
-        self.credit = 0;
-        self.events = self.events.saturating_add(1);
-    }
-
-    // Keeps the threshold of the preceding congestion event, so slow start
-    // ends at half of the window that failed.
-    pub fn on_persistent(&mut self) {
-        self.window = self.mtu.saturating_mul(2);
-        self.recovery_start = None;
-        self.credit = 0;
-    }
-
-    pub fn forget(&mut self, bytes: u64) {
-        self.in_flight = self.in_flight.saturating_sub(bytes);
-    }
-
-    pub fn available(&self) -> u64 {
-        self.window.saturating_sub(self.in_flight)
-    }
-
-    // Datagrams have another size from now on. The initial window follows it, and so does the smallest one
-    // (RFC 9002 section 7.2): with less than a datagram nothing would ever be sent again.
-    pub fn resize(&mut self, mtu: u64) {
-        if mtu != self.mtu {
-            let least = match self.threshold {
-                Some(_) => mtu.saturating_mul(2),
-                None => Self::new(mtu).window,
-            };
-            self.window = self.window.max(least);
-        }
-        self.mtu = mtu;
-    }
-}
-
 // What a path may send at once is its share of this time, in full packets within bounds: enough
 // that coarse timers do not slow it down.
 const BURST_TIME: u64 = 20_000;
@@ -257,6 +158,8 @@ pub struct Sent<T> {
     pub time: u64,
     pub bytes: u64,
     pub eliciting: bool,
+    // For congestion control.
+    pub stamp: Stamp,
     pub payload: T,
 }
 

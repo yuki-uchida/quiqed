@@ -235,7 +235,7 @@ priv fn Trace.put_recovery_state(
     mut t: Trace,
     sent: quiqed.engine.recovery.SentPackets<u64>,
     rtt: quiqed.engine.recovery.Rtt,
-    cc: quiqed.engine.recovery.NewReno,
+    cc: quiqed.engine.congestion.Congestion,
     max_ack: u64,
 ) {
     t.text(" next=")
@@ -272,10 +272,12 @@ priv fn Trace.put_recovery_state(
     t.num(cc.events)
     t.ch(',')
     t.num(cc.available())
+    t.ch(',')
+    t.num(cc.delivery_rate)
     t.nl()
 }
 
-priv fn Trace.trace_recovery(mut t: Trace) {
+priv fn Trace.trace_recovery(mut t: Trace, algorithm: quiqed.engine.congestion.Algorithm) {
     let round: u64 = 0
     while round < 3 {
         let initial = t.lcg.next(100000)
@@ -283,7 +285,7 @@ priv fn Trace.trace_recovery(mut t: Trace) {
         let threshold = 1 + t.lcg.next(5)
         let max_ack = t.lcg.next(30000)
         let rtt = quiqed.engine.recovery.Rtt.new(initial)
-        let cc = quiqed.engine.recovery.NewReno.new(mtu)
+        let cc = quiqed.engine.congestion.Congestion.new(algorithm, mtu)
         let sent: quiqed.engine.recovery.SentPackets<u64> = quiqed.engine.recovery.SentPackets.new(threshold)
         let clock = t.lcg.next(50000)
         let step: u64 = 0
@@ -307,9 +309,9 @@ priv fn Trace.trace_recovery(mut t: Trace) {
                     t.num(bytes)
                     t.text(" eliciting=")
                     t.boolean(eliciting)
-                    let pkt: quiqed.engine.recovery.Sent<u64> = quiqed.engine.recovery.Sent { pn, time, bytes, eliciting, payload: pn }
+                    let stamp = cc.on_sent(bytes, time)
+                    let pkt: quiqed.engine.recovery.Sent<u64> = quiqed.engine.recovery.Sent { pn, time, bytes, eliciting, stamp, payload: pn }
                     sent.record(move pkt)
-                    cc.on_sent(bytes)
                     t.text(" -> ok")
                 } else {
                     t.text(" op=send -> none")
@@ -359,8 +361,9 @@ priv fn Trace.trace_recovery(mut t: Trace) {
                     }
                     for p in list {
                         let limited = t.lcg.next(2) == 0
-                        cc.on_acked(p.bytes, p.time, limited)
+                        cc.on_acked(p, limited)
                     }
+                    cc.on_ack(clock, rtt)
                 } catch {
                     e => {
                         t.text(" -> err Unsent")
@@ -378,7 +381,7 @@ priv fn Trace.trace_recovery(mut t: Trace) {
                     t.num(p.pn)
                     t.ch('@')
                     t.num(p.time)
-                    cc.on_lost(p.bytes)
+                    cc.on_lost(p)
                 }
             } else if op == 8 {
                 clock += 1 + t.lcg.next(900)
@@ -399,6 +402,9 @@ priv fn Trace.trace_recovery(mut t: Trace) {
                 t.text(" now=")
                 t.num(clock)
                 cc.on_congestion(sent_at, clock)
+                if t.lcg.next(2) == 0 {
+                    cc.idle()
+                }
                 t.text(" -> ok")
             }
             t.put_recovery_state(sent, rtt, cc, max_ack)
@@ -475,7 +481,9 @@ priv fn Trace.trace_persistent(mut t: Trace) {
 }
 
 priv fn Trace.trace_recovery_group(mut t: Trace) {
-    t.trace_recovery()
+    for algorithm in quiqed.engine.congestion.ALGORITHMS {
+        t.trace_recovery(algorithm)
+    }
     t.trace_persistent()
     t.trace_first_loss()
     t.trace_restart()
@@ -485,11 +493,11 @@ priv fn Trace.trace_recovery_group(mut t: Trace) {
 // A packet sent at time zero, looked at just before and just after its loss delay.
 priv fn Trace.trace_first_loss(mut t: Trace) {
     let rtt = quiqed.engine.recovery.Rtt.new(80000)
-    let cc = quiqed.engine.recovery.NewReno.new(1200)
+    let cc = quiqed.engine.congestion.Congestion.new(.NewReno, 1200)
     let sent: quiqed.engine.recovery.SentPackets<u64> = quiqed.engine.recovery.SentPackets.new(3)
     let pn: u64 = 0
     while pn < 2 {
-        let pkt: quiqed.engine.recovery.Sent<u64> = quiqed.engine.recovery.Sent { pn, time: pn * 10, bytes: 100, eliciting: true, payload: pn }
+        let pkt: quiqed.engine.recovery.Sent<u64> = quiqed.engine.recovery.Sent { pn, time: pn * 10, bytes: 100, eliciting: true, stamp: quiqed.engine.rate.Stamp.default(), payload: pn }
         sent.record(move pkt)
         pn += 1
     }

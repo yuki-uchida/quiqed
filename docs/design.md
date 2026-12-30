@@ -75,9 +75,10 @@ impl RecvBuffer {
 
 // recovery.rt
 impl Rtt { new(initial), update(latest, ack_delay), restart(latest, ack_delay), pto(max_ack_delay) -> u64 }
-impl NewReno { new(mtu), resize(mtu), on_sent, on_acked, on_lost, on_persistent, forget, available() -> u64 }
+pub enum Algorithm { NewReno }  // ALL, name(), from_name(name)
+impl Congestion { new(algorithm, mtu), resize(mtu), on_sent(bytes, now) -> Stamp, on_acked, on_ack(now, rtt), on_lost, on_congestion(sent_at, now), on_persistent, forget, idle, slow_start() -> bool, available() -> u64 }
 impl Pacer { new(mtu), resize(mtu), on_sent, credit(now, window, rtt) -> u64, ready_at(window, rtt) -> u64 }
-pub struct Sent<T> { pub pn: u64, pub time: u64, pub bytes: u64, pub eliciting: bool, pub payload: T }
+pub struct Sent<T> { pub pn: u64, pub time: u64, pub bytes: u64, pub eliciting: bool, pub stamp: Stamp, pub payload: T }
 impl SentPackets<T> {
     pub fn new(packet_threshold: u64) -> Self;
     pub fn next_pn(&self) -> Option<u64>;
@@ -187,7 +188,7 @@ A lost control frame does not come back as the frame itself. It puts back the st
 
 ## Paths
 
-A path is identified by `PathId: u32`. The 4-tuple is passed as `Route: u32`, a number that the caller assigns. Each path has its own packet numbers, received packet numbers, `SentPackets`, `Rtt`, `NewReno` and connection IDs. Streams and DATAGRAM frames belong to no path. Lost stream data goes back to the `SendBuffer` and is resent on any path with room. The same happens when a path is closed.
+A path is identified by `PathId: u32`. The 4-tuple is passed as `Route: u32`, a number that the caller assigns. Each path has its own packet numbers, received packet numbers, `SentPackets`, `Rtt`, `Congestion` and connection IDs. Streams and DATAGRAM frames belong to no path. Lost stream data goes back to the `SendBuffer` and is resent on any path with room. The same happens when a path is closed.
 
 The implementation started from draft-21, which became [RFC 10069](https://www.rfc-editor.org/rfc/rfc10069.html) with no change to numbers, formats or rules. Where the specification leaves the choice to the implementation, these are the rules.
 
@@ -211,7 +212,7 @@ The implementation started from draft-21, which became [RFC 10069](https://www.r
 | Closing the connection | `CONNECTION_CLOSE` is sent on all open paths, so that the peer gets it even if one of them is dead |
 | Pacing | Each path is held to 5/4 of a window per RTT. At most 20 ms' worth goes out at once (10 to 256 packets). RFC 9002 7.7 recommends no more than the initial window (10 packets). It is more here because a wait on Windows ends only at a tick of 15.6 ms, and with less the window could not be used up. In exchange, links with shallow buffers are slower (1.93 seconds, against 1.67 seconds with at most 10 packets, for a simulated transfer of 4 MB with a round trip of 40 ms and a buffer of 32 kB). A fast path that is only waiting for pacing still counts as a faster path in the scheduling rule, so the wait alone moves no data to a slow path |
 | Datagram size | Each path starts at 1200 bytes and searches for whether it can go up to `max_mtu` (RFC 8899, RFC 9000 14.3). Once the handshake is confirmed and data is waiting, it sends one PING padded to the size in question. When the ACK arrives, it sends at that size from then on. It asks for the largest first and, if that fails, for the middle of the range that is left. It stops when less than 20 bytes are left and starts again from the largest 10 minutes later. A size is not given up until it has been lost 3 times. The packet that asks does not use the congestion window, its loss is not taken as congestion, and it does not start the PTO. Without an answer for 3 PTOs it counts as lost. RFC 8899 5.1.1 asks to wait at least 1 second, which QUIC does not need because it measures the RTT. When the size grows, the initial value and the minimum of the congestion window (2 datagrams) grow with it. RFC 8899 3 says not to increase the window, but this follows RFC 9002 7.2, because with a window of less than one datagram nothing could ever be sent again. Backup paths are asked too, because the smallest path sets the limit for DATAGRAM frames. When the size that a path carries becomes smaller later, only the large packets vanish, silently. When 6 large packets are lost and no large one arrives in between, or when the PTO expires 2 times in a row, the path goes back to 1200 bytes and searches again. The same happens when the address of the path changes. With a socket whose datagrams are cut on the way, an arrival proves nothing, and cutting is not allowed either (RFC 9000 14), so the engine does not search by default. Whoever provides a socket that does not let datagrams be cut raises `max_mtu` |
-| Congestion control | An independent NewReno per path. Paths that share a bottleneck can take more bandwidth than a single connection would |
+| Congestion control | Every path has its own, with the algorithm of `Config::congestion` ([Congestion control](#congestion-control)). Paths that share a bottleneck can take more bandwidth than a single connection would |
 
 Two of the rules above, scheduling and taking over, gave these results in `python rattle/path_times.py` (simulated links, 60 random networks with 2 or 3 paths). "Before" is without the rule that makes slow paths wait (78aca6e). Transfer times are relative to the best path alone, which is 100 (the mean is the geometric mean).
 
@@ -256,6 +257,28 @@ These are the rules where RFC 9001 and 9002 leave the choice to the implementati
 - When a stream is reset or stopped, its unread bytes give their flow control window back and are freed at once. Of what still comes for it, only the offsets and the final size are checked and counted. A stream that was read to its end keeps no buffer either.
 - A receive buffer that was read keeps at most the connection window divided by the number of streams open at that time, or a few times what still waits in it. So a stream alone does not allocate again and again, and streams that wait for their next bytes do not hold a whole window each.
 - In both queues of DATAGRAM frames, each one counts with 64 bytes more than its data. That stands for its place in the queue and its allocation, so `datagram_buffer` bounds the memory also when they are short or empty. `max_datagram` is never more than `datagram_buffer` less these 64 bytes, because a larger one would wait for room for ever. An incoming one that can never fit is dropped, and those that wait stay.
+
+## Congestion control
+
+`Config::congestion` chooses the algorithm of all paths of a connection. Rattle keeps it in `engine/recovery/`, Blood in `engine/congestion.blood` and beside it.
+
+| Name | Specification | How it works |
+|---|---|---|
+| `newreno` (default) | RFC 9002 section 7 | Halves the window after a loss, then widens it by one datagram per round trip |
+
+`Congestion` keeps what all algorithms need: the bytes in flight, the recovery period, the smallest window of 2 datagrams and the search for the first threshold (slow start). What an algorithm does with that is in its `Control`. The engine tells it of:
+
+| Call | When |
+|---|---|
+| `on_sent` | A packet leaves. The packet keeps the `Stamp` that comes back until it is acknowledged or lost |
+| `on_acked`, then `on_ack` | For each packet of an ACK, then once for the whole ACK, after the losses that it shows |
+| `on_lost`, `on_congestion` | For each lost packet. A lost question for the datagram size is not reported |
+| `on_persistent` | Persistent congestion (RFC 9002 7.6) |
+| `idle` | Nothing is left to send although window and pacing are open |
+
+The stamps give the delivery rate of each path (draft-ietf-ccwg-bbr-07 section 4.1), which `PathStats::delivery_rate` shows: the bytes that arrived, over the time that sending or acknowledging them took, whichever is longer. A measurement shorter than the lowest RTT is dropped.
+
+To add an algorithm, extend `Algorithm` and `Control` in both languages. The comparison of the two versions and `--congestion` of the test programs then cover it as well.
 
 ## Cryptography
 

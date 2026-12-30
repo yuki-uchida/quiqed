@@ -8,7 +8,7 @@ use super::crypto::{Crypto, Early, Level, Side};
 use super::encode;
 use super::mtu::Mtu;
 use super::packet;
-use super::recovery::{NewReno, Pacer, Rtt, Sent};
+use super::recovery::{Congestion, Pacer, Rtt, Sent, Stamp};
 use super::streams::Streams;
 
 // What the shortest packet with an ACK may take beside its connection IDs: a short or a long header,
@@ -306,7 +306,8 @@ impl<C: Crypto> Connection<C> {
         p.congestion.available() >= need && p.credit(now) < need
     }
 
-    // Nothing can be sent at this time. Notes when paths can go on that only their pacer stops.
+    // Nothing can be sent at this time. Notes when paths can go on that only their pacer stops, and which have
+    // nothing to send.
     fn wait_for_pacer(&mut self, now: u64) {
         let mut spaces = vec![SpaceId::Initial, SpaceId::Handshake];
         spaces.extend(self.paths.keys().map(|path| SpaceId::Path(*path)));
@@ -322,6 +323,11 @@ impl<C: Crypto> Connection<C> {
             }
             if let Some(p) = self.path_of_mut(id) {
                 p.paced_until = Some(p.pacer.ready_at(p.congestion.window, p.rtt.smoothed));
+            }
+        }
+        for p in self.paths.values_mut() {
+            if p.paced_until.is_none() && p.congestion.available() >= p.mtu.size {
+                p.congestion.idle();
             }
         }
     }
@@ -537,6 +543,13 @@ impl<C: Crypto> Connection<C> {
         let bytes = if b.eliciting && !b.asks { len } else { 0 };
         let pn = b.pn;
         self.stats.sent_packets = self.stats.sent_packets.saturating_add(1);
+        let mut stamp = Stamp::default();
+        if let Some(p) = self.path_of_mut(id) {
+            p.bytes_sent = p.bytes_sent.saturating_add(len);
+            stamp = p.congestion.on_sent(bytes, now);
+            p.pacer
+                .on_sent(bytes, now, p.congestion.window, p.rtt.smoothed);
+        }
         if let Some(s) = self.space_mut(id) {
             if b.eliciting {
                 s.sent.record(Sent {
@@ -545,6 +558,7 @@ impl<C: Crypto> Connection<C> {
                     bytes,
                     // No timer waits for the answer: silence is likely, and says nothing about the path.
                     eliciting: !b.asks,
+                    stamp,
                     payload: Payload {
                         records: b.records,
                         requeued: false,
@@ -560,12 +574,6 @@ impl<C: Crypto> Connection<C> {
                 s.sent.skip();
                 s.non_eliciting = s.non_eliciting.saturating_add(1);
             }
-        }
-        if let Some(p) = self.path_of_mut(id) {
-            p.bytes_sent = p.bytes_sent.saturating_add(len);
-            p.congestion.on_sent(bytes);
-            p.pacer
-                .on_sent(bytes, now, p.congestion.window, p.rtt.smoothed);
         }
         let one_rtt = self.packet_level(id) == Level::OneRtt;
         if let SpaceId::Path(path) = id {
@@ -1797,6 +1805,7 @@ impl<C: Crypto> Connection<C> {
                 mtu: p.mtu.size as usize,
                 rtt: p.rtt.smoothed,
                 window: p.congestion.window,
+                delivery_rate: p.congestion.delivery_rate,
                 bytes_sent: p.bytes_sent,
                 bytes_received: p.bytes_received,
                 lost_packets: p.lost_packets,
@@ -1948,7 +1957,7 @@ pub fn reset_route(p: &mut Path, route: u32, config: &Config) {
     p.bytes_sent = 0;
     p.rtt = Rtt::new(config.initial_rtt);
     p.first_rtt_sample = None;
-    p.congestion = NewReno::new(config.mtu as u64);
+    p.congestion = Congestion::new(config.congestion, config.mtu as u64);
     p.pacer = Pacer::new(config.mtu as u64);
     p.mtu = Mtu::new(config.mtu as u64, config.max_mtu as u64);
     p.pto_count = 0;

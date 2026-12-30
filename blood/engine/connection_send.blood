@@ -465,7 +465,8 @@ priv fn held_by_pacer(p: Path, now: u64) -> bool {
     p.congestion.available() >= need && p.credit(now) < need
 }
 
-// Nothing can be sent at this time. Notes when paths can go on that only their pacer stops.
+// Nothing can be sent at this time. Notes when paths can go on that only their pacer stops, and which have
+// nothing to send.
 priv fn Connection.wait_for_pacer<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, now: u64) {
     let spaces: Vec<SpaceId> = Vec.new()
     spaces.push(.Initial)
@@ -497,6 +498,11 @@ priv fn Connection.wait_for_pacer<C: quiqed.engine.crypto.Crypto>(mut c: Connect
             }
         }
         k += 1
+    }
+    for v in 0..c.paths.len() {
+        if c.paths[v].paced_until.is_none() && c.paths[v].congestion.available() >= c.paths[v].mtu.size {
+            c.paths[v].congestion.idle()
+        }
     }
 }
 
@@ -764,6 +770,14 @@ priv fn Connection.record_sent<C: quiqed.engine.crypto.Crypto>(mut c: Connection
     let pn = b.pn
     let records = b.records
     c.stats.sent_packets = c.stats.sent_packets.saturating_add(1)
+    let stamp = quiqed.engine.rate.Stamp.default()
+    if c.path_space_index(id) is .Some(pi) {
+        c.paths[pi].bytes_sent = c.paths[pi].bytes_sent.saturating_add(len)
+        stamp = c.paths[pi].congestion.on_sent(bytes, now)
+        let window = c.paths[pi].congestion.window
+        let rtt = c.paths[pi].rtt.smoothed
+        c.paths[pi].pacer.on_sent(bytes, now, window, rtt)
+    }
     match id {
         .Initial => {
             if c.has_initial {
@@ -774,6 +788,7 @@ priv fn Connection.record_sent<C: quiqed.engine.crypto.Crypto>(mut c: Connection
                         time: now,
                         bytes,
                         eliciting: true,
+                        stamp,
                         payload: Payload { records, requeued: false, order },
                     }
                     c.initial.sent.record(move packet)
@@ -797,6 +812,7 @@ priv fn Connection.record_sent<C: quiqed.engine.crypto.Crypto>(mut c: Connection
                         time: now,
                         bytes,
                         eliciting: true,
+                        stamp,
                         payload: Payload { records, requeued: false, order },
                     }
                     c.handshake.sent.record(move packet)
@@ -821,6 +837,7 @@ priv fn Connection.record_sent<C: quiqed.engine.crypto.Crypto>(mut c: Connection
                         bytes,
                         // No timer waits for the answer: silence is likely, and says nothing about the path.
                         eliciting: !asks,
+                        stamp,
                         payload: Payload { records, requeued: false, order },
                     }
                     c.paths[pi].space.sent.record(move packet)
@@ -836,16 +853,6 @@ priv fn Connection.record_sent<C: quiqed.engine.crypto.Crypto>(mut c: Connection
             }
             .None => {}
         },
-    }
-    match c.path_space_index(id) {
-        .Some(pi) => {
-            c.paths[pi].bytes_sent = c.paths[pi].bytes_sent.saturating_add(len)
-            c.paths[pi].congestion.on_sent(bytes)
-            let window = c.paths[pi].congestion.window
-            let rtt = c.paths[pi].rtt.smoothed
-            c.paths[pi].pacer.on_sent(bytes, now, window, rtt)
-        }
-        .None => {}
     }
     if id is .Path(path) {
         // Early data is under no key of a phase.
@@ -2327,6 +2334,7 @@ pub fn Connection.paths<C: quiqed.engine.crypto.Crypto>(c: Connection<C>) -> Vec
             mtu: p.mtu.size,
             rtt: p.rtt.smoothed,
             window: p.congestion.window,
+            delivery_rate: p.congestion.delivery_rate,
             bytes_sent: p.bytes_sent,
             bytes_received: p.bytes_received,
             lost_packets: p.lost_packets,
@@ -2511,7 +2519,7 @@ fn Path.reset_route(mut p: Path, route: u32, config: Config) {
     p.bytes_sent = 0
     p.rtt = quiqed.engine.recovery.Rtt.new(config.initial_rtt)
     p.first_rtt_sample = .None
-    p.congestion = quiqed.engine.recovery.NewReno.new(config.mtu)
+    p.congestion = quiqed.engine.congestion.Congestion.new(config.congestion, config.mtu)
     p.pacer = quiqed.engine.recovery.Pacer.new(config.mtu)
     p.mtu = quiqed.engine.mtu.Mtu.new(config.mtu, config.max_mtu)
     p.pto_count = 0

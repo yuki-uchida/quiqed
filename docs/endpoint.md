@@ -111,11 +111,11 @@ impl<C: Crypto> Driver<C> {
 Each language has one program with the same usage (`rattle/peer.rt`, `blood/peer/`). The same program on Quinn and rustls is in `interop/quinn/`, where `--suite` and `--group` narrow the cipher suite and the key exchange to one. `interop/noq/` builds the same source with noq, a fork of Quinn with multiple paths. `python interop/run.py` runs all combinations and prints a table. It puts a relay in between and also counts how much the server really sent, so a program that only claims success does not pass. The relay cannot tell whether the content is QUIC. The combinations with other implementations check that. The exchange is that of `hq-interop` in the QUIC Interop Runner, and the ALPN is `hq-interop`. For each bidirectional stream the client sends `GET /size` and a newline and finishes, and the server returns that much data and finishes. Byte `i` of the data is `i` modulo 251.
 
 ```text
-peer server 127.0.0.1:0 CERTIFICATE.der[,ISSUER.der...] KEY.der [--paths N] [--retry] [--early | --early-refused]
+peer server 127.0.0.1:0 CERTIFICATE.der[,ISSUER.der...] KEY.der [--paths N] [--congestion NAME] [--retry] [--early | --early-refused]
     First writes one line, `listening 127.0.0.1:PORT`. Ends when its standard input closes. Gives tickets for resumption
-    N is `Config::max_paths`, 1 if absent. With --retry it accepts only a peer that came back with the token of a Retry
+    N is `Config::max_paths`, 1 if absent. NAME is an algorithm of [design.md](design.md#congestion-control), for the client too. With --retry it accepts only a peer that came back with the token of a Retry
     With --early it accepts 0-RTT. With --early-refused it gives tickets that allow 0-RTT and refuses the 0-RTT that arrives (it sets `Tickets::early` to a later time)
-peer client 127.0.0.1:PORT NAME ROOT.der STREAMS SIZE [--local ADDRESS]... [--times N] [--resume | --early | --early-refused]
+peer client 127.0.0.1:PORT NAME ROOT.der STREAMS SIZE [--local ADDRESS]... [--times N] [--congestion NAME] [--resume | --early | --early-refused]
     Receives SIZE bytes on each of STREAMS streams. If all of the content is right, writes `ok total-bytes milliseconds` and ends with 0
     Each --local opens a path from a socket at that address as well. max_paths is 1 + the number of --local
     With --times it repeats the exchange on new connections, N times in a row. Bytes and milliseconds are the totals

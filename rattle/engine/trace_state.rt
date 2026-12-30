@@ -3,7 +3,7 @@ use super::buffers::{Chunk, RecvBuffer, SendBuffer};
 use super::cids::{LocalIds, RemoteIds};
 use super::core::MAX_VARINT;
 use super::mtu::Mtu;
-use super::recovery::{persistent_congestion, NewReno, Pacer, Rtt, Sent, SentPackets};
+use super::recovery::{persistent_congestion, Algorithm, Congestion, Pacer, Rtt, Sent, SentPackets, Stamp};
 use super::ranges::RangeSet;
 use super::stream::StreamError;
 use super::{put_bool, put_hex, put_opt_u64, put_set, put_u64, Lcg};
@@ -241,7 +241,7 @@ fn put_recovery_state(
     out: &mut String,
     sent: &SentPackets<u64>,
     rtt: &Rtt,
-    cc: &NewReno,
+    cc: &Congestion,
     max_ack: u64,
 ) {
     out.push_str(" next=");
@@ -278,10 +278,12 @@ fn put_recovery_state(
     put_u64(out, cc.events);
     out.push(',');
     put_u64(out, cc.available());
+    out.push(',');
+    put_u64(out, cc.delivery_rate);
     out.push('\n');
 }
 
-fn trace_recovery(out: &mut String, lcg: &mut Lcg) {
+fn trace_recovery(out: &mut String, lcg: &mut Lcg, algorithm: Algorithm) {
     let mut round = 0u64;
     while round < 3 {
         let initial = lcg.next(100_000);
@@ -289,7 +291,7 @@ fn trace_recovery(out: &mut String, lcg: &mut Lcg) {
         let threshold = 1 + lcg.next(5);
         let max_ack = lcg.next(30_000);
         let mut rtt = Rtt::new(initial);
-        let mut cc = NewReno::new(mtu);
+        let mut cc = Congestion::new(algorithm, mtu);
         let mut sent: SentPackets<u64> = SentPackets::new(threshold);
         let mut clock = lcg.next(50_000);
         let mut step = 0u64;
@@ -313,8 +315,8 @@ fn trace_recovery(out: &mut String, lcg: &mut Lcg) {
                         put_u64(out, bytes);
                         out.push_str(" eliciting=");
                         put_bool(out, eliciting);
-                        sent.record(Sent { pn, time, bytes, eliciting, payload: pn });
-                        cc.on_sent(bytes);
+                        let stamp = cc.on_sent(bytes, time);
+                        sent.record(Sent { pn, time, bytes, eliciting, stamp, payload: pn });
                         out.push_str(" -> ok");
                     }
                     None => out.push_str(" op=send -> none"),
@@ -367,9 +369,10 @@ fn trace_recovery(out: &mut String, lcg: &mut Lcg) {
                         let mut j = 0;
                         while j < list.len() {
                             let limited = lcg.next(2) == 0;
-                            cc.on_acked(list[j].bytes, list[j].time, limited);
+                            cc.on_acked(&list[j], limited);
                             j += 1;
                         }
+                        cc.on_ack(clock, &rtt);
                     }
                     Err(_) => out.push_str(" -> err Unsent"),
                 }
@@ -386,7 +389,7 @@ fn trace_recovery(out: &mut String, lcg: &mut Lcg) {
                     put_u64(out, lost[i].pn);
                     out.push('@');
                     put_u64(out, lost[i].time);
-                    cc.on_lost(lost[i].bytes);
+                    cc.on_lost(&lost[i]);
                     i += 1;
                 }
             } else if op == 8 {
@@ -408,6 +411,9 @@ fn trace_recovery(out: &mut String, lcg: &mut Lcg) {
                 out.push_str(" now=");
                 put_u64(out, clock);
                 cc.on_congestion(sent_at, clock);
+                if lcg.next(2) == 0 {
+                    cc.idle();
+                }
                 out.push_str(" -> ok");
             }
             put_recovery_state(out, &sent, &rtt, &cc, max_ack);
@@ -690,7 +696,9 @@ fn trace_pacer(out: &mut String) {
 }
 
 fn trace_recovery_group(out: &mut String, lcg: &mut Lcg) {
-    trace_recovery(out, lcg);
+    for algorithm in Algorithm::ALL {
+        trace_recovery(out, lcg, *algorithm);
+    }
     trace_persistent(out, lcg);
     trace_first_loss(out);
     trace_restart(out);
@@ -700,10 +708,10 @@ fn trace_recovery_group(out: &mut String, lcg: &mut Lcg) {
 // A packet sent at time zero, looked at just before and just after its loss delay.
 fn trace_first_loss(out: &mut String) {
     let rtt = Rtt::new(80_000);
-    let cc = NewReno::new(1_200);
+    let cc = Congestion::new(Algorithm::NewReno, 1_200);
     let mut sent: SentPackets<u64> = SentPackets::new(3);
     for pn in 0..2u64 {
-        sent.record(Sent { pn, time: pn * 10, bytes: 100, eliciting: true, payload: pn });
+        sent.record(Sent { pn, time: pn * 10, bytes: 100, eliciting: true, stamp: Stamp::default(), payload: pn });
     }
     let mut ranges = RangeSet::new();
     ranges.insert(1, 2);

@@ -11,8 +11,8 @@ growth `g` and the moment of `congestion` independently from the rules of
 RFC 9002 section 7 (slow start, congestion avoidance, recovery period, minimum
 window 2 * mtu, persistent congestion). It runs at least 20,000 deterministic
 pseudo-random events across many short runs starting from a fresh state against
-both the Python model and `SentPackets<u64>` + `NewReno` from
-rattle/engine/recovery.rt compiled with Rattle, driven the way connection_send.rt,
+both the Python model and `SentPackets<u64>` + `Congestion` with NewReno from
+rattle/engine/recovery.rt and recovery/, compiled with Rattle, driven the way connection_send.rt,
 connection_receive.rt, and connection.rt drive them:
 - `send`: gated on `in_flight < window`, records in SentPackets and calls on_sent;
 - `probe`: ignores window (RFC 9002 section 7.5);
@@ -23,7 +23,7 @@ connection_receive.rt, and connection.rt drive them:
   threshold and time threshold losses, calls on_lost and on_congestion per
   lost packet with bytes > 0;
 - `collapse`: calls on_persistent;
-- `reroute`: resets NewReno and zeroes bytes of all tracked packets (matching
+- `reroute`: resets Congestion and zeroes bytes of all tracked packets (matching
   reset_route in connection_send.rt);
 - `discard`: take_all + forget each packet's bytes.
 
@@ -41,13 +41,13 @@ PROVED in proof/src/Flight.antt (for every start and every finite event list):
 - send tracks a packet only when inFlight < window, leaving inFlight < window + b.
 
 ONLY TESTED here (NOT proved):
-- that rattle/engine/recovery.rt's NewReno and SentPackets<u64> match the model;
+- that SentPackets<u64> and Congestion with NewReno match the model;
 - the exact RFC 9002 section 7 slow-start/congestion-avoidance growth `g` and
   recovery-start gating;
 - RangeSet multi-range decoding, Rtt::loss_delay arithmetic, and u64
   saturation / MAX_PN bounds.
 
-`--mutate` breaks a temporary copy of rattle/engine/recovery.rt in four ways, one
+`--mutate` breaks a temporary copy of these files in four ways, one
 after the other, and succeeds only if every mutation is detected:
   (a) on_lost does not reduce in_flight;
   (b) on_congestion forgets the 2 * mtu floor;
@@ -67,8 +67,7 @@ WORK = ROOT / ".work"
 sys.path.insert(0, str(ROOT))
 from toolchain import LIBS, MACOS, RATTLE, RATTLE_BUILD, TOOLS  # noqa: E402
 
-RECOVERY = ROOT / "rattle/engine" / "recovery.rt"
-RANGES = ROOT / "rattle/engine" / "ranges.rt"
+ENGINE = ROOT / "rattle/engine"
 RATTLE_EXE = RATTLE / "rattle.exe"
 
 SEED = 0x2026_122B
@@ -102,7 +101,7 @@ mod ranges;
 mod recovery;
 
 use crate::ranges::RangeSet;
-use crate::recovery::{NewReno, Rtt, Sent, SentPackets};
+use crate::recovery::{Algorithm, Congestion, Rtt, Sent, SentPackets};
 
 // Flat op encoding: each record is (op, a, b, c, d, e, f, g) = 8 u64s.
 const OP_COUNT: usize = __OP_COUNT__;
@@ -111,7 +110,7 @@ const OPS: [u64; __OPS_LEN__] = [
 __OPS__
 ];
 
-fn print_state(tag: &str, cc: &NewReno, sent: &mut SentPackets<u64>, ret: &[u64], err: bool) {
+fn print_state(tag: &str, cc: &Congestion, sent: &mut SentPackets<u64>, ret: &[u64], err: bool) {
     let next = match sent.next_pn() {
         Some(n) => n as i128,
         None => -1,
@@ -138,7 +137,7 @@ fn print_state(tag: &str, cc: &NewReno, sent: &mut SentPackets<u64>, ret: &[u64]
 
 fn main() {
     let mut mtu: u64 = 1200;
-    let mut cc = NewReno::new(mtu);
+    let mut cc = Congestion::new(Algorithm::NewReno, mtu);
     let mut sent: SentPackets<u64> = SentPackets::new(__PKT_THRESH__);
     let mut rtt = Rtt::new(100_000);
     rtt.update(100_000, 0);
@@ -162,7 +161,7 @@ fn main() {
         if op == 0 {
             // RESET: a = mtu, b = rtt_us
             mtu = a;
-            cc = NewReno::new(mtu);
+            cc = Congestion::new(Algorithm::NewReno, mtu);
             sent = SentPackets::new(__PKT_THRESH__);
             rtt = Rtt::new(b);
             rtt.update(b, 0);
@@ -171,15 +170,15 @@ fn main() {
             // SEND: a = bytes
             if cc.in_flight < cc.window {
                 if let Some(pn) = sent.next_pn() {
-                    sent.record(Sent { pn, time: now, bytes: a, eliciting: true, payload: pn });
-                    cc.on_sent(a);
+                    let stamp = cc.on_sent(a, now);
+                    sent.record(Sent { pn, time: now, bytes: a, eliciting: true, stamp, payload: pn });
                 }
             }
         } else if op == 2 {
             // PROBE: a = bytes (ignores window, RFC 9002 section 7.5)
             if let Some(pn) = sent.next_pn() {
-                sent.record(Sent { pn, time: now, bytes: a, eliciting: true, payload: pn });
-                cc.on_sent(a);
+                let stamp = cc.on_sent(a, now);
+                sent.record(Sent { pn, time: now, bytes: a, eliciting: true, stamp, payload: pn });
             }
         } else if op == 3 {
             // SKIP: packet holding only an ACK
@@ -196,8 +195,7 @@ fn main() {
             if a >= 3 {
                 ranges.insert(f, g);
             }
-            let slow_start = cc.threshold.map_or(true, |t| cc.window < t);
-            let bound = if slow_start { cc.window / 2 } else { cc.window };
+            let bound = if cc.slow_start() { cc.window / 2 } else { cc.window };
             let margin = 3u64.saturating_mul(mtu);
             let limited = cc.in_flight.saturating_add(margin) >= bound;
             match sent.ack(&ranges) {
@@ -205,7 +203,7 @@ fn main() {
                     for pkt in acked {
                         ret.push(pkt.pn);
                         if pkt.bytes > 0 {
-                            cc.on_acked(pkt.bytes, pkt.time, limited);
+                            cc.on_acked(&pkt, limited);
                         }
                     }
                 }
@@ -220,7 +218,7 @@ fn main() {
             for pkt in lost {
                 ret.push(pkt.pn);
                 if pkt.bytes > 0 {
-                    cc.on_lost(pkt.bytes);
+                    cc.on_lost(&pkt);
                     cc.on_congestion(pkt.time, now);
                 }
             }
@@ -229,7 +227,7 @@ fn main() {
             cc.on_persistent();
         } else if op == 7 {
             // REROUTE: exact logic of reset_route in connection_send.rt
-            cc = NewReno::new(mtu);
+            cc = Congestion::new(Algorithm::NewReno, mtu);
             for pkt in sent.in_flight() {
                 pkt.bytes = 0;
             }
@@ -656,22 +654,19 @@ def driver_source(ops: list[tuple[int, ...]]) -> str:
             .replace("__START_CLOCK__", str(START_CLOCK)))
 
 
-def apply_mutation(source: str, kind: str) -> str:
+def apply_mutation(sources: dict[str, str], kind: str) -> None:
     if kind == "a":
         old = (
-            "    pub fn on_lost(&mut self, bytes: u64) {\n"
-            "        self.in_flight = self.in_flight.saturating_sub(bytes);\n"
-            "    }\n"
+            "    pub fn on_lost<T>(&mut self, packet: &Sent<T>) {\n"
+            "        self.in_flight = self.in_flight.saturating_sub(packet.bytes);\n"
         )
         new = (
-            "    pub fn on_lost(&mut self, bytes: u64) {\n"
-            "        let _ = bytes;\n"
-            "    }\n"
+            "    pub fn on_lost<T>(&mut self, packet: &Sent<T>) {\n"
         )
         label = "on_lost does not reduce in_flight"
     elif kind == "b":
-        old = "        self.window = reduced.max(floor);\n"
-        new = "        let _ = floor;\n        self.window = reduced;\n"
+        old = "        self.window = reduced.max(least_window(self.mtu));\n"
+        new = "        self.window = reduced;\n"
         label = "on_congestion forgets the floor"
     elif kind == "c":
         old = (
@@ -702,9 +697,10 @@ def apply_mutation(source: str, kind: str) -> str:
         label = "ack drops an unacknowledged packet without returning it"
     else:
         raise SetupError(f"unknown mutation: {kind}")
-    if source.count(old) != 1:
-        raise SetupError(f"mutation target ({label}) not found exactly once in recovery.rt")
-    return source.replace(old, new)
+    found = [name for name, source in sources.items() for _ in range(source.count(old))]
+    if len(found) != 1:
+        raise SetupError(f"mutation target ({label}) not found exactly once")
+    sources[found[0]] = sources[found[0]].replace(old, new)
 
 
 def compare_output(stdout: str, expected: list[str]) -> None:
@@ -720,19 +716,19 @@ def compare_output(stdout: str, expected: list[str]) -> None:
 def run_check(mutate: str | None = None) -> Counter:
     if not MACOS and not RATTLE_EXE.is_file():
         raise SetupError(f"Rattle compiler not found: {RATTLE_EXE} (TOOLS={TOOLS})")
-    if not RECOVERY.is_file() or not RANGES.is_file():
-        raise SetupError(f"Rattle source missing: {RECOVERY}, {RANGES}")
 
     ops, expected, stats = generate_and_simulate()
-    recovery_src = RECOVERY.read_text(encoding="utf-8")
+    files = [ENGINE / "ranges.rt", ENGINE / "recovery.rt", *(ENGINE / "recovery").glob("*.rt")]
+    sources = {file.relative_to(ENGINE).as_posix(): file.read_text(encoding="utf-8") for file in files}
     if mutate is not None:
-        recovery_src = apply_mutation(recovery_src, mutate)
+        apply_mutation(sources, mutate)
 
     WORK.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="flight-check-", dir=WORK) as temp:
         root = Path(temp)
-        (root / "recovery.rt").write_text(recovery_src, encoding="utf-8")
-        (root / "ranges.rt").write_text(RANGES.read_text(encoding="utf-8"), encoding="utf-8")
+        (root / "recovery").mkdir()
+        for name, source in sources.items():
+            (root / name).write_text(source, encoding="utf-8")
         (root / "main.rt").write_text(driver_source(ops), encoding="utf-8")
         exe = root / "driver.exe"
         cmd = [

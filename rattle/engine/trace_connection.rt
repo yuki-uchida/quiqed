@@ -6,6 +6,7 @@ use super::crypto::{Crypto, Early, Side};
 use super::early::remembered;
 use super::fake_crypto::FakeCrypto;
 use super::params;
+use super::recovery::Algorithm;
 use super::retry;
 use super::streams::{self, StreamEvent};
 use super::Lcg;
@@ -287,6 +288,8 @@ fn put_paths(out: &mut String, now: u64, is_server: bool, conn: &Connection<Fake
         put_u64(out, live.rtt.smoothed);
         out.push_str(",window:");
         put_u64(out, p.window);
+        out.push_str(",delivery_rate:");
+        put_u64(out, p.delivery_rate);
         out.push_str(",bytes_sent:");
         put_u64(out, p.bytes_sent);
         out.push_str(",bytes_received:");
@@ -1802,8 +1805,9 @@ fn transmit_side(
     }
 }
 
-fn make_config(spec: &RunSpec) -> Config {
+fn make_config(spec: &RunSpec, congestion: Algorithm) -> Config {
     let mut c = Config::new();
+    c.congestion = congestion;
     c.params.max_idle_timeout = spec.idle_ms;
     c.params.initial_max_data = spec.window;
     c.params.initial_max_stream_data_bidi_local = spec.window;
@@ -1845,7 +1849,7 @@ fn recv_print(
     out.push('\n');
 }
 
-fn run_one(out: &mut String, lcg: &mut Lcg, index: u64) {
+fn run_one(out: &mut String, lcg: &mut Lcg, index: u64, congestion: Algorithm) {
     let spec = spec_for(index);
     out.push_str("connection run index=");
     put_u64(out, index);
@@ -1859,6 +1863,8 @@ fn run_one(out: &mut String, lcg: &mut Lcg, index: u64) {
     put_u64(out, spec.window);
     out.push_str(" threshold=");
     put_u64(out, spec.packet_threshold);
+    out.push_str(" congestion=");
+    out.push_str(congestion.name());
     out.push('\n');
     let seed = lcg.full();
     let renamed = if spec.retry_at > 0 { Some(cid_of(4, 8)) } else { None };
@@ -1874,8 +1880,8 @@ fn run_one(out: &mut String, lcg: &mut Lcg, index: u64) {
         retry: renamed.clone(),
         peer: Some(cid_of(1, 8)),
     };
-    let client_config = make_config(&spec);
-    let server_config = make_config(&spec);
+    let client_config = make_config(&spec, congestion);
+    let server_config = make_config(&spec, congestion);
     let cp = client_config.params_for(Side::Client, &client_ids);
     let sp = server_config.params_for(Side::Server, &server_ids);
     let mut cc = FakeCrypto::new(Side::Client, params::encode(&cp), &client_ids.original, seed);
@@ -2112,7 +2118,13 @@ fn run_one(out: &mut String, lcg: &mut Lcg, index: u64) {
 pub fn trace_connection(out: &mut String, lcg: &mut Lcg) {
     let mut index = 0u64;
     while index < 84 {
-        run_one(out, lcg, index);
+        run_one(out, lcg, index, Algorithm::NewReno);
         index += 1;
+    }
+    // Loss, a silent path, bursts, and data that waits for the pacer, with every other algorithm.
+    for algorithm in Algorithm::ALL.iter().filter(|a| **a != Algorithm::NewReno) {
+        for index in [1, 2, 4, 10, 58, 64, 83] {
+            run_one(out, lcg, index, *algorithm);
+        }
     }
 }
