@@ -102,7 +102,7 @@ The same on the Mac. On both systems s2n-quic is the slowest of the three in the
 
 ![Bar charts of the speed of Quinn, noq and s2n-quic by release, on a Mac](mac-releases.svg)
 
-What else matters for the choice, checked on 2026-12-29 in the source of the newest version of each.
+What else matters when choosing among them, checked on 2026-12-29 in the source of the newest version of each.
 
 | | Quinn 0.11.12 | noq 1.7.0 | s2n-quic 1.94.0 |
 |---|---|---|---|

@@ -93,7 +93,7 @@ python verify.py                                             # すべての検�
 
 ### Mac
 
-AppleシリコンのMac、Xcodeのコマンドラインツール、Python 3.10以上か[uv](https://docs.astral.sh/uv/)が必要です。RustとOpenSSLも、なければ`setup.sh`が用意します。
+AppleシリコンのMac、Xcodeのコマンドラインツール、Python 3.10以上か[uv](https://docs.astral.sh/uv/)が必要です。RustとOpenSSLも、ないか古ければ`setup.sh`が用意します。
 
 ```sh
 ./setup.sh                                                             # すべて.toolsに置く。PATHは変えない

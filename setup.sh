@@ -27,8 +27,16 @@ ln -sfn antt-aarch64-macos .tools/antt-x86_64-windows
 get https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-macos-arm64.tar.gz \
     d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566 .tools/bin
 
-if [[ ! -x .tools/rust/bin/cargo ]] && ! { command -v rustc && command -v cargo; } > /dev/null; then
-    rust=rust-1.101.0-aarch64-apple-darwin
+rust=1.101.0
+recent() { # PROGRAM. Whether it runs, which that of a rustup without a toolchain does not, and is at least as new.
+    local version
+    version="$("$1" --version 2> /dev/null)" || return 1
+    version="${version#* }"
+    version="${version%%[ -]*}"
+    [[ "$(printf '%s\n' "$rust" "$version" | sort -V | head -1)" == "$rust" ]]
+}
+if [[ ! -x .tools/rust/bin/cargo ]] && ! { recent rustc && recent cargo; }; then
+    rust=rust-$rust-aarch64-apple-darwin
     get "https://static.rust-lang.org/dist/$rust.tar.xz" c0fdffa51b000e7f7a4bb80d3d230a83cf2da4d7161793093d379fe8c1ec2a9e .tools
     ".tools/$rust/install.sh" --prefix="$PWD/.tools/rust" --components=rustc,cargo,rust-std-aarch64-apple-darwin \
         --disable-ldconfig > .work/rust.log 2>&1 || { cat .work/rust.log >&2; exit 1; }

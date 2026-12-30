@@ -301,7 +301,7 @@ def main():
     one.add_argument("change_en", help="the same in English")
     one.add_argument("--reverted", action="store_true")
     for command in one, other:
-        command.add_argument("--busy", action="store_true", help=f"keep it although others used more than {BUSY:.0%} of the computer")
+        command.add_argument("--busy", action="store_true", help=f"keep it although others used more than {BUSY:.0%}% of the computer")
     commands.add_parser("draw")
     commands.add_parser("check")
     options = parser.parse_args()
