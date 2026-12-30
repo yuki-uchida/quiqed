@@ -40,7 +40,7 @@ One file for each PR, so that PRs that are open at the same time do not conflict
 |---|---|
 | `pr`, `from`, `until` | Number of the PR, and the time that the numbers cover |
 | `sessions` | T3 Code threads that worked on it, and the times (start and end) that are recorded for each. The next record starts after the last one |
-| `usage[].provider`, `usage[].model` | One row for each provider and model |
+| `usage[].provider`, `usage[].model` | One row for each provider and model. What went through OpenCode has the provider behind it, such as `opendesign` or `opencode-go` |
 | `usage[].input` | Everything that was read, with what came from the cache |
 | `usage[].cache_read` | The part of `input` that came from the cache. The hit rate is `cache_read / input` |
 | `usage[].cache_write` | The part of `input` that was written to the cache. 0 also if the provider does not say |
@@ -48,6 +48,6 @@ One file for each PR, so that PRs that are open at the same time do not conflict
 | `usage[].reasoning` | The part of `output` that was reasoning |
 | `usage[].incomplete_turns` | Turns for which the provider did not give all numbers. The real use is higher |
 
-Providers cut text into tokens differently. Compare hit rates between them, but not token counts.
+Providers cut text into tokens differently. Compare hit rates between them, but not token counts. When you report or draw the numbers, keep the providers apart, and never give only a sum over all of them.
 
 After a change to `usage/usage.py`, run `python usage/check.py`. If an update of T3 Code changes its database, correct the queries in `usage/usage.py` and never the database.
