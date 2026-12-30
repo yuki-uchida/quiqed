@@ -35,8 +35,8 @@ gh api "repos/{owner}/{repo}/commits/$sha/check-runs?check_name=CodeRabbit" \
 |---|---|
 | `Finished` | 終わった。指摘に対応する |
 | `Review queued`、`Review in progress`、または何も出ない | 待つ。T3 Codeでは`watch_pull_request`を使い、ほかでは1分おきに確かめる |
-| `Review rate limited` | **レビューされていない。** CodeRabbitのコメントにある時刻まで待ち、もう一度呼び出す。それより前に何度も呼び出さない |
-| `Review skipped`、`Review paused`、`Incremental review skipped`、`No files to review`、`Too many files to review` | レビューされていない。呼び出す前の結果なら待つ。呼び出した後の結果なら、コメントにある理由を直して、`@coderabbitai full review`で呼び出す |
+| `Review rate limited` | **レビューされていない。** `@coderabbitai reviews remaining?`とコメントして時刻を聞き、それまで待ってもう一度呼び出す。それより前に何度も呼び出さない |
+| `Review skipped`、`Review paused`、`Incremental review skipped`、`No files to review`、`Too many files to review` | レビューされていない。呼び出す前の結果なら待つ。呼び出した後の結果なら、チェックの題か要約（`.output.summary`）にある理由を直して、`@coderabbitai full review`で呼び出す |
 | `Review failed`、`Review cancelled`、エラー | 終わっていない。`@coderabbitai full review`で呼び出す。失敗の後は、`review`だけだと、もうレビューしたと返ることがある |
 | そのほか | マージしない。CodeRabbitのコメントを読み、分からなければユーザーに聞く |
 
