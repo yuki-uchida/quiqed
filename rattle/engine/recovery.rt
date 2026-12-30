@@ -272,7 +272,14 @@ pub struct SentPackets<T> {
     packet_threshold: u64,
     largest: Option<u64>,
     loss_time: Option<u64>,
+    // The next number to leave unused, 0 before the first is chosen, and the newest ones left unused.
+    omit_at: u64,
+    omitted: Vec<u64>,
 }
+
+// How many numbers are left out on average: one in a flight, but not more than one in so many.
+const OMIT_EVERY: usize = 64;
+const MAX_OMITTED: usize = 16;
 
 impl<T> SentPackets<T> {
     pub fn new(packet_threshold: u64) -> Self {
@@ -282,6 +289,8 @@ impl<T> SentPackets<T> {
             packet_threshold,
             largest: None,
             loss_time: None,
+            omit_at: 0,
+            omitted: Vec::new(),
         }
     }
 
@@ -310,17 +319,48 @@ impl<T> SentPackets<T> {
         self.next += 1;
     }
 
-    // Newly acknowledged packets in ascending order. Ranges that reach a
+    pub fn omit_due(&self) -> bool {
+        self.next >= self.omit_at && self.next < MAX_PN
+    }
+
+    // Leaves the next number unused, so that a peer that acknowledges what it did not receive gives
+    // itself away (RFC 9000 section 21.4), and chooses the one after it with `random`. The first
+    // call only chooses. Every one among the packets still tracked is remembered: with no room
+    // for another, none is left out.
+    pub fn omit(&mut self, random: u64) {
+        if self.omit_at > 0 {
+            let settled = match (self.omitted.first(), self.packets.front()) {
+                (Some(omitted), Some(packet)) => *omitted < packet.pn,
+                _ => true,
+            };
+            if self.omitted.len() == MAX_OMITTED && settled {
+                self.omitted.remove(0);
+            }
+            if self.omitted.len() < MAX_OMITTED {
+                self.omitted.push(self.next);
+                self.next += 1;
+            }
+        }
+        let every = self.packets.len().max(OMIT_EVERY) as u64;
+        self.omit_at = self.next + 1 + random % (2 * every);
+    }
+
+    // Newly acknowledged packets in ascending order. Ranges that hold a
     // packet number never sent are rejected without changing anything. Lost and
     // discarded packets are already gone, so a late or duplicate ACK returns an
     // empty list and is not an error.
     pub fn ack(&mut self, ranges: &RangeSet) -> Result<Vec<Sent<T>>, Unsent> {
         let mut acked = Vec::new();
-        let end = match ranges.last() {
-            Some((_, end)) => end,
-            None => return Ok(acked),
+        let (first, end) = match (ranges.first(), ranges.last()) {
+            (Some((first, _)), Some((_, end))) => (first, end),
+            _ => return Ok(acked),
         };
         if end > self.next {
+            return Err(Unsent);
+        }
+        // Newest first: most ACKs name none of the older ones.
+        let mut recent = self.omitted.iter().rev().take_while(|pn| **pn >= first);
+        if recent.any(|pn| ranges.contains(*pn)) {
             return Err(Unsent);
         }
         self.largest = match self.largest {
@@ -380,7 +420,9 @@ impl<T> SentPackets<T> {
         let mut kept = Vec::new();
         while let Some(packet) = self.pop_below(largest) {
             let at = packet.time.saturating_add(delay);
-            if largest - packet.pn >= self.packet_threshold || at <= now {
+            // A number left unused is no packet that arrived before this one.
+            let unused = self.omitted.iter().filter(|pn| packet.pn < **pn && **pn < largest).count();
+            if largest - packet.pn - unused as u64 >= self.packet_threshold || at <= now {
                 lost.push(packet);
             } else {
                 self.loss_time = match self.loss_time {
@@ -432,8 +474,9 @@ impl<T> SentPackets<T> {
     }
 }
 
-// RFC 9002 section 7.6. `lost` is ascending by packet number; consecutive
-// packet numbers mean no acknowledged packet lay between them. `duration` is
+// RFC 9002 section 7.6. `lost` is ascending by the order in which the packets
+// were sent. Consecutive orders mean no acknowledged packet lay between them;
+// packet numbers would not do, as some are left unused. `duration` is
 // the persistent congestion period from section 7.6.1.
 pub fn persistent_congestion(
     lost: &[(u64, u64, bool)],

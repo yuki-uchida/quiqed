@@ -366,6 +366,72 @@ fn test_late_ack_and_unsent() {
     assert!(sent.last_eliciting() == Some(10));
 }
 
+// RFC 9000 section 21.4: a peer that acknowledges a number that no packet had does not know what arrived.
+fn test_omitted() {
+    let mut rtt = Rtt::new(1_000_000);
+    rtt.update(1_000_000, 0);
+    // Numbers 1 and 3 stay unused.
+    let mut sent: SentPackets<u64> = SentPackets::new(3);
+    sent.omit(0);
+    assert!(sent.next_pn() == Some(0) && !sent.omit_due());
+    for pn in [0, 2, 4, 5] {
+        if pn == 2 || pn == 4 {
+            assert!(sent.omit_due());
+            sent.omit(if pn == 2 { 0 } else { 9 });
+        }
+        assert!(!sent.omit_due());
+        sent.record(packet(pn, 10 * pn, 100, true, pn));
+    }
+    for (start, end) in [(1, 2), (0, 5), (2, 4), (3, 6)] {
+        assert!(sent.ack(&all_ranges(start, end)).is_err());
+        assert!(sent.largest_acked().is_none());
+    }
+    let mut honest = all_ranges(2, 3);
+    honest.insert(4, 5);
+    assert!(sent.ack(&honest).unwrap().len() == 2);
+    // Of the four numbers above 0 only two were packets.
+    assert!(sent.detect_lost(100, &rtt).is_empty());
+    honest.insert(5, 6);
+    assert!(sent.ack(&honest).unwrap().len() == 1);
+    assert!(sent.detect_lost(100, &rtt).len() == 1);
+    // It is still known when everything around it is settled.
+    assert!(sent.ack(&all_ranges(1, 2)).is_err());
+
+    // In a flight without an answer all are known, also when they come close together. There is an end to them.
+    let mut rng = Rng { seed: 21_4 };
+    let mut sent: SentPackets<u64> = SentPackets::new(3);
+    let mut unused = Vec::new();
+    for _ in 0..1_000 {
+        if sent.omit_due() {
+            let before = sent.next_pn().unwrap();
+            sent.omit(rng.next(20));
+            if sent.next_pn() != Some(before) {
+                unused.push(before);
+            }
+        }
+        let pn = sent.next_pn().unwrap();
+        sent.record(packet(pn, pn, 100, true, pn));
+    }
+    assert!(unused.len() == 16, "{} unused", unused.len());
+    for pn in &unused {
+        assert!(sent.ack(&all_ranges(*pn, *pn + 1)).is_err());
+    }
+    // Once the flight is settled, others take their place: about one in 64 without anything in flight.
+    sent.take_all();
+    while !sent.omit_due() {
+        sent.skip();
+    }
+    let before = sent.next_pn().unwrap();
+    for _ in 0..20_000 {
+        if sent.omit_due() {
+            sent.omit(rng.next(1 << 31));
+        }
+        sent.skip();
+    }
+    let count = sent.next_pn().unwrap() - before - 20_000;
+    assert!(count > 200 && count < 450, "{} unused", count);
+}
+
 fn test_in_flight() {
     let mut store: SentPackets<u64> = SentPackets::new(3);
     let mut pn = 0;
@@ -822,6 +888,7 @@ fn main() {
     test_resize();
     test_loss_thresholds();
     test_late_ack_and_unsent();
+    test_omitted();
     test_in_flight();
     test_persistent();
     test_random();
