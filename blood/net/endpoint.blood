@@ -66,18 +66,15 @@ priv struct Cid {
     bytes: [u8; 20]
 }
 
+// The hash of a reset token.
+@derive(Copy, Eq, Ord)
+priv struct ResetKey {
+    bytes: [u8; 32]
+}
+
 priv struct Route {
     socket: u32
     peer: Address
-}
-
-@derive(Copy, Eq, Ord)
-priv struct AddressKey {
-    socket: u32
-    hi: u64
-    lo: u64
-    port: u16
-    handle: u64
 }
 
 priv struct Slot<C> {
@@ -89,6 +86,9 @@ priv struct Slot<C> {
     first: Route
     // The entries of `cids` that lead here.
     ids: Vec<Cid>
+    // Its reset tokens when it was last settled, and its keys in `resets`.
+    tokens: Vec<[u8; 16]>
+    resets: Vec<ResetKey>
     // The entry of `timers` for this connection.
     timer: Option<u64>
     // Whether it stands in `ready`.
@@ -123,8 +123,15 @@ pub struct Endpoint<C> {
     // How many of our IDs have each length, as a short header does not say it. It never carries
     // the choice of a client, which may begin with the ID of another connection.
     lengths: [u64; 21]
-    // The routes of all connections by address, for stateless resets.
-    addresses: std.BTreeSet<AddressKey>
+    // The handles by reset token. A lookup may tell by its time how the keys begin, so a token stands
+    // here as its hash under `reset_key`, which tells nothing about it (RFC 9000 section 10.3.1).
+    resets: std.BTreeMap<ResetKey, u64>
+    // Random, from the first connection that has a token.
+    reset_key: Option<[u8; 32]>
+    // Only for `index_tokens`, which would need a new one each time.
+    tokens: Vec<[u8; 16]>
+    // How often the tokens of a connection were compared with a datagram that led to none, for the tests.
+    compared: u64
     timers: std.BTreeSet<(u64, u64)>
     // Connections that may have something to send, served in turn.
     ready: std.VecDeque<u64>
@@ -150,7 +157,10 @@ pub fn Endpoint.new<C: quiqed.engine.crypto.Crypto>(move server: Option<quiqed.e
         index: Map.new(),
         cids: std.BTreeMap.new(),
         lengths: [0u64; 21],
-        addresses: std.BTreeSet.new(),
+        resets: std.BTreeMap.new(),
+        reset_key: .None,
+        tokens: Vec.new(),
+        compared: 0,
         timers: std.BTreeSet.new(),
         ready: std.VecDeque.new(),
         waiting: Vec.new(),
@@ -525,10 +535,9 @@ priv fn Endpoint.add<C: quiqed.engine.crypto.Crypto>(
     let handle = e.next
     e.next += 1
     let routes: Vec<Route> = Vec.new()
-    e.addresses.insert(address_key(first.socket, first.peer, handle))
     routes.push(Route { socket: first.socket, peer: first.peer })
     let at = e.slots.len()
-    e.slots.push(Slot { handle, conn, routes, first: Route { socket: first.socket, peer: first.peer }, ids: Vec.new(), timer: .None, queued: false })
+    e.slots.push(Slot { handle, conn, routes, first: Route { socket: first.socket, peer: first.peer }, ids: Vec.new(), tokens: Vec.new(), resets: Vec.new(), timer: .None, queued: false })
     e.index.insert(handle, at)
     at
 }
@@ -592,8 +601,8 @@ priv fn Endpoint.long_owner<C: quiqed.engine.crypto.Crypto>(e: Endpoint<C>, data
     e.owner(datagram[6..6 + len])
 }
 
-// RFC 9000 section 10.3.1: a reset carries a random connection ID, so only its address names
-// the connections whose tokens it may hold.
+// RFC 9000 section 10.3.1: a reset carries a random connection ID, so only its token names the
+// connection. It counts only from an address of that connection.
 priv fn Endpoint.receive_reset<C: quiqed.engine.crypto.Crypto>(
     mut e: Endpoint<C>,
     now: u64,
@@ -601,20 +610,28 @@ priv fn Endpoint.receive_reset<C: quiqed.engine.crypto.Crypto>(
     peer: Address,
     datagram: [u8],
 ) -> bool {
-    let keys = e.addresses.range_cloned(
-        .Included(address_key(socket, peer, 0)),
-        .Included(address_key(socket, peer, std.u64.MAX)),
-    )
-    for key in keys {
-        if e.index.lookup(key.handle) is .Some(at) {
-            if e.slots[at].conn.receive_reset(now, datagram) {
-                e.mark(at)
-                e.settle(at)
-                return true
-            }
-        }
+    let n = datagram.len()
+    if n < quiqed.engine.connection.MIN_RESET_LEN {
+        return false
     }
-    false
+    // Without a key, no connection has a token.
+    let .Some(secret) = e.reset_key else { return false }
+    let .Some(handle) = e.resets.get_cloned(ResetKey { bytes: C.token_mac(secret, datagram[n - 16..n]) }) else { return false }
+    let .Some(at) = e.index.lookup(handle) else { return false }
+    let known = false
+    for route in e.slots[at].routes {
+        known = known || (route.socket == socket && route.peer == peer)
+    }
+    if !known {
+        return false
+    }
+    e.compared += 1
+    if !e.slots[at].conn.receive_reset(now, datagram) {
+        return false
+    }
+    e.mark(at)
+    e.settle(at)
+    true
 }
 
 // The route number of an address, taking over the number of one that the connection has left.
@@ -630,17 +647,11 @@ priv fn Endpoint.route<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, at: u
     i = 0
     while i < n {
         if !e.slots[at].conn.uses_route(i.to_u32()) {
-            let left = e.slots[at].routes[i]
-            let handle = e.slots[at].handle
-            e.addresses.remove(address_key(left.socket, left.peer, handle))
-            e.addresses.insert(address_key(socket, peer, handle))
             e.slots[at].routes[i] = Route { socket, peer }
             return i.to_u32()
         }
         i += 1
     }
-    let handle = e.slots[at].handle
-    e.addresses.insert(address_key(socket, peer, handle))
     e.slots[at].routes.push(Route { socket, peer })
     n.to_u32()
 }
@@ -707,6 +718,7 @@ priv fn Endpoint.settle<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, at: 
         e.remove(at)
         return
     }
+    e.index_tokens(at)
     let timer = e.slots[at].conn.timeout()
     if timer != e.slots[at].timer {
         if e.slots[at].timer is .Some(old) {
@@ -719,6 +731,46 @@ priv fn Endpoint.settle<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, at: 
     }
 }
 
+// Keeps `resets` up to date with the tokens of the connection.
+priv fn Endpoint.index_tokens<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, at: u64) {
+    e.slots[at].conn.reset_tokens(mut e.tokens)
+    if e.tokens == e.slots[at].tokens {
+        return
+    }
+    e.forget_tokens(at)
+    let secret = match e.reset_key {
+        .Some(key) => key,
+        .None => {
+            let key = [0u8; 32]
+            e.slots[at].conn.tls.random(mut key)
+            e.reset_key = .Some(key)
+            key
+        }
+    }
+    let i: u64 = 0
+    while i < e.tokens.len() {
+        let token = e.tokens[i]
+        e.slots[at].tokens.push(token)
+        let key = ResetKey { bytes: C.token_mac(secret, token) }
+        // No two connection IDs may have the same token (RFC 9000 section 10.3). If they do, the first keeps it.
+        if !e.resets.contains(key) {
+            e.resets.insert(key, e.slots[at].handle)
+            e.slots[at].resets.push(key)
+        }
+        i += 1
+    }
+}
+
+priv fn Endpoint.forget_tokens<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, at: u64) {
+    let i: u64 = 0
+    while i < e.slots[at].resets.len() {
+        let _ = e.resets.remove(e.slots[at].resets[i])
+        i += 1
+    }
+    e.slots[at].resets.clear()
+    e.slots[at].tokens.clear()
+}
+
 priv fn Endpoint.remove<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, at: u64) {
     let handle = e.slots[at].handle
     while e.slots[at].ids.len() > 0 {
@@ -728,12 +780,7 @@ priv fn Endpoint.remove<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, at: 
     if e.slots[at].timer is .Some(t) {
         e.timers.remove((t, handle))
     }
-    let i: u64 = 0
-    while i < e.slots[at].routes.len() {
-        let route = e.slots[at].routes[i]
-        e.addresses.remove(address_key(route.socket, route.peer, handle))
-        i += 1
-    }
+    e.forget_tokens(at)
     // Its keys are overwritten already, unless it was abandoned.
     e.slots[at].conn.tls.wipe()
     let _ = e.index.remove(handle)
@@ -775,14 +822,6 @@ priv fn Endpoint.abandon<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, at:
     e.events.push_back((handle, quiqed.engine.connection.Event.Closed(quiqed.engine.connection.Reason.Local(close))))
     e.events.push_back((handle, quiqed.engine.connection.Event.Drained))
     e.remove(at)
-}
-
-priv fn address_key(socket: u32, peer: Address, handle: u64) -> AddressKey {
-    AddressKey { socket, hi: be64(peer.ip[0..8]), lo: be64(peer.ip[8..16]), port: peer.port, handle }
-}
-
-priv fn be64(b: [u8]) -> u64 {
-    (be32(b[0..4]).to_u64() << 32) | be32(b[4..8]).to_u64()
 }
 
 priv fn cid(id: [u8]) -> Cid {

@@ -118,6 +118,7 @@ impl RemoteIds {                                    // 相手からもらったI
     pub fn before(&self) -> Option<&[u8]>;          // 残したID。なければいまのID
     pub fn release(&mut self);                      // 残したIDを返す
     pub fn is_reset(&self, token: &[u8]) -> bool;
+    pub fn tokens(&self, out: &mut Vec<[u8; 16]>); // is_resetが知っているものを加える
     pub fn retiring(&self) -> bool;                 // 返すIDの通知が残っている
     pub fn write_retire(&mut self, out: &mut Vec<u8>, limit: usize, path: Option<u32>) -> Option<u64>;
     pub fn lost_retire(&mut self, sequence: u64);

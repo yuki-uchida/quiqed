@@ -118,6 +118,7 @@ impl RemoteIds {                                    // IDs received from the pee
     pub fn before(&self) -> Option<&[u8]>;          // the one that was kept, otherwise the current one
     pub fn release(&mut self);                      // retires the one that was kept
     pub fn is_reset(&self, token: &[u8]) -> bool;
+    pub fn tokens(&self, out: &mut Vec<[u8; 16]>); // adds those that is_reset knows
     pub fn retiring(&self) -> bool;                 // the peer still has to be told of retired IDs
     pub fn write_retire(&mut self, out: &mut Vec<u8>, limit: usize, path: Option<u32>) -> Option<u64>;
     pub fn lost_retire(&mut self, sequence: u64);

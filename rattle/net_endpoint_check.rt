@@ -1186,6 +1186,8 @@ fn stateless_reset() {
             let sizes = endpoint.table_sizes();
             assert!(sizes[3] == 0 && sizes[6] == 0, "a datagram that is no reset");
         }
+        // However many connections there are, a datagram is compared with the owner of its token and no other.
+        assert!(endpoint.compared == 0);
         for (i, handle) in handles.into_iter().enumerate() {
             let conn = endpoint.connection(handle).unwrap();
             assert!((conn.stats().received_bytes, conn.timeout()) == before[i]);
@@ -1197,6 +1199,7 @@ fn stateless_reset() {
             server_address,
             &mut reset_datagram(first, &good, 21),
         );
+        assert!(endpoint.compared == 1);
         sim.step(now);
         // The token of the handshake ID is the same for both connections, so one of them ends.
         let reset: Vec<u64> = sim.nodes[client]
@@ -1209,6 +1212,49 @@ fn stateless_reset() {
         if socket == 1 {
             assert!(reset[0] == handles[1].0);
         }
+        sim.finish();
+    }
+}
+
+// A client moves twice, so that both the connection ID before the second time and the one after it have
+// tokens, and then loses its state.
+fn reset_after_migration() {
+    // Which token arrives, the port of the client that it comes from, and whether the server
+    // has given the old address up.
+    for (which, port, over) in [(0, 6, false), (1, 5, false), (0, 6, true), (1, 5, true), (1, 6, true)] {
+        let mut sim = Sim::new(14);
+        let client = sim.add(false, 1, 1000);
+        let handle = sim.connect(client);
+        assert!(sim.run(10, |s| s.transferred()));
+        assert!(!sim.run(1, |_| false));
+        let server = Handle(*sim.nodes[SERVER].talks.keys().next().unwrap());
+        for outside in [5, 6] {
+            assert!(!sim.run(2, |_| false));
+            sim.nat = Some((address(client, 0), address(client, outside)));
+            let streams = sim.nodes[client].endpoint.connection(handle).unwrap().streams();
+            let id = streams.open(Dir::Bi).unwrap();
+            assert!(streams.write(id, b"moved") == Ok(5));
+            let until = sim.now + SECOND;
+            while sim.nodes[SERVER].endpoint.connection(server).unwrap().paths[&0].validated {
+                assert!(sim.now < until);
+                sim.step(until);
+            }
+        }
+        let mut used = Vec::new();
+        sim.nodes[SERVER].endpoint.connection(server).unwrap().reset_tokens(&mut used);
+        let conn = sim.nodes[client].endpoint.connection(handle).unwrap();
+        let issued = tokens(&mut conn.paths.get_mut(&0).unwrap().local_ids, 0);
+        assert!(used.len() == 2 && used.iter().all(|token| issued.contains(token)));
+        if over {
+            assert!(!sim.run(10, |_| false));
+        }
+        let now = sim.now;
+        let endpoint = &mut sim.nodes[SERVER].endpoint;
+        endpoint.receive(now, 0, address(client, port), &mut reset_datagram(0x41, &used[which], 40));
+        sim.pump(SERVER);
+        // The ID before is retired by then.
+        let reset = sim.nodes[SERVER].talks[&server.0].reason == Some(Reason::Reset);
+        assert!(reset == (which == 0 || !over), "token {} from port {}, {}", which, port, over);
         sim.finish();
     }
 }
@@ -1765,6 +1811,7 @@ fn main() {
     unauthentic();
     failed_at_once();
     stateless_reset();
+    reset_after_migration();
     retired_tokens();
     version_mismatch();
     retry_at_the_client();
