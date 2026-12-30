@@ -2173,25 +2173,36 @@ fn a_path_that_could_send_more_marks_the_rate() {
     }
 }
 
-// The window of the peer is as large as what the path holds, for the connection or for its only stream. That is full, so
-// BBR has nothing more to look for.
-fn bbr_finds_the_bandwidth_behind_flow_control() {
-    for (connection, stream) in [(1 << 20, 1 << 27), (1 << 27, 1 << 20)] {
+// Each of the windows holds more than the path and its buffer, but less than BBR would send in Startup. So its data is
+// always on its way, and BBR has nothing more to look for. Like a program with `step` of net/udp, this one writes
+// after what arrived was answered.
+fn bbr_finds_the_bandwidth_behind_a_window() {
+    for which in 0..3 {
+        let windows = [0, 1, 2].map(|window| if window == which { 1u64 << 20 } else { 1 << 24 });
         let mut config = Config::new();
         config.congestion = Algorithm::Bbr1;
-        config.send_window = 1 << 22;
-        config.params.initial_max_data = connection;
-        config.params.initial_max_stream_data_bidi_remote = stream;
+        config.params.initial_max_data = windows[0];
+        config.params.initial_max_stream_data_uni = windows[1];
+        config.send_window = windows[2] as usize;
         let mut p = pair_with(config.clone(), config, 565);
         let mut net = Net::new(566);
-        net.delay = 50_000;
-        net.bandwidth = 5_000_000;
+        let mut link = Link::new(50_000, 5_000_000);
+        link.queue = 250_000;
+        net.links.insert(0, link);
         let mut now = 0u64;
-        let mut app = BulkApp::new(0, 20_000_000, 567);
-        run_net(&mut p, &mut net, &mut now, 3_000_000, &mut app);
-        assert!(app.server_off < app.server_data.len());
-        let (state, numbers) = p.server.paths[&0].congestion.numbers();
-        assert!(state == "probe-bw" && numbers[3] > 4_500_000, "{} at {}", state, numbers[3]);
+        settle(&mut p, &mut net, &mut now, 500_000);
+        let id = p.client.streams().open(streams::Dir::Uni).unwrap();
+        let mut buf = vec![0u8; 1 << 16];
+        for _ in 0..2_500 {
+            // The write that finds no room is the one that says so.
+            while p.client.streams().waiting() < 1 << 21 && p.client.streams().write(id, &buf).unwrap() > 0 {}
+            wake(&mut net, false, now);
+            settle(&mut p, &mut net, &mut now, 1_000);
+            while let Ok(streams::Read::Data(_)) = p.server.streams().read(id, &mut buf) {}
+            wake(&mut net, true, now);
+        }
+        let (state, numbers) = p.client.paths[&0].congestion.numbers();
+        assert!(state == "probe-bw" && numbers[3] > 4_500_000, "{}: {} at {}", which, state, numbers[3]);
     }
 }
 
@@ -3153,7 +3164,7 @@ fn main() {
     a_window_is_spread_over_a_round_trip();
     the_window_grows_under_the_pacer();
     a_path_that_could_send_more_marks_the_rate();
-    bbr_finds_the_bandwidth_behind_flow_control();
+    bbr_finds_the_bandwidth_behind_a_window();
     bbr_keeps_the_bandwidth_while_flow_control_blocks();
     lost_challenge_is_repeated();
     a_copied_packet_does_not_keep_the_path();

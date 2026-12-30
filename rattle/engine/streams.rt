@@ -96,6 +96,8 @@ struct SendSide {
     // A write found the send window full, or the limit of the peer reached.
     blocked: bool,
     limited: bool,
+    // The last write was not taken whole: until the next one, the application has more to send.
+    more: bool,
     // Counted in `flowing`.
     flows: bool,
     place: Place,
@@ -130,6 +132,7 @@ impl SendSide {
             stopped: None,
             blocked: false,
             limited: false,
+            more: false,
             flows: false,
             place: Place::Idle,
             parked: false,
@@ -179,7 +182,7 @@ pub struct Streams {
     buffered: u64,
     // Bytes that wait to be sent, for the first time or again, kept as a count.
     waiting: u64,
-    // Streams whose limit holds data back while some of their own is on its way.
+    // Streams for which the application has more while some of their data is on its way.
     flowing: u64,
     // Whether the last write was taken only in part: there is more than is held here.
     pub blocked_connection: u64,
@@ -463,12 +466,12 @@ impl Streams {
         }
     }
 
-    // After any change to what a stream has under way, or to whether its limit holds data back.
+    // After any change to what a stream has under way, or to whether the application has more for it.
     fn count_flowing(&mut self, id: u64) {
         let Some(send) = self.send_mut(id) else {
             return;
         };
-        let flows = send.limited && !send.finished && send.buffer.buffered() as u64 > send.buffer.unsent();
+        let flows = send.more && send.buffer.buffered() as u64 > send.buffer.unsent();
         if std::mem::replace(&mut send.flows, flows) == flows {
             return;
         }
@@ -669,6 +672,8 @@ impl Streams {
         }
         let room = send.limit.saturating_sub(send.buffer.end());
         let accepted = (data.len() as u64).min(window).min(room) as usize;
+        let more = accepted < data.len();
+        let changed = std::mem::replace(&mut send.more, more) != more;
         if accepted > 0 {
             send.buffer.write(&data[..accepted]);
             self.buffered = self.buffered.saturating_add(accepted as u64);
@@ -681,6 +686,8 @@ impl Streams {
         } else if !std::mem::replace(&mut send.limited, true) {
             self.blocked_stream += 1;
             self.control.insert(Control::StreamDataBlocked(id));
+        }
+        if changed {
             self.count_flowing(id);
         }
         Ok(accepted)
@@ -697,6 +704,7 @@ impl Streams {
             }
             send.buffer.finish();
             send.finished = true;
+            send.more = false;
         }
         self.count_flowing(id);
         self.make_ready(id);
@@ -917,7 +925,6 @@ impl Streams {
             if std::mem::replace(&mut send.limited, false) {
                 self.control.remove(&Control::StreamDataBlocked(id));
                 self.events.push_back(StreamEvent::Writable(id));
-                self.count_flowing(id);
             }
         }
         Ok(())
@@ -1190,11 +1197,11 @@ impl Streams {
             out.resize(start + chunk.len, 0);
             send.buffer.copy(chunk.offset, &mut out[start..]);
             send.place = Place::Idle;
-            let limited = send.limited;
+            let more = send.more;
             self.conn_sent += growth;
             self.waiting -= chunk.len as u64;
             sent.push(StreamRecord::Stream { id, chunk });
-            if limited {
+            if more {
                 self.count_flowing(id);
             }
             self.make_ready(id);
@@ -1210,11 +1217,11 @@ impl Streams {
                 let mut removed = false;
                 let mut priority = 0i32;
                 let mut settled = 0u64;
-                let mut limited = false;
+                let mut more = false;
                 if let Some(send) = self.send_mut(id) {
                     if send.reset.is_none() {
                         live = true;
-                        limited = send.limited;
+                        more = send.more;
                         let before = send.buffer.buffered();
                         let was_done = send.buffer.done();
                         // What was taken for lost may have arrived after all.
@@ -1233,7 +1240,7 @@ impl Streams {
                 if live {
                     self.buffered = self.buffered.saturating_sub(freed);
                     self.waiting -= settled;
-                    if limited {
+                    if more {
                         self.count_flowing(id);
                     }
                     if removed {

@@ -502,42 +502,52 @@ fn wrote(mut client: Connection<quiqed.engine.fake_crypto.FakeCrypto>, stream: u
     try { client.streams.write(stream, data.view_of())? } catch { _ => std.u64.MAX }
 }
 
-// A second of a transfer that only flow control stops, over 10 ms each way. A second path gets a PING now and then.
+// A second of a transfer that only a window stops, over a link of 5 MB/s and 10 ms each way. Like a program with `step`
+// of net/udp, this one reads and writes after what arrived was answered. A second path gets a PING now and then.
 fn transfer(mut client: Connection<quiqed.engine.fake_crypto.FakeCrypto>, mut server: Connection<quiqed.engine.fake_crypto.FakeCrypto>, stream: u64, mut now: u64) {
-    let line: std.VecDeque<Flight> = std.VecDeque.new()
+    let up: std.VecDeque<Flight> = std.VecDeque.new()
+    let down: std.VecDeque<Flight> = std.VecDeque.new()
+    let free: u64 = 0
     let place: [u8; 4096] = [0; 4096]
     for step in 0..1_000 {
         now += 1_000
-        arrive(mut client, mut server, now, 0, mut line)
-        while server.streams.readable(stream) > 0 {
-            try { let _ = server.streams.read(stream, mut place)? } catch { _ => assert false }
+        arrive(mut client, mut server, now, 0, mut up)
+        arrive(mut client, mut server, now, 0, mut down)
+        for written in [false, true] {
+            if written {
+                while server.streams.readable(stream) > 0 {
+                    try { let _ = server.streams.read(stream, mut place)? } catch { _ => assert false }
+                }
+                // The write that finds no room is the one that says so.
+                while client.streams.waiting() < 300_000 && wrote(mut client, stream, 10_000) > 0 {}
+                if step % 100 == 0 && client.paths.len() == 2 { client.paths[1].ping_due = true }
+            }
+            let out: Vec<u8> = Vec.new()
+            while client.transmit(now, mut out) is .Some(_) {
+                free = std.num.max(free, now) + out.len() / 5
+                up.push_back(Flight { due: free + 10_000, to_server: true, datagram: out.clone() })
+            }
+            launch(mut server, now, now + 10_000, false, mut down)
         }
-        // The write that finds no room is the one that says so.
-        while client.streams.waiting() < 200_000 && wrote(mut client, stream, 10_000) > 0 {}
-        if step % 100 == 0 && client.paths.len() == 2 { client.paths[1].ping_due = true }
-        launch(mut client, now, now + 10_000, true, mut line)
-        launch(mut server, now, now + 10_000, false, mut line)
     }
 }
 
-// The window of the peer is as large as what the path holds, for the connection or for its only stream. That is full, so
-// BBR has nothing more to look for.
-test "BBR finds the bandwidth behind flow control" {
-    for of_connection in [true, false] {
+// Each of the windows holds more than the link, but less than BBR would send in Startup. So its data is always on its
+// way, and BBR has nothing more to look for.
+test "BBR finds the bandwidth behind a window" {
+    for which: u64 in 0..3 {
         let config = Config.new()
         config.congestion = .Bbr1
-        if of_connection {
-            config.params.initial_max_data = 100_000
-        } else {
-            config.params.initial_max_stream_data_uni = 100_000
-        }
+        if which == 0 { config.params.initial_max_data = 200_000 }
+        if which == 1 { config.params.initial_max_stream_data_uni = 200_000 }
+        if which == 2 { config.send_window = 150_000 }
         let (client, server) = pair(config, config, 0)
         let now: u64 = 0
         exchange(mut client, mut server, mut now, 500_000, 5_000, 5_000, 0)
         let .Some(stream) = client.streams.open(.Uni) else { assert false; return }
         transfer(mut client, mut server, stream, mut now)
-        let (state, _) = client.paths[0].congestion.numbers()
-        assert state == "probe-bw"
+        let (state, numbers) = client.paths[0].congestion.numbers()
+        assert state == "probe-bw" && numbers[3] > 4_500_000
     }
 }
 

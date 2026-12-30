@@ -221,30 +221,38 @@ test "data held back flows only with some on its way" {
     assert wrote(mut s, b, 5) == 5 && data_of(mut s).len() == 1
     s.acked(again[0])
     assert !s.flowing()
-    // The peer allows more, and the application writes more, or has no more.
+    // The peer allows more. Until the application writes again, it has more to send.
     assert takes(mut s, .MaxStreamData { id: a, limit: 100 })
-    assert wrote(mut s, a, 60) == 50 && data_of(mut s).len() == 1 && !s.flowing()
-    assert wrote(mut s, a, 10) == 0 && s.flowing()
+    assert wrote(mut s, a, 60) == 50 && data_of(mut s).len() == 1 && s.flowing()
     assert takes(mut s, .MaxStreamData { id: a, limit: 101 })
-    assert !s.flowing()
-    assert wrote(mut s, a, 2) == 1 && data_of(mut s).len() == 1 && wrote(mut s, a, 1) == 0 && s.flowing()
+    assert s.flowing()
+    assert wrote(mut s, a, 1) == 1 && data_of(mut s).len() == 1 && !s.flowing()
+    assert wrote(mut s, a, 1) == 0 && s.flowing()
     try { s.finish(a)? } catch { _ => assert false }
     assert !s.flowing()
     assert wrote(mut s, b, 45) == 45 && data_of(mut s).len() == 2 && wrote(mut s, b, 1) == 0 && s.flowing()
     try { s.reset(b, 1)? } catch { _ => assert false }
     assert !s.flowing()
     // The limit of the connection, and the send window.
-    for (data, window, takes_all) in [(100u64, 1000u64, true), (1000, 100, false)] {
-        let s = server(10, data, window)
-        let id = opened(mut s, 1)[0]
-        assert wrote(mut s, id, 150) == if takes_all { 150u64 } else { 100 }
-        assert takes_all || wrote(mut s, id, 1) == 0
-        assert !s.flowing()
-        let sent = data_of(mut s)
-        assert s.flowing()
-        s.acked(sent[0])
-        assert !s.flowing()
-    }
+    let s = server(10, 100, 1000)
+    let id = opened(mut s, 1)[0]
+    assert wrote(mut s, id, 150) == 150 && !s.flowing()
+    let sent = data_of(mut s)
+    assert s.flowing()
+    s.acked(sent[0])
+    assert s.waiting() == 50 && !s.flowing()
+    let s = server(10, 1000, 100)
+    let id = opened(mut s, 1)[0]
+    assert wrote(mut s, id, 50) == 50
+    let first = data_of(mut s)
+    assert wrote(mut s, id, 50) == 50 && wrote(mut s, id, 1) == 0
+    let second = data_of(mut s)
+    assert s.flowing()
+    // There is room again, which the application has not used yet.
+    s.acked(first[0])
+    assert s.waiting() == 0 && s.flowing()
+    s.acked(second[0])
+    assert !s.flowing()
 }
 
 // Sends all it can, and gives the records of the data.
