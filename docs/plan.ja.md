@@ -62,6 +62,6 @@
 上から順に進める。
 
 1. 速さ。手順は[スキル](../.agents/skills/tune-performance/SKILL.ja.md)、記録は[bench/](../bench/README.ja.md)。
-2. まだない機能: ECN。止まっているのは、Windowsで届いた印を読む方法がBloodにまだないため。読むには`WSARecvMsg`が要り、これは`WSAIoctl`が返す関数ポインターからしか呼べない。機能は2つの版でそろえるので、Rattle版だけには足さない。
+2. [まだない機能](../README.ja.md#まだない機能)の1つ、ECN。止まっているのは、Windowsで届いた印を読む方法がBloodにまだないため。読むには`WSARecvMsg`が要り、これは`WSAIoctl`が返す関数ポインターからしか呼べない。機能は2つの版でそろえるので、Rattle版だけには足さない。
 3. Windows x86-64とmacOS以外での確認と、macOS用のRattleのコンパイラができたら、Rattle版をそれでビルドすること。OSに頼るのは`rattle/net/`の`random`、`segments`、`wait`と、`blood/net/segments`だけ。
 4. 暗号の専門家による監査。それまでは本番に使わない。
