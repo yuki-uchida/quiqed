@@ -1,0 +1,520 @@
+#![dialect(Rust)]
+// Congestion control on a simulated bottleneck that several connections share, for bench/congestion.py.
+// Usage: congestion_times algorithms                      their names
+//        congestion_times check                           checks the simulation itself
+//        congestion_times check ALGORITHM                 checks short runs of an algorithm
+//        congestion_times ALGORITHM KIND RATE RTT BUFFER LOSS FROM UNTIL SEED SEEDS
+// RATE is in bytes per second, RTT and BUFFER are in ms, LOSS is per thousand, FROM and UNTIL are the seconds measured.
+// SEED is the first of so many SEEDS.
+mod acks;
+mod buffers;
+mod cids;
+mod connection;
+mod connection_net;
+mod connection_receive;
+mod connection_send;
+mod core;
+mod crypto;
+mod early;
+mod encode;
+mod fake_crypto;
+mod frames;
+mod mtu;
+mod packet;
+mod params;
+mod path_frames;
+mod ranges;
+mod recovery;
+mod retry;
+mod stream;
+mod streams;
+
+use crate::connection::Config;
+use crate::connection_net::*;
+use crate::recovery::Algorithm;
+use crate::streams::Read;
+use std::collections::VecDeque;
+
+const SECOND: u64 = 1_000_000;
+// The most that a sender keeps, and what the receiver allows. Neither may be what limits a transfer.
+const SEND_WINDOW: usize = 1 << 25;
+const RECEIVE_WINDOW: u64 = 1 << 27;
+const FRAME_TIME: u64 = 33_000;
+// When the second of two flows starts, within a second, and over how many seconds it has to get its share.
+const FAIR_START: u64 = 5 * SECOND;
+const FAIR_SPAN: usize = 2;
+const FAIR: u64 = 9_500;
+
+// The byte at an offset of a stream is the offset modulo PERIOD.
+const PERIOD: usize = 251;
+const PIECE: usize = 1 << 16;
+
+// A server that sends to its client. Its engines count the time from its start.
+struct Flow {
+    pair: Pair,
+    // Whether something happened to the client and to the server since they were last asked to send. As with
+    // net/endpoint.rt, no other event may wake them: asked more often, a pacer lets smaller bursts go.
+    woke: [bool; 2],
+    start: u64,
+    // How much the application has to send so far.
+    wanted: u64,
+    written: u64,
+    got: u64,
+    server_stream: Option<u64>,
+    client_stream: Option<u64>,
+    server_log: EvLog,
+    client_log: EvLog,
+    // Whether the sender could have sent, but had no data or no credit of flow control.
+    starved: bool,
+    // The size of a frame, or 0, and when each of them had arrived.
+    frame: u64,
+    arrived: Vec<u64>,
+}
+
+impl Flow {
+    fn new(algorithm: Algorithm, send_window: usize, start: u64, seed: u64) -> Self {
+        let mut config = Config::new();
+        config.congestion = algorithm;
+        config.send_window = send_window;
+        config.params.initial_max_data = RECEIVE_WINDOW;
+        config.params.initial_max_stream_data_bidi_remote = RECEIVE_WINDOW;
+        Self {
+            pair: pair_with(config.clone(), config, seed),
+            woke: [true; 2],
+            start,
+            wanted: u64::MAX,
+            written: 0,
+            got: 0,
+            server_stream: None,
+            client_stream: None,
+            server_log: EvLog::new(),
+            client_log: EvLog::new(),
+            starved: false,
+            frame: 0,
+            arrived: Vec::new(),
+        }
+    }
+
+    // The applications write what they can and compare every byte that they read.
+    fn pump(&mut self, now: u64, bytes: &[u8]) {
+        let server = &mut self.pair.server;
+        BulkApp::drain_events(server, &mut self.server_log, &mut None);
+        if self.server_stream.is_none() {
+            self.server_stream = server.streams().open(streams::Dir::Bi);
+        }
+        if let Some(id) = self.server_stream {
+            while self.written < self.wanted {
+                let from = self.written as usize % PERIOD;
+                let size = (self.wanted - self.written).min(PIECE as u64) as usize;
+                let taken = server.streams().write(id, &bytes[from..from + size]).unwrap();
+                if taken == 0 {
+                    break;
+                }
+                self.written += taken as u64;
+            }
+        }
+        let client = &mut self.pair.client;
+        BulkApp::drain_events(client, &mut self.client_log, &mut self.client_stream);
+        let Some(id) = self.client_stream else { return };
+        let mut buffer = [0u8; 4096];
+        while let Ok(Read::Data(n)) = client.streams().read(id, &mut buffer) {
+            let from = self.got as usize % PERIOD;
+            assert!(buffer[..n] == bytes[from..from + n], "content");
+            self.got += n as u64;
+        }
+        while self.frame > 0 && self.got >= (self.arrived.len() as u64 + 1) * self.frame {
+            self.arrived.push(now);
+        }
+    }
+}
+
+struct Packet {
+    flow: usize,
+    at: u64,
+    data: Vec<u8>,
+}
+
+// All servers send through one queue, which drops what does not fit. Before it packets get lost at random, behind it
+// they take `delay`. The acknowledgements only take `delay`.
+struct Link {
+    now: u64,
+    rng: Rng,
+    rate: u64,
+    delay: u64,
+    buffer: u64,
+    loss: u64,
+    flows: Vec<Flow>,
+    // The first packet of the queue is on its way out until `done`.
+    queue: VecDeque<Packet>,
+    queued: u64,
+    done: u64,
+    to_clients: VecDeque<Packet>,
+    to_servers: VecDeque<Packet>,
+    // Of every packet, how long it waited before its first byte left.
+    waits: Vec<u64>,
+    sent: u64,
+    dropped: u64,
+    dropped_bytes: u64,
+    bytes: Vec<u8>,
+}
+
+impl Link {
+    fn new(rate: u64, rtt: u64, buffer: u64, loss: u64, seed: u64) -> Self {
+        Self {
+            now: 0,
+            rng: Rng::new(seed),
+            rate,
+            delay: rtt / 2,
+            buffer: rate * buffer / SECOND,
+            loss,
+            flows: Vec::new(),
+            queue: VecDeque::new(),
+            queued: 0,
+            done: INF,
+            to_clients: VecDeque::new(),
+            to_servers: VecDeque::new(),
+            waits: Vec::new(),
+            sent: 0,
+            dropped: 0,
+            dropped_bytes: 0,
+            bytes: (0..PERIOD + PIECE).map(|i| (i % PERIOD) as u8).collect(),
+        }
+    }
+
+    fn send(&mut self, packet: Packet) {
+        let size = packet.data.len() as u64;
+        self.sent += 1;
+        if self.rng.range(1000) < self.loss || self.queued + size > self.buffer {
+            self.dropped += 1;
+            self.dropped_bytes += size;
+            return;
+        }
+        self.queued += size;
+        self.queue.push_back(packet);
+        if self.queue.len() == 1 {
+            self.serve();
+        }
+    }
+
+    // Starts with the next packet of the queue.
+    fn serve(&mut self) {
+        self.done = INF;
+        if let Some(packet) = self.queue.front() {
+            self.waits.push(self.now - packet.at);
+            self.done = self.now + (packet.data.len() as u64 * SECOND).div_ceil(self.rate);
+        }
+    }
+
+    // Goes on until just before `until`.
+    fn run(&mut self, until: u64) {
+        let mut out = Vec::new();
+        while self.now < until {
+            if self.done <= self.now {
+                let mut packet = self.queue.pop_front().unwrap();
+                self.queued -= packet.data.len() as u64;
+                packet.at = self.now + self.delay;
+                self.to_clients.push_back(packet);
+                self.serve();
+            }
+            while self.to_clients.front().map_or(false, |p| p.at <= self.now) {
+                let mut packet = self.to_clients.pop_front().unwrap();
+                let flow = &mut self.flows[packet.flow];
+                flow.pair.client.receive(self.now - flow.start, 0, &mut packet.data);
+                flow.woke[0] = true;
+            }
+            while self.to_servers.front().map_or(false, |p| p.at <= self.now) {
+                let mut packet = self.to_servers.pop_front().unwrap();
+                let flow = &mut self.flows[packet.flow];
+                flow.pair.server.receive(self.now - flow.start, 0, &mut packet.data);
+                flow.woke[1] = true;
+            }
+            let mut next = until.min(self.done);
+            for number in 0..self.flows.len() {
+                let flow = &mut self.flows[number];
+                if flow.start > self.now {
+                    next = next.min(flow.start);
+                    continue;
+                }
+                let now = self.now - flow.start;
+                for (side, woke) in [&mut flow.pair.client, &mut flow.pair.server].into_iter().zip(&mut flow.woke) {
+                    if side.timeout().map_or(false, |at| at <= now) {
+                        side.on_timeout(now);
+                        *woke = true;
+                    }
+                }
+                let [client, server] = std::mem::replace(&mut flow.woke, [false; 2]);
+                if client || server {
+                    flow.pump(now, &self.bytes);
+                }
+                while client && flow.pair.client.transmit(now, &mut out).is_some() {
+                    self.to_servers.push_back(Packet { flow: number, at: self.now + self.delay, data: out.clone() });
+                }
+                while server && self.flows[number].pair.server.transmit(now, &mut out).is_some() {
+                    self.send(Packet { flow: number, at: self.now, data: out.clone() });
+                }
+                let flow = &mut self.flows[number];
+                flow.starved |= flow.written > 0 && !flow.pair.server.streams().pending();
+                for side in [&flow.pair.client, &flow.pair.server] {
+                    if let Some(at) = side.timeout() {
+                        assert!(at > now, "a deadline is in the past");
+                        next = next.min(flow.start + at);
+                    }
+                }
+            }
+            for line in [&self.to_clients, &self.to_servers] {
+                if let Some(packet) = line.front() {
+                    next = next.min(packet.at);
+                }
+            }
+            self.now = next.min(self.done);
+        }
+    }
+
+    // What the servers sent has arrived, was dropped or is still on its way, by what the engines count themselves.
+    fn check(&self, rate: u64) {
+        let mut sent = 0;
+        let mut there = self.dropped_bytes;
+        for flow in &self.flows {
+            sent += flow.pair.server.stats().sent_bytes;
+            there += flow.pair.client.stats().received_bytes;
+            assert!(flow.server_log.closed + flow.client_log.closed == 0, "a connection ended");
+            assert!(flow.got <= flow.written, "received what nobody sent");
+        }
+        let queued = self.queue.iter().map(|p| p.data.len() as u64).sum::<u64>();
+        assert!(self.queued == queued, "{} bytes counted in the queue of {}", self.queued, queued);
+        there += queued + self.to_clients.iter().map(|p| p.data.len() as u64).sum::<u64>();
+        assert!(sent == there, "{} bytes sent, but {} arrived, dropped or on their way", sent, there);
+        // A microsecond more for each packet, for the rounding of the times.
+        let most = self.buffer * SECOND / rate + self.buffer / 1000;
+        assert!(self.waits.iter().all(|wait| *wait <= most), "waited longer than the buffer of {} us", most);
+    }
+}
+
+// Jain's index of two flows, in hundredths of a percent. 5,000 if one gets nothing.
+fn fairness(a: u64, b: u64) -> u64 {
+    let (a, b) = (a / 1000, b / 1000);
+    10_000 * (a + b) * (a + b) / (2 * (a * a + b * b)).max(1)
+}
+
+fn percentile(values: &mut Vec<u64>, percent: usize) -> u64 {
+    values.sort_unstable();
+    values[(values.len() - 1) * percent / 100]
+}
+
+struct Scenario {
+    // one: a transfer. drop: the same, while the link has a quarter of its rate in the second third of the time.
+    // same: two of the algorithm. other: one beside NewReno. frames: a frame every 33 ms, 60 % of the link in all.
+    kind: String,
+    rate: u64,
+    rtt: u64,
+    buffer: u64,
+    loss: u64,
+    from: u64,
+    until: u64,
+}
+
+// What the seeds of a scenario add up to.
+#[derive(Default, PartialEq)]
+struct Total {
+    got: u64,
+    capacity: u64,
+    waits: Vec<u64>,
+    sent: u64,
+    dropped: u64,
+    fairness: Vec<u64>,
+    fair_after: Vec<u64>,
+    share: Vec<u64>,
+    frames: Vec<u64>,
+}
+
+impl Scenario {
+    fn run(&self, algorithm: Algorithm, seed: u64, total: &mut Total) {
+        let kind = self.kind.as_str();
+        let mut link = Link::new(self.rate, self.rtt, self.buffer, self.loss, seed);
+        // Not at a moment that suits one of the two. Beside NewReno each is the first with half of the seeds.
+        let later = link.rng.range(SECOND);
+        let flows = match kind {
+            "same" => vec![(algorithm, 0), (algorithm, FAIR_START + later)],
+            "other" if seed % 2 == 0 => vec![(algorithm, 0), (Algorithm::NewReno, later)],
+            "other" => vec![(algorithm, later), (Algorithm::NewReno, 0)],
+            _ => vec![(algorithm, 0)],
+        };
+        for (algorithm, start) in flows {
+            link.flows.push(Flow::new(algorithm, SEND_WINDOW, start, seed));
+        }
+        let step = if kind == "frames" { FRAME_TIME } else { SECOND };
+        if kind == "frames" {
+            link.flows[0].wanted = 0;
+            link.flows[0].frame = self.rate * FRAME_TIME / SECOND * 6 / 10;
+        }
+        let mut before = None;
+        // What each flow had received after each step.
+        let mut history = vec![vec![0; link.flows.len()]];
+        while link.now < self.until {
+            if kind == "drop" {
+                let third = link.now * 3 / self.until;
+                link.rate = if third == 1 { self.rate / 4 } else { self.rate };
+            }
+            if kind == "frames" {
+                link.flows[0].wanted += link.flows[0].frame;
+                link.flows[0].woke[1] = true;
+            }
+            if before.is_none() && link.now >= self.from {
+                before = Some((history.len() - 1, link.waits.len(), link.sent, link.dropped));
+            }
+            if before.is_some() {
+                total.capacity += link.rate * step / SECOND;
+            }
+            link.run(link.now + step);
+            history.push(link.flows.iter().map(|flow| flow.got).collect());
+        }
+        link.check(if kind == "drop" { self.rate / 4 } else { self.rate });
+        let (first, waits, sent, dropped) = before.unwrap();
+        let got = |from: usize, to: usize, flow: usize| history[to][flow] - history[from][flow];
+        let last = history.len() - 1;
+        total.waits.extend_from_slice(&link.waits[waits..]);
+        total.sent += link.sent - sent;
+        total.dropped += link.dropped - dropped;
+        for flow in 0..link.flows.len() {
+            total.got += got(first, last, flow);
+            assert!(kind == "frames" || !link.flows[flow].starved, "not limited by the algorithm or the link");
+        }
+        if kind == "same" {
+            total.fairness.push(fairness(got(first, last, 0), got(first, last, 1)));
+            // From the start of the second flow to the end of the first FAIR_SPAN seconds that both share fairly.
+            let start = FAIR_START + later;
+            let fair = ((start / SECOND) as usize + FAIR_SPAN..last)
+                .find(|at| fairness(got(at - FAIR_SPAN, *at, 0), got(at - FAIR_SPAN, *at, 1)) >= FAIR);
+            total.fair_after.push(fair.unwrap_or(last) as u64 * SECOND - start);
+        }
+        if kind == "other" {
+            let (own, all) = (got(first, last, 0), got(first, last, 0) + got(first, last, 1));
+            total.share.push(own * 10_000 / all.max(1));
+        }
+        if kind == "frames" {
+            for number in first..last {
+                let arrived = link.flows[0].arrived.get(number).copied().unwrap_or(link.now);
+                total.frames.push(arrived - number as u64 * FRAME_TIME);
+            }
+        }
+    }
+}
+
+// What can be told in advance: a sender with a fixed number of bytes under way gets them there once per round trip,
+// or fills the link and makes a queue of the rest. Flow control is then noticed as what holds it back.
+fn check_fixed_window() {
+    let rate = 12_500_000;
+    for (rtt, window) in [(40_000, 24_000), (100_000, 120_000), (200_000, 1_200_000), (40_000, 1_200_000)] {
+        let mut link = Link::new(rate, rtt, 100_000, 0, 1);
+        link.flows.push(Flow::new(Algorithm::NewReno, window, 0, 1));
+        link.run(4 * SECOND);
+        let (before, waits) = (link.flows[0].got, link.waits.len());
+        link.run(9 * SECOND);
+        link.check(rate);
+        // 97 % of a full datagram are data. The last byte needs some more time than the round trip.
+        let most = rate * 97 / 100;
+        let got = (link.flows[0].got - before) / 5;
+        let expected = most.min(window as u64 * SECOND / rtt);
+        assert!(got <= expected * 101 / 100 && got >= expected * 98 / 100, "{} bytes/s, not {}", got, expected);
+        let wait = percentile(&mut link.waits[waits..].to_vec(), 50);
+        let expected = (window as u64 * SECOND / most).saturating_sub(rtt);
+        assert!(wait.abs_diff(expected) < 2_000, "a queue of {} us, not {}", wait, expected);
+        assert!(link.flows[0].starved && link.dropped == 0);
+    }
+}
+
+// Neither of two flows gains from the order in which the simulation asks them. Where both send in the same
+// microsecond the first one goes first, so one of three starts without that is enough.
+fn check_order() {
+    let same = |start: u64| {
+        let runs = [[0, start], [start, 0]].map(|starts| {
+            let mut link = Link::new(3_125_000, 40_000, 40_000, 0, 1);
+            for start in starts {
+                link.flows.push(Flow::new(Algorithm::NewReno, SEND_WINDOW, start, 1));
+            }
+            link.run(30 * SECOND);
+            [link.flows[0].got, link.flows[1].got]
+        });
+        runs[0][0] == runs[1][1] && runs[0][1] == runs[1][0]
+    };
+    assert!((0..3).any(|more| same(5 * SECOND + more * 12_347)), "the order matters");
+}
+
+// A frame leaves at once: it takes one way, and the time that its 11 packets need on the link.
+fn check_frames() {
+    let kind = "frames".to_string();
+    let scenario = Scenario { kind, rate: 625_000, rtt: 40_000, buffer: 100_000, loss: 0, from: SECOND, until: 5 * SECOND };
+    let mut total = Total::default();
+    scenario.run(Algorithm::NewReno, 1, &mut total);
+    let slowest = percentile(&mut total.frames, 100);
+    assert!(slowest > 20_000 + 19_800 && slowest < 20_000 + 11 * 1_920, "a frame took {} us", slowest);
+}
+
+// A short run of every kind, with what each run asserts, gives the same twice.
+fn check_repeats(algorithm: Algorithm) {
+    for kind in ["one", "drop", "same", "other", "frames"] {
+        let runs = [(); 2].map(|_| {
+            let scenario = Scenario {
+                kind: kind.to_string(),
+                rate: 1_250_000,
+                rtt: 40_000,
+                buffer: 40_000,
+                loss: 5,
+                from: 2 * SECOND,
+                until: 10 * SECOND,
+            };
+            let mut total = Total::default();
+            scenario.run(algorithm, 1, &mut total);
+            total
+        });
+        assert!(runs[0].got > 0 && runs[0] == runs[1], "{} {} differs from itself", algorithm.name(), kind);
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args[0] == "algorithms" {
+        for algorithm in Algorithm::ALL {
+            println!("{}", algorithm.name());
+        }
+        return;
+    }
+    if args[0] == "check" {
+        match args.get(1) {
+            Some(name) => check_repeats(Algorithm::from_name(name).unwrap()),
+            None => {
+                check_fixed_window();
+                check_order();
+                check_frames();
+            }
+        }
+        return;
+    }
+    let algorithm = Algorithm::from_name(&args[0]).unwrap();
+    let number: Vec<u64> = args[2..].iter().map(|a| a.parse().unwrap()).collect();
+    let scenario = Scenario {
+        kind: args[1].clone(),
+        rate: number[0],
+        rtt: number[1] * 1000,
+        buffer: number[2] * 1000,
+        loss: number[3],
+        from: number[4] * SECOND,
+        until: number[5] * SECOND,
+    };
+    let mut total = Total::default();
+    for seed in number[6]..number[6] + number[7] {
+        scenario.run(algorithm, seed, &mut total);
+    }
+    // Shares in hundredths of a percent, times in microseconds.
+    let mean = |values: &[u64]| values.iter().sum::<u64>() / values.len() as u64;
+    println!("goodput {}", total.got * 10_000 / total.capacity);
+    println!("queue_p50 {}", percentile(&mut total.waits, 50));
+    println!("queue_p95 {}", percentile(&mut total.waits, 95));
+    println!("lost {}", total.dropped * 10_000 / total.sent);
+    match args[1].as_str() {
+        "same" => println!("fairness {}\nfair_after {}", mean(&total.fairness), mean(&total.fair_after)),
+        "other" => println!("share {}", mean(&total.share)),
+        "frames" => println!("frame_p95 {}", percentile(&mut total.frames, 95)),
+        _ => {}
+    }
+}

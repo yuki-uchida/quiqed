@@ -157,7 +157,7 @@ blood/     the Blood library: the same folders, plus model/ model checking and s
 spec/      questions made from the specifications, asked of both
 proof/     proofs in AnTT, and their comparison with the running code
 interop/   the libraries against each other, Quinn and noq, and the two engines line by line
-bench/     speed beside other QUIC libraries, with its log and charts
+bench/     speed beside other QUIC libraries, with its log and charts, and congestion control on simulated networks
 usage/     tokens that the AI models used for each PR
 docs/      plan and design
 ```

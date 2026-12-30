@@ -31,7 +31,57 @@ Every program is the `peer` of [docs/endpoint.md](../docs/endpoint.md), with the
 - The servers keep their defaults, so Quinn and noq send two tickets for each connection that are never used, and the Rattle and Blood versions send one. s2n-quic makes tickets but drops the state of TLS before it sends them, so it sends none.
 - Each keeps its default cipher suite. A pair of Quinn or noq uses AES-256-GCM, a pair of s2n-quic AES-128-GCM, and the Rattle and Blood versions ChaCha20-Poly1305. The key exchange is X25519MLKEM768 for all. So the differences include those between the ciphers.
 - If other programs used more than 30% of the CPU during a sample, the whole round is measured again, whatever its speeds were. After about 5 minutes of such rounds it goes on without that. If they still used more than 30% in more than a quarter of the samples, the result cannot be added to the log. `--busy` adds it anyway.
-- This is not the speed over a real network. `rattle/path_times.py` shows how the library does on networks with delay and loss.
+- This is not the speed over a real network. `rattle/path_times.py` shows how the library does on networks with delay and loss, and [Congestion control](#congestion-control) below how its algorithms compare there.
+
+## Congestion control
+
+`congestion.py` compares the algorithms of congestion control that the library offers. It does not use the network of the computer. `rattle/engine/congestion_times.rt` lets real connections of the Rattle engine talk over a simulated link, with a clock that only counts. So the same commit gives the same numbers on every computer, and a busy one does no harm.
+
+```powershell
+python bench/congestion.py                       # tables of all algorithms
+python bench/congestion.py --only newreno        # only these, separated by commas
+python bench/congestion.py --seed 100            # with other seeds, to see what chance does
+python bench/congestion.py --json result.json    # everything in one file, for a report
+python bench/congestion.py --check               # checks the simulation itself (verify.py does it too)
+```
+
+A server sends data to its client as fast as the algorithm lets it. On the way is one queue, which sends at the rate of the link and drops what does not fit into its buffer. With two transfers both go through the same queue. The networks are in the table `SCENARIOS` of `congestion.py`: a usual link, one with a buffer that is much too large and one with a very small one, a long and fast one, random loss, a rate that drops and comes back, two transfers of the same algorithm, one beside NewReno, and frames of real-time video.
+
+| | What it says |
+|---|---|
+| `goodput` | The data that arrived, as a share of what the link can carry. Headers take 3%, so 97% is a full link |
+| `queue_p50`, `queue_p95` | How long packets wait in the queue. Whoever uses the same link waits as long |
+| `lost` | The share of the packets that were dropped, with those lost at random |
+| `fairness`, `fair_after` | Two of the same: how equal their shares are (Jain's index, 100% is equal, 50% means that one gets nothing), and the time from the start of the second one to the end of the first two seconds with an index of 95% or more. If there are none, the time up to the end counts |
+| `share` | The share of the algorithm beside NewReno. 50% is fair, more takes from NewReno |
+| `frame_p95` | How long 95 of 100 frames take at most to arrive |
+
+- The start of a transfer is measured on its own ("The first two seconds"). In the other networks the first seconds do not count.
+- Several seeds are run and taken together, 12 with two transfers and 4 with one. A seed decides which packets get lost at random, when the second transfer starts, and what the engine and the algorithms choose at random.
+- As in a real program, a side is asked for packets only when one has arrived for it, one of its timers has run out or its application has written something. Asked at other moments, the pacer would let smaller bursts go than it does in reality.
+- Every run stops with an error if the sender ever waits for flow control or for data in a transfer, if a wrong byte arrives, if a packet waits longer than the buffer allows, or if bytes are missing between what was sent, dropped and received. `--check` also compares speed and queue delay with what can be computed in advance for a sender with a fixed window, looks whether one of two transfers gains from the order in which they are simulated, and runs everything twice.
+
+The same version always gives the same numbers, but any change to the engine can change what chance does. So a small difference between two versions says nothing. The table shows how far a number may be off by chance: two standard deviations, in the network where it is largest, in the unit of the number. It comes from 12 other seeds with one transfer and 24 with two. BBR and SCReAM were not finished then.
+
+| | NewReno and CUBIC | SCReAM and BBR versions 1 to 3 |
+|---|---|---|
+| `goodput` | 0.6 with random loss, elsewhere 0.2 | 13 (BBRv2, 1% loss), 8 (BBRv3, 3% loss), 5 (BBRv2, shallow buffer), elsewhere 1.8 |
+| `queue_p50` | 0.8 | 2.6 |
+| `queue_p95` | 0.1 | 31 (BBRv2, the rate drops), 8 (BBRv3, 1% loss), elsewhere 2.4 |
+| `lost` | 0.4 with 3% loss, elsewhere 0.1 | 0.2 |
+| `fairness` | 2 | 3.6 |
+| `fair_after` | 4.3 | 8 |
+| `share` | 5 | 3 |
+| `frame_p95` | 0 | 6 (BBRv2), elsewhere 0 |
+
+Both versions have this error, so a difference between them has to be about 1.4 times as large to mean something.
+
+What it does not show:
+
+- It is a simulation. There is no other traffic than what is said above, acknowledgements are never lost or delayed by a queue, the delay does not vary, and both computers take no time and wake up exactly when they want to.
+- The pacer and the detection of loss are those of the library. The numbers say how an algorithm does in quiqed, not everywhere.
+- Every datagram has at most 1,200 bytes. An algorithm that grows by one datagram per round trip grows faster with larger ones.
+- Only the Rattle version runs. `interop/compare_engines.py` checks that the Blood version behaves the same.
 
 ## Windows and macOS
 
