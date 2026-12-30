@@ -764,7 +764,7 @@ def sessions_of(data, suite, secret_for, chain, relies):
         if lifetime and len(ticket) <= 1 << 14:
             early = relies if len(body) > at + 4 + len(ticket) else None
             out.append(Session(suite, secret_for(body[9:at]), ticket, age_add, lifetime, chain, early))
-    return out[-4:]
+    return out[:32][-4:]
 
 
 def check_client(question, writes, refused):
@@ -1805,7 +1805,8 @@ def returning_client_cases():
         yield from case(f"EncryptedExtensions {name}", expected, *resumed.arrives(ee=encrypted(extensions)))
 
     # -- the tickets that come then
-    six = [new_ticket(nonce=u8(i), ticket=b"t%d" % i) for i in range(6)]
+    many = [new_ticket(nonce=u8(i), ticket=b"t%d" % i) for i in range(40)]
+    six = many[:6]
     for taken in [True, False]:
         def later(name, *tickets, expected=CLIENT_DONE):
             yield from handshake(f"{name} after a flight that was {'taken up' if taken else 'passed over'}",
@@ -1814,6 +1815,10 @@ def returning_client_cases():
         yield from later("no ticket")
         yield from later("a ticket", new_ticket())
         yield from later("four tickets", *six[:4])
+        yield from later("32 tickets", *many[:32])
+        yield from later("33 tickets, one of them without a lifetime", many[0], new_ticket(lifetime=0), *many[1:32])
+        yield from later("40 tickets", *many)
+        yield from later("40 tickets in one piece", b"".join(many))
         yield from later("six tickets", *six)
         yield from later("six tickets at once", b"".join(six))
         yield from later("a ticket without a lifetime", new_ticket(lifetime=0), new_ticket(nonce=b""))

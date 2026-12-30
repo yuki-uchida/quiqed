@@ -520,6 +520,47 @@ fn update_over_paths() {
     takes(&mut server, Some(2), None, &second, 0);
 }
 
+/// A path that is forgotten leaves nothing behind, and nothing is sealed on it again.
+fn forgotten_paths() {
+    let (mut client, mut server) = pair(Suite::Aes128GcmSha256);
+    let zero = send(&mut client, Some(0), 0);
+    takes(&mut server, Some(0), None, &zero, 0);
+    let mut sizes = Vec::new();
+    for path in 1..=100 {
+        let there = send(&mut client, Some(path), 0);
+        takes(&mut server, Some(path), None, &there, 0);
+        let back = send(&mut server, Some(path), 0);
+        takes(&mut client, Some(path), None, &back, 0);
+        client.forget_path(path);
+        server.forget_path(path);
+        sizes.push((client.held(), server.held()));
+        for pn in [0, 1] {
+            let mut packet = short(false, pn, 2, 20);
+            assert!(!client.seal(Level::OneRtt, Some(path), pn, SHORT, &mut packet));
+        }
+    }
+    assert!(sizes.iter().all(|size| *size == sizes[0]), "{:?}", sizes);
+    // Neither is the number of the path that stays, nor any after an update.
+    client.update_keys();
+    for (path, pn) in [(0, 0), (50, 7)] {
+        let mut packet = short(true, pn, 2, 20);
+        assert!(!client.seal(Level::OneRtt, Some(path), pn, SHORT, &mut packet));
+    }
+    send(&mut client, Some(0), 1);
+
+    // An update of the peer needs a packet of the current keys. The one that there was came on a path that
+    // is forgotten since.
+    let (mut client, mut server) = pair(Suite::Aes128GcmSha256);
+    client.update_keys();
+    let first = send(&mut client, Some(1), 0);
+    takes(&mut server, Some(1), None, &first, 0);
+    client.forget_path(1);
+    server.forget_path(1);
+    client.update_keys();
+    let second = send(&mut client, Some(0), 0);
+    takes(&mut server, Some(0), None, &second, 0);
+}
+
 fn garbage() {
     let mut server = Protection::new(Side::Server, &DCID);
     server.install(Level::OneRtt, Suite::ChaCha20Poly1305Sha256, &secrets(Suite::ChaCha20Poly1305Sha256));
@@ -583,6 +624,7 @@ fn main() {
     forged_number();
     refused_updates();
     update_over_paths();
+    forgotten_paths();
     garbage();
     println!("tls_protection ok");
 }

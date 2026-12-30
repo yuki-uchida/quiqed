@@ -6,7 +6,7 @@ use super::schedule::{self, Schedule, Secret, Secrets, Suite};
 use super::session::ServerConfig;
 use super::signature::{Random, SigningKey};
 use crate::crypto::constant_time::{equal, wipe};
-use crate::crypto::hash::{Alg, Hasher};
+use crate::crypto::hash::{digest, Alg, Digest, Hasher};
 use crate::engine::crypto::{Early, Level};
 
 /// The most identities of an offer that are looked at.
@@ -54,8 +54,8 @@ pub struct Server {
     protocols: Vec<Vec<u8>>,
     choices: Choices,
     params: Vec<u8>,
-    /// After a HelloRetryRequest, the first ClientHello and the group that was asked for.
-    retry: Option<(Hello, u16)>,
+    /// After a HelloRetryRequest, what the first ClientHello said, see `kept`, and the group that was asked for.
+    pub retry: Option<(Digest, u16)>,
     suite: Suite,
     alg: Alg,
     transcript: Hasher,
@@ -72,17 +72,12 @@ pub struct Server {
     pub server_name: Option<Vec<u8>>,
 }
 
-/// Whether a second ClientHello differs from the first only where it may (RFC 8446, 4.1.2).
-fn same_hello(first: &Hello, second: &Hello) -> bool {
+/// The hash of what has to be the same in a second ClientHello (RFC 8446, 4.1.2). The first one need not stay
+/// in memory for it.
+fn kept(mut hello: Hello) -> Digest {
     let changing = [KEY_SHARE, EARLY_DATA, COOKIE, PRE_SHARED_KEY, PADDING];
-    let kept: Vec<&Extension> = first.extensions.iter().filter(|e| !changing.contains(&e.kind())).collect();
-    let again: Vec<&Extension> = second.extensions.iter().filter(|e| !changing.contains(&e.kind())).collect();
-    first.version == second.version
-        && first.random == second.random
-        && first.session_id == second.session_id
-        && first.suites == second.suites
-        && first.compression == second.compression
-        && kept == again
+    hello.extensions.retain(|e| !changing.contains(&e.kind()));
+    digest(Alg::Sha256, &encode(&Message::ClientHello(hello)))
 }
 
 impl Server {
@@ -234,7 +229,8 @@ impl Server {
             taken[share.group as usize] = true;
         }
         if let Some((first, asked)) = &self.retry {
-            if has(EARLY_DATA) || has(COOKIE) || !same_hello(first, &hello) || shares.len() != 1 || shares[0].group != *asked {
+            let same = kept(hello.clone()).as_slice() == first.as_slice();
+            if has(EARLY_DATA) || has(COOKIE) || !same || shares.len() != 1 || shares[0].group != *asked {
                 return Err(ILLEGAL_PARAMETER);
             }
         }
@@ -291,7 +287,7 @@ impl Server {
             }));
             self.transcript.update(&request);
             out.push(Output::Send(Level::Initial, request));
-            self.retry = Some((hello, group));
+            self.retry = Some((kept(hello), group));
             return Ok(());
         };
         let resumed = match &offer {

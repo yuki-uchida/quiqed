@@ -1396,6 +1396,18 @@ fn server_rules_of_the_second_hello() {
     }
 }
 
+/// A server that has asked for another hello keeps a hash of the first one, however much was in it.
+fn first_hello_is_let_go() {
+    let (_, mut random, bytes) = offering();
+    let mut hello = hello_of(&bytes);
+    let mut names = vec![b"x".to_vec(); 20_000];
+    names.extend(client_config(Kind::P256).alpn);
+    set(&mut hello, Extension::Alpn(names));
+    let mut server = Server::new(&server_config(Kind::P256), &groups(&[SECP256R1]), SERVER_PARAMS.to_vec());
+    server.handle(&encode(&Message::ClientHello(hello)), &mut random, &mut Vec::new()).expect("a first hello");
+    assert!(server.retry.map(|(first, group)| (first.as_slice().len(), group)) == Some((32, SECP256R1)));
+}
+
 /// An identity of one byte with its age, and a binder of 32 bytes (RFC 8446, 4.2.11).
 const PSK_OFFER: [u8; 44] = {
     let mut offer = [0; 44];
@@ -1998,7 +2010,16 @@ fn sessions_that_wait() {
         kept.push(session);
     }
     assert!(kept.iter().map(|session| session.ticket[0]).collect::<Vec<u8>>() == [2, 3, 4, 5]);
+    // Seven were made. After 32 the tickets are read and dropped, whatever the server sends.
+    for made in 7..40u8 {
+        run.give(false, Level::OneRtt, &from(1, vec![made], made)).expect("a ticket");
+        assert!(run.client.session().map(|session| session.ticket[0]) == (made < 32).then_some(made));
+    }
+    let short = Extension::Other(EARLY_DATA, vec![0; 4]);
+    assert!(run.give(false, Level::OneRtt, &ticket(vec![short])) == Err(PROTOCOL_VIOLATION));
     // They go with a connection that fails.
+    let mut run = fresh();
+    run.finish();
     run.give(false, Level::OneRtt, &from(1, vec![1], 0)).expect("a ticket");
     assert!(run.give(false, Level::OneRtt, &encode(&Message::KeyUpdate(0))).is_err());
     assert!(run.client.session().is_none() && !run.client.resumed());
@@ -2293,6 +2314,7 @@ fn main() {
     whole_chain();
     server_rules();
     server_rules_of_the_second_hello();
+    first_hello_is_let_go();
     coming_back();
     unusable_sessions();
     server_rules_of_the_offer();
