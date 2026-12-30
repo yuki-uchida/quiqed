@@ -76,9 +76,9 @@ impl RecvBuffer {
 
 // recovery.rt
 impl Rtt { new(initial), update(latest, ack_delay), restart(latest, ack_delay), pto(max_ack_delay) -> u64 }
-pub enum Algorithm { NewReno, Cubic, Scream }  // ALL, name(), from_name(name)
-impl Congestion { new(algorithm, mtu), resize(mtu), on_sent(bytes, now) -> Stamp, on_acked, on_ack(now, rtt), on_lost, on_congestion(sent_at, now), on_persistent, forget, idle, slow_start() -> bool, limit() -> u64, available() -> u64, pace(rtt) -> u64 }
-impl Pacer { new(mtu), resize(mtu), on_sent, credit(now, window, rtt) -> u64, ready_at(window, rtt) -> u64 }
+pub enum Algorithm { NewReno, Cubic, Scream, Bbr1, Bbr2, Bbr3 }  // ALL, name(), from_name(name)
+impl Congestion { new(algorithm, mtu), resize(mtu), on_sent(bytes, now) -> Stamp, on_acked, on_ack(now, rtt), on_lost(packet, now), on_congestion(sent_at, now), on_persistent, forget, idle, slow_start() -> bool, limit() -> u64, available() -> u64, pace(rtt) -> u64 }
+impl Pacer { new(mtu), resize(mtu), on_sent, credit(now, pace, rtt) -> u64, ready_at(pace, rtt) -> u64 }
 pub struct Sent<T> { pub pn: u64, pub time: u64, pub bytes: u64, pub eliciting: bool, pub stamp: Stamp, pub payload: T }
 impl SentPackets<T> {
     pub fn new(packet_threshold: u64) -> Self;
@@ -273,6 +273,8 @@ These are the rules where RFC 9001 and 9002 leave the choice to the implementati
 | `cubic` | RFC 9438 | Reduces the window to 7/10 after a loss, returns along a cubic curve of time to where it was, stays near it and then looks for more. On short paths it is as fast as Reno |
 | `scream` | draft-ietf-ccwg-rfc8298bis-screamv2-03 | Narrows the window by up to half when the queue delay gets above 30 ms, and to 70% after a loss ([SCReAM](#scream)) |
 | `bbr1` | [draft-cardwell-iccrg-bbr-congestion-control-00](https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control-00) | Sends at the rate that the path was seen to deliver, and keeps at most about twice as much in flight as fills it. A loss alone does not make it slower |
+| `bbr2` | draft-cardwell-iccrg-bbr-congestion-control-02 | Like `bbr1`, but it also learns limits from losses: a lower rate for a while, and how much may be in flight. See [BBR versions 2 and 3](#bbr-versions-2-and-3) |
+| `bbr3` | draft-ietf-ccwg-bbr-07 | The version after `bbr2`. See [BBR versions 2 and 3](#bbr-versions-2-and-3) |
 
 `Congestion` keeps what all algorithms need: the bytes in flight, the recovery period, the smallest window of 2 datagrams and the search for the first threshold (slow start). What an algorithm does with that is in its `Control`. `available` says how much may go, and `pace` which window the pacer spreads over a round trip. The engine tells it of:
 
@@ -285,6 +287,8 @@ These are the rules where RFC 9001 and 9002 leave the choice to the implementati
 | `idle` | The window of the path is open, but there is nothing to send. When the peer's flow control or the send window holds data back, this counts only for a path with nothing on its way ([the reason](#bbr-version-1)) |
 
 The pacer sends 5/4 of the window per round trip. An algorithm with a rate of its own gives it another window, `Congestion::pace`, with which that rate comes out.
+
+An ACK that only repeats what is known changes nothing.
 
 The stamps give the delivery rate of each path (draft-ietf-ccwg-bbr-07 section 4.1), which `PathStats::delivery_rate` shows: the bytes that arrived, over the time that sending or acknowledging them took, whichever is longer. A measurement shorter than the lowest RTT is dropped.
 
@@ -338,6 +342,50 @@ The module `bbr1` follows the draft with all four states. These are the rules wh
 - The lowest round trip is measured without taking off the delay that the peer reports for its ACK. A peer could report anything, and the lowest of many has hardly any.
 - The send quantum of the draft counts only in the size of the window. What may go at once is decided by the pacer that all algorithms share, up to 20 ms' worth, while the draft has 1 ms on fast paths. After ProbeRTT, a burst can therefore leave a queue that stays until the next ProbeRTT. With a small buffer and several transfers, more is lost.
 - Known weaknesses of version 1 are left as they are. It takes far more than its share beside NewReno when the buffer is small, and it loses many packets when several transfers share a small buffer. So it is not the default.
+
+### BBR versions 2 and 3
+
+Both versions are one module, `bbr.rt` and `bbr.blood`, which follows the drafts function by function. They differ in the following points:
+
+| | `bbr2` | `bbr3` |
+|---|---|---|
+| Startup ends without growth | The highest rate so far shows it | The rate of the newest ACK shows it |
+| Startup ends by loss | With 3 gaps in a round. It sets no limit | With 6 lost packets in a round. What was in flight becomes a limit |
+| Drain | Until the queue is empty | At most 3 rounds |
+| The search for more (Up) ends | After one round trip, with 1.25 times in flight what the path holds | When the rate has stopped growing |
+| Window during the search | Twice what the path holds | 2.25 times |
+| After a search that lost too much | Nothing special | The next one stops as soon as it reaches the limit. If that goes well, another one follows at once |
+| Too much loss is noticed | When a packet is lost, and when one is acknowledged | Only when a packet is lost |
+| A round for losses starts | One after the other. With the first loss only in Startup | With the first loss |
+| The loss that ended a search | Also lowers the rate of the round that follows | Has no other effect |
+| Least in flight for 200 ms, to find a lower round trip | Every 5 seconds | Every 10 seconds. No more than half of what the path held by the old round trip |
+| After a loss | For a round, only as much is sent as arrives | The window stays |
+| ACKs for many packets widen the window | Always for 10 rounds | In Startup for one round, later for 10 |
+
+Left out:
+
+- **ECN.** The engine does not read the marks.
+- **The size of a burst** (`send_quantum`, `offload_budget`). The `Pacer` decides that for all algorithms. It saves up as much as 20 ms of the rate, at least 10 datagrams, because Windows wakes a program only every 15.6 ms. The drafts want about 1 ms. A buffer smaller than such a burst loses packets.
+- **Taking a reaction back after a loss that was none.** The engine forgets a lost packet, so it does not notice when that packet is acknowledged after all.
+
+Where the drafts leave a choice, or do not work as written:
+
+- What they call fast recovery is the recovery period of RFC 9002, which lasts one round trip. A retransmission timeout is persistent congestion. The window is then one datagram more than what is in flight, but at least the 2 datagrams of RFC 9002. It stays so until the next ACK, and the old window comes back only with a packet that was sent afterwards, even if ProbeRTT ends earlier.
+- After persistent congestion BBR also measures the lowest round trip anew, which the drafts do not ask for. RFC 9002 (5.2) advises it, because the route may have changed. On a longer route, the old value would keep the window too small for seconds.
+- The wait of 2 to 3 seconds between two searches is random in the drafts. Here it comes from the time and the bytes delivered so far. Paths differ in that, the two languages do not.
+- A search also starts after as many rounds as datagrams are in flight, as NewReno would have grown by then. At least 4 count, or a very short path would do nothing but search.
+- What is in flight counts as having reached the limit when no whole datagram fits below it any more, before the ACK is taken off. Otherwise it never reaches it.
+- The rate never falls below one datagram per round trip, and a search without a measurement does not push out the highest rate. A path could otherwise stop for good.
+- Version 3's draft ends Startup by loss only while fast recovery goes on. Here recovery ends with the same ACK as the round of the losses, so that round alone counts.
+- Version 2's draft never says when the packets of a search have all been answered (`ACKS_PROBE_STOPPING` has no end), and forgets `bw_probe_samples` only after too much loss. Both versions follow version 3: the first round after the search ends it.
+- The draft of version 2 has a limit `bw_hi` that never gets a value, so that `inflight_hi` could never rise. It is left out, as in version 3.
+
+What follows from the rules of the drafts:
+
+- Only in Startup and during a search does BBR wait until more than 2% are lost. At other times a single lost packet lowers the rate and the window for a while, to what arrived in that round and by at most 30%. The next search lifts that again.
+- On a path that holds fewer than 50 datagrams, one lost packet is already more than 2%, so random losses slow BBR down more there.
+- On a very short path, version 2 can stay in its search until the next time that it looks for a lower round trip, up to 5 seconds. The search ends only with more than 6 datagrams in flight, the smallest window and 2 more, and the window there is hardly larger.
+- Low rates do not count while the application limits what is sent. An application that sends more in DATAGRAM frames than the path carries, but less than the path once carried, therefore keeps losing much of it: BBR goes on believing the old rate.
 
 ## Cryptography
 

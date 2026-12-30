@@ -1,0 +1,788 @@
+#![dialect(Rust)]
+// BBR on a simulated link, against the rules of draft-ietf-ccwg-bbr-07 (version 3) and
+// draft-cardwell-iccrg-bbr-congestion-control-02 (version 2). Sections are those of version 3.
+mod bottleneck;
+mod ranges;
+mod recovery;
+
+use crate::bottleneck::Bottleneck;
+use crate::recovery::{Algorithm, Bbr, Congestion, Control, Rtt, Sent, State};
+
+const BOTH: [Algorithm; 2] = [Algorithm::Bbr3, Algorithm::Bbr2];
+const MTU: u64 = 1_200;
+const NONE: u64 = u64::MAX;
+const SECOND: u64 = 1_000_000;
+// 10 Mbit/s and 40 ms: 50,000 bytes are under way when the link is full.
+const RATE: u64 = 1_250_000;
+const RTT: u64 = 40_000;
+const BDP: u64 = 50_000;
+
+fn model(congestion: &Congestion) -> &Bbr {
+    match &congestion.control {
+        Control::Bbr(bbr) => bbr,
+        _ => panic!("not BBR"),
+    }
+}
+
+fn state(link: &Bottleneck) -> State {
+    model(&link.congestion).state
+}
+
+// Runs until the state begins, and returns when that is.
+fn reach(link: &mut Bottleneck, wanted: State) -> u64 {
+    let end = link.now + 30 * SECOND;
+    while state(link) == wanted && link.now < end {
+        link.step(end);
+    }
+    while state(link) != wanted {
+        assert!(link.now < end, "never reached");
+        link.step(end);
+    }
+    link.now
+}
+
+fn near(value: u64, wanted: u64, percent: u64) -> bool {
+    value.abs_diff(wanted) * 100 <= wanted * percent
+}
+
+// Sections 5.3.1 and 5.6.2: Startup sends at 2.77 times the rate, first of the initial window in 1 ms, then of the
+// initial window in the first round trip. It ends once three rounds have not brought a quarter more.
+fn test_startup() {
+    for algorithm in BOTH {
+        let mut link = Bottleneck::new(algorithm, RATE, 4 * BDP, RTT);
+        let initial = link.congestion.window;
+        assert!(model(&link.congestion).pacing_rate == initial * 277 / 100 * 1_000);
+        while link.delivered == 0 {
+            link.step(link.now + SECOND);
+        }
+        let rtt = model(&link.congestion).min_rtt;
+        assert!(rtt == RTT + MTU * SECOND / RATE);
+        assert!(model(&link.congestion).pacing_rate == initial * 277 / 100 * SECOND / rtt);
+
+        let start = link.now;
+        let mut full_since = 0;
+        while state(&link) == State::Startup {
+            link.step(link.now + SECOND);
+            let bbr = model(&link.congestion);
+            if full_since == 0 && bbr.bw > RATE * 9 / 10 {
+                full_since = bbr.round_count;
+            }
+        }
+        // 12,000 bytes have to grow to 50,000, and three rounds go by after it.
+        assert!(link.now - start < 15 * RTT);
+        let rounds = model(&link.congestion).round_count - full_since;
+        assert!(rounds >= 2 && rounds <= 4);
+        assert!(state(&link) == State::Drain && link.lost == 0);
+        assert!(near(model(&link.congestion).bw, RATE, 5));
+        // Section 5.3.2: Drain sends at half the rate until no more is under way than the link carries.
+        assert!(link.congestion.in_flight > BDP * 3 / 2);
+        assert!(model(&link.congestion).pacing_rate == model(&link.congestion).bw * 50 / 100 * 99 / 100);
+        reach(&mut link, State::Cruise);
+        assert!(near(link.congestion.in_flight, BDP, 10));
+    }
+}
+
+// Section 5.3.3: the search goes round Refill, Up, Down and Cruise, each with its own rate.
+fn test_cycle() {
+    for algorithm in BOTH {
+        let mut link = Bottleneck::new(algorithm, RATE, 4 * BDP, RTT);
+        reach(&mut link, State::Cruise);
+        for _ in 0..4 {
+            // The queue is empty but for what the pacer sends at once.
+            link.waited = 0;
+            reach(&mut link, State::Refill);
+            assert!(link.waited < 25_000);
+            assert!(rate_is(&link, 100));
+            // One round of Refill, so that Up starts with a full pipe.
+            let round = model(&link.congestion).round_count;
+            reach(&mut link, State::Up);
+            assert!(model(&link.congestion).round_count == round + 1);
+            assert!(rate_is(&link, 125));
+            // More than a quarter too much has to be under way before Up ends.
+            reach(&mut link, State::Down);
+            assert!(link.congestion.in_flight > BDP * 5 / 4 && link.lost == 0);
+            assert!(rate_is(&link, 90));
+            reach(&mut link, State::Cruise);
+            assert!(link.congestion.in_flight < BDP * 11 / 10 && rate_is(&link, 100));
+        }
+        assert!(near(link.delivered, RATE * (link.now - SECOND) / SECOND, 8));
+    }
+}
+
+fn rate_is(link: &Bottleneck, gain: u64) -> bool {
+    let bbr = model(&link.congestion);
+    bbr.pacing_rate == bbr.bw * gain / 100 * 99 / 100
+}
+
+// Section 5.3.3.8: the search starts again after 2 to 3 seconds, a random time, but no later than NewReno would have
+// grown by what the link carries: a datagram in each round.
+fn test_wait() {
+    for algorithm in BOTH {
+        // 200 ms: 63 rounds would be longer than 3 seconds.
+        let mut link = Bottleneck::new(algorithm, RATE, 250_000, 200_000);
+        let mut shortest = NONE;
+        let mut longest = 0;
+        for _ in 0..12 {
+            let start = reach(&mut link, State::Down);
+            let mut disturbed = false;
+            while state(&link) != State::Refill {
+                link.step(link.now + SECOND);
+                disturbed = disturbed || state(&link) == State::ProbeRtt;
+            }
+            if !disturbed {
+                shortest = shortest.min(link.now - start);
+                longest = longest.max(link.now - start);
+            }
+        }
+        assert!(shortest >= 2 * SECOND && longest <= 3 * SECOND + 200_000);
+        assert!(longest - shortest > SECOND / 5);
+        // 10 ms: 12,500 bytes are 10 datagrams.
+        let mut link = Bottleneck::new(algorithm, RATE, 50_000, 10_000);
+        for _ in 0..8 {
+            reach(&mut link, State::Down);
+            let round = model(&link.congestion).round_count;
+            reach(&mut link, State::Refill);
+            let rounds = model(&link.congestion).round_count - round;
+            assert!(rounds == 10 || rounds == 11);
+        }
+    }
+}
+
+// Section 5.5.5: more bandwidth is found by the search, and less is believed once two cycles have not seen the old.
+fn test_changed_rate() {
+    for algorithm in BOTH {
+        let mut link = Bottleneck::new(algorithm, RATE, 8 * BDP, RTT);
+        reach(&mut link, State::Cruise);
+        link.rate = 4 * RATE;
+        link.run(6 * SECOND);
+        assert!(near(model(&link.congestion).bw, 4 * RATE, 5));
+        link.rate = RATE;
+        link.run(SECOND);
+        assert!(model(&link.congestion).bw > 2 * RATE);
+        link.run(11 * SECOND);
+        assert!(near(model(&link.congestion).bw, RATE, 5));
+    }
+}
+
+// Section 5.5.10.2: losses that the queue does not explain hardly slow it down until they are more than 2%.
+fn test_random_loss() {
+    for (algorithm, least, most) in [(Algorithm::Bbr3, 75, 15), (Algorithm::Bbr2, 60, 15)] {
+        assert!(used(algorithm, 100) > least);
+        assert!(used(algorithm, 20) < most);
+    }
+    assert!(used(Algorithm::NewReno, 100) < 15);
+}
+
+fn used(algorithm: Algorithm, lose_one_in: u64) -> u64 {
+    let mut link = Bottleneck::new(algorithm, 8 * RATE, 8 * BDP, RTT);
+    link.lose_one_in = lose_one_in;
+    link.run(20 * SECOND);
+    link.delivered * 100 / (8 * RATE) / 20
+}
+
+// Section 5.3.1.3: a round with many losses ends Startup before three rounds have gone by without growth. Only
+// version 3 learns from it how much may be in flight.
+fn test_loss_in_startup() {
+    for algorithm in BOTH {
+        let mut link = Bottleneck::new(algorithm, RATE, BDP / 4, RTT);
+        reach(&mut link, State::Drain);
+        let bbr = model(&link.congestion);
+        assert!(bbr.round_count == 5 && bbr.full_bw_reached);
+        if algorithm == Algorithm::Bbr3 {
+            assert!(near(bbr.inflight_longterm, BDP * 5 / 4, 5));
+        } else {
+            assert!(bbr.inflight_longterm == NONE);
+        }
+    }
+}
+
+// Sections 5.3.3.9 and 5.5.10.2: what was in flight when Up lost too much is the limit from then on, Cruise stays 15%
+// below it, and Up raises it again, faster in each round.
+fn test_longterm() {
+    for algorithm in BOTH {
+        let mut link = Bottleneck::new(algorithm, RATE, BDP / 4, RTT);
+        while model(&link.congestion).inflight_longterm == NONE || state(&link) != State::Up {
+            link.step(link.now + SECOND);
+        }
+        reach(&mut link, State::Cruise);
+        let limit = model(&link.congestion).inflight_longterm;
+        assert!(near(limit, BDP * 5 / 4, 8));
+        link.step(link.now + SECOND);
+        assert!(link.congestion.window == limit - limit * 15 / 100);
+        // Version 3 comes back at once when Up only stopped because the time before had lost too much.
+        let mut quickest = NONE;
+        for _ in 0..12 {
+            reach(&mut link, State::Down);
+            let round = model(&link.congestion).round_count;
+            reach(&mut link, State::Refill);
+            quickest = quickest.min(model(&link.congestion).round_count - round);
+        }
+        assert!((quickest <= 2) == (algorithm == Algorithm::Bbr3));
+
+        link.rate = 16 * RATE;
+        link.queue = 16 * BDP;
+        reach(&mut link, State::Up);
+        let limit = model(&link.congestion).inflight_longterm;
+        let round = model(&link.congestion).round_count;
+        while state(&link) != State::Down {
+            // Never by more than what an ACK is for.
+            let before = model(&link.congestion).inflight_longterm;
+            link.step(link.now + SECOND);
+            assert!(model(&link.congestion).inflight_longterm <= before + MTU);
+        }
+        let rounds = model(&link.congestion).round_count - round;
+        let grown = (model(&link.congestion).inflight_longterm - limit) / MTU;
+        assert!(grown >= rounds && grown < 1 << rounds);
+    }
+}
+
+// Section 5.5.10.3: outside the search, a round with a loss lowers the rate to what still arrives, but by no more
+// than 30%. The next search starts without that limit.
+fn test_shortterm() {
+    for algorithm in BOTH {
+        let mut link = Bottleneck::new(algorithm, RATE, BDP / 4, RTT);
+        reach(&mut link, State::Cruise);
+        reach(&mut link, State::Down);
+        reach(&mut link, State::Cruise);
+        link.rate = RATE / 4;
+        let mut last = RATE;
+        let mut steps = 0;
+        while state(&link) == State::Cruise {
+            let bbr = model(&link.congestion);
+            if bbr.bw_shortterm < last {
+                assert!(bbr.bw_shortterm >= last * 70 / 100 && bbr.bw == bbr.bw_shortterm);
+                last = bbr.bw_shortterm;
+                steps += 1;
+            }
+            link.step(link.now + SECOND);
+        }
+        assert!(steps >= 3 && last < RATE / 2 && last >= RATE / 4);
+        assert!(state(&link) == State::Refill);
+        let bbr = model(&link.congestion);
+        assert!(bbr.bw_shortterm == NONE && bbr.inflight_shortterm == NONE && bbr.bw > last);
+    }
+}
+
+// Section 5.3.4: every 10 seconds, in version 2 every 5, half of what the link carries is in flight for 200 ms. A longer
+// round trip is believed after 10 seconds.
+fn test_probe_rtt() {
+    for (algorithm, interval) in [(Algorithm::Bbr3, 10 * SECOND), (Algorithm::Bbr2, 5 * SECOND)] {
+        let mut link = Bottleneck::new(algorithm, RATE, 4 * BDP, RTT);
+        let mut last = link.now;
+        for _ in 0..3 {
+            let start = reach(&mut link, State::ProbeRtt);
+            assert!(start - last > interval && start - last < interval + SECOND / 2);
+            last = start;
+            let mut least = NONE;
+            while state(&link) == State::ProbeRtt {
+                least = least.min(link.congestion.in_flight);
+                link.step(link.now + SECOND);
+            }
+            assert!(least > BDP * 45 / 100 && least <= BDP / 2);
+            assert!(link.now - start > 200_000 && link.now - start < 250_000);
+            assert!(state(&link) == State::Cruise && link.congestion.window > BDP * 2);
+        }
+        link.rtt = 2 * RTT;
+        link.run(9 * SECOND);
+        assert!(model(&link.congestion).min_rtt < RTT * 11 / 10);
+        link.run(2 * SECOND);
+        assert!(model(&link.congestion).min_rtt >= 2 * RTT);
+    }
+}
+
+// Section 5.3.4.3: ProbeRTT keeps half of what the path held before, also when the round trip has grown.
+fn test_grown_round_trip() {
+    for algorithm in BOTH {
+        let mut link = Bottleneck::new(algorithm, RATE, 4 * BDP, RTT);
+        reach(&mut link, State::Cruise);
+        link.rtt = 2 * RTT;
+        reach(&mut link, State::ProbeRtt);
+        let mut least = NONE;
+        while state(&link) == State::ProbeRtt {
+            least = least.min(link.congestion.in_flight);
+            link.step(link.now + SECOND);
+        }
+        assert!(least <= BDP * 55 / 100);
+    }
+}
+
+// Section 4.1.1.3.1: a receive window is no lack of data. It hides neither the end of Startup nor a slower link.
+fn test_receive_window() {
+    for algorithm in BOTH {
+        let mut link = Bottleneck::new(algorithm, RATE, 4 * BDP, RTT);
+        link.limit = 2 * BDP;
+        link.run(SECOND);
+        assert!(state(&link) != State::Startup && near(model(&link.congestion).bw, RATE, 5));
+        link.waited = 0;
+        link.run(SECOND);
+        assert!(link.waited < RTT / 2 && link.lost == 0);
+        link.rate = RATE / 2;
+        link.run(15 * SECOND);
+        assert!(near(model(&link.congestion).bw, RATE / 2, 5));
+    }
+}
+
+// Section 5.3.1.2: the rate of a slow application says nothing about the path, not even when a longer round trip leaves
+// more in flight than the path seems to hold. Startup stays open for what comes later.
+fn test_slow_application() {
+    for algorithm in BOTH {
+        let mut link = Bottleneck::new(algorithm, RATE, 4 * BDP, RTT);
+        link.unsent = 0;
+        for step in 0..400 {
+            if step == 50 {
+                link.rtt = RTT * 3 / 2;
+            }
+            link.unsent += 3;
+            link.run(20_000);
+        }
+        assert!(state(&link) == State::Startup);
+        link.unsent = NONE;
+        link.run(SECOND);
+        assert!(near(model(&link.congestion).bw, RATE, 5));
+    }
+}
+
+// Section 5.4.1: after a silence it sends at the rate of the path, not faster. The silence has emptied the queue, so
+// ProbeRTT has nothing left to do.
+fn test_idle() {
+    for algorithm in BOTH {
+        let mut link = Bottleneck::new(algorithm, RATE, 4 * BDP, RTT);
+        reach(&mut link, State::Up);
+        link.unsent = 0;
+        link.run(15 * SECOND);
+        assert!(link.congestion.in_flight == 0 && rate_is(&link, 125));
+        link.unsent = NONE;
+        link.step(link.now + 1);
+        assert!(link.congestion.in_flight > 0 && rate_is(&link, 100));
+        link.run(2 * RTT);
+        assert!(state(&link) != State::ProbeRtt && near(model(&link.congestion).bw, RATE, 5));
+
+        reach(&mut link, State::ProbeRtt);
+        link.run(100_000);
+        link.unsent = 0;
+        link.run(SECOND);
+        assert!(state(&link) == State::ProbeRtt);
+        link.unsent = NONE;
+        link.step(link.now + 1);
+        assert!(state(&link) == State::Cruise);
+
+        // An application that sends a third of the rate says nothing about the path.
+        for _ in 0..2_000 {
+            link.unsent = 1;
+            link.run(3_000);
+        }
+        assert!(link.congestion.in_flight < BDP / 2 && near(model(&link.congestion).bw, RATE, 5));
+    }
+}
+
+// What the window has beyond twice of what the link carries.
+fn extra(link: &Bottleneck) -> u64 {
+    let bbr = model(&link.congestion);
+    link.congestion.window - 2 * bbr.bw * bbr.min_rtt / SECOND
+}
+
+// Section 5.5.9: if an ACK comes for many packets at a time, more has to be in flight than the rate asks for. Ten
+// rounds after the last one it is forgotten.
+fn test_gathered_acks() {
+    for algorithm in BOTH {
+        let mut link = Bottleneck::new(algorithm, RATE, 4 * BDP, RTT);
+        reach(&mut link, State::Cruise);
+        link.run(SECOND);
+        assert!(extra(&link) <= MTU);
+        link.gather = 20_000;
+        link.run(SECOND);
+        assert!(extra(&link) > RATE * 15_000 / SECOND);
+        link.gather = 1;
+        link.run(4 * SECOND);
+        assert!(extra(&link) <= MTU);
+    }
+}
+
+// Section 5.6.4.4: only version 2 sends no more than arrives for a round after a loss. After persistent congestion
+// both start with a datagram more than what is in flight. Then the window is what it was.
+fn test_recovery() {
+    for algorithm in BOTH {
+        let mut link = Bottleneck::new(algorithm, RATE, 4 * BDP, RTT);
+        reach(&mut link, State::Cruise);
+        link.run(RTT);
+        let window = link.congestion.window;
+        let low = link.congestion.in_flight + MTU;
+        link.congestion.on_congestion(link.now, link.now);
+        assert!(link.congestion.window == if algorithm == Algorithm::Bbr2 { low } else { window });
+        link.run(RTT / 2);
+        assert!((link.congestion.window < BDP * 3 / 2) == (algorithm == Algorithm::Bbr2));
+        link.run(RTT);
+        assert!(link.congestion.window == window);
+
+        let low = link.congestion.in_flight + MTU;
+        link.congestion.on_persistent();
+        assert!(link.congestion.window == low);
+        link.run(2 * RTT);
+        assert!(link.congestion.window == window);
+
+        let mut fresh = Congestion::new(algorithm, MTU);
+        fresh.on_persistent();
+        assert!(fresh.window == 2 * MTU);
+    }
+}
+
+// Persistent congestion leaves two datagrams, also after the ACK that shows it, whatever that ACK is for and whether
+// or not a recovery period has already begun. The window comes back with a packet that was sent afterwards.
+fn test_persistent_congestion() {
+    for algorithm in BOTH {
+        for (began, probing) in [(false, false), (true, false), (false, true)] {
+            let mut link = Bottleneck::new(algorithm, RATE, 4 * BDP, RTT);
+            reach(&mut link, State::Cruise);
+            if probing {
+                // The outage begins shortly before the end of ProbeRTT.
+                reach(&mut link, State::ProbeRtt);
+                link.run(150_000);
+            }
+            let mut congestion = link.congestion;
+            congestion.forget(congestion.in_flight);
+            let mut rtt = Rtt::new(100_000);
+            rtt.update(RTT, 0);
+            let start = link.now;
+            let lost = [send(&mut congestion, start), send(&mut congestion, start + SECOND)];
+            if began {
+                congestion.on_congestion(start, start + SECOND);
+            }
+            let sent = start + SECOND + 1;
+            let arrived: Vec<Sent<u64>> = (0..10).map(|_| send(&mut congestion, sent)).collect();
+            let late = send(&mut congestion, sent);
+            // In the order of the engine.
+            let now = sent + RTT;
+            for packet in &arrived {
+                congestion.on_acked(packet, true);
+            }
+            for packet in &lost {
+                congestion.on_lost(packet, now);
+                congestion.on_congestion(packet.time, now);
+            }
+            congestion.on_persistent();
+            assert!(congestion.window == 2 * MTU);
+            if probing {
+                // Without an ACK, the next packet ends ProbeRTT.
+                let mut silent = congestion.clone();
+                silent.forget(silent.in_flight);
+                send(&mut silent, now);
+                assert!(model(&silent).state == State::Cruise && silent.window == 2 * MTU);
+            }
+            congestion.on_ack(now, &rtt);
+            assert!(congestion.window == 2 * MTU);
+            // One that left before does not end it.
+            congestion.on_acked(&late, true);
+            congestion.on_ack(now + 1, &rtt);
+            assert!(congestion.window <= 4 * MTU);
+            let next = send(&mut congestion, now + 2);
+            congestion.on_acked(&next, true);
+            congestion.on_ack(now + 2 + RTT, &rtt);
+            assert!(congestion.window >= 10 * MTU);
+        }
+    }
+}
+
+// RFC 9002 section 5.2: after persistent congestion the way may be another, and a longer one needs a larger window.
+fn test_longer_way() {
+    for algorithm in BOTH {
+        let mut link = Bottleneck::new(algorithm, RATE, 4 * BDP, RTT);
+        reach(&mut link, State::Cruise);
+        link.unsent = 0;
+        link.run(SECOND);
+        link.rtt = 10 * RTT;
+        link.congestion.on_persistent();
+        link.unsent = NONE;
+        link.run(3 * SECOND);
+        let before = link.delivered;
+        link.run(SECOND);
+        assert!(link.delivered - before > RATE * 80 / 100);
+    }
+}
+
+fn send(congestion: &mut Congestion, now: u64) -> Sent<u64> {
+    Sent { pn: now, time: now, bytes: MTU, eliciting: true, stamp: congestion.on_sent(MTU, now), payload: 0 }
+}
+
+// Section 5.3.4.3: the round trip is that of the newest packet of the ACK. The last sample of the engine may be older,
+// because it only takes one when the largest number is new, and a low one would keep ProbeRTT away.
+fn test_old_sample() {
+    for algorithm in BOTH {
+        let mut congestion = Congestion::new(algorithm, MTU);
+        let mut rtt = Rtt::new(100_000);
+        rtt.update(RTT / 2, 0);
+        let mut now = SECOND;
+        while model(&congestion).state != State::ProbeRtt {
+            assert!(now < 13 * SECOND);
+            let packet = send(&mut congestion, now);
+            now += RTT;
+            congestion.on_acked(&packet, true);
+            congestion.on_ack(now, &rtt);
+            assert!(model(&congestion).min_rtt == RTT);
+        }
+    }
+}
+
+// The ACK of one packet.
+fn arrive(congestion: &mut Congestion, packet: &Sent<u64>, now: u64) {
+    congestion.on_acked(packet, true);
+    let mut rtt = Rtt::new(100_000);
+    rtt.update(now - packet.time, 0);
+    congestion.on_ack(now, &rtt);
+}
+
+fn lose(congestion: &mut Congestion, packet: &Sent<u64>, now: u64) {
+    congestion.on_lost(packet, now);
+    congestion.on_congestion(packet.time, now);
+}
+
+// Section 5.3.2: version 3 leaves Drain after three rounds, even if the link has become so slow that the queue does
+// not get shorter. Version 2 waits for it.
+fn test_slow_drain() {
+    for algorithm in BOTH {
+        let mut link = Bottleneck::new(algorithm, RATE, 4 * BDP, RTT);
+        reach(&mut link, State::Drain);
+        link.rate = RATE / 4;
+        let round = model(&link.congestion).round_count;
+        while state(&link) == State::Drain && model(&link.congestion).round_count < round + 6 {
+            link.step(link.now + SECOND);
+        }
+        let rounds = model(&link.congestion).round_count - round;
+        assert!(rounds == if algorithm == Algorithm::Bbr3 { 4 } else { 6 });
+    }
+}
+
+// Section 5.3.1.3: version 3 counts lost packets and version 2 gaps. The limit that version 3 sets is no lower than
+// what the path holds, even if the round of the losses was a small one.
+fn test_what_ends_startup() {
+    for algorithm in BOTH {
+        // 8 packets in one gap, or 3 packets with others between them.
+        for (step, count) in [(1, 8), (2, 3)] {
+            let mut congestion = Congestion::new(algorithm, MTU);
+            // 50 datagrams in a round trip, then 30.
+            let mut now = SECOND;
+            let first: Vec<Sent<u64>> = (0..50).map(|n| send(&mut congestion, now + n)).collect();
+            now += RTT + 50;
+            for packet in &first {
+                arrive(&mut congestion, packet, now);
+            }
+            let second: Vec<Sent<u64>> = (0..30).map(|n| send(&mut congestion, now + n)).collect();
+            now += RTT + 50;
+            for packet in &second[..5] {
+                arrive(&mut congestion, packet, now);
+            }
+            // The round of the losses begins with the first one.
+            lose(&mut congestion, &second[10], now);
+            let next = send(&mut congestion, now);
+            for n in 1..count {
+                lose(&mut congestion, &second[10 + n * step], now);
+            }
+            arrive(&mut congestion, &next, now + RTT);
+            let bbr = model(&congestion);
+            assert!((bbr.state == State::Startup) == ((algorithm == Algorithm::Bbr3) == (step == 2)));
+            if algorithm == Algorithm::Bbr3 && step == 1 {
+                assert!(near(bbr.inflight_longterm, 50 * MTU, 1));
+            }
+        }
+    }
+}
+
+// Section 5.5.10.2: while the application limits what is sent, losses end the search but set no limit.
+fn test_loss_of_a_limited_application() {
+    for algorithm in BOTH {
+        let mut link = Bottleneck::new(algorithm, RATE, 4 * BDP, RTT);
+        reach(&mut link, State::Up);
+        link.unsent = 0;
+        link.run(RTT / 4);
+        link.lose_one_in = 2;
+        while state(&link) == State::Up {
+            link.unsent = 2;
+            link.run(5_000);
+        }
+        assert!(link.lost > 0 && model(&link.congestion).inflight_longterm == NONE);
+    }
+}
+
+// Section 5.5.5: a cycle at whose end the application limits what is sent does not push out the one before.
+fn test_limited_cycle() {
+    for algorithm in BOTH {
+        let mut link = Bottleneck::new(algorithm, RATE, 8 * BDP, RTT);
+        reach(&mut link, State::Down);
+        link.run(8 * RTT);
+        link.rate = RATE / 2;
+        reach(&mut link, State::Down);
+        // At the end of the next one, only the cycle before still knows the old rate.
+        reach(&mut link, State::Down);
+        link.unsent = 0;
+        link.run(4 * RTT);
+        for _ in 0..20 {
+            link.unsent = 1;
+            link.run(10_000);
+        }
+        assert!(near(model(&link.congestion).bw, RATE, 5));
+    }
+}
+
+// Sections 5.3.3.9 and 5.5.10.2: version 2 also ends the search when the newest packet of an ACK shows too many losses
+// that were not too many for the lost packet itself.
+fn test_loss_seen_by_an_ack() {
+    for algorithm in BOTH {
+        let mut link = Bottleneck::new(algorithm, RATE, 4 * BDP, RTT);
+        reach(&mut link, State::Up);
+        let mut congestion = link.congestion;
+        congestion.forget(congestion.in_flight);
+        let sent: Vec<Sent<u64>> = (0..52).map(|n| send(&mut congestion, link.now + n)).collect();
+        let now = link.now + RTT + 100;
+        for packet in &sent[..40] {
+            arrive(&mut congestion, packet, now);
+        }
+        let next = send(&mut congestion, now);
+        lose(&mut congestion, &sent[51], now);
+        assert!(model(&congestion).state == State::Up);
+        arrive(&mut congestion, &next, now + RTT);
+        let bbr = model(&congestion);
+        assert!((bbr.state == State::Up) == (algorithm == Algorithm::Bbr3));
+        assert!((bbr.inflight_longterm == NONE) == (algorithm == Algorithm::Bbr3));
+    }
+}
+
+// Section 5.5.10.3: a round of losses begins with its first loss. Version 2 goes on with the round under way.
+fn test_round_of_losses() {
+    for algorithm in BOTH {
+        let mut link = Bottleneck::new(algorithm, RATE, 4 * BDP, RTT);
+        reach(&mut link, State::Cruise);
+        let mut congestion = link.congestion;
+        let now = link.now;
+        let old = send(&mut congestion, now);
+        let start = send(&mut congestion, now);
+        arrive(&mut congestion, &start, now + RTT);
+        let sent: Vec<Sent<u64>> = (0..3).map(|n| send(&mut congestion, now + RTT + n)).collect();
+        arrive(&mut congestion, &old, now + RTT + 3);
+        lose(&mut congestion, &sent[0], now + RTT + 4);
+        let next = send(&mut congestion, now + RTT + 5);
+        arrive(&mut congestion, &sent[1], now + 2 * RTT);
+        assert!((model(&congestion).bw_shortterm == NONE) == (algorithm == Algorithm::Bbr3));
+        lose(&mut congestion, &sent[2], now + 2 * RTT + 1);
+        arrive(&mut congestion, &next, now + 2 * RTT + 5);
+        assert!(model(&congestion).bw_shortterm != NONE);
+    }
+}
+
+// Section 5.5.10.2: the limit is at least 70% of what the path holds, however little was in flight when it lost.
+fn test_least_limit() {
+    for algorithm in BOTH {
+        let mut link = Bottleneck::new(algorithm, RATE, 4 * BDP, RTT);
+        reach(&mut link, State::Up);
+        let mut congestion = link.congestion;
+        congestion.forget(congestion.in_flight);
+        let packet = send(&mut congestion, link.now);
+        lose(&mut congestion, &packet, link.now + RTT);
+        assert!(near(model(&congestion).inflight_longterm, BDP * 7 / 10, 5));
+    }
+}
+
+// Section 5.3.4.3: what is sent in ProbeRTT counts as limited, as its low rate says nothing about the path.
+fn test_probe_rtt_is_limited() {
+    for algorithm in BOTH {
+        let mut link = Bottleneck::new(algorithm, RATE, 4 * BDP, RTT);
+        reach(&mut link, State::Cruise);
+        assert!(!link.congestion.clone().on_sent(MTU, link.now).limited);
+        reach(&mut link, State::ProbeRtt);
+        assert!(link.congestion.on_sent(MTU, link.now).limited);
+    }
+}
+
+// An ACK that only repeats what is known changes nothing, in no state and at no time.
+fn test_repeated_ack() {
+    for algorithm in BOTH {
+        let mut link = Bottleneck::new(algorithm, RATE, BDP / 4, RTT);
+        let mut rtt = Rtt::new(100_000);
+        rtt.update(RTT, 0);
+        while link.now < 15 * SECOND {
+            link.step(link.now + SECOND);
+            let before = link.congestion.clone();
+            link.congestion.on_ack(link.now, &rtt);
+            link.congestion.on_ack(link.now + 20 * SECOND, &rtt);
+            assert!(link.congestion == before);
+        }
+    }
+}
+
+// Whatever happens, nothing overflows, and a datagram can still be sent some day.
+fn test_extremes() {
+    let mut seed: u64 = 7;
+    let mut next = |limit: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % limit
+    };
+    for run in 0..200 {
+        for algorithm in BOTH {
+            let mut congestion = Congestion::new(algorithm, MTU);
+            let mut rtt = Rtt::new(100_000);
+            let mut now = 0;
+            let mut sent: Vec<Sent<u64>> = Vec::new();
+            let largest = [1_500, 1 << 32, u64::MAX][run % 3];
+            for pn in 0..300 {
+                now += [0, 1, next(50_000), next(1 << 33) << next(20)][next(4) as usize];
+                let bytes = [0, MTU, next(MTU), next(largest)][next(4) as usize];
+                let stamp = congestion.on_sent(bytes, now);
+                sent.push(Sent { pn, time: now, bytes, eliciting: true, stamp, payload: 0 });
+                let index = next(sent.len() as u64) as usize;
+                match next(8) {
+                    0 | 1 | 2 => {
+                        let packet = sent.remove(index);
+                        rtt.update(now - packet.time, 0);
+                        congestion.on_acked(&packet, true);
+                        congestion.on_ack(now, &rtt);
+                    }
+                    3 => {
+                        let packet = sent.remove(index);
+                        congestion.on_lost(&packet, now);
+                        congestion.on_congestion(packet.time, now);
+                    }
+                    4 => congestion.idle(),
+                    5 => {
+                        if next(10) == 0 {
+                            congestion.on_persistent();
+                        }
+                    }
+                    6 => congestion.forget(sent.remove(index).bytes),
+                    _ => {}
+                }
+                assert!(congestion.window >= 2 * MTU);
+                assert!(congestion.pace(rtt.smoothed) >= MTU && congestion.pace(0) >= MTU);
+            }
+        }
+    }
+}
+
+fn main() {
+    test_startup();
+    test_cycle();
+    test_wait();
+    test_changed_rate();
+    test_random_loss();
+    test_loss_in_startup();
+    test_longterm();
+    test_shortterm();
+    test_probe_rtt();
+    test_grown_round_trip();
+    test_receive_window();
+    test_slow_application();
+    test_idle();
+    test_gathered_acks();
+    test_recovery();
+    test_persistent_congestion();
+    test_longer_way();
+    test_old_sample();
+    test_slow_drain();
+    test_what_ends_startup();
+    test_loss_of_a_limited_application();
+    test_limited_cycle();
+    test_loss_seen_by_an_ack();
+    test_round_of_losses();
+    test_least_limit();
+    test_probe_rtt_is_limited();
+    test_repeated_ack();
+    test_extremes();
+    println!("bbr ok");
+}

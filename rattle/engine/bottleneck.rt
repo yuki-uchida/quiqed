@@ -1,0 +1,153 @@
+#![dialect(Rust)]
+// A path in memory, to test and to trace the congestion control: a link that lets `rate` bytes per second through,
+// a queue of `queue` bytes before it, and a round trip of `rtt` besides.
+use std::collections::VecDeque;
+
+use super::ranges::RangeSet;
+use super::recovery::{persistent_congestion, Algorithm, Congestion, Pacer, Rtt, Sent, SentPackets};
+
+const MTU: u64 = 1_200;
+
+pub struct Bottleneck {
+    pub rate: u64,
+    pub queue: u64,
+    pub rtt: u64,
+    // One packet in so many is lost besides those that find the queue full, 0 for none.
+    pub lose_one_in: u64,
+    // Everything that is sent gets lost.
+    pub silent: bool,
+    // ACKs arrive only at multiples of this time, one for all packets until then.
+    pub gather: u64,
+    // How many datagrams the application still has to send.
+    pub unsent: u64,
+    // How much the receiver allows in flight.
+    pub limit: u64,
+    pub now: u64,
+    pub congestion: Congestion,
+    pub delivered: u64,
+    pub lost: u64,
+    // How often there was persistent congestion.
+    pub collapses: u64,
+    // The longest wait in the queue since it was last set to 0.
+    pub waited: u64,
+    pub estimate: Rtt,
+    pacer: Pacer,
+    sent: SentPackets<u64>,
+    // When the link is free again, and which packets are acknowledged when.
+    free_at: u64,
+    answers: VecDeque<(u64, u64)>,
+}
+
+impl Bottleneck {
+    pub fn new(algorithm: Algorithm, rate: u64, queue: u64, rtt: u64) -> Self {
+        Self {
+            rate,
+            queue,
+            rtt,
+            lose_one_in: 0,
+            silent: false,
+            gather: 1,
+            unsent: u64::MAX,
+            limit: u64::MAX,
+            now: 1_000_000,
+            congestion: Congestion::new(algorithm, MTU),
+            delivered: 0,
+            lost: 0,
+            collapses: 0,
+            waited: 0,
+            estimate: Rtt::new(100_000),
+            pacer: Pacer::new(MTU),
+            sent: SentPackets::new(3),
+            free_at: 0,
+            answers: VecDeque::new(),
+        }
+    }
+
+    // Until the next ACK or `end`, whichever comes first.
+    pub fn step(&mut self, end: u64) {
+        let mut next = end;
+        loop {
+            let smoothed = self.estimate.smoothed;
+            let pace = self.congestion.pace(smoothed);
+            if self.congestion.available() < MTU || self.congestion.in_flight + MTU > self.limit {
+                break;
+            }
+            if self.unsent == 0 {
+                self.congestion.idle();
+                break;
+            }
+            if self.pacer.credit(self.now, pace, smoothed) < MTU {
+                next = next.min(self.pacer.ready_at(pace, smoothed).max(self.now + 1));
+                break;
+            }
+            self.send();
+        }
+        if let Some((at, _)) = self.answers.front() {
+            next = next.min(*at);
+        } else if self.unsent > 0 && self.congestion.available() < MTU {
+            // Everything was lost: a probe.
+            self.now += self.estimate.pto(0);
+            self.send();
+            return;
+        }
+        if let Some(at) = self.sent.loss_time() {
+            next = next.min(at.max(self.now));
+        }
+        self.now = next;
+        let mut ranges = RangeSet::new();
+        while let Some((at, pn)) = self.answers.front() {
+            if *at > self.now {
+                break;
+            }
+            ranges.insert(*pn, *pn + 1);
+            self.answers.pop_front();
+        }
+        let acked = self.sent.ack(&ranges).unwrap_or(Vec::new());
+        if let Some(newest) = acked.last() {
+            self.estimate.update(self.now - newest.time, 0);
+        }
+        for packet in &acked {
+            self.delivered += packet.bytes;
+            self.congestion.on_acked(packet, true);
+        }
+        let mut lost: Vec<(u64, u64, bool)> = Vec::new();
+        for packet in self.sent.detect_lost(self.now, &self.estimate) {
+            lost.push((packet.pn, packet.time, true));
+            self.lost += packet.bytes;
+            self.congestion.on_lost(&packet, self.now);
+            self.congestion.on_congestion(packet.time, self.now);
+        }
+        if persistent_congestion(&lost, Some(0), self.estimate.pto(0).saturating_mul(3)) {
+            self.collapses += 1;
+            self.congestion.on_persistent();
+        }
+        if !acked.is_empty() {
+            self.congestion.on_ack(self.now, &self.estimate);
+        }
+    }
+
+    pub fn run(&mut self, time: u64) {
+        let end = self.now + time;
+        while self.now < end {
+            self.step(end);
+        }
+    }
+
+    fn send(&mut self) {
+        self.unsent -= 1;
+        let pn = self.sent.next_pn().unwrap_or(0);
+        let smoothed = self.estimate.smoothed;
+        let stamp = self.congestion.on_sent(MTU, self.now);
+        self.pacer.on_sent(MTU, self.now, self.congestion.pace(smoothed), smoothed);
+        self.sent.record(Sent { pn, time: self.now, bytes: MTU, eliciting: true, stamp, payload: 0 });
+        let wait = self.free_at.saturating_sub(self.now);
+        // Spread by a prime, so that no phase of an algorithm meets the same losses again and again.
+        let dropped = self.lose_one_in > 0 && pn * 7_919 % 10_007 % self.lose_one_in == 0;
+        if self.silent || dropped || wait * self.rate / 1_000_000 > self.queue {
+            return;
+        }
+        self.waited = self.waited.max(wait);
+        self.free_at = self.now + wait + MTU * 1_000_000 / self.rate;
+        self.answers.push_back(((self.free_at + self.rtt + self.gather - 1) / self.gather * self.gather, pn));
+    }
+}

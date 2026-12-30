@@ -1,0 +1,806 @@
+namespace quiqed.engine.bbr
+
+// BBR version 3, draft-ietf-ccwg-bbr-07, and version 2, draft-cardwell-iccrg-bbr-congestion-control-02. Sections and
+// names in brackets are those of version 3. docs/design.md lists where the versions differ and what is left out.
+// Times are microseconds, rates bytes per second, gains percent.
+
+// A limit that is not set.
+const INFINITY: u64 = std.u64.MAX
+const STARTUP_GAIN: u64 = 277
+const LOSS_THRESHOLD: u64 = 2
+const BETA: u64 = 70
+const HEADROOM: u64 = 15
+const PACING_MARGIN: u64 = 1
+const MIN_RTT_WINDOW: u64 = 10_000_000
+// Version 2 looks for a lower round trip more often than it forgets the lowest.
+const PROBE_RTT_INTERVAL: u64 = 5_000_000
+const PROBE_RTT_TIME: u64 = 200_000
+// Rounds for which the most that came at once is remembered. The length of `extra_rounds`.
+const EXTRA_ROUNDS: u64 = 10
+
+@derive(Copy, Eq, Show)
+pub enum Version {
+    Two
+    Three
+}
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Startup
+    Drain
+    // The four parts of ProbeBW.
+    Down
+    Cruise
+    Refill
+    Up
+    ProbeRtt
+}
+
+// The path as it is now, C in the draft. The algorithm changes only the window.
+pub struct Path {
+    pub now: u64
+    pub window: u64
+    pub in_flight: u64
+    pub mtu: u64
+    pub initial_window: u64
+}
+
+// What an ACK says, RS in the draft.
+pub struct Ack {
+    // Of the newest packet that it is for.
+    pub stamp: quiqed.engine.rate.Stamp
+    pub rtt: u64
+    // Whether that packet was sent before the start of the current recovery period.
+    pub recovers: bool
+    // 0 if there is no measurement.
+    pub rate: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Bbr {
+    version: Version
+    pub state: State
+    pub pacing_rate: u64
+    // Rounds, section 5.5.1.
+    pub round_count: u64
+    round_start: bool
+    next_round: u64
+    // Of the bytes delivered, how many the ACKs before have counted.
+    counted: u64
+    // The highest rate of the ProbeBW cycle before and of this one, section 5.5.3.
+    bw_samples: [u64; 2]
+    max_bw: u64
+    pub bw: u64
+    pub min_rtt: u64
+    min_rtt_at: u64
+    // For ProbeRTT, section 5.3.4. Only version 2 has a lowest round trip of its own for it.
+    probe_rtt_min: u64
+    probe_rtt_min_at: u64
+    probe_rtt_due: bool
+    probe_rtt_window: u64
+    probe_rtt_until: Option<u64>
+    probe_rtt_round_done: bool
+    idle_restart: bool
+    // What comes beyond the rate because ACKs are gathered on their way, section 5.5.9.
+    extra_since: u64
+    extra_delivered: u64
+    extra_rounds: [u64; 10]
+    extra_acked: u64
+    // Whether faster sending still brings more, section 5.3.1.2.
+    pub full_bw_reached: bool
+    full_bw_now: bool
+    full_bw: u64
+    full_bw_count: u64
+    // Losses, section 5.5.10.
+    pub bw_shortterm: u64
+    pub inflight_shortterm: u64
+    pub inflight_longterm: u64
+    bw_latest: u64
+    inflight_latest: u64
+    loss_round: u64
+    loss_round_start: bool
+    loss_in_round: bool
+    loss_events: u64
+    last_lost: Option<u64>
+    recovering: bool
+    prior_window: u64
+    // The bytes delivered at the last persistent congestion.
+    collapsed_at: u64
+    // The search for more bandwidth, section 5.3.3.
+    cycle_at: u64
+    probe_wait: u64
+    drain_round: u64
+    rounds_since_probe: u64
+    probe_stopping: bool
+    check_probe_loss: bool
+    probe_too_high: bool
+    probe_precautionary: bool
+    up_rounds: u64
+    up_acked: u64
+    up_acked_per_step: u64
+    // The bytes delivered when the window was last full.
+    full_at: Option<u64>
+}
+
+priv fn percent(value: u64, gain: u64) -> u64 {
+    value.saturating_mul(gain) / 100
+}
+
+priv fn least_window(mtu: u64) -> u64 {
+    mtu.saturating_mul(4)
+}
+
+priv fn too_much_lost(lost: u64, in_flight: u64) -> bool {
+    lost > percent(in_flight, LOSS_THRESHOLD)
+}
+
+pub fn Bbr.new(version: Version, initial_window: u64) -> Bbr {
+    Bbr {
+        version,
+        state: .Startup,
+        // Until a round trip is known, as if it took 1 ms (section 5.6.2).
+        pacing_rate: quiqed.engine.bbr1.per_second(percent(initial_window, STARTUP_GAIN), 1_000),
+        round_count: 0,
+        round_start: false,
+        next_round: 0,
+        counted: 0,
+        bw_samples: [0; 2],
+        max_bw: 0,
+        bw: 0,
+        min_rtt: INFINITY,
+        min_rtt_at: 0,
+        probe_rtt_min: INFINITY,
+        probe_rtt_min_at: 0,
+        probe_rtt_due: false,
+        probe_rtt_window: INFINITY,
+        probe_rtt_until: .None,
+        probe_rtt_round_done: false,
+        idle_restart: false,
+        extra_since: 0,
+        extra_delivered: 0,
+        extra_rounds: [0; 10],
+        extra_acked: 0,
+        full_bw_reached: false,
+        full_bw_now: false,
+        full_bw: 0,
+        full_bw_count: 0,
+        bw_shortterm: INFINITY,
+        inflight_shortterm: INFINITY,
+        inflight_longterm: INFINITY,
+        bw_latest: 0,
+        inflight_latest: 0,
+        loss_round: 0,
+        loss_round_start: false,
+        loss_in_round: false,
+        loss_events: 0,
+        last_lost: .None,
+        recovering: false,
+        prior_window: 0,
+        collapsed_at: 0,
+        cycle_at: 0,
+        probe_wait: 0,
+        drain_round: 0,
+        rounds_since_probe: 0,
+        probe_stopping: false,
+        check_probe_loss: false,
+        probe_too_high: false,
+        probe_precautionary: false,
+        up_rounds: 0,
+        up_acked: 0,
+        up_acked_per_step: INFINITY,
+        full_at: .None,
+    }
+}
+
+// What the pacer spreads over a round trip. It sends 5/4 of that, so this is 4/5 of what the rate gives, but
+// at least a datagram: a rate near 0 would stop the path for good.
+pub fn Bbr.pace(b: Bbr, rtt: u64, mtu: u64) -> u64 {
+    std.num.max(b.pacing_rate.saturating_mul(rtt) / 1_250_000, mtu)
+}
+
+// The packet with this stamp has left (HandleRestartFromIdle, section 5.4.1).
+pub fn Bbr.on_sent(mut b: Bbr, bytes: u64, stamp: quiqed.engine.rate.Stamp, mut path: Path, rate: quiqed.engine.rate.Rate) {
+    if stamp.in_flight == bytes && stamp.limited {
+        b.idle_restart = true
+        b.extra_since = path.now
+        if b.probes_bw() {
+            b.set_pacing_rate(100)
+        } else if b.state == .ProbeRtt {
+            b.check_probe_rtt_done(mut path, rate)
+        }
+    }
+    if path.in_flight.saturating_add(path.mtu) > path.window {
+        b.full_at = .Some(rate.delivered)
+    }
+}
+
+// UpdateOnACK, section 5.2.3.
+pub fn Bbr.on_ack(mut b: Bbr, ack: Ack, mut path: Path, mut rate: quiqed.engine.rate.Rate) {
+    let acked = rate.delivered - b.counted
+    b.counted = rate.delivered
+    if b.min_rtt == INFINITY {
+        b.pacing_rate = quiqed.engine.bbr1.per_second(percent(path.initial_window, STARTUP_GAIN), ack.rtt)
+    }
+    if b.recovering && !ack.recovers && ack.stamp.delivered >= b.collapsed_at {
+        b.recovering = false
+        path.window = std.num.max(path.window, b.prior_window)
+    }
+    b.update_latest_delivery(ack, rate)
+    b.update_max_bw(ack, rate)
+    if b.loss_round_start {
+        b.adapt_shortterm(path)
+    }
+    b.update_extra_acked(acked, path)
+    b.check_full_bw(ack)
+    b.check_startup_done(ack, path, rate)
+    b.check_drain_done(path, rate)
+    if b.full_bw_reached && !b.adapt_longterm(acked, ack, path, rate) {
+        b.update_phase(acked, ack, path, rate)
+    }
+    b.update_min_rtt(ack.rtt, path)
+    b.check_probe_rtt(mut path, mut rate)
+    if b.loss_round_start {
+        b.bw_latest = ack.rate
+        b.inflight_latest = rate.delivered - ack.stamp.delivered
+        b.loss_events = 0
+    }
+    b.bw = std.num.min(b.max_bw, b.bw_shortterm)
+    b.set_pacing_rate(b.pacing_gain())
+    // The ACK that shows persistent congestion widens nothing.
+    if rate.delivered > b.collapsed_at {
+        b.set_window(acked, mut path, rate)
+    }
+}
+
+// HandleLostPacket and NoteLoss, section 5.5.10.2. `rate` has counted the packet.
+pub fn Bbr.on_lost<T>(mut b: Bbr, packet: quiqed.engine.recovery.Sent<T>, mut path: Path, rate: quiqed.engine.rate.Rate) {
+    let three = b.version == .Three
+    // The round starts with its first loss. In version 2 only Startup, which wants to see one whole round.
+    if !b.loss_in_round && (three || b.state == .Startup) {
+        b.loss_round = rate.delivered
+    }
+    b.loss_in_round = true
+    // Version 2 counts gaps, not packets.
+    let goes_on = match b.last_lost {
+        .Some(last) => last + 1 == packet.pn,
+        .None => false,
+    }
+    if three || !goes_on {
+        b.loss_events += 1
+    }
+    b.last_lost = .Some(packet.pn)
+    if !three && b.recovering {
+        path.window = std.num.max(path.window.saturating_sub(packet.bytes), path.mtu.saturating_mul(2))
+    }
+    if !b.check_probe_loss {
+        return
+    }
+    let lost = rate.lost.saturating_sub(packet.stamp.lost)
+    if too_much_lost(lost, packet.stamp.in_flight) {
+        // InflightAtLoss: what was in flight when the loss passed the threshold, within this packet.
+        let before = packet.stamp.in_flight.saturating_sub(packet.bytes)
+        let lost_before = lost.saturating_sub(packet.bytes)
+        let allowed = before.saturating_mul(LOSS_THRESHOLD)
+        let prefix = allowed.saturating_sub(lost_before.saturating_mul(100)) / (100 - LOSS_THRESHOLD)
+        b.inflight_too_high(before.saturating_add(prefix), packet.stamp.limited, path, rate)
+        // In version 2 the loss that ends the search still counts for what follows.
+        if !three {
+            b.loss_in_round = true
+        }
+    }
+}
+
+// OnEnterFastRecovery, section 5.6.4.4. Version 2 sends only as much as arrives until recovery ends.
+pub fn Bbr.on_congestion(mut b: Bbr, mut path: Path, rate: quiqed.engine.rate.Rate) {
+    b.save_window(path)
+    b.recovering = true
+    if b.version == .Two {
+        let acked = rate.delivered - b.counted
+        path.window = std.num.max(path.in_flight.saturating_add(std.num.max(acked, path.mtu)), path.mtu.saturating_mul(2))
+    }
+}
+
+// OnEnterRTO, section 5.6.4.4, but not below the smallest window of RFC 9002.
+pub fn Bbr.on_persistent(mut b: Bbr, mut path: Path, rate: quiqed.engine.rate.Rate) {
+    b.save_window(path)
+    b.recovering = true
+    b.collapsed_at = rate.delivered
+    // The route may have changed, RFC 9002 section 5.2.
+    b.min_rtt = INFINITY
+    b.probe_rtt_min = INFINITY
+    path.window = std.num.max(path.in_flight.saturating_add(path.mtu), path.mtu.saturating_mul(2))
+}
+
+priv fn Bbr.probes_bw(b: Bbr) -> bool {
+    b.state == .Down || b.state == .Cruise || b.state == .Refill || b.state == .Up
+}
+
+// The gains of the table in section 5.6.1.
+priv fn Bbr.pacing_gain(b: Bbr) -> u64 {
+    match b.state {
+        .Startup => STARTUP_GAIN,
+        .Drain => 50,
+        .Down => 90,
+        .Cruise | .Refill | .ProbeRtt => 100,
+        .Up => 125,
+    }
+}
+
+priv fn Bbr.window_gain(b: Bbr) -> u64 {
+    match b.state {
+        .ProbeRtt => 50,
+        .Up if b.version == .Three => 225,
+        _ => 200,
+    }
+}
+
+priv fn Bbr.start_round(mut b: Bbr, rate: quiqed.engine.rate.Rate) {
+    b.next_round = rate.delivered
+}
+
+// UpdateLatestDeliverySignals, section 5.5.10.3.
+priv fn Bbr.update_latest_delivery(mut b: Bbr, ack: Ack, rate: quiqed.engine.rate.Rate) {
+    b.bw_latest = std.num.max(b.bw_latest, ack.rate)
+    b.inflight_latest = std.num.max(b.inflight_latest, rate.delivered - ack.stamp.delivered)
+    b.loss_round_start = ack.stamp.delivered >= b.loss_round
+    if b.loss_round_start {
+        b.loss_round = rate.delivered
+    }
+}
+
+// UpdateRound and UpdateMaxBw, sections 5.5.1 and 5.5.5.
+priv fn Bbr.update_max_bw(mut b: Bbr, ack: Ack, rate: quiqed.engine.rate.Rate) {
+    b.round_start = ack.stamp.delivered >= b.next_round
+    if b.round_start {
+        b.start_round(rate)
+        b.round_count += 1
+        b.rounds_since_probe += 1
+    }
+    if ack.rate > 0 && (ack.rate >= b.max_bw || !ack.stamp.limited) {
+        b.bw_samples[1] = std.num.max(b.bw_samples[1], ack.rate)
+        b.max_bw = std.num.max(b.bw_samples[0], b.bw_samples[1])
+    }
+}
+
+// AdaptLowerBoundsFromCongestion, section 5.5.10.3, at the end of each round.
+priv fn Bbr.adapt_shortterm(mut b: Bbr, path: Path) {
+    let probing = b.state == .Startup || b.state == .Refill || b.state == .Up
+    if b.loss_in_round && !probing {
+        if b.bw_shortterm == INFINITY {
+            b.bw_shortterm = b.max_bw
+        }
+        if b.inflight_shortterm == INFINITY {
+            b.inflight_shortterm = path.window
+        }
+        b.bw_shortterm = std.num.max(b.bw_latest, percent(b.bw_shortterm, BETA))
+        b.inflight_shortterm = std.num.max(b.inflight_latest, percent(b.inflight_shortterm, BETA))
+    }
+    b.loss_in_round = false
+}
+
+// UpdateACKAggregation, section 5.5.9.
+priv fn Bbr.update_extra_acked(mut b: Bbr, acked: u64, path: Path) {
+    let time = path.now.saturating_sub(b.extra_since)
+    let expected = b.bw.saturating_mul(time) / 1_000_000
+    if b.extra_delivered <= expected {
+        b.extra_delivered = 0
+        b.extra_since = path.now
+        expected = 0
+    }
+    b.extra_delivered = b.extra_delivered.saturating_add(acked)
+    let extra = std.num.min(b.extra_delivered.saturating_sub(expected), path.window)
+    let round = b.round_count % EXTRA_ROUNDS
+    if b.round_start {
+        b.extra_rounds[round] = 0
+    }
+    b.extra_rounds[round] = std.num.max(b.extra_rounds[round], extra)
+    b.extra_acked = b.extra_rounds[round]
+    // In Startup, version 3 remembers one round.
+    if b.full_bw_reached || b.version == .Two {
+        for extra in b.extra_rounds {
+            b.extra_acked = std.num.max(b.extra_acked, extra)
+        }
+    }
+}
+
+// CheckFullBWReached, section 5.3.1.2.
+priv fn Bbr.check_full_bw(mut b: Bbr, ack: Ack) {
+    if b.full_bw_now || !b.round_start || ack.stamp.limited {
+        return
+    }
+    let bw = match b.version {
+        .Two => b.max_bw,
+        .Three => ack.rate,
+    }
+    if bw >= percent(b.full_bw, 125) {
+        b.reset_full_bw(bw)
+        return
+    }
+    b.full_bw_count += 1
+    if b.full_bw_count >= 3 {
+        b.full_bw_now = true
+        b.full_bw_reached = true
+    }
+}
+
+priv fn Bbr.reset_full_bw(mut b: Bbr, bw: u64) {
+    b.full_bw = bw
+    b.full_bw_count = 0
+    b.full_bw_now = false
+}
+
+// CheckStartupDone, section 5.3.1.
+priv fn Bbr.check_startup_done(mut b: Bbr, ack: Ack, path: Path, rate: quiqed.engine.rate.Rate) {
+    let events = match b.version {
+        .Two => 3,
+        .Three => 6,
+    }
+    let lost = rate.lost.saturating_sub(ack.stamp.lost)
+    if !b.full_bw_reached
+        && b.loss_round_start
+        && b.loss_events >= events
+        && too_much_lost(lost, ack.stamp.in_flight)
+    {
+        b.full_bw_reached = true
+        if b.version == .Three {
+            b.inflight_longterm = std.num.max(b.bdp(b.bw, 100, path), b.inflight_latest)
+        }
+    }
+    if b.state == .Startup && b.full_bw_reached {
+        b.state = .Drain
+        b.drain_round = b.round_count
+    }
+}
+
+// CheckDrainDone, section 5.3.2.
+priv fn Bbr.check_drain_done(mut b: Bbr, path: Path, rate: quiqed.engine.rate.Rate) {
+    if b.state != .Drain {
+        return
+    }
+    let late = b.version == .Three && b.round_count > b.drain_round + 3
+    if late || path.in_flight <= b.inflight(b.bw, 100, path) {
+        b.start_down(path, rate)
+    }
+}
+
+// UpdateProbeBWCyclePhase, section 5.3.3.9.
+priv fn Bbr.update_phase(mut b: Bbr, acked: u64, ack: Ack, path: Path, rate: quiqed.engine.rate.Rate) {
+    match b.state {
+        .Down | .Cruise => {
+            if b.time_to_probe(path) {
+                b.start_refill(rate)
+            } else if path.in_flight <= b.inflight_with_headroom(path)
+                && path.in_flight <= b.inflight(b.max_bw, 100, path)
+            {
+                b.state = .Cruise
+            }
+        }
+        .Refill => {
+            if b.round_start {
+                b.check_probe_loss = true
+                b.start_up(ack, path, rate)
+            }
+        }
+        .Up => {
+            if b.time_to_go_down(acked, ack, path) {
+                b.probe_too_high = false
+                b.start_down(path, rate)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn Bbr.start_down(mut b: Bbr, path: Path, rate: quiqed.engine.rate.Rate) {
+    b.loss_in_round = false
+    b.loss_events = 0
+    b.bw_latest = 0
+    b.inflight_latest = 0
+    b.up_acked_per_step = INFINITY
+    // PickProbeWait, section 5.3.3.8.3. Moment and bytes delivered differ between paths, but not between the
+    // two languages.
+    let random = path.now.wrapping_add(rate.delivered).wrapping_mul(6364136223846793005) >> 32
+    b.rounds_since_probe = random % 2
+    b.probe_wait = 2_000_000 + (random >> 1) % 1_000_000
+    b.cycle_at = path.now
+    b.probe_stopping = true
+    b.start_round(rate)
+    b.state = .Down
+}
+
+priv fn Bbr.start_refill(mut b: Bbr, rate: quiqed.engine.rate.Rate) {
+    b.reset_shortterm()
+    b.up_rounds = 0
+    b.up_acked = 0
+    b.probe_precautionary = false
+    b.probe_stopping = false
+    b.start_round(rate)
+    b.state = .Refill
+}
+
+priv fn Bbr.start_up(mut b: Bbr, ack: Ack, path: Path, rate: quiqed.engine.rate.Rate) {
+    b.start_round(rate)
+    match b.version {
+        .Two => b.cycle_at = path.now,
+        .Three => b.reset_full_bw(ack.rate),
+    }
+    b.state = .Up
+    b.raise_slope(path)
+}
+
+priv fn Bbr.reset_shortterm(mut b: Bbr) {
+    b.bw_shortterm = INFINITY
+    b.inflight_shortterm = INFINITY
+}
+
+// IsTimeToProbeBW, section 5.3.3.8.3. The bytes are counted in datagrams, and at least as many as the
+// smallest window has: with fewer, a path would do nothing but probe.
+priv fn Bbr.time_to_probe(b: Bbr, path: Path) -> bool {
+    let target = std.num.max(b.target_inflight(path), least_window(path.mtu)) / std.num.max(path.mtu, 1)
+    path.now > b.cycle_at.saturating_add(b.probe_wait) || b.rounds_since_probe >= std.num.min(target, 63)
+}
+
+// IsTimeToGoDown, section 5.3.3.9.
+priv fn Bbr.time_to_go_down(mut b: Bbr, acked: u64, ack: Ack, path: Path) -> bool {
+    if b.version == .Two {
+        return path.now > b.cycle_at.saturating_add(b.min_rtt)
+            && path.in_flight > b.inflight(b.max_bw, 125, path)
+    }
+    // Before this ACK, no whole datagram fitted below the limit any more.
+    let reached = path.in_flight.saturating_add(acked).saturating_add(path.mtu)
+    if b.probe_too_high && reached > b.inflight_longterm {
+        b.probe_precautionary = true
+        return true
+    }
+    if b.window_was_full(ack) && path.window >= b.inflight_longterm {
+        b.reset_full_bw(ack.rate)
+    }
+    b.full_bw_now
+}
+
+// C.is_cwnd_limited: whether the window was full at any time since the packet left that the ACK is for.
+priv fn Bbr.window_was_full(b: Bbr, ack: Ack) -> bool {
+    match b.full_at {
+        .Some(at) => at >= ack.stamp.delivered,
+        .None => false,
+    }
+}
+
+// RaiseInflightLongtermSlope, section 5.3.3.9.
+priv fn Bbr.raise_slope(mut b: Bbr, path: Path) {
+    b.up_acked_per_step = std.num.max(std.num.max(path.window >> b.up_rounds, path.mtu), 1)
+    b.up_rounds = std.num.min(b.up_rounds + 1, 30)
+}
+
+// ProbeInflightLongtermUpward, section 5.3.3.9.
+priv fn Bbr.raise_longterm(mut b: Bbr, acked: u64, ack: Ack, path: Path) {
+    if !b.window_was_full(ack) || path.window < b.inflight_longterm {
+        return
+    }
+    b.up_acked = b.up_acked.saturating_add(acked)
+    let steps = b.up_acked / b.up_acked_per_step
+    b.up_acked %= b.up_acked_per_step
+    b.inflight_longterm = b.inflight_longterm.saturating_add(steps.saturating_mul(path.mtu))
+    if b.round_start {
+        b.raise_slope(path)
+    }
+}
+
+// AdaptLongTermModel, section 5.3.3.9. Whether it has chosen the next state.
+priv fn Bbr.adapt_longterm(mut b: Bbr, acked: u64, ack: Ack, path: Path, rate: quiqed.engine.rate.Rate) -> bool {
+    if b.probe_stopping && b.round_start {
+        b.check_probe_loss = false
+        b.probe_stopping = false
+        // A cycle without a measurement does not push out the one before.
+        if b.probes_bw() && !ack.stamp.limited && b.bw_samples[1] > 0 {
+            b.bw_samples = [b.bw_samples[1], 0]
+        }
+        if b.probes_bw() && b.probe_precautionary && !b.probe_too_high {
+            b.start_refill(rate)
+            return true
+        }
+    }
+    let lost = rate.lost.saturating_sub(ack.stamp.lost)
+    if too_much_lost(lost, ack.stamp.in_flight) {
+        if b.version == .Two && b.check_probe_loss {
+            b.inflight_too_high(ack.stamp.in_flight, ack.stamp.limited, path, rate)
+        }
+    } else if b.inflight_longterm != INFINITY {
+        b.inflight_longterm = std.num.max(b.inflight_longterm, ack.stamp.in_flight)
+        if b.state == .Up {
+            b.raise_longterm(acked, ack, path)
+        }
+    }
+    false
+}
+
+// HandleInflightTooHigh, section 5.5.10.2.
+priv fn Bbr.inflight_too_high(mut b: Bbr, in_flight: u64, limited: bool, path: Path, rate: quiqed.engine.rate.Rate) {
+    b.probe_too_high = true
+    b.check_probe_loss = false
+    if !limited {
+        b.inflight_longterm = std.num.max(in_flight, percent(b.target_inflight(path), BETA))
+    }
+    if b.state == .Up {
+        b.start_down(path, rate)
+    }
+}
+
+// UpdateMinRTT, section 5.3.4.3.
+priv fn Bbr.update_min_rtt(mut b: Bbr, rtt: u64, path: Path) {
+    let old = path.now > b.min_rtt_at.saturating_add(MIN_RTT_WINDOW)
+    if b.version == .Three {
+        b.probe_rtt_due = b.min_rtt != INFINITY && old
+        if b.probe_rtt_due {
+            b.probe_rtt_window = b.bdp(b.bw, 50, path)
+        }
+        if rtt < b.min_rtt || b.probe_rtt_due {
+            b.min_rtt = rtt
+            b.min_rtt_at = path.now
+        }
+        return
+    }
+    b.probe_rtt_due = b.probe_rtt_min != INFINITY
+        && path.now > b.probe_rtt_min_at.saturating_add(PROBE_RTT_INTERVAL)
+    if rtt < b.probe_rtt_min || b.probe_rtt_due {
+        b.probe_rtt_min = rtt
+        b.probe_rtt_min_at = path.now
+    }
+    if b.probe_rtt_min < b.min_rtt || old {
+        b.min_rtt = b.probe_rtt_min
+        b.min_rtt_at = b.probe_rtt_min_at
+    }
+}
+
+// CheckProbeRTT, section 5.3.4.3.
+priv fn Bbr.check_probe_rtt(mut b: Bbr, mut path: Path, mut rate: quiqed.engine.rate.Rate) {
+    if b.state != .ProbeRtt && b.probe_rtt_due && !b.idle_restart {
+        b.save_window(path)
+        b.state = .ProbeRtt
+        b.probe_rtt_until = .None
+        b.probe_stopping = true
+        b.start_round(rate)
+    }
+    if b.state == .ProbeRtt {
+        // The low rates from here on say nothing about the path.
+        rate.idle(path.in_flight)
+        if b.probe_rtt_until.is_some() {
+            b.probe_rtt_round_done = b.probe_rtt_round_done || b.round_start
+            if b.probe_rtt_round_done {
+                b.check_probe_rtt_done(mut path, rate)
+            }
+        } else if path.in_flight <= b.window_in_probe_rtt(path) {
+            b.probe_rtt_until = .Some(path.now.saturating_add(PROBE_RTT_TIME))
+            b.probe_rtt_round_done = false
+            b.start_round(rate)
+        }
+    }
+    b.idle_restart = false
+}
+
+// CheckProbeRTTDone and ExitProbeRTT, sections 5.3.4.3 and 5.3.4.4.
+priv fn Bbr.check_probe_rtt_done(mut b: Bbr, mut path: Path, rate: quiqed.engine.rate.Rate) {
+    let .Some(until) = b.probe_rtt_until else { return }
+    if path.now <= until {
+        return
+    }
+    match b.version {
+        .Two => b.probe_rtt_min_at = path.now,
+        .Three => b.min_rtt_at = path.now,
+    }
+    // After a loss, the end of recovery brings the old window back.
+    if !b.recovering {
+        path.window = std.num.max(path.window, b.prior_window)
+    }
+    b.reset_shortterm()
+    b.state = .Startup
+    if b.full_bw_reached {
+        b.start_down(path, rate)
+        b.state = .Cruise
+    }
+}
+
+// SaveCwnd, section 5.6.4.4.
+priv fn Bbr.save_window(mut b: Bbr, path: Path) {
+    b.prior_window = if b.recovering || b.state == .ProbeRtt {
+        std.num.max(b.prior_window, path.window)
+    } else {
+        path.window
+    }
+}
+
+// BDPMultiple, section 5.6.4.2.
+priv fn Bbr.bdp(b: Bbr, bw: u64, gain: u64, path: Path) -> u64 {
+    if b.min_rtt == INFINITY {
+        return path.initial_window
+    }
+    percent(bw.saturating_mul(b.min_rtt) / 1_000_000, gain)
+}
+
+// QuantizationBudget, section 5.6.4.2, without the offload budget.
+priv fn Bbr.quantized(b: Bbr, in_flight: u64, path: Path) -> u64 {
+    let least = std.num.max(in_flight, least_window(path.mtu))
+    if b.state == .Up {
+        least.saturating_add(path.mtu.saturating_mul(2))
+    } else {
+        least
+    }
+}
+
+priv fn Bbr.inflight(b: Bbr, bw: u64, gain: u64, path: Path) -> u64 {
+    b.quantized(b.bdp(bw, gain, path), path)
+}
+
+priv fn Bbr.target_inflight(b: Bbr, path: Path) -> u64 {
+    std.num.min(b.bdp(b.bw, 100, path), path.window)
+}
+
+priv fn Bbr.inflight_with_headroom(b: Bbr, path: Path) -> u64 {
+    if b.inflight_longterm == INFINITY {
+        return INFINITY
+    }
+    let headroom = std.num.max(percent(b.inflight_longterm, HEADROOM), path.mtu)
+    std.num.max(b.inflight_longterm.saturating_sub(headroom), least_window(path.mtu))
+}
+
+priv fn Bbr.window_in_probe_rtt(b: Bbr, path: Path) -> u64 {
+    std.num.max(std.num.min(b.bdp(b.bw, 50, path), b.probe_rtt_window), least_window(path.mtu))
+}
+
+// SetPacingRateWithGain, section 5.6.2.
+priv fn Bbr.set_pacing_rate(mut b: Bbr, gain: u64) {
+    let rate = percent(percent(b.bw, gain), 100 - PACING_MARGIN)
+    if b.full_bw_reached || rate > b.pacing_rate {
+        b.pacing_rate = rate
+    }
+}
+
+// SetCwnd, sections 5.6.4.5 to 5.6.4.7.
+priv fn Bbr.set_window(mut b: Bbr, acked: u64, mut path: Path, rate: quiqed.engine.rate.Rate) {
+    if b.version == .Two && b.recovering {
+        path.window = std.num.max(path.window, path.in_flight.saturating_add(acked))
+    } else {
+        let wanted = b.bdp(b.bw, b.window_gain(), path).saturating_add(b.extra_acked)
+        let most = b.quantized(wanted, path)
+        let grown = path.window.saturating_add(acked)
+        if b.full_bw_reached {
+            path.window = std.num.min(grown, most)
+        } else if path.window < most || rate.delivered < path.initial_window {
+            path.window = grown
+        }
+        path.window = std.num.max(path.window, least_window(path.mtu))
+    }
+    let cap = match b.state {
+        .Startup | .Drain => INFINITY,
+        .Down | .Refill | .Up => b.inflight_longterm,
+        .Cruise => b.inflight_with_headroom(path),
+        .ProbeRtt => std.num.min(b.window_in_probe_rtt(path), b.inflight_with_headroom(path)),
+    }
+    path.window = std.num.min(path.window, std.num.max(std.num.min(cap, b.inflight_shortterm), least_window(path.mtu)))
+}
+
+// For the traces.
+pub fn Bbr.numbers(b: Bbr) -> (str, Vec<u64>) {
+    let state = match b.state {
+        .Startup => "startup",
+        .Drain => "drain",
+        .Down => "down",
+        .Cruise => "cruise",
+        .Refill => "refill",
+        .Up => "up",
+        .ProbeRtt => "probe-rtt",
+    }
+    let numbers: Vec<u64> = [
+        if b.recovering { 1 } else { 0 },
+        b.pacing_gain(),
+        b.pacing_rate,
+        b.bw,
+        b.min_rtt,
+        b.round_count,
+        b.bw_shortterm,
+        b.inflight_shortterm,
+        b.inflight_longterm,
+        if b.full_bw_reached { 1 } else { 0 },
+    ]
+    (state, numbers)
+}

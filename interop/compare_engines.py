@@ -186,7 +186,7 @@ MISTAKES = [
     ("CUBIC never grows as fast as Reno", "engine/cubic.blood", "{ FRIENDLY } else { RENO }", "{ FRIENDLY } else { FRIENDLY }"),
     ("CUBIC counts silent time", "engine/congestion.blood", "        cubic.wake(now)\n", ""),
     ("CUBIC counts time with little to send", "engine/cubic.blood", "        c.wake(now)\n", ""),
-    ("CUBIC stands still at a repeated ACK", "engine/congestion.blood",
+    ("An ACK without a new sample still counts", "engine/congestion.blood",
      "let .Some(newest) = cc.rate.newest else { return }",
      "let newest = cc.rate.newest.unwrap_or((quiqed.engine.rate.Stamp.default(), now))"),
     ("CUBIC keeps its plateau after persistent congestion", "engine/cubic.blood", "    c.plateau = 0\n", ""),
@@ -210,6 +210,15 @@ MISTAKES = [
      "            window = std.num.max(window, b.prior_window)\n            if b.filled {", "            if b.filled {"),
     ("BBRv1 is paced by its window", "engine/connection.blood",
      "p.pacer.credit(now, p.congestion.pace(p.rtt.smoothed), p.rtt.smoothed)", "p.pacer.credit(now, p.congestion.window, p.rtt.smoothed)"),
+    ("BBRv2 and BBRv3 search at the same moment on every path", "engine/bbr.blood", "2_000_000 + (random >> 1) % 1_000_000", "2_000_000"),
+    ("BBRv3 does not stop early after too many losses", "engine/bbr.blood",
+     "if b.probe_too_high && reached > b.inflight_longterm {", "if false {"),
+    ("BBRv2 and BBRv3 raise their limit in even steps", "engine/bbr.blood", "    b.up_rounds = std.num.min(b.up_rounds + 1, 30)\n", ""),
+    ("BBRv2 sends more than arrives after a loss", "engine/bbr.blood",
+     "    if b.version == .Two {\n        let acked", "    if false {\n        let acked"),
+    ("BBRv2 waits as long as BBRv3 for a lower round trip", "engine/bbr.blood",
+     "PROBE_RTT_INTERVAL: u64 = 5_000_000", "PROBE_RTT_INTERVAL: u64 = 10_000_000"),
+    ("BBRv2 and BBRv3 forget that ACKs came together", "engine/bbr.blood", ".saturating_add(b.extra_acked)", ""),
 ]
 
 
@@ -275,7 +284,7 @@ def validate(lines):
     validate_scream(lines)
     validate_choice(connection)
     validate_sizes(connection)
-    validate_bbr1(lines)
+    validate_bbr(lines)
     validate_peer(lines)
     return counts
 
@@ -309,13 +318,24 @@ def validate_sizes(connection):
         raise AssertionError(f"datagram sizes of the paths: {sorted(sizes)}")
 
 
-def validate_bbr1(lines):
-    """The simulated bottleneck leads it into every state, with and without a loss to recover from."""
-    link = [line for line in lines if line.startswith("recovery bottleneck ")]
-    states = {found.groups() for line in link if (found := re.search(r"control=(startup|drain|probe-bw|probe-rtt),(\d)", line))}
-    missing = {(state, recovers) for state in ("startup", "drain", "probe-bw", "probe-rtt") for recovers in "01"} - states
-    if missing or not any(" persistent " in line and " control=" in line for line in link):
-        raise AssertionError(f"BBRv1 was never in {sorted(missing)}, or met no persistent congestion")
+def validate_bbr(lines):
+    """The simulated bottleneck leads every version into every state, version 1 also with a loss to recover from in each,
+    and sets every limit of the versions 2 and 3 at some time."""
+    later = {"startup", "drain", "down", "cruise", "refill", "up", "probe-rtt"}
+    for name, wanted in (("bbr1", {"startup", "drain", "probe-bw", "probe-rtt"}), ("bbr2", later), ("bbr3", later)):
+        link = [line for line in lines if line.startswith(f"recovery bottleneck {name} ")]
+        found = [line.split(" control=")[1].split(",") for line in link]
+        if missing := wanted - {numbers[0] for numbers in found}:
+            raise AssertionError(f"{name} was never in {sorted(missing)}")
+        if not any(" persistent " in line for line in link):
+            raise AssertionError(f"{name} met no persistent congestion")
+        if name == "bbr1":
+            if missing := wanted - {numbers[0] for numbers in found if numbers[1] == "1"}:
+                raise AssertionError(f"bbr1 had no loss to recover from in {sorted(missing)}")
+            continue
+        for index, limit in enumerate(("bw_shortterm", "inflight_shortterm", "inflight_longterm"), 7):
+            if all(numbers[index] == str(2**64 - 1) for numbers in found):
+                raise AssertionError(f"{name} never sets {limit}")
 
 
 def validate_peer(lines):
