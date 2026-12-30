@@ -316,7 +316,7 @@ Left out:
 
 Where the drafts leave a choice, or do not work as written:
 
-- What they call fast recovery is the recovery period of RFC 9002, which lasts one round trip. A retransmission timeout is persistent congestion. The window is then one datagram more than what is in flight, but at least the 2 datagrams of RFC 9002. It stays so until the next ACK, and the old window comes back only with a packet that was sent afterwards.
+- What they call fast recovery is the recovery period of RFC 9002, which lasts one round trip. A retransmission timeout is persistent congestion. The window is then one datagram more than what is in flight, but at least the 2 datagrams of RFC 9002. It stays so until the next ACK, and the old window comes back only with a packet that was sent afterwards, even if ProbeRTT ends earlier.
 - After persistent congestion BBR also measures the lowest round trip anew, which the drafts do not ask for. RFC 9002 (5.2) advises it, because the route may have changed. On a longer route, the old value would keep the window too small for seconds.
 - The wait of 2 to 3 seconds between two searches is random in the drafts. Here it comes from the time and the bytes delivered so far. Paths differ in that, the two languages do not.
 - A search also starts after as many rounds as datagrams are in flight, as NewReno would have grown by then. At least 4 count, or a very short path would do nothing but search.
@@ -330,7 +330,7 @@ What follows from the rules of the drafts:
 
 - Only in Startup and during a search does BBR wait until more than 2% are lost. At other times a single lost packet lowers the rate and the window for a while, to what arrived in that round and by at most 30%. The next search lifts that again.
 - On a path that holds fewer than 50 datagrams, one lost packet is already more than 2%, so random losses slow BBR down more there.
-- On a very short path, version 2 can stay in its search until the next time that it looks for a lower round trip, up to 5 seconds, because less than 1.25 times what the path holds is ever in flight.
+- On a very short path, version 2 can stay in its search until the next time that it looks for a lower round trip, up to 5 seconds. The search ends only with more than 6 datagrams in flight, the smallest window and 2 more, and the window there is hardly larger.
 - Low rates do not count while the application limits what is sent. An application that sends more in DATAGRAM frames than the path carries, but less than the path once carried, therefore keeps losing much of it: BBR goes on believing the old rate.
 
 ## Cryptography

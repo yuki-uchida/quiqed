@@ -287,6 +287,22 @@ test "ProbeRTT empties the queue for 200 ms" {
     }
 }
 
+// Section 5.3.4.3: ProbeRTT keeps half of what the path held before, also when the round trip has grown.
+test "ProbeRTT keeps half of the old amount when the round trip has grown" {
+    for algorithm in BOTH {
+        let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, RATE, 4 * BDP, RTT)
+        reach(mut link, .Cruise)
+        link.rtt = 2 * RTT
+        reach(mut link, .ProbeRtt)
+        let least = NONE
+        while state(link) == .ProbeRtt {
+            least = std.num.min(least, link.congestion.in_flight)
+            link.step(link.now + SECOND)
+        }
+        assert least <= BDP * 55 / 100
+    }
+}
+
 // Section 5.4.1: after a silence it sends at the rate of the path, not faster. The silence has emptied the queue, so
 // ProbeRTT has nothing left to do.
 test "a silent application says nothing about the path" {
@@ -375,9 +391,14 @@ test "the window comes back after a recovery period" {
 // or not a recovery period has already begun. The window comes back with a packet that was sent afterwards.
 test "persistent congestion leaves two datagrams until something sent later arrives" {
     for algorithm in BOTH {
-        for began in [false, true] {
+        for (began, probing) in [(false, false), (true, false), (false, true)] {
             let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, RATE, 4 * BDP, RTT)
             reach(mut link, .Cruise)
+            if probing {
+                // The outage begins shortly before the end of ProbeRTT.
+                reach(mut link, .ProbeRtt)
+                link.run(150_000)
+            }
             let congestion = link.congestion
             congestion.forget(congestion.in_flight)
             let rtt = quiqed.engine.recovery.Rtt.new(100_000)
@@ -404,6 +425,13 @@ test "persistent congestion leaves two datagrams until something sent later arri
             }
             congestion.on_persistent()
             assert congestion.window == 2 * MTU
+            if probing {
+                // Without an ACK, the next packet ends ProbeRTT.
+                let silent = congestion
+                silent.forget(silent.in_flight)
+                send(mut silent, now)
+                assert model(silent).state == .Cruise && silent.window == 2 * MTU
+            }
             congestion.on_ack(now, rtt)
             assert congestion.window == 2 * MTU
             // One that left before does not end it.
@@ -588,6 +616,31 @@ test "version 2 also learns of too many losses from an ACK" {
         let bbr = model(congestion)
         assert (bbr.state == .Up) == (algorithm == .Bbr3)
         assert (bbr.inflight_longterm == NONE) == (algorithm == .Bbr3)
+    }
+}
+
+// Section 5.5.10.3: a round of losses begins with its first loss. Version 2 goes on with the round under way.
+test "a round of losses begins with its first loss" {
+    for algorithm in BOTH {
+        let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, RATE, 4 * BDP, RTT)
+        reach(mut link, .Cruise)
+        let congestion = link.congestion
+        let now = link.now
+        let old = send(mut congestion, now)
+        let start = send(mut congestion, now)
+        arrive(mut congestion, start, now + RTT)
+        let sent: Vec<quiqed.engine.recovery.Sent<u64>> = []
+        for n in 0..3 {
+            sent.push(send(mut congestion, now + RTT + n))
+        }
+        arrive(mut congestion, old, now + RTT + 3)
+        lose(mut congestion, sent[0], now + RTT + 4)
+        let next = send(mut congestion, now + RTT + 5)
+        arrive(mut congestion, sent[1], now + 2 * RTT)
+        assert (model(congestion).bw_shortterm == NONE) == (algorithm == .Bbr3)
+        lose(mut congestion, sent[2], now + 2 * RTT + 1)
+        arrive(mut congestion, next, now + 2 * RTT + 5)
+        assert model(congestion).bw_shortterm != NONE
     }
 }
 

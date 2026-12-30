@@ -290,6 +290,22 @@ fn test_probe_rtt() {
     }
 }
 
+// Section 5.3.4.3: ProbeRTT keeps half of what the path held before, also when the round trip has grown.
+fn test_grown_round_trip() {
+    for algorithm in BOTH {
+        let mut link = Bottleneck::new(algorithm, RATE, 4 * BDP, RTT);
+        reach(&mut link, State::Cruise);
+        link.rtt = 2 * RTT;
+        reach(&mut link, State::ProbeRtt);
+        let mut least = NONE;
+        while state(&link) == State::ProbeRtt {
+            least = least.min(link.congestion.in_flight);
+            link.step(link.now + SECOND);
+        }
+        assert!(least <= BDP * 55 / 100);
+    }
+}
+
 // Section 5.4.1: after a silence it sends at the rate of the path, not faster. The silence has emptied the queue, so
 // ProbeRTT has nothing left to do.
 fn test_idle() {
@@ -378,9 +394,14 @@ fn test_recovery() {
 // or not a recovery period has already begun. The window comes back with a packet that was sent afterwards.
 fn test_persistent_congestion() {
     for algorithm in BOTH {
-        for began in [false, true] {
+        for (began, probing) in [(false, false), (true, false), (false, true)] {
             let mut link = Bottleneck::new(algorithm, RATE, 4 * BDP, RTT);
             reach(&mut link, State::Cruise);
+            if probing {
+                // The outage begins shortly before the end of ProbeRTT.
+                reach(&mut link, State::ProbeRtt);
+                link.run(150_000);
+            }
             let mut congestion = link.congestion;
             congestion.forget(congestion.in_flight);
             let mut rtt = Rtt::new(100_000);
@@ -404,6 +425,13 @@ fn test_persistent_congestion() {
             }
             congestion.on_persistent();
             assert!(congestion.window == 2 * MTU);
+            if probing {
+                // Without an ACK, the next packet ends ProbeRTT.
+                let mut silent = congestion.clone();
+                silent.forget(silent.in_flight);
+                send(&mut silent, now);
+                assert!(model(&silent).state == State::Cruise && silent.window == 2 * MTU);
+            }
             congestion.on_ack(now, &rtt);
             assert!(congestion.window == 2 * MTU);
             // One that left before does not end it.
@@ -581,6 +609,28 @@ fn test_loss_seen_by_an_ack() {
     }
 }
 
+// Section 5.5.10.3: a round of losses begins with its first loss. Version 2 goes on with the round under way.
+fn test_round_of_losses() {
+    for algorithm in BOTH {
+        let mut link = Bottleneck::new(algorithm, RATE, 4 * BDP, RTT);
+        reach(&mut link, State::Cruise);
+        let mut congestion = link.congestion;
+        let now = link.now;
+        let old = send(&mut congestion, now);
+        let start = send(&mut congestion, now);
+        arrive(&mut congestion, &start, now + RTT);
+        let sent: Vec<Sent<u64>> = (0..3).map(|n| send(&mut congestion, now + RTT + n)).collect();
+        arrive(&mut congestion, &old, now + RTT + 3);
+        lose(&mut congestion, &sent[0], now + RTT + 4);
+        let next = send(&mut congestion, now + RTT + 5);
+        arrive(&mut congestion, &sent[1], now + 2 * RTT);
+        assert!((model(&congestion).bw_shortterm == NONE) == (algorithm == Algorithm::Bbr3));
+        lose(&mut congestion, &sent[2], now + 2 * RTT + 1);
+        arrive(&mut congestion, &next, now + 2 * RTT + 5);
+        assert!(model(&congestion).bw_shortterm != NONE);
+    }
+}
+
 // Section 5.5.10.2: the limit is at least 70% of what the path holds, however little was in flight when it lost.
 fn test_least_limit() {
     for algorithm in BOTH {
@@ -679,6 +729,7 @@ fn main() {
     test_longterm();
     test_shortterm();
     test_probe_rtt();
+    test_grown_round_trip();
     test_idle();
     test_gathered_acks();
     test_recovery();
@@ -690,6 +741,7 @@ fn main() {
     test_loss_of_a_limited_application();
     test_limited_cycle();
     test_loss_seen_by_an_ack();
+    test_round_of_losses();
     test_least_limit();
     test_probe_rtt_is_limited();
     test_repeated_ack();
