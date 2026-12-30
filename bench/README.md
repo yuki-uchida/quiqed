@@ -56,7 +56,7 @@ Every version is built as the same `peer` program with the same settings and mea
 Measured on 2026-12-29, Intel Core i7-10700F. In three quarters of the samples other programs used 13% of the CPU or less.
 <!-- /releases -->
 
-What else matters for the choice, checked on 2026-12-29 in the source of the newest version of each.
+What else matters when choosing among them, checked on 2026-12-29 in the source of the newest version of each.
 
 | | Quinn 0.11.12 | noq 1.7.0 | s2n-quic 1.94.0 |
 |---|---|---|---|
