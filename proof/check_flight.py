@@ -481,7 +481,7 @@ class FlightModel:
             g = self._rfc9002_ack_growth(sz, self.sent_times[pn], limited)
             self.window += g
             acked.append(pn)
-        if self.cubic:
+        if self.cubic and any(sz > 0 for _pn, sz in hits):
             self.window += self.cubic.growth(self.bytes_acked, self.now, self.rtt_us, self.window, self.mtu, stats)
             self.bytes_acked = 0
         if acked:

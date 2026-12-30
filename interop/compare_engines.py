@@ -182,6 +182,7 @@ MISTAKES = [
     ("CUBIC never grows as fast as Reno", "engine/cubic.blood", "{ FRIENDLY } else { RENO }", "{ FRIENDLY } else { FRIENDLY }"),
     ("CUBIC counts silent time", "engine/congestion.blood", "        cubic.wake(now)\n", ""),
     ("CUBIC counts time with little to send", "engine/cubic.blood", "        c.wake(now)\n", ""),
+    ("CUBIC stands still at a repeated ACK", "engine/congestion.blood", "    if cc.rate.newest.is_none() {", "    if false {"),
     ("CUBIC keeps its plateau after persistent congestion", "engine/cubic.blood", "    c.plateau = 0\n", ""),
     ("CUBIC grows as fast as slow start", "engine/cubic.blood",
      "std.num.min(target.saturating_sub(window), window / 2)", "target.saturating_sub(window)"),
