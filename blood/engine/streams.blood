@@ -684,6 +684,9 @@ pub fn Streams.read(mut s: Streams, id: u64, mut out: [u8]) -> Read fails { Read
         reset_code = .Some(code)
     } else if s.streams[idx].recv.buffer.readable() > 0 {
         let n = s.streams[idx].recv.buffer.read(mut out)
+        // What an emptied buffer may keep: the more streams there are, the less.
+        let room = s.conn_window / s.streams.len()
+        s.streams[idx].recv.buffer.trim(room)
         consumed = n
         if s.streams[idx].recv.final_size.is_none() && window > 0 {
             let gap = std.u64.saturating_sub(s.streams[idx].recv.limit, s.streams[idx].recv.buffer.offset())
@@ -700,6 +703,7 @@ pub fn Streams.read(mut s: Streams, id: u64, mut out: [u8]) -> Read fails { Read
         }
         result = Read.Data(n)
     } else if s.streams[idx].recv.buffer.finished() {
+        s.streams[idx].recv.buffer.discard()
         s.streams[idx].recv.ended = true
         ended_now = true
         result = Read.Finished
@@ -739,6 +743,7 @@ pub fn Streams.stop(mut s: Streams, id: u64, code: u64) -> () fails { ReadError 
     s.streams[idx].recv.ended = true
     if s.streams[idx].recv.reset.is_none() {
         release = std.u64.saturating_sub(s.streams[idx].recv.buffer.highest(), s.streams[idx].recv.buffer.offset())
+        s.streams[idx].recv.buffer.discard()
     }
     if s.streams[idx].recv.reset.is_none() && s.streams[idx].recv.final_size.is_none() {
         s.streams[idx].recv.stopped = .Some(code)
@@ -922,9 +927,14 @@ priv fn Streams.handle_stream(mut s: Streams, f: quiqed.engine.stream.StreamFram
     }
     let old_readable = s.streams[cut].recv.buffer.readable()
     let was_final = s.streams[cut].recv.final_size.is_some()
-    let had_reset = s.streams[cut].recv.reset.is_some()
+    let unread = s.streams[cut].recv.ended || s.streams[cut].recv.reset.is_some()
     growth = try {
-        s.streams[cut].recv.buffer.insert(f.offset, f.data, f.fin)?
+        // Of what nobody will read, only the end counts.
+        if unread {
+            s.streams[cut].recv.buffer.insert(end, f.data[len..], f.fin)?
+        } else {
+            s.streams[cut].recv.buffer.insert(f.offset, f.data, f.fin)?
+        }
     } catch {
         quiqed.engine.stream.StreamError.FinalSize => fail FrameError { code: 0x06 },
         _ => fail FrameError { code: 0x07 },
@@ -937,11 +947,10 @@ priv fn Streams.handle_stream(mut s: Streams, f: quiqed.engine.stream.StreamFram
         }
     }
     let now_readable = s.streams[cut].recv.buffer.readable()
-    readable = !s.streams[cut].recv.ended
-        && s.streams[cut].recv.reset.is_none()
+    readable = !unread
         && ((old_readable == 0 && now_readable > 0)
             || (f.fin && !was_final && old_readable == 0 && now_readable == 0))
-    release = if s.streams[cut].recv.ended || had_reset { growth } else { 0 }
+    release = if unread { growth } else { 0 }
     s.conn_received += growth
     s.consume(release)
     if stop_cleared {
@@ -999,6 +1008,7 @@ priv fn Streams.handle_reset(mut s: Streams, id: u64, code: u64, final_size: u64
     } else {
         std.u64.saturating_sub(s.streams[cut].recv.buffer.highest(), s.streams[cut].recv.buffer.offset())
     }
+    s.streams[cut].recv.buffer.discard()
     s.conn_received += growth
     s.consume(release)
     s.control_remove(Control.Stop(id))

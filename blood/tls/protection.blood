@@ -86,8 +86,12 @@ pub struct Protection {
     /// Packets sealed with the current 1-RTT keys, of all paths together.
     one_rtt_packets: u64
     one_rtt_sent: Vec<PathSent>
+    /// The IDs of forgotten paths. A gap between two ranges is of paths that are still there, so there are few.
+    closed: quiqed.engine.ranges.RangeSet
     /// Of the current 1-RTT receive keys.
     seen: Vec<PathSeen>
+    /// Whether they opened any packet, also on a path that is forgotten.
+    heard: bool
     /// Holds a copy of the header for the AEAD, which cannot share the packet with the payload.
     header: Vec<u8>
     /// Holds a ciphertext while two keys are tried on it.
@@ -108,7 +112,9 @@ pub fn Protection.new(side: quiqed.engine.crypto.Side, dcid: [u8]) -> Protection
         zero_rtt_used: Used { packets: 0, next_pn: 0 },
         one_rtt_packets: 0,
         one_rtt_sent: Vec.new(),
+        closed: quiqed.engine.ranges.RangeSet.new(),
         seen: Vec.new(),
+        heard: false,
         header: Vec.new(),
         scratch: Vec.new(),
     }
@@ -333,6 +339,14 @@ pub fn Protection.update_keys(mut p: Protection) {
     }
     p.one_rtt_packets = 0
     p.seen.clear()
+    p.heard = false
+}
+
+/// See `Crypto.forget_path`.
+pub fn Protection.forget_path(mut p: Protection, path: u32) {
+    let _ = p.closed.insert(path.to_u64(), path.to_u64() + 1)
+    p.one_rtt_sent.retain { e => e.path != path }
+    p.seen.retain { e => e.path != path }
 }
 
 priv fn nonce_of(iv: [u8; 12], path: u32, pn: u64) -> [u8; 12] {
@@ -420,7 +434,7 @@ priv fn sealable(pn: u64, pn_offset: u64, packet: [u8]) -> bool {
 
 /// Encrypts a plaintext packet in place, appends the tag and protects the header. False, and
 /// the packet as it was, without keys, for a packet of no sealable shape, for a packet number
-/// that was used on this path, and beyond the confidentiality limit.
+/// that was used on this path, on a path that is forgotten, and beyond the confidentiality limit.
 pub fn Protection.seal(
     mut p: Protection,
     level: quiqed.engine.crypto.Level,
@@ -475,6 +489,9 @@ priv fn Protection.seal_one_rtt(mut p: Protection, path: u32, pn: u64, pn_offset
         at += 1
     }
     if at == p.one_rtt_sent.len() {
+        if p.closed.contains(path.to_u64()) {
+            return false
+        }
         p.one_rtt_sent.push(PathSent { path, next_pn: 0 })
     }
     if pn < p.one_rtt_sent[at].next_pn {
@@ -628,7 +645,7 @@ priv fn Protection.open_one_rtt(
         .Some(l) => header.pn > l,
         .None => true,
     }
-    let newer = (o.previous.is_empty() || !p.seen.is_empty()) && above
+    let newer = (o.previous.is_empty() || p.heard) && above
     // The likely keys first. The others are tried all the same: a peer that went back to old keys
     // must not go unnoticed. A failed try ruins the bytes.
     let old = older
@@ -661,6 +678,7 @@ priv fn Protection.open_one_rtt(
 
 // `at` is the place of the path, or the length when it has none.
 priv fn Protection.note(mut p: Protection, at: u64, path: u32, pn: u64) {
+    p.heard = true
     if at == p.seen.len() {
         p.seen.push(PathSeen { path, low: pn })
         return
