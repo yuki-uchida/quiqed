@@ -102,7 +102,7 @@ Measured on 2026-12-29, Intel Core i7-10700F. In three quarters of the samples o
 
 These numbers come from one Windows computer talking to itself, not from a real network. The libraries also choose different ciphers: Rattle and Blood use ChaCha20-Poly1305, the others AES-GCM with instructions of the CPU. In "Small requests" all streams are on one connection. Rattle and Blood handle them in one thread, while the programs for the other three start a Tokio task for each stream, as is usual there. The numbers contain this difference in use too.
 
-**On a Mac the picture is different.** Rattle and Blood are again about five times as fast as Quinn or more in small requests. But in the large transfer they are about a tenth slower than Quinn, and in new connections Rattle reaches about 60% of its speed and Blood about half. [bench/README.md](bench/README.md#windows-and-macos) has both systems side by side, and what the differences come from.
+**On a Mac the picture is different.** Rattle and Blood are again about five times as fast as Quinn or more in small requests. But in the large transfer they are about a tenth slower than Quinn, and in new connections Rattle reaches about three quarters of its speed and Blood about 70%. [bench/README.md](bench/README.md#windows-and-macos) has both systems side by side, and what the differences come from.
 
 ![The speed of Rattle and Blood beside Quinn over time, with a list of the changes](bench/log-history.svg)
 
