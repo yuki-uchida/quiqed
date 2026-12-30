@@ -91,12 +91,12 @@ Changes made for speed are measured in the same rounds as Quinn, noq and s2n-qui
 <!-- bench: python bench/bench.py draw -->
 | Median and range | Rattle | Blood | Quinn | noq | s2n-quic |
 |---|---:|---:|---:|---:|---:|
-| Large transfer (MiB/s) | 286<br>260–292 | 249<br>225–257 | 202<br>190–203 | 201<br>195–203 | 150<br>135–151 |
-| Large transfer, efficiency (MiB per CPU second) | 167<br>164–178 | 136<br>132–150 | 97.9<br>93.4–109 | 99.0<br>80.7–101 | 64.6<br>55.9–64.6 |
-| Small requests (per second, 1,000 bytes each) | 169,395<br>156,128–173,510 | 108,439<br>106,951–122,025 | 21,069<br>19,542–21,403 | 20,475<br>19,391–21,064 | 44,620<br>43,064–45,165 |
-| New connections (per second, one after another) | 953<br>949–958 | 907<br>901–912 | 434<br>432–436 | 426<br>424–428 | 458<br>455–469 |
+| Large transfer (MiB/s) | 284<br>257–286 | 241<br>234–252 | 195<br>182–202 | 172<br>171–181 | 145<br>140–148 |
+| Large transfer, efficiency (MiB per CPU second) | 168<br>155–185 | 142<br>133–149 | 91.6<br>87.5–101 | 86.9<br>68.4–97.5 | 66.2<br>54.1–70.0 |
+| Small requests (per second, 1,000 bytes each) | 159,236<br>153,374–166,667 | 104,895<br>103,270–109,489 | 19,551<br>18,623–20,451 | 19,740<br>18,063–21,616 | 44,620<br>39,823–44,891 |
+| New connections (per second, one after another) | 954<br>936–961 | 873<br>865–888 | 410<br>370–423 | 421<br>412–423 | 460<br>455–463 |
 
-Measured on 2026-12-30, Intel Core i7-10700F. In three quarters of the samples other programs used 7% of the CPU or less.
+Measured on 2026-12-30, Intel Core i7-10700F. In three quarters of the samples other programs used 12% of the CPU or less.
 <!-- /bench -->
 
 These numbers come from one Windows computer talking to itself, not from a real network. The libraries also choose different ciphers: Rattle and Blood use ChaCha20-Poly1305, the others AES-GCM with instructions of the CPU. In "Small requests" all streams are on one connection. Rattle and Blood handle them in one thread, while the programs for the other three start a Tokio task for each stream, as is usual there. The numbers contain this difference in use too.
