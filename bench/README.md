@@ -42,23 +42,23 @@ The two systems do not give the same picture. Below is the newest measurement of
 <!-- systems: python bench/bench.py draw -->
 | Median, and beside Quinn | System | Rattle | Blood | Quinn | noq | s2n-quic |
 |---|---|---:|---:|---:|---:|---:|
-| Large transfer (MiB/s) | Windows | 211<br>149% | 181<br>128% | 142<br>100% | 121<br>85% | 106<br>75% |
+| Large transfer (MiB/s) | Windows | 286<br>142% | 249<br>123% | 202<br>100% | 201<br>100% | 150<br>74% |
 |  | macOS | 350<br>88% | 356<br>89% | 398<br>100% | 384<br>96% | 346<br>87% |
-| Large transfer, efficiency (MiB per CPU second) | Windows | 121<br>170% | 101<br>142% | 71.1<br>100% | 58.9<br>83% | 43.8<br>62% |
+| Large transfer, efficiency (MiB per CPU second) | Windows | 167<br>171% | 136<br>139% | 97.9<br>100% | 99.0<br>101% | 64.6<br>66% |
 |  | macOS | 200<br>144% | 203<br>146% | 139<br>100% | 137<br>99% | 174<br>125% |
-| Small requests (per second, 1,000 bytes each) | Windows | 127,960<br>646% | 82,862<br>419% | 19,799<br>100% | 20,813<br>105% | 38,748<br>196% |
+| Small requests (per second, 1,000 bytes each) | Windows | 169,395<br>804% | 108,439<br>515% | 21,069<br>100% | 20,475<br>97% | 44,620<br>212% |
 |  | macOS | 196,534<br>604% | 183,475<br>563% | 32,561<br>100% | 29,699<br>91% | 83,936<br>258% |
-| New connections (per second, one after another) | Windows | 731<br>236% | 502<br>162% | 309<br>100% | 335<br>108% | 394<br>127% |
+| New connections (per second, one after another) | Windows | 953<br>220% | 907<br>209% | 434<br>100% | 426<br>98% | 458<br>106% |
 |  | macOS | 2,019<br>75% | 1,857<br>69% | 2,679<br>100% | 2,596<br>97% | 3,239<br>121% |
 
-Measured on 2026-12-30, Intel Core i7-10700F. In three quarters of the samples other programs used 17% of the CPU or less.
+Measured on 2026-12-30, Intel Core i7-10700F. In three quarters of the samples other programs used 7% of the CPU or less.
 
 Measured on 2026-12-30, Apple M6. In three quarters of the samples other programs used 5% of the CPU or less.
 <!-- /systems -->
 
 What is the same:
 
-- **Small requests.** Rattle and Blood handle four to six and a half times as many as Quinn, and s2n-quic two to two and a half times as many.
+- **Small requests.** Rattle and Blood handle five to eight times as many as Quinn, and s2n-quic two to two and a half times as many.
 - **Efficiency.** Rattle and Blood need the least processor time for a large transfer.
 
 What is not:
@@ -70,7 +70,8 @@ What to keep in mind:
 
 - On the Mac, rustc builds the Rattle version, without the vectors that stable Rust does not have. With them the large transfer went from 345 to 376 MiB/s, still behind Quinn. New connections stayed the same.
 - The Mac did more work in each run, because the amount follows the time. Before the changes to new connections, with exactly the amounts of the Windows run, Rattle / Blood came to 106% / 108% in the large transfer, 543% / 514% in small requests and 82% / 57% in new connections. The numbers move, but the picture is the same: near Quinn, far ahead, behind.
-- Windows was busier than usual in the measurements of 2026-12-30 (numbers 11 to 14 in the log). In the newest one Quinn made only 309 new connections per second, but 389 to 412 in the three before it. So the 236% of Rattle is too high. Beside the version before the four changes, the first three together made new connections 29% faster with Rattle and 55% faster with Blood on the same computer, to 204% and 160% of Quinn. On GitHub's windows-2022 all four gave +25% and +43%. Measured one by one, only the first is clearly outside the noise (Blood +18%). The measurements of several changes together are not in the log.
+- Windows was busier than usual in numbers 11 to 15 of the log. In number 14 Quinn made only 309 new connections per second, but 426 to 435 on the calm computer of numbers 16 to 19. So the 236% of Rattle in number 14 is too high. Beside the version before the changes of numbers 11 to 14, the first three together made new connections 29% faster with Rattle and 55% faster with Blood on the same computer. On GitHub's windows-2022 all four gave +25% and +43%. The measurements of several changes together are not in the log.
+- Of the changes of numbers 15 to 18, the one to ECDSA helped new connections most on Windows (Rattle +12%, Blood +34%). Taking back the reuse of the key of HMAC (number 19), which was within the noise on the Mac, cost 2% and 1% on Windows, just outside the ranges.
 - The two computers differ in more than the system. The ratios contain the processors too.
 
 So a change for speed has to be measured on both systems. The trials with other builds and amounts are not in the log.
@@ -136,6 +137,11 @@ The percentages are the values of Rattle / Blood, with Quinn in the same rounds 
 | 12 | 2026-12-30 | ccf2ef0 | both | Know multiples of the base points of P-256 and the like in advance, and double with 8 multiplications, not 14 | No measurable difference | 147% / 129% | 176% / 139% | 629% / 397% | 163% / 114% |
 | 13 | 2026-12-30 | df5ab4b | both | Compute public keys of X25519 from multiples of the base point known in advance | No measurable difference | 150% / 130% | 196% / 169% | 709% / 494% | 157% / 153% |
 | 14 | 2026-12-30 | 5b8c84e | Blood | Compute the random bytes of peer from one key of the system, not from 16 KiB drawn for each connection | No measurable difference | 149% / 128% | 170% / 142% | 646% / 419% | 236% / 162% |
+| 15 | 2026-12-30 | 1e1449d | both | Make each message word of SHA-256 and SHA-512 in the round that needs it | No measurable difference | 147% / 126% | 186% / 154% | 769% / 536% | 204% / 155% |
+| 16 | 2026-12-30 | 848f671 | both | Compute the multiplications of X25519 without calls | New connections Blood +4% | 140% / 123% | 168% / 142% | 806% / 555% | 196% / 154% |
+| 17 | 2026-12-30 | 2a2aed0 | both | Compute ML-KEM in 32 bits, several at a time; move 8 bytes at a time through Keccak | New connections Rattle +3% | 140% / 122% | 170% / 137% | 813% / 525% | 201% / 157% |
+| 18 | 2026-12-30 | 61785b3 | both | Verify ECDSA with both multiplications in one; numbers of a fixed length for the curves in Blood | New connections Rattle +12% Blood +34% | 141% / 123% | 171% / 145% | 794% / 526% | 228% / 215% |
+| 19 | 2026-12-30 | 6203b6d | both | Take back hashing the key of HMAC once, whose effect is within the noise | New connections Rattle -2% Blood -1% | 142% / 123% | 171% / 139% | 804% / 515% | 220% / 209% |
 <!-- /bench -->
 
 ![The speed of Rattle and Blood beside Quinn over time on a Mac, with a list of the changes](mac-history.svg)
