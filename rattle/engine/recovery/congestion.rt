@@ -2,8 +2,10 @@
 // Congestion control of one path: how many bytes may be in flight. What every algorithm needs is here, what it
 // does with that is its own (docs/design.md). Times are microseconds.
 use super::bbr::{self, Bbr, Version};
+use super::bbr1::Bbr1;
 use super::cubic::Cubic;
 use super::rate::{Rate, Stamp};
+use super::scream::{limit, pace, Scream};
 use super::{Rtt, Sent};
 
 const INITIAL_WINDOW_FLOOR: u64 = 14_720;
@@ -14,20 +16,33 @@ pub enum Algorithm {
     NewReno,
     // RFC 9438.
     Cubic,
-    // draft-ietf-ccwg-bbr-07 and draft-cardwell-iccrg-bbr-congestion-control-02.
-    Bbr3,
+    // draft-ietf-ccwg-rfc8298bis-screamv2-03.
+    Scream,
+    // draft-cardwell-iccrg-bbr-congestion-control-00.
+    Bbr1,
+    // draft-cardwell-iccrg-bbr-congestion-control-02 and draft-ietf-ccwg-bbr-07.
     Bbr2,
+    Bbr3,
 }
 
 impl Algorithm {
-    pub const ALL: &'static [Algorithm] = &[Algorithm::NewReno, Algorithm::Cubic, Algorithm::Bbr3, Algorithm::Bbr2];
+    pub const ALL: &'static [Algorithm] = &[
+        Algorithm::NewReno,
+        Algorithm::Cubic,
+        Algorithm::Scream,
+        Algorithm::Bbr1,
+        Algorithm::Bbr2,
+        Algorithm::Bbr3,
+    ];
 
     pub fn name(&self) -> &'static str {
         match self {
             Algorithm::NewReno => "newreno",
             Algorithm::Cubic => "cubic",
-            Algorithm::Bbr3 => "bbr3",
+            Algorithm::Scream => "scream",
+            Algorithm::Bbr1 => "bbr1",
             Algorithm::Bbr2 => "bbr2",
+            Algorithm::Bbr3 => "bbr3",
         }
     }
 
@@ -42,6 +57,8 @@ pub enum Control {
     // Bytes acknowledged that have not yet widened the window.
     NewReno { credit: u64 },
     Cubic(Cubic),
+    Scream(Scream),
+    Bbr1(Bbr1),
     Bbr(Bbr),
 }
 
@@ -73,8 +90,10 @@ impl Congestion {
             control: match algorithm {
                 Algorithm::NewReno => Control::NewReno { credit: 0 },
                 Algorithm::Cubic => Control::Cubic(Cubic::new()),
-                Algorithm::Bbr3 => Control::Bbr(Bbr::new(Version::Three, initial_window(mtu))),
+                Algorithm::Scream => Control::Scream(Scream::new()),
+                Algorithm::Bbr1 => Control::Bbr1(Bbr1::new(mtu)),
                 Algorithm::Bbr2 => Control::Bbr(Bbr::new(Version::Two, initial_window(mtu))),
+                Algorithm::Bbr3 => Control::Bbr(Bbr::new(Version::Three, initial_window(mtu))),
             },
         }
     }
@@ -87,6 +106,9 @@ impl Congestion {
                 cubic.wake(now);
             }
         }
+        if let Control::Bbr1(bbr) = &mut self.control {
+            bbr.on_sent(bytes, self.in_flight, stamp.limited);
+        }
         self.in_flight = self.in_flight.saturating_add(bytes);
         let mut path = self.path(now);
         if let Control::Bbr(bbr) = &mut self.control {
@@ -96,14 +118,6 @@ impl Congestion {
             }
         }
         stamp
-    }
-
-    // What the pacer spreads over a round trip.
-    pub fn pace(&self, rtt: u64) -> u64 {
-        match &self.control {
-            Control::NewReno { .. } | Control::Cubic(_) => self.window,
-            Control::Bbr(bbr) => bbr.pace(rtt, self.mtu),
-        }
     }
 
     fn path(&self, now: u64) -> bbr::Path {
@@ -118,9 +132,17 @@ impl Congestion {
 
     // `limited`: the window, not the application, limits what is sent.
     pub fn on_acked<T>(&mut self, packet: &Sent<T>, limited: bool) {
-        self.in_flight = self.in_flight.saturating_sub(packet.bytes);
+        let before = self.in_flight;
+        self.in_flight = before.saturating_sub(packet.bytes);
         self.rate.on_acked(packet.bytes, packet.time, packet.stamp);
-        if matches!(self.control, Control::Bbr(_)) || !limited || self.recovers(packet.time) {
+        // These look at all packets of an ACK together.
+        if matches!(self.control, Control::Scream(_) | Control::Bbr(_)) {
+            return;
+        }
+        if let Control::Bbr1(bbr) = &mut self.control {
+            return bbr.on_acked(packet.bytes, before);
+        }
+        if !limited || self.recovers(packet.time) {
             return;
         }
         if self.slow_start() {
@@ -136,27 +158,41 @@ impl Congestion {
                 }
             }
             Control::Cubic(cubic) => cubic.on_acked(packet.bytes),
-            Control::Bbr(_) => {}
+            Control::Scream(_) | Control::Bbr1(_) | Control::Bbr(_) => {}
         }
     }
 
     // After `on_acked` for all packets of an ACK.
     pub fn on_ack(&mut self, now: u64, rtt: &Rtt) {
         // An ACK that repeats what others said before says nothing about the path or the application.
-        let Some((stamp, sent_at)) = self.rate.newest else { return };
-        let mut rate = 0;
-        if let Some(sample) = self.rate.sample(now, rtt.min) {
+        let Some(newest) = self.rate.newest else { return };
+        let sample = self.rate.sample(now, rtt.min);
+        if let Some(sample) = sample {
             self.delivery_rate = sample.rate();
-            rate = self.delivery_rate;
         }
         let mut path = self.path(now);
-        let ack = bbr::Ack { stamp, rtt: now.saturating_sub(sent_at), recovers: self.recovers(sent_at), rate };
-        if let Control::Bbr(bbr) = &mut self.control {
-            bbr.on_ack(&ack, &mut path, &mut self.rate);
-            self.window = path.window;
-        }
-        if let Control::Cubic(cubic) = &mut self.control {
-            self.window = cubic.on_ack(now, rtt.smoothed, self.window, self.mtu);
+        let recovers = self.recovers(newest.1);
+        match &mut self.control {
+            Control::NewReno { .. } => {}
+            Control::Cubic(cubic) => self.window = cubic.on_ack(now, rtt.smoothed, self.window, self.mtu),
+            Control::Scream(scream) => {
+                let settled = self.rate.delivered.saturating_add(self.rate.lost);
+                let window = scream.on_ack(self.window, self.mtu, self.in_flight, settled, now, now.saturating_sub(newest.1), rtt);
+                if window < self.window {
+                    self.threshold = Some(window);
+                }
+                self.window = window;
+            }
+            Control::Bbr1(bbr) => {
+                self.window = bbr.on_ack(now, rtt, newest, sample, &mut self.rate, self.window, self.in_flight, self.mtu);
+            }
+            Control::Bbr(bbr) => {
+                let (stamp, sent_at) = newest;
+                let rate = sample.map_or(0, |sample| sample.rate());
+                let ack = bbr::Ack { stamp, rtt: now.saturating_sub(sent_at), recovers, rate };
+                bbr.on_ack(&ack, &mut path, &mut self.rate);
+                self.window = path.window;
+            }
         }
     }
 
@@ -167,6 +203,9 @@ impl Congestion {
         if let Control::Bbr(bbr) = &mut self.control {
             bbr.on_lost(packet, &mut path, &self.rate);
             self.window = path.window;
+        }
+        if let Control::Bbr1(bbr) = &mut self.control {
+            self.window = bbr.on_lost(packet.bytes, self.window, self.mtu);
         }
     }
 
@@ -184,6 +223,8 @@ impl Congestion {
                 self.window / 2
             }
             Control::Cubic(cubic) => cubic.on_congestion(self.window),
+            Control::Scream(scream) => scream.on_loss(self.window, self.mtu, now),
+            Control::Bbr1(bbr) => bbr.on_congestion(now, self.window, self.in_flight, self.mtu),
             Control::Bbr(bbr) => {
                 bbr.on_congestion(&mut path, &self.rate);
                 self.window = path.window;
@@ -202,6 +243,8 @@ impl Congestion {
         match &mut self.control {
             Control::NewReno { credit } => *credit = 0,
             Control::Cubic(cubic) => cubic.on_persistent(),
+            Control::Scream(scream) => scream.on_persistent(self.rate.delivered.saturating_add(self.rate.lost)),
+            Control::Bbr1(bbr) => bbr.on_persistent(),
             Control::Bbr(bbr) => {
                 bbr.on_persistent(&mut path, &self.rate);
                 self.window = path.window;
@@ -222,7 +265,34 @@ impl Congestion {
     }
 
     pub fn available(&self) -> u64 {
-        self.window.saturating_sub(self.in_flight)
+        self.limit().saturating_sub(self.in_flight)
+    }
+
+    // The most bytes that may be in flight.
+    pub fn limit(&self) -> u64 {
+        match &self.control {
+            Control::Scream(_) => limit(self.window),
+            _ => self.window,
+        }
+    }
+
+    // The window that the pacer spreads over a round trip. It sends 5/4 of it.
+    pub fn pace(&self, rtt: u64) -> u64 {
+        match &self.control {
+            Control::NewReno { .. } | Control::Cubic(_) => self.window,
+            Control::Scream(_) => pace(self.window, rtt),
+            Control::Bbr1(bbr) => (bbr.pacing_rate.saturating_mul(rtt).saturating_mul(4) / 5_000_000).max(1),
+            Control::Bbr(bbr) => bbr.pace(rtt, self.mtu),
+        }
+    }
+
+    // What the algorithm keeps for itself, for the traces.
+    pub fn numbers(&self) -> (&'static str, Vec<u64>) {
+        match &self.control {
+            Control::NewReno { .. } | Control::Cubic(_) | Control::Scream(_) => ("", Vec::new()),
+            Control::Bbr1(bbr) => bbr.numbers(),
+            Control::Bbr(bbr) => bbr.numbers(),
+        }
     }
 
     pub fn slow_start(&self) -> bool {
@@ -249,10 +319,10 @@ impl Congestion {
 }
 
 // RFC 9002 section 7.2.
-fn initial_window(mtu: u64) -> u64 {
+pub fn initial_window(mtu: u64) -> u64 {
     mtu.saturating_mul(10).min(INITIAL_WINDOW_FLOOR.max(least_window(mtu)))
 }
 
-fn least_window(mtu: u64) -> u64 {
+pub fn least_window(mtu: u64) -> u64 {
     mtu.saturating_mul(2)
 }

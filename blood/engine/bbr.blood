@@ -126,10 +126,6 @@ priv fn percent(value: u64, gain: u64) -> u64 {
     value.saturating_mul(gain) / 100
 }
 
-priv fn per_second(bytes: u64, time: u64) -> u64 {
-    bytes.saturating_mul(1_000_000) / std.num.max(time, 1)
-}
-
 priv fn least_window(mtu: u64) -> u64 {
     mtu.saturating_mul(4)
 }
@@ -143,7 +139,7 @@ pub fn Bbr.new(version: Version, initial_window: u64) -> Bbr {
         version,
         state: .Startup,
         // Until a round trip is known, as if it took 1 ms (section 5.6.2).
-        pacing_rate: per_second(percent(initial_window, STARTUP_GAIN), 1_000),
+        pacing_rate: quiqed.engine.bbr1.per_second(percent(initial_window, STARTUP_GAIN), 1_000),
         round_count: 0,
         round_start: false,
         next_round: 0,
@@ -223,7 +219,7 @@ pub fn Bbr.on_ack(mut b: Bbr, ack: Ack, mut path: Path, mut rate: quiqed.engine.
     let acked = rate.delivered - b.counted
     b.counted = rate.delivered
     if b.min_rtt == INFINITY {
-        b.pacing_rate = per_second(percent(path.initial_window, STARTUP_GAIN), ack.rtt)
+        b.pacing_rate = quiqed.engine.bbr1.per_second(percent(path.initial_window, STARTUP_GAIN), ack.rtt)
     }
     if b.recovering && !ack.recovers && ack.stamp.delivered >= b.collapsed_at {
         b.recovering = false
@@ -781,4 +777,30 @@ priv fn Bbr.set_window(mut b: Bbr, acked: u64, mut path: Path, rate: quiqed.engi
         .ProbeRtt => std.num.min(b.window_in_probe_rtt(path), b.inflight_with_headroom(path)),
     }
     path.window = std.num.min(path.window, std.num.max(std.num.min(cap, b.inflight_shortterm), least_window(path.mtu)))
+}
+
+// For the traces.
+pub fn Bbr.numbers(b: Bbr) -> (str, Vec<u64>) {
+    let state = match b.state {
+        .Startup => "startup",
+        .Drain => "drain",
+        .Down => "down",
+        .Cruise => "cruise",
+        .Refill => "refill",
+        .Up => "up",
+        .ProbeRtt => "probe-rtt",
+    }
+    let numbers: Vec<u64> = [
+        if b.recovering { 1 } else { 0 },
+        b.pacing_gain(),
+        b.pacing_rate,
+        b.bw,
+        b.min_rtt,
+        b.round_count,
+        b.bw_shortterm,
+        b.inflight_shortterm,
+        b.inflight_longterm,
+        if b.full_bw_reached { 1 } else { 0 },
+    ]
+    (state, numbers)
 }

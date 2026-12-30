@@ -1,0 +1,92 @@
+namespace quiqed.trace
+
+// Congestion control over a simulated bottleneck for half a minute, long enough to reach what random calls do not.
+
+pub fn Trace.put_control(mut t: Trace, cc: quiqed.engine.congestion.Congestion) {
+    let (state, numbers) = cc.numbers()
+    if state == "" {
+        return
+    }
+    t.text(" control=")
+    t.text(state)
+    for number in numbers {
+        t.ch(',')
+        t.num(number)
+    }
+}
+
+priv fn Trace.trace_link(mut t: Trace, algorithm: quiqed.engine.congestion.Algorithm, scene: u64) {
+    let rate = 200_000 + t.lcg.next(1_500_000)
+    let rtt = 10_000 + t.lcg.next(60_000)
+    let queue = 10_000 + t.lcg.next(150_000)
+    let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, rate, queue, rtt)
+    link.lose_one_in = [0u64, 40, 400, 0][scene % 4]
+    link.gather = [1u64, 1, 1, 20_000][scene % 4]
+    // How many datagrams the application gets each second. Few of them leave the path idle.
+    let more = [std.u64.MAX, std.u64.MAX, 50, 583][scene % 4]
+    link.unsent = 0
+    let acks: u64 = 0
+    let last = ("", 0u64, 0u64)
+    for second in 0u64..28 {
+        link.unsent = link.unsent.saturating_add(more)
+        // Nothing arrives for a while.
+        link.silent = second >= 8 && second < 11
+        if second == 13 {
+            link.rate /= 2
+            link.rtt += 20_000
+        }
+        let end = link.now + 1_000_000
+        while link.now < end {
+            let delivered = link.delivered
+            let collapses = link.collapses
+            link.step(end)
+            let acked = link.delivered > delivered
+            let persistent = link.collapses > collapses
+            if acked { acks += 1 }
+            // The state itself, whether it recovers, and the gain.
+            let (name, numbers) = link.congestion.numbers()
+            let state = (name, numbers[0], numbers[1])
+            if state == last && !persistent && (!acked || acks % 64 != 0) {
+                continue
+            }
+            last = state
+            t.text("recovery bottleneck ")
+            t.text(algorithm.name())
+            t.text(" scene=")
+            t.num(scene)
+            t.text(" now=")
+            t.num(link.now)
+            t.text(" lost=")
+            t.num(link.lost)
+            t.text(if persistent { " persistent" } else { "" })
+            t.text(" cc=")
+            t.num(link.congestion.window)
+            t.ch(',')
+            t.num(link.congestion.in_flight)
+            t.ch(',')
+            t.num(link.congestion.events)
+            t.ch(',')
+            t.num(link.congestion.delivery_rate)
+            t.ch(',')
+            t.num(link.congestion.pace(link.estimate.smoothed))
+            t.put_control(link.congestion)
+            t.nl()
+        }
+    }
+}
+
+pub fn Trace.trace_bottleneck(mut t: Trace) {
+    for algorithm in quiqed.engine.congestion.ALGORITHMS {
+        // Those without states have nothing to reach.
+        let (state, _) = quiqed.engine.congestion.Congestion.new(algorithm, 1_200).numbers()
+        if state != "" {
+            // Random numbers of its own, so that the traces after it stay as they are.
+            let before = t.lcg.seed
+            t.lcg.seed = 1
+            for scene in 0..4 {
+                t.trace_link(algorithm, scene)
+            }
+            t.lcg.seed = before
+        }
+    }
+}

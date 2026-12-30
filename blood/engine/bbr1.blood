@@ -1,0 +1,398 @@
+namespace quiqed.engine.bbr1
+
+// BBR version 1, draft-cardwell-iccrg-bbr-congestion-control-00: sends at the rate that the path was seen to deliver,
+// and lets about twice as much be in flight as fills it. Times are microseconds, rates bytes per second, gains
+// thousandths.
+
+const ONE: u64 = 1_000
+// 2 / ln 2, the least with which the rate doubles in each round, and its inverse.
+const HIGH_GAIN: u64 = 2_886
+const DRAIN_GAIN: u64 = 346
+const WINDOW_GAIN: u64 = 2_000
+const CYCLE: [u64; 8] = [1_250, 750, ONE, ONE, ONE, ONE, ONE, ONE]
+
+// Rounds and time after which a measurement is too old.
+const BANDWIDTH_ROUNDS: u64 = 10
+const MIN_RTT_AGE: u64 = 10_000_000
+const PROBE_RTT_TIME: u64 = 200_000
+
+@derive(Copy, Eq, Show)
+priv enum State {
+    Startup
+    Drain
+    ProbeBw
+    ProbeRtt
+}
+
+@derive(Copy, Eq, Show)
+priv enum Recovery {
+    Over
+    // The first round trip: only as much is sent as arrives.
+    Conserve
+    // More was lost of what was sent since.
+    Grow
+}
+
+@derive(Copy, Eq, Show)
+pub struct Bbr1 {
+    state: State
+    pacing_gain: u64
+    window_gain: u64
+    pub pacing_rate: u64
+    // The highest delivery rate of each of the last rounds, and of all of them.
+    rates: [u64; 10]
+    rates_round: u64
+    bandwidth: u64
+    // A round is over when something arrives that was sent after this much had been delivered.
+    round: u64
+    round_ends: u64
+    min_rtt: Option<u64>
+    min_rtt_at: u64
+    rtt_seen: bool
+    // Whether Startup has found the bandwidth, and in how many rounds it has hardly grown.
+    filled: bool
+    full_bandwidth: u64
+    full_rounds: u64
+    phase: u64
+    phase_start: u64
+    // ProbeRTT lasts until this time, and a round trip.
+    probe_ends: Option<u64>
+    probe_round: bool
+    idle_restart: bool
+    recovery: Recovery
+    recovery_start: u64
+    // The window before the recovery or ProbeRTT.
+    prior_window: u64
+    // Since the last ACK.
+    acked: u64
+    lost: u64
+    prior_in_flight: u64
+}
+
+pub fn Bbr1.new(mtu: u64) -> Bbr1 {
+    Bbr1 {
+        state: .Startup,
+        pacing_gain: HIGH_GAIN,
+        window_gain: HIGH_GAIN,
+        // Section 4.2.1: as if the round trip took a millisecond, until there is a measurement.
+        pacing_rate: scaled(per_second(quiqed.engine.congestion.initial_window(mtu), 1_000), HIGH_GAIN),
+        rates: [0u64; 10],
+        rates_round: 0,
+        bandwidth: 0,
+        round: 0,
+        round_ends: 0,
+        min_rtt: .None,
+        min_rtt_at: 0,
+        rtt_seen: false,
+        filled: false,
+        full_bandwidth: 0,
+        full_rounds: 0,
+        phase: 0,
+        phase_start: 0,
+        probe_ends: .None,
+        probe_round: false,
+        idle_restart: false,
+        recovery: .Over,
+        recovery_start: 0,
+        prior_window: 0,
+        acked: 0,
+        lost: 0,
+        prior_in_flight: 0,
+    }
+}
+
+// Section 4.3.4.4. `in_flight` is without the packet.
+pub fn Bbr1.on_sent(mut b: Bbr1, bytes: u64, in_flight: u64, limited: bool) {
+    if bytes > 0 && in_flight == 0 && limited {
+        b.idle_restart = true
+        if b.state == .ProbeBw {
+            b.set_pacing_rate(ONE)
+        }
+    }
+}
+
+// `in_flight` is still with the packet.
+pub fn Bbr1.on_acked(mut b: Bbr1, bytes: u64, in_flight: u64) {
+    if b.acked == 0 {
+        b.prior_in_flight = in_flight
+    }
+    b.acked = b.acked.saturating_add(bytes)
+}
+
+// Section 4.2.3.4, as are the next two. All of them return the new window.
+pub fn Bbr1.on_lost(mut b: Bbr1, bytes: u64, window: u64, mtu: u64) -> u64 {
+    b.lost = b.lost.saturating_add(bytes)
+    if b.recovery == .Over {
+        return window
+    }
+    std.num.max(window.saturating_sub(bytes), quiqed.engine.congestion.least_window(mtu))
+}
+
+// Something was lost that was sent since the last call. `on_lost` takes the rest of what is lost with it
+// off the window.
+pub fn Bbr1.on_congestion(mut b: Bbr1, now: u64, window: u64, in_flight: u64, mtu: u64) -> u64 {
+    b.recovery_start = now
+    if b.recovery != .Over {
+        b.recovery = .Grow
+        return window
+    }
+    b.save_window(window)
+    b.recovery = .Conserve
+    in_flight.saturating_add(std.num.max(b.acked, mtu))
+}
+
+// The window grows again with what arrives. There is no moment at which all is repaired and the one from
+// before could come back at once. What arrived with the ACK that tells of the loss does not count.
+// The route may have changed, so the lowest round trip is measured anew.
+pub fn Bbr1.on_persistent(mut b: Bbr1) {
+    b.recovery = .Over
+    b.prior_window = 0
+    b.acked = 0
+    b.min_rtt = .None
+}
+
+// Section 3.5.2. `newest` is the last packet that the ACK is for. Returns the new window.
+pub fn Bbr1.on_ack(
+    mut b: Bbr1,
+    now: u64,
+    rtt: quiqed.engine.recovery.Rtt,
+    newest: (quiqed.engine.rate.Stamp, u64),
+    sample: Option<quiqed.engine.rate.Sample>,
+    mut rate: quiqed.engine.rate.Rate,
+    window: u64,
+    in_flight: u64,
+    mtu: u64,
+) -> u64 {
+    if !b.rtt_seen && rtt.sampled() && rtt.smoothed > 0 {
+        b.rtt_seen = true
+        b.pacing_rate = scaled(per_second(quiqed.engine.congestion.initial_window(mtu), rtt.smoothed), HIGH_GAIN)
+    }
+    let (stamp, sent_at) = newest
+    let window = window
+    if b.recovery != .Over && sent_at > b.recovery_start {
+        b.recovery = .Over
+        window = std.num.max(window, b.prior_window)
+    }
+    let round_start = stamp.delivered >= b.round_ends
+    if round_start {
+        b.round_ends = rate.delivered
+        b.round = b.round.saturating_add(1)
+    }
+    if sample is .Some(sample) {
+        b.update_bandwidth(sample)
+    }
+    if b.state == .ProbeBw && b.phase_over(now, mtu) {
+        b.next_phase(now)
+    }
+    if round_start && !stamp.limited {
+        b.check_full_pipe()
+    }
+    if b.state == .Startup && b.filled {
+        b.enter(.Drain, DRAIN_GAIN, HIGH_GAIN)
+    }
+    if b.state == .Drain && in_flight <= b.inflight(ONE, mtu) {
+        b.enter_probe_bw(now)
+    }
+    let expired = b.update_min_rtt(now, now.saturating_sub(sent_at))
+    if b.state != .ProbeRtt && expired && !b.idle_restart {
+        b.save_window(window)
+        b.enter(.ProbeRtt, ONE, ONE)
+        b.probe_ends = .None
+    }
+    if b.state == .ProbeRtt {
+        // So few packets in flight say nothing about the bandwidth.
+        rate.idle(in_flight)
+        if b.probe_rtt_over(now, round_start, rate.delivered, in_flight, mtu) {
+            b.min_rtt_at = now
+            window = std.num.max(window, b.prior_window)
+            if b.filled {
+                b.enter_probe_bw(now)
+            } else {
+                b.enter(.Startup, HIGH_GAIN, HIGH_GAIN)
+            }
+        }
+    }
+    b.idle_restart = false
+    let gain = b.pacing_gain
+    b.set_pacing_rate(gain)
+    window = b.next_window(window, rate.delivered, in_flight, mtu)
+    b.acked = 0
+    b.lost = 0
+    window
+}
+
+priv fn Bbr1.enter(mut b: Bbr1, state: State, pacing_gain: u64, window_gain: u64) {
+    b.state = state
+    b.pacing_gain = pacing_gain
+    b.window_gain = window_gain
+}
+
+// Section 4.1.1.5.
+priv fn Bbr1.update_bandwidth(mut b: Bbr1, sample: quiqed.engine.rate.Sample) {
+    let rate = sample.rate()
+    if rate < b.bandwidth && sample.stamp.limited {
+        return
+    }
+    let passed = std.num.min(b.round - b.rates_round, BANDWIDTH_ROUNDS)
+    for back in 0..passed {
+        b.rates[(b.round - back) % BANDWIDTH_ROUNDS] = 0
+    }
+    b.rates_round = b.round
+    let slot = b.round % BANDWIDTH_ROUNDS
+    b.rates[slot] = std.num.max(b.rates[slot], rate)
+    b.bandwidth = 0
+    for i in 0..BANDWIDTH_ROUNDS {
+        b.bandwidth = std.num.max(b.bandwidth, b.rates[i])
+    }
+}
+
+// Section 4.3.2.2.
+priv fn Bbr1.check_full_pipe(mut b: Bbr1) {
+    if b.filled {
+        return
+    }
+    if b.bandwidth >= b.full_bandwidth.saturating_add(b.full_bandwidth / 4) {
+        b.full_bandwidth = b.bandwidth
+        b.full_rounds = 0
+        return
+    }
+    b.full_rounds += 1
+    b.filled = b.full_rounds >= 3
+}
+
+// Section 4.3.4.3, as is the next one.
+priv fn Bbr1.phase_over(b: Bbr1, now: u64, mtu: u64) -> bool {
+    let full_length = now.saturating_sub(b.phase_start) > (b.min_rtt ?? 0)
+    if b.pacing_gain > ONE {
+        return full_length && (b.lost > 0 || b.prior_in_flight >= b.inflight(b.pacing_gain, mtu))
+    }
+    full_length || (b.pacing_gain < ONE && b.prior_in_flight <= b.inflight(ONE, mtu))
+}
+
+priv fn Bbr1.next_phase(mut b: Bbr1, now: u64) {
+    b.phase_start = now
+    b.phase = (b.phase + 1) % CYCLE.len()
+    b.pacing_gain = CYCLE[b.phase]
+}
+
+// Starts with any phase but the one that drains. The microsecond is random enough to keep connections apart.
+priv fn Bbr1.enter_probe_bw(mut b: Bbr1, now: u64) {
+    b.enter(.ProbeBw, ONE, WINDOW_GAIN)
+    b.phase = CYCLE.len() - 1 - now % 7
+    b.next_phase(now)
+}
+
+// Section 4.1.2.3. Returns whether the lowest round trip was too old.
+priv fn Bbr1.update_min_rtt(mut b: Bbr1, now: u64, rtt: u64) -> bool {
+    let .Some(min_rtt) = b.min_rtt else {
+        b.min_rtt = .Some(rtt)
+        b.min_rtt_at = now
+        return false
+    }
+    let expired = now > b.min_rtt_at.saturating_add(MIN_RTT_AGE)
+    if rtt <= min_rtt || expired {
+        b.min_rtt = .Some(rtt)
+        b.min_rtt_at = now
+    }
+    expired
+}
+
+// Section 4.3.5.
+priv fn Bbr1.probe_rtt_over(
+    mut b: Bbr1,
+    now: u64,
+    round_start: bool,
+    delivered: u64,
+    in_flight: u64,
+    mtu: u64,
+) -> bool {
+    let .Some(ends) = b.probe_ends else {
+        if in_flight <= min_pipe(mtu) {
+            b.probe_ends = .Some(now.saturating_add(PROBE_RTT_TIME))
+            b.probe_round = false
+            b.round_ends = delivered
+        }
+        return false
+    }
+    b.probe_round = b.probe_round || round_start
+    b.probe_round && now > ends
+}
+
+// Section 4.2.1.
+priv fn Bbr1.set_pacing_rate(mut b: Bbr1, gain: u64) {
+    let rate = scaled(b.bandwidth, gain)
+    if b.filled || rate > b.pacing_rate {
+        b.pacing_rate = rate
+    }
+}
+
+// Section 4.2.3.2, with the send quantum of section 4.2.2.
+priv fn Bbr1.inflight(b: Bbr1, gain: u64, mtu: u64) -> u64 {
+    let .Some(min_rtt) = b.min_rtt else { return quiqed.engine.congestion.initial_window(mtu) }
+    let quantum = if b.pacing_rate < 150_000 {
+        mtu
+    } else if b.pacing_rate < 3_000_000 {
+        mtu.saturating_mul(2)
+    } else {
+        std.num.min(b.pacing_rate / 1_000, 65_536)
+    }
+    let fills = b.bandwidth.saturating_mul(min_rtt) / 1_000_000
+    scaled(fills, gain).saturating_add(quantum.saturating_mul(3))
+}
+
+// Section 4.2.3.6.
+priv fn Bbr1.next_window(b: Bbr1, window: u64, delivered: u64, in_flight: u64, mtu: u64) -> u64 {
+    let target = b.inflight(b.window_gain, mtu)
+    let window = window
+    if b.recovery == .Conserve {
+        window = std.num.max(window, in_flight.saturating_add(b.acked))
+    } else {
+        if b.filled {
+            window = std.num.min(window.saturating_add(b.acked), target)
+        } else if window < target || delivered < quiqed.engine.congestion.initial_window(mtu) {
+            window = window.saturating_add(b.acked)
+        }
+        // Nothing counts as acknowledged after persistent congestion, which leaves the least window.
+        let least = if b.acked > 0 { min_pipe(mtu) } else { quiqed.engine.congestion.least_window(mtu) }
+        window = std.num.max(window, least)
+    }
+    if b.state == .ProbeRtt {
+        window = std.num.min(window, min_pipe(mtu))
+    }
+    window
+}
+
+priv fn Bbr1.save_window(mut b: Bbr1, window: u64) {
+    let good = b.recovery == .Over && b.state != .ProbeRtt
+    b.prior_window = if good { window } else { std.num.max(b.prior_window, window) }
+}
+
+// For the traces.
+pub fn Bbr1.numbers(b: Bbr1) -> (str, Vec<u64>) {
+    let state = match b.state {
+        .Startup => "startup",
+        .Drain => "drain",
+        .ProbeBw => "probe-bw",
+        .ProbeRtt => "probe-rtt",
+    }
+    let recovery: u64 = match b.recovery {
+        .Over => 0,
+        .Conserve => 1,
+        .Grow => 2,
+    }
+    let min_rtt = b.min_rtt ?? 0
+    (state, [recovery, b.pacing_gain, b.pacing_rate, b.bandwidth, min_rtt, b.round, b.prior_window])
+}
+
+// Section 4.2.3.3.
+priv fn min_pipe(mtu: u64) -> u64 {
+    mtu.saturating_mul(4)
+}
+
+priv fn scaled(value: u64, gain: u64) -> u64 {
+    value.saturating_mul(gain) / ONE
+}
+
+pub fn per_second(bytes: u64, time: u64) -> u64 {
+    bytes.saturating_mul(1_000_000) / std.num.max(time, 1)
+}

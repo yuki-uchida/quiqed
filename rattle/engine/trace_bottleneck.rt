@@ -1,0 +1,94 @@
+#![dialect(Rust)]
+// Congestion control over a simulated bottleneck for half a minute, long enough to reach what random calls do not.
+use super::bottleneck::Bottleneck;
+use super::recovery::{Algorithm, Congestion};
+use super::{put_u64, Lcg};
+
+const SECOND: u64 = 1_000_000;
+
+pub fn put_control(out: &mut String, cc: &Congestion) {
+    let (state, numbers) = cc.numbers();
+    if state == "" {
+        return;
+    }
+    out.push_str(" control=");
+    out.push_str(state);
+    for number in &numbers {
+        out.push(',');
+        put_u64(out, *number);
+    }
+}
+
+fn trace_link(out: &mut String, lcg: &mut Lcg, algorithm: Algorithm, scene: u64) {
+    let rate = 200_000 + lcg.next(1_500_000);
+    let rtt = 10_000 + lcg.next(60_000);
+    let queue = 10_000 + lcg.next(150_000);
+    let mut link = Bottleneck::new(algorithm, rate, queue, rtt);
+    link.lose_one_in = [0, 40, 400, 0][(scene % 4) as usize];
+    link.gather = [1, 1, 1, 20_000][(scene % 4) as usize];
+    // How many datagrams the application gets each second. Few of them leave the path idle.
+    let more = [u64::MAX, u64::MAX, 50, 583][(scene % 4) as usize];
+    link.unsent = 0;
+    let mut acks = 0u64;
+    let mut last = ("", 0, 0);
+    for second in 0..28 {
+        link.unsent = link.unsent.saturating_add(more);
+        // Nothing arrives for a while.
+        link.silent = second >= 8 && second < 11;
+        if second == 13 {
+            link.rate /= 2;
+            link.rtt += 20_000;
+        }
+        let end = link.now + SECOND;
+        while link.now < end {
+            let (delivered, collapses) = (link.delivered, link.collapses);
+            link.step(end);
+            let acked = link.delivered > delivered;
+            let persistent = link.collapses > collapses;
+            acks += acked as u64;
+            let cc = &link.congestion;
+            // The state itself, whether it recovers, and the gain.
+            let (name, numbers) = cc.numbers();
+            let state = (name, numbers[0], numbers[1]);
+            if state == last && !persistent && (!acked || acks % 64 != 0) {
+                continue;
+            }
+            last = state;
+            out.push_str("recovery bottleneck ");
+            out.push_str(algorithm.name());
+            out.push_str(" scene=");
+            put_u64(out, scene);
+            out.push_str(" now=");
+            put_u64(out, link.now);
+            out.push_str(" lost=");
+            put_u64(out, link.lost);
+            out.push_str(if persistent { " persistent" } else { "" });
+            out.push_str(" cc=");
+            put_u64(out, cc.window);
+            out.push(',');
+            put_u64(out, cc.in_flight);
+            out.push(',');
+            put_u64(out, cc.events);
+            out.push(',');
+            put_u64(out, cc.delivery_rate);
+            out.push(',');
+            put_u64(out, cc.pace(link.estimate.smoothed));
+            put_control(out, cc);
+            out.push('\n');
+        }
+    }
+}
+
+pub fn trace_bottleneck(out: &mut String) {
+    for algorithm in Algorithm::ALL.iter() {
+        // Those without states have nothing to reach.
+        if Congestion::new(*algorithm, 1_200).numbers().0 == "" {
+            continue;
+        }
+        // Random numbers of its own, so that the traces after it stay as they are.
+        let mut lcg = Lcg { seed: 1 };
+        for scene in 0..4 {
+            trace_link(out, &mut lcg, *algorithm, scene);
+        }
+    }
+}

@@ -1,6 +1,6 @@
 namespace quiqed.engine.bottleneck
 
-// A path in memory, to try out and to trace the congestion control: a link that lets `rate` bytes per second through,
+// A path in memory, to test and to trace the congestion control: a link that lets `rate` bytes per second through,
 // a queue of `queue` bytes before it, and a round trip of `rtt` besides.
 
 const MTU: u64 = 1_200
@@ -11,6 +11,8 @@ pub struct Bottleneck {
     pub rtt: u64
     // One packet in so many is lost besides those that find the queue full, 0 for none.
     pub lose_one_in: u64
+    // Everything that is sent gets lost.
+    pub silent: bool
     // ACKs arrive only at multiples of this time, one for all packets until then.
     pub gather: u64
     // How many datagrams the application still has to send.
@@ -21,9 +23,11 @@ pub struct Bottleneck {
     pub congestion: quiqed.engine.congestion.Congestion
     pub delivered: u64
     pub lost: u64
+    // How often there was persistent congestion.
+    pub collapses: u64
     // The longest wait in the queue since it was last set to 0.
     pub waited: u64
-    estimate: quiqed.engine.recovery.Rtt
+    pub estimate: quiqed.engine.recovery.Rtt
     pacer: quiqed.engine.recovery.Pacer
     sent: quiqed.engine.recovery.SentPackets<u64>
     // When the link is free again, and which packets are acknowledged when.
@@ -37,6 +41,7 @@ pub fn Bottleneck.new(algorithm: quiqed.engine.congestion.Algorithm, rate: u64, 
         queue,
         rtt,
         lose_one_in: 0,
+        silent: false,
         gather: 1,
         unsent: std.u64.MAX,
         limit: std.u64.MAX,
@@ -44,6 +49,7 @@ pub fn Bottleneck.new(algorithm: quiqed.engine.congestion.Algorithm, rate: u64, 
         congestion: quiqed.engine.congestion.Congestion.new(algorithm, MTU),
         delivered: 0,
         lost: 0,
+        collapses: 0,
         waited: 0,
         estimate: quiqed.engine.recovery.Rtt.new(100_000),
         pacer: quiqed.engine.recovery.Pacer.new(MTU),
@@ -94,15 +100,23 @@ pub fn Bottleneck.step(mut b: Bottleneck, end: u64) {
     } catch {
         _ => []
     }
+    if acked.len() > 0 {
+        b.estimate.update(b.now - acked[acked.len() - 1].time, 0)
+    }
     for packet in acked {
-        b.estimate.update(b.now - packet.time, 0)
         b.delivered += packet.bytes
         b.congestion.on_acked(packet, true)
     }
+    let lost: Vec<(u64, u64, bool)> = []
     for packet in b.sent.detect_lost(b.now, b.estimate) {
+        lost.push((packet.pn, packet.time, true))
         b.lost += packet.bytes
         b.congestion.on_lost(packet, b.now)
         b.congestion.on_congestion(packet.time, b.now)
+    }
+    if quiqed.engine.recovery.persistent_congestion(lost.view_of(), .Some(0), b.estimate.pto(0).saturating_mul(3)) {
+        b.collapses += 1
+        b.congestion.on_persistent()
     }
     if acked.len() > 0 {
         b.congestion.on_ack(b.now, b.estimate)
@@ -124,8 +138,9 @@ priv fn Bottleneck.send(mut b: Bottleneck) {
     b.pacer.on_sent(MTU, b.now, b.congestion.pace(smoothed), smoothed)
     b.sent.record(quiqed.engine.recovery.Sent { pn, time: b.now, bytes: MTU, eliciting: true, stamp, payload: 0 })
     let wait = b.free_at.saturating_sub(b.now)
-    let dropped = b.lose_one_in > 0 && pn % b.lose_one_in == b.lose_one_in - 1
-    if dropped || wait * b.rate / 1_000_000 > b.queue {
+    // Spread by a prime, so that no phase of an algorithm meets the same losses again and again.
+    let dropped = b.lose_one_in > 0 && pn * 7_919 % 10_007 % b.lose_one_in == 0
+    if b.silent || dropped || wait * b.rate / 1_000_000 > b.queue {
         return
     }
     b.waited = std.num.max(b.waited, wait)

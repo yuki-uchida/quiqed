@@ -274,88 +274,8 @@ priv fn Trace.put_recovery_state(
     t.num(cc.available())
     t.ch(',')
     t.num(cc.delivery_rate)
-    if cc.control is .Bbr(bbr) {
-        t.put_bbr_state(bbr)
-        t.text(" pace=")
-        t.num(cc.pace(rtt.smoothed))
-    }
+    t.put_control(cc)
     t.nl()
-}
-
-priv fn Trace.put_bbr_state(mut t: Trace, bbr: quiqed.engine.bbr.Bbr) {
-    t.text(" bbr=")
-    t.text(match bbr.state {
-        .Startup => "startup",
-        .Drain => "drain",
-        .Down => "down",
-        .Cruise => "cruise",
-        .Refill => "refill",
-        .Up => "up",
-        .ProbeRtt => "probe-rtt",
-    })
-    let numbers: [u64; 7] = [
-        bbr.round_count,
-        bbr.bw,
-        bbr.pacing_rate,
-        bbr.min_rtt,
-        bbr.bw_shortterm,
-        bbr.inflight_shortterm,
-        bbr.inflight_longterm,
-    ]
-    for number in numbers {
-        t.ch(',')
-        t.num(number)
-    }
-    t.ch(',')
-    t.boolean(bbr.full_bw_reached)
-}
-
-// One line for each round and each new state, over a link that changes: at rest, with a pause of the application,
-// slower, faster with a shallow queue, with random losses and with gathered ACKs.
-priv fn Trace.trace_bbr(mut t: Trace, algorithm: quiqed.engine.congestion.Algorithm) {
-    let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, 1_250_000, 40_000, 30_000)
-    let last: Option<(quiqed.engine.bbr.State, u64)> = .None
-    let parts: [(u64, u64, u64, u64, u64, u64, u64); 8] = [
-        (0, 1_250_000, 40_000, 0, 1, std.u64.MAX, 4_000_000),
-        (1, 1_250_000, 40_000, 0, 1, 0, 500_000),
-        (2, 1_250_000, 40_000, 0, 1, std.u64.MAX, 1_000_000),
-        (3, 1_250_000, 40_000, 0, 1, 100, 700_000),
-        (4, 600_000, 40_000, 0, 1, std.u64.MAX, 6_000_000),
-        (5, 2_500_000, 10_000, 0, 1, std.u64.MAX, 8_000_000),
-        (6, 2_500_000, 80_000, 60, 1, std.u64.MAX, 8_000_000),
-        (7, 2_500_000, 80_000, 0, 20_000, std.u64.MAX, 2_000_000),
-    ]
-    for (part, rate, queue, lose_one_in, gather, unsent, time) in parts {
-        link.rate = rate
-        link.queue = queue
-        link.lose_one_in = lose_one_in
-        link.gather = gather
-        link.unsent = unsent
-        let end = link.now + time
-        while link.now < end {
-            link.step(end)
-            if link.congestion.control is .Bbr(bbr) {
-                if last == .Some((bbr.state, bbr.round_count)) {
-                    continue
-                }
-                last = .Some((bbr.state, bbr.round_count))
-                t.text("recovery ")
-                t.text(algorithm.name())
-                t.text(" part=")
-                t.num(part)
-                t.text(" t=")
-                t.num(link.now)
-                t.text(" window=")
-                t.num(link.congestion.window)
-                t.text(" in_flight=")
-                t.num(link.congestion.in_flight)
-                t.text(" lost=")
-                t.num(link.lost)
-                t.put_bbr_state(bbr)
-                t.nl()
-            }
-        }
-    }
 }
 
 priv fn Trace.trace_recovery(mut t: Trace, algorithm: quiqed.engine.congestion.Algorithm) {
@@ -566,24 +486,107 @@ priv fn Trace.trace_persistent(mut t: Trace) {
 }
 
 priv fn Trace.trace_recovery_group(mut t: Trace) {
-    t.trace_recovery(.NewReno)
-    // The others leave the random numbers of what follows as they are.
-    let seed = t.lcg.seed
-    for algorithm in quiqed.engine.congestion.ALGORITHMS {
-        if algorithm != .NewReno {
-            t.trace_recovery(algorithm)
-            t.lcg.seed = seed
+    for i in 0..quiqed.engine.congestion.ALGORITHMS.len() {
+        let before = t.lcg.seed
+        t.trace_recovery(quiqed.engine.congestion.ALGORITHMS[i])
+        t.trace_path(quiqed.engine.congestion.ALGORITHMS[i])
+        // An algorithm after the first two leaves the random numbers of all later scenes as they were.
+        if i > 1 {
+            t.lcg.seed = before
         }
     }
-    for algorithm in quiqed.engine.congestion.ALGORITHMS {
-        t.trace_path(algorithm)
-    }
-    t.trace_bbr(.Bbr3)
-    t.trace_bbr(.Bbr2)
     t.trace_persistent()
     t.trace_first_loss()
     t.trace_restart()
     t.trace_pacer()
+    t.trace_scream()
+    t.trace_bottleneck()
+}
+
+// Flights over a path whose queue is short, long or in between for many round trips, so that every rule of
+// SCReAM comes up: reductions by delay and by loss, late ones, and a base that is measured anew.
+priv fn Trace.trace_scream(mut t: Trace) {
+    // Random numbers of its own, so that the traces after it stay as they are.
+    let lcg = Lcg { seed: 1 }
+    for round in 0u64..4 {
+        let mtu = 1200 + lcg.next(300)
+        let base = 1000 + lcg.next(60_000)
+        let rtt = quiqed.engine.recovery.Rtt.new(100_000)
+        let cc = quiqed.engine.congestion.Congestion.new(.Scream, mtu)
+        let clock = lcg.next(1_000_000)
+        let queue: u64 = 0
+        for step in 0u64..700 {
+            if lcg.next(150) == 0 {
+                queue = lcg.next(4) * 20_000
+            }
+            let flight: Vec<quiqed.engine.recovery.Sent<u64>> = Vec.new()
+            let most = 1 + lcg.next(40)
+            while cc.available() >= mtu && flight.len() < most {
+                let pn = flight.len()
+                let stamp = cc.on_sent(mtu, clock)
+                flight.push(quiqed.engine.recovery.Sent { pn, time: clock, bytes: mtu, eliciting: true, stamp, payload: pn })
+            }
+            clock += base + queue
+            let lost = lcg.next(30) == 0 && flight.len() > 1
+            let parts = 1 + lcg.next(3)
+            for i in 0..flight.len() {
+                if lost && i > 0 {
+                    cc.on_lost(flight[0], clock)
+                    cc.on_congestion(flight[0].time, clock)
+                    lost = false
+                }
+                if i > 0 || !lost {
+                    cc.on_acked(flight[i], true)
+                }
+                if i % 10 < parts {
+                    clock += lcg.next(3000)
+                    rtt.update(clock - flight[i].time, 0)
+                    cc.on_ack(clock, rtt)
+                }
+            }
+            if lcg.next(300) == 0 {
+                cc.on_persistent()
+            }
+            t.text("recovery scream r=")
+            t.num(round)
+            t.text(" step=")
+            t.num(step)
+            t.text(" clock=")
+            t.num(clock)
+            t.text(" cc=")
+            t.num(cc.window)
+            t.ch(',')
+            t.num(cc.in_flight)
+            t.ch(',')
+            t.num(cc.available())
+            t.ch(',')
+            t.num(cc.pace(rtt.smoothed))
+            t.ch(',')
+            t.num(cc.pace(10_000_000))
+            t.ch(',')
+            t.num(cc.events)
+            if cc.control is .Scream(s) {
+                t.text(" base=")
+                t.opt_u64(s.base)
+                t.text(" delay=")
+                t.num(s.delay)
+                t.ch(',')
+                t.num(s.delay_before)
+                t.text(" standing=")
+                t.num(s.standing)
+                t.text(" peak=")
+                t.num(s.peak)
+                t.text(" lost=")
+                t.boolean(s.lost)
+                t.text(" drain=")
+                t.opt_u64(match s.drain {
+                    .Some(drain) => .Some(drain.0),
+                    .None => .None,
+                })
+            }
+            t.nl()
+        }
+    }
 }
 
 // When the answer to a packet arrives, or shows that it is lost.

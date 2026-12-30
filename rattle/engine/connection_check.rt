@@ -26,6 +26,7 @@ use crate::connection::{Config, Connection, DatagramError, Event};
 use crate::connection_net::*;
 use crate::crypto::Crypto;
 use crate::fake_crypto::FakeCrypto;
+use crate::recovery::Algorithm;
 use std::collections::VecDeque;
 
 // A lossless, zero-delay exchange until neither side has anything left to send.
@@ -2146,23 +2147,107 @@ fn the_window_grows_under_the_pacer() {
     }
 }
 
-// draft-ietf-ccwg-bbr-07 section 4.1.1.3.1: a rate says little about the path when the application had nothing
-// to send, but not when the peer's flow control held data back.
-fn only_a_lack_of_data_marks_the_rate() {
-    for (bytes, limited) in [(20_000, true), (200_000, false)] {
+// A rate says little about the path when there was nothing to send, or flow control held everything back. While some
+// of it is on its way, the window of the peer is a limit like one of the path.
+fn a_path_that_could_send_more_marks_the_rate() {
+    let cases = [
+        (20_000, 1_000_000, 500_000, true),
+        (200_000, 30_000, 500_000, true),
+        (200_000, 30_000, 60_000, false),
+        (200_000, 1_000_000, 100_000, false),
+    ];
+    for (bytes, allowed, time, limited) in cases {
         let mut small = Config::new();
-        small.params.initial_max_data = 30_000;
+        small.params.initial_max_data = allowed;
         let mut p = pair_with(Config::new(), small, 561);
         let mut net = Net::new(562);
+        net.delay = 20_000;
         let mut now = 0u64;
         settle(&mut p, &mut net, &mut now, 500_000);
         let id = p.client.streams().open(streams::Dir::Uni).unwrap();
         assert!(p.client.streams().write(id, &vec![1; bytes]) == Ok(bytes));
-        settle(&mut p, &mut net, &mut now, 500_000);
+        settle(&mut p, &mut net, &mut now, time);
         let mut path = p.client.paths[&0].congestion.clone();
-        assert!(path.in_flight == 0);
+        assert!((path.in_flight == 0) == limited);
         assert!(path.on_sent(1_200, now).limited == limited, "{} bytes", bytes);
     }
+}
+
+// Each of the windows holds more than the path and its buffer, but less than BBR would send in Startup. So its data is
+// always on its way, and BBR has nothing more to look for. Like a program with `step` of net/udp, this one writes
+// after what arrived was answered.
+fn bbr_finds_the_bandwidth_behind_a_window() {
+    for which in 0..3 {
+        let windows = [0, 1, 2].map(|window| if window == which { 1u64 << 20 } else { 1 << 24 });
+        let mut config = Config::new();
+        config.congestion = Algorithm::Bbr1;
+        config.params.initial_max_data = windows[0];
+        config.params.initial_max_stream_data_uni = windows[1];
+        config.send_window = windows[2] as usize;
+        let mut p = pair_with(config.clone(), config, 565);
+        let mut net = Net::new(566);
+        let mut link = Link::new(50_000, 5_000_000);
+        link.queue = 250_000;
+        net.links.insert(0, link);
+        let mut now = 0u64;
+        settle(&mut p, &mut net, &mut now, 500_000);
+        let id = p.client.streams().open(streams::Dir::Uni).unwrap();
+        let mut buf = vec![0u8; 1 << 16];
+        for _ in 0..2_500 {
+            // The write that finds no room is the one that says so.
+            while p.client.streams().waiting() < 1 << 21 && p.client.streams().write(id, &buf).unwrap() > 0 {}
+            wake(&mut net, false, now);
+            settle(&mut p, &mut net, &mut now, 1_000);
+            while let Ok(streams::Read::Data(_)) = p.server.streams().read(id, &mut buf) {}
+            wake(&mut net, true, now);
+        }
+        let (state, numbers) = p.client.paths[&0].congestion.numbers();
+        assert!(state == "probe-bw" && numbers[3] > 4_500_000, "{}: {} at {}", which, state, numbers[3]);
+    }
+}
+
+// Small datagrams, and a little data of another stream, still go while the peer's flow control holds a stream back. They
+// say nothing about the path.
+fn bbr_keeps_the_bandwidth_while_flow_control_blocks() {
+    for of_connection in [true, false] {
+        bandwidth_stays(of_connection);
+    }
+}
+
+fn bandwidth_stays(of_connection: bool) {
+    let mut config = Config::new();
+    config.congestion = Algorithm::Bbr1;
+    if of_connection {
+        config.params.initial_max_data = 300_000;
+    } else {
+        config.params.initial_max_stream_data_uni = 300_000;
+    }
+    config.params.max_datagram_frame_size = 1_500;
+    let mut p = pair_with(config.clone(), config, 563);
+    let mut net = Net::new(564);
+    net.delay = 20_000;
+    net.bandwidth = 5_000_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 500_000);
+    let id = p.client.streams().open(streams::Dir::Uni).unwrap();
+    let taken = if of_connection { 400_000 } else { 300_000 };
+    assert!(p.client.streams().write(id, &vec![1; 400_000]) == Ok(taken));
+    assert!(of_connection || p.client.streams().write(id, &[1]) == Ok(0));
+    let other = p.client.streams().open(streams::Dir::Uni).unwrap();
+    settle(&mut p, &mut net, &mut now, 1_000_000);
+    assert!(p.client.streams().waiting() == taken as u64 - 300_000 && !p.client.streams().pending());
+    let bandwidth = |p: &Pair| p.client.paths[&0].congestion.numbers().1[3];
+    let before = bandwidth(&p);
+    for _ in 0..60 {
+        if of_connection {
+            assert!(p.client.send_datagram(vec![1; 100], false).is_ok());
+        } else {
+            assert!(p.client.streams().write(other, &[1; 100]) == Ok(100));
+        }
+        // More often than once in a round trip, so that something is always on its way.
+        settle(&mut p, &mut net, &mut now, 30_000);
+    }
+    assert!(before > 100_000 && bandwidth(&p) == before, "{} after {}", bandwidth(&p), before);
 }
 
 // An acknowledgement of a packet from the old route says nothing about the new one's RTT.
@@ -3078,7 +3163,9 @@ fn main() {
     route_change_ignores_old_rtt();
     a_window_is_spread_over_a_round_trip();
     the_window_grows_under_the_pacer();
-    only_a_lack_of_data_marks_the_rate();
+    a_path_that_could_send_more_marks_the_rate();
+    bbr_finds_the_bandwidth_behind_a_window();
+    bbr_keeps_the_bandwidth_while_flow_control_blocks();
     lost_challenge_is_repeated();
     a_copied_packet_does_not_keep_the_path();
     the_route_before_is_asked_three_times();

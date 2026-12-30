@@ -89,7 +89,7 @@ MISTAKES = [
      "if c.paths[i].id != path && c.paths[i].validated && c.paths[i].abandon_code.is_none() {",
      "if c.paths[i].id != path && c.paths[i].abandon_code.is_none() {"),
     ("faster path's round trip not taken off", "engine/connection_send.blood",
-     "c.paths[i].congestion.window, rtt - ahead)", "c.paths[i].congestion.window, rtt)"),
+     "saturating_mul(once, rtt - ahead)", "saturating_mul(once, rtt)"),
     ("slower path not held back enough", "engine/connection_send.blood",
      "waiting >= faster\n", "waiting >= faster / 2\n"),
     ("nothing taken over", "engine/connection_send.blood", "        c.take_over(now)\n", ""),
@@ -167,6 +167,10 @@ MISTAKES = [
     ("the lowest round trip outlives an outage", "engine/connection_receive.blood",
      "                c.paths[i].rtt.min = c.paths[i].rtt.latest\n", ""),
     ("old keys after new ones", "engine/connection_receive.blood", "if opened.stale {", "if false {"),
+    ("a stream still flows when all of it has arrived", "engine/streams.blood",
+     "                    if s.streams[idx].send.more {\n                        s.count_flowing(idx)\n                    }\n", ""),
+    ("what waits flows with nothing on its way", "engine/streams.blood",
+     "s.waiting() > 0 && s.buffered > s.unsent_bytes", "s.waiting() > 0"),
     ("a lost DATA_BLOCKED stays lost", "engine/streams.blood",
      ".DataBlocked(_) => s.control_insert(Control.DataBlocked),", ".DataBlocked(_) => {},"),
     ("a lost STREAM_DATA_BLOCKED stays lost", "engine/streams.blood",
@@ -184,20 +188,37 @@ MISTAKES = [
     ("CUBIC counts time with little to send", "engine/cubic.blood", "        c.wake(now)\n", ""),
     ("An ACK without a new sample still counts", "engine/congestion.blood",
      "let .Some(newest) = cc.rate.newest else { return }",
-     "let newest: (quiqed.engine.rate.Stamp, u64) = "
-     "if cc.rate.newest is .Some(known) { known } else { (quiqed.engine.rate.Stamp.default(), 0) }"),
+     "let newest = cc.rate.newest.unwrap_or((quiqed.engine.rate.Stamp.default(), now))"),
     ("CUBIC keeps its plateau after persistent congestion", "engine/cubic.blood", "    c.plateau = 0\n", ""),
     ("CUBIC grows as fast as slow start", "engine/cubic.blood",
      "std.num.min(target.saturating_sub(window), window / 2)", "target.saturating_sub(window)"),
-    ("BBR searches at the same moment on every path", "engine/bbr.blood", "2_000_000 + (random >> 1) % 1_000_000", "2_000_000"),
-    ("BBR 3 does not stop early after too many losses", "engine/bbr.blood",
+    ("SCReAM forgets a loss soon after another", "engine/scream.blood", "    s.lost = true\n", ""),
+    ("SCReAM gives way to a queue that gets shorter", "engine/scream.blood", " && s.delay >= s.delay_before", ""),
+    ("SCReAM keeps the lowest round trip for ever", "engine/scream.blood",
+     "    s.forget_delay()\n    let time", "    let time"),
+    ("SCReAM widens the window by what was lost before persistent congestion", "engine/scream.blood", "    s.settled = settled\n    s.drain", "    s.drain"),
+    ("SCReAM grows without being used", "engine/scream.blood", "{ grown } else { window }", "{ grown } else { grown }"),
+    ("SCReAM paces without a lowest rate", "engine/scream.blood",
+     "std.num.max(window, rtt.saturating_mul(LEAST_PACE) / 1_000_000)", "window"),
+    ("BBRv1 keeps every bandwidth", "engine/bbr1.blood", "        b.rates[(b.round - back) % BANDWIDTH_ROUNDS] = 0\n", "        let _ = back\n"),
+    ("BBRv1 takes the pauses of the application for a slow path", "engine/bbr1.blood",
+     "if rate < b.bandwidth && sample.stamp.limited {", "if false {"),
+    ("BBRv1 starts the cycle anywhere", "engine/bbr1.blood", "now % 7", "now % 8"),
+    ("BBRv1 pauses and measures the round trip all the same", "engine/bbr1.blood", "        b.idle_restart = true\n", ""),
+    ("BBRv1 does not hold back after a loss", "engine/bbr1.blood", "    b.recovery = .Conserve\n", ""),
+    ("BBRv1 stays with a small window after ProbeRTT", "engine/bbr1.blood",
+     "            window = std.num.max(window, b.prior_window)\n            if b.filled {", "            if b.filled {"),
+    ("BBRv1 is paced by its window", "engine/connection.blood",
+     "p.pacer.credit(now, p.congestion.pace(p.rtt.smoothed), p.rtt.smoothed)", "p.pacer.credit(now, p.congestion.window, p.rtt.smoothed)"),
+    ("BBRv2 and BBRv3 search at the same moment on every path", "engine/bbr.blood", "2_000_000 + (random >> 1) % 1_000_000", "2_000_000"),
+    ("BBRv3 does not stop early after too many losses", "engine/bbr.blood",
      "if b.probe_too_high && reached > b.inflight_longterm {", "if false {"),
-    ("BBR raises its limit in even steps", "engine/bbr.blood", "    b.up_rounds = std.num.min(b.up_rounds + 1, 30)\n", ""),
-    ("BBR 2 sends more than arrives after a loss", "engine/bbr.blood",
+    ("BBRv2 and BBRv3 raise their limit in even steps", "engine/bbr.blood", "    b.up_rounds = std.num.min(b.up_rounds + 1, 30)\n", ""),
+    ("BBRv2 sends more than arrives after a loss", "engine/bbr.blood",
      "    if b.version == .Two {\n        let acked", "    if false {\n        let acked"),
-    ("BBR 2 waits as long as BBR 3 for a lower round trip", "engine/bbr.blood",
+    ("BBRv2 waits as long as BBRv3 for a lower round trip", "engine/bbr.blood",
      "PROBE_RTT_INTERVAL: u64 = 5_000_000", "PROBE_RTT_INTERVAL: u64 = 10_000_000"),
-    ("BBR forgets that ACKs came together", "engine/bbr.blood", ".saturating_add(b.extra_acked)", ""),
+    ("BBRv2 and BBRv3 forget that ACKs came together", "engine/bbr.blood", ".saturating_add(b.extra_acked)", ""),
 ]
 
 
@@ -260,11 +281,19 @@ def validate(lines):
     for prefix in ("connection tx ", "connection recv ", "connection timeout ", "connection stats ", "connection paths ", "connection end "):
         if not any(line.startswith(prefix) for line in connection):
             raise AssertionError(f"connection trace has no {prefix.strip()!r} lines")
+    validate_scream(lines)
     validate_choice(connection)
     validate_sizes(connection)
-    validate_peer(lines)
     validate_bbr(lines)
+    validate_peer(lines)
     return counts
+
+
+def validate_scream(lines):
+    """A loss waits for its round trip, and the lowest round trip is measured anew."""
+    scream = [line for line in lines if line.startswith("recovery scream ")]
+    if not any(" lost=true " in line for line in scream) or all(line.endswith(" drain=-") for line in scream):
+        raise AssertionError("the trace of SCReAM has no loss that waits, or never lets the queue drain")
 
 
 def validate_choice(connection):
@@ -289,6 +318,26 @@ def validate_sizes(connection):
         raise AssertionError(f"datagram sizes of the paths: {sorted(sizes)}")
 
 
+def validate_bbr(lines):
+    """The simulated bottleneck leads every version into every state, version 1 also with a loss to recover from in each,
+    and sets every limit of the versions 2 and 3 at some time."""
+    later = {"startup", "drain", "down", "cruise", "refill", "up", "probe-rtt"}
+    for name, wanted in (("bbr1", {"startup", "drain", "probe-bw", "probe-rtt"}), ("bbr2", later), ("bbr3", later)):
+        link = [line for line in lines if line.startswith(f"recovery bottleneck {name} ")]
+        found = [line.split(" control=")[1].split(",") for line in link]
+        if missing := wanted - {numbers[0] for numbers in found}:
+            raise AssertionError(f"{name} was never in {sorted(missing)}")
+        if not any(" persistent " in line for line in link):
+            raise AssertionError(f"{name} met no persistent congestion")
+        if name == "bbr1":
+            if missing := wanted - {numbers[0] for numbers in found if numbers[1] == "1"}:
+                raise AssertionError(f"bbr1 had no loss to recover from in {sorted(missing)}")
+            continue
+        for index, limit in enumerate(("bw_shortterm", "inflight_shortterm", "inflight_longterm"), 7):
+            if all(numbers[index] == str(2**64 - 1) for numbers in found):
+                raise AssertionError(f"{name} never sets {limit}")
+
+
 def validate_peer(lines):
     """A hostile peer gets the error code of the RFC, and the random payloads reach far enough."""
     peer = [line for line in lines if line.startswith("peer ")]
@@ -299,19 +348,6 @@ def validate_peer(lines):
     packets, accepted, frames = (int(total[key]) for key in ("packets", "accepted", "frames"))
     if packets < 2000 or frames < 3000 or accepted * 3 < packets:
         raise AssertionError(peer[-1])
-
-
-def validate_bbr(lines):
-    """Both versions reach every state, and every limit of the model is set at some time."""
-    wanted = {"startup", "drain", "down", "cruise", "refill", "up", "probe-rtt"}
-    for name in ("bbr3", "bbr2"):
-        found = [line.split(" bbr=")[1].split(",") for line in lines if line.startswith(f"recovery {name} part=")]
-        states = {numbers[0] for numbers in found}
-        if states != wanted:
-            raise AssertionError(f"{name} never reaches {sorted(wanted - states)}")
-        for index, limit in enumerate(("bw_shortterm", "inflight_shortterm", "inflight_longterm"), 5):
-            if all(numbers[index] == str(2**64 - 1) for numbers in found):
-                raise AssertionError(f"{name} never sets {limit}")
 
 
 def compare(rattle_lines, blood_lines):
