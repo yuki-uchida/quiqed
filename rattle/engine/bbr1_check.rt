@@ -20,6 +20,8 @@ struct Path {
     buffer: u64,
     // One packet in so many is lost, 0 for none.
     loses: u64,
+    // ACKs come at multiples of this time.
+    gather: u64,
     // Bytes that the application still has.
     data: u64,
     now: u64,
@@ -67,6 +69,7 @@ impl Path {
             delay,
             buffer,
             loses: 0,
+            gather: TICK,
             data: u64::MAX,
             now: 0,
             free_at: 0,
@@ -80,6 +83,9 @@ impl Path {
     }
 
     fn receive(&mut self) {
+        if self.now % self.gather != 0 {
+            return;
+        }
         let mut ranges = RangeSet::new();
         while let Some((at, pn)) = self.arriving.front().copied() {
             if at > self.now {
@@ -270,6 +276,28 @@ fn test_random_loss() {
     assert!(arrived(Algorithm::NewReno) < 25_000_000 * 20 / 100);
 }
 
+// Section 3.5.2: only what arrives counts, however many packets one ACK is for. One that repeats what is known
+// changes nothing, not even long after.
+fn test_acks() {
+    for gather in [TICK, 5_000, 20_000] {
+        let mut p = bbr(5_000_000, 40_000, 1_000_000);
+        p.gather = gather;
+        p.run_to("probe-bw", 2_000_000);
+        let before = p.arrived;
+        let s = p.run(4_000_000);
+        assert!(p.arrived - before > 19_000_000 && close(s.bandwidth, 5_000_000, 5), "{} for {}", s.bandwidth, gather);
+    }
+    let mut p = bbr(5_000_000, 40_000, 1_000_000);
+    for state in ["startup", "drain", "probe-bw", "probe-rtt"] {
+        p.run_to(state, 12_000_000);
+        let before = p.cc.clone();
+        for later in [0, 50_000, 300_000, 20_000_000] {
+            p.cc.on_ack(p.now + later, &p.rtt);
+        }
+        assert!(p.cc == before, "{}", state);
+    }
+}
+
 // Section 4.1.1.4: what the application holds back says nothing about the path. Section 4.3.4.4: after a pause it goes
 // on at the bandwidth, and the pause counts as an attempt to empty the queue.
 fn test_application() {
@@ -428,6 +456,7 @@ fn main() {
     test_probe_rtt();
     test_bandwidth_filter();
     test_random_loss();
+    test_acks();
     test_application();
     test_extremes();
     println!("bbr1 ok");

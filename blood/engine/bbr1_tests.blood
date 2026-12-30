@@ -13,6 +13,8 @@ priv struct Path {
     buffer: u64
     // One packet in so many is lost, 0 for none.
     loses: u64
+    // ACKs come at multiples of this time.
+    gather: u64
     // Bytes that the application still has.
     data: u64
     now: u64
@@ -54,6 +56,7 @@ priv fn path(algorithm: quiqed.engine.congestion.Algorithm, rate: u64, delay: u6
         delay,
         buffer,
         loses: 0,
+        gather: TICK,
         data: std.u64.MAX,
         now: 0,
         free_at: 0,
@@ -71,6 +74,9 @@ priv fn bbr(rate: u64, delay: u64, buffer: u64) -> Path {
 }
 
 priv fn Path.receive(mut p: Path) {
+    if p.now % p.gather != 0 {
+        return
+    }
     let ranges = quiqed.engine.ranges.RangeSet.new()
     while p.arriving.front() is .Some(next) {
         let pn = next.1
@@ -247,6 +253,27 @@ test "loss is no sign of a full link by itself" {
         }
         let percent = p.arrived * 100 / 25_000_000
         assert percent >= least && percent <= most
+    }
+}
+
+// Section 3.5.2.
+test "only what arrives counts, however many packets an ACK is for, and one that repeats changes nothing" {
+    for gather in [TICK, 5_000, 20_000] {
+        let p = bbr(5_000_000, 40_000, 1_000_000)
+        p.gather = gather
+        let _ = p.run_to("probe-bw", 2_000_000)
+        let before = p.arrived
+        let s = p.run(4_000_000)
+        assert p.arrived - before > 19_000_000 && close(s.bandwidth, 5_000_000, 5)
+    }
+    let p = bbr(5_000_000, 40_000, 1_000_000)
+    for state in ["startup", "drain", "probe-bw", "probe-rtt"] {
+        let _ = p.run_to(state, 12_000_000)
+        let before = p.cc
+        for later in [0u64, 50_000, 300_000, 20_000_000] {
+            p.cc.on_ack(p.now + later, p.rtt)
+        }
+        assert p.cc == before
     }
 }
 
