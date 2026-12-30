@@ -2,9 +2,11 @@
 mod ranges;
 mod recovery;
 
+use std::collections::VecDeque;
+
 use crate::ranges::RangeSet;
 use crate::recovery::{
-    persistent_congestion, NewReno, Pacer, Rtt, Sent, SentPackets, GRANULARITY,
+    persistent_congestion, Algorithm, Congestion, Pacer, Rtt, Sent, SentPackets, Stamp, GRANULARITY,
 };
 
 struct Rng {
@@ -19,7 +21,7 @@ impl Rng {
 }
 
 fn packet(pn: u64, time: u64, bytes: u64, eliciting: bool, tag: u64) -> Sent<u64> {
-    Sent { pn, time, bytes, eliciting, payload: tag }
+    Sent { pn, time, bytes, eliciting, stamp: Stamp::default(), payload: tag }
 }
 
 fn test_rtt() {
@@ -79,46 +81,50 @@ fn test_rtt() {
     let _ = huge.loss_delay();
 }
 
+fn reno(mtu: u64) -> Congestion {
+    Congestion::new(Algorithm::NewReno, mtu)
+}
+
 fn test_newreno() {
-    let init = NewReno::new(1200);
+    let init = reno(1200);
     assert!(init.window == 12_000);
     assert!(init.in_flight == 0 && init.threshold.is_none() && init.events == 0);
     assert!(init.available() == 12_000);
-    assert!(NewReno::new(2000).window == 14_720);
-    assert!(NewReno::new(8000).window == 16_000);
+    assert!(reno(2000).window == 14_720);
+    assert!(reno(8000).window == 16_000);
 
     // Slow start grows by acknowledged bytes only when congestion limited.
-    let mut cc = NewReno::new(1200);
-    cc.on_sent(12_000);
+    let mut cc = reno(1200);
+    cc.on_sent(12_000, 0);
     assert!(cc.available() == 0);
-    cc.on_acked(1_200, 10, true);
+    cc.on_acked(&packet(0, 10, 1_200, true, 0), true);
     assert!(cc.window == 13_200 && cc.in_flight == 10_800);
     assert!(cc.available() == 2_400);
-    cc.on_acked(2_400, 20, false);
+    cc.on_acked(&packet(0, 20, 2_400, true, 0), false);
     assert!(cc.window == 13_200 && cc.in_flight == 8_400);
     assert!(cc.available() == 4_800);
-    cc.on_lost(1_200);
+    cc.on_lost(&packet(0, 0, 1_200, true, 0));
     assert!(cc.in_flight == 7_200);
     cc.forget(50_000);
     assert!(cc.in_flight == 0);
 
     // One reduction per recovery period; packets sent at or before the start
     // of recovery do not grow the window.
-    let mut cc = NewReno::new(1200);
-    cc.on_sent(12_000);
+    let mut cc = reno(1200);
+    cc.on_sent(12_000, 0);
     cc.on_congestion(100, 1_000);
     assert!(cc.window == 6_000 && cc.threshold == Some(6_000) && cc.events == 1);
     cc.on_congestion(900, 2_000);
     cc.on_congestion(1_000, 2_100);
     assert!(cc.window == 6_000 && cc.events == 1);
-    cc.on_acked(1_200, 1_000, true);
-    cc.on_acked(1_200, 990, true);
+    cc.on_acked(&packet(0, 1_000, 1_200, true, 0), true);
+    cc.on_acked(&packet(0, 990, 1_200, true, 0), true);
     assert!(cc.window == 6_000 && cc.in_flight == 9_600);
     cc.on_congestion(1_001, 2_000);
     assert!(cc.window == 3_000 && cc.threshold == Some(3_000) && cc.events == 2);
 
     // Floor of twice the mtu.
-    let mut cc = NewReno::new(1200);
+    let mut cc = reno(1200);
     cc.on_congestion(1, 10);
     cc.on_congestion(11, 20);
     cc.on_congestion(21, 30);
@@ -127,78 +133,134 @@ fn test_newreno() {
 
     // Persistent congestion drops to the floor, then slow start runs up to the
     // threshold of the congestion event and no further.
-    let mut cc = NewReno::new(1200);
-    cc.on_sent(10_000);
+    let mut cc = reno(1200);
+    cc.on_sent(10_000, 0);
     cc.on_congestion(1, 10);
     cc.on_persistent();
     assert!(cc.window == 2_400 && cc.threshold == Some(6_000));
     assert!(cc.in_flight == 10_000 && cc.available() == 0);
-    cc.on_acked(3_600, 5, true);
+    cc.on_acked(&packet(0, 5, 3_600, true, 0), true);
     assert!(cc.window == 6_000);
-    cc.on_acked(1_200, 5, true);
+    cc.on_acked(&packet(0, 5, 1_200, true, 0), true);
     assert!(cc.window == 6_000);
 
     // Congestion avoidance: about one mtu per window.
-    let mut cc = NewReno::new(1200);
-    cc.on_sent(100_000);
+    let mut cc = reno(1200);
+    cc.on_sent(100_000, 0);
     cc.on_congestion(1, 10);
     assert!(cc.window == 6_000);
     let mut i = 0;
     while i < 4 {
-        cc.on_acked(1_200, 11, true);
+        cc.on_acked(&packet(0, 11, 1_200, true, 0), true);
         assert!(cc.window == 6_000);
         i += 1;
     }
-    cc.on_acked(1_200, 11, true);
+    cc.on_acked(&packet(0, 11, 1_200, true, 0), true);
     assert!(cc.window == 7_200);
     i = 0;
     while i < 5 {
-        cc.on_acked(1_200, 12, true);
+        cc.on_acked(&packet(0, 12, 1_200, true, 0), true);
         assert!(cc.window == 7_200);
         i += 1;
     }
-    cc.on_acked(1_200, 12, true);
+    cc.on_acked(&packet(0, 12, 1_200, true, 0), true);
     assert!(cc.window == 8_400);
 
     // App-limited packets do not grow or add avoidance credit.
-    let mut cc = NewReno::new(1200);
-    cc.on_sent(100_000);
+    let mut cc = reno(1200);
+    cc.on_sent(100_000, 0);
     cc.on_congestion(1, 10);
-    cc.on_acked(5_000, 11, false);
+    cc.on_acked(&packet(0, 11, 5_000, true, 0), false);
     assert!(cc.window == 6_000);
-    cc.on_acked(1_000, 11, true);
+    cc.on_acked(&packet(0, 11, 1_000, true, 0), true);
     assert!(cc.window == 6_000);
 }
 
 // Bytes acknowledged beyond one window count towards the next increase.
 fn test_avoidance_keeps_the_rest() {
-    let mut cc = NewReno::new(1_000);
+    let mut cc = reno(1_000);
     cc.on_congestion(0, 0);
     assert!(cc.window == 5_000);
-    cc.on_acked(3_000, 1, true);
-    cc.on_acked(3_000, 1, true);
+    cc.on_acked(&packet(0, 1, 3_000, true, 0), true);
+    cc.on_acked(&packet(0, 1, 3_000, true, 0), true);
     assert!(cc.window == 6_000);
-    cc.on_acked(4_999, 1, true);
+    cc.on_acked(&packet(0, 1, 4_999, true, 0), true);
     assert!(cc.window == 6_000);
-    cc.on_acked(1, 1, true);
+    cc.on_acked(&packet(0, 1, 1, true, 0), true);
     assert!(cc.window == 7_000);
 }
 
 // A window that is too small for one datagram of the new size would let nothing out for good.
 fn test_resize() {
-    let mut cc = NewReno::new(1_200);
+    let mut cc = reno(1_200);
     cc.resize(1_452);
     assert!(cc.window == 14_520);
     cc.resize(1_200);
     assert!(cc.window == 14_520);
     for (mtu, window) in [(1_200, 2_400), (1_201, 2_402), (9_000, 18_000)] {
-        let mut cc = NewReno::new(1_200);
+        let mut cc = reno(1_200);
         for at in 0..5 {
             cc.on_congestion(at + 1, at + 1);
         }
         assert!(cc.window == 2_400);
         cc.resize(mtu);
         assert!(cc.window == window);
+    }
+}
+
+// Sends `count` packets of 1,000 bytes, one every `gap`, and acknowledges each `answer` after the one before,
+// the first one 50 ms after it was sent. Returns the rate that the last one gives.
+fn delivery_rate(count: u64, gap: u64, answer: u64) -> u64 {
+    let mut cc = reno(1_200);
+    let mut rtt = Rtt::new(50_000);
+    rtt.update(50_000, 0);
+    let mut sent = VecDeque::new();
+    for step in 0..=(50_000 + count * gap.max(answer)) {
+        if step % gap == 0 && step / gap < count {
+            let stamp = cc.on_sent(1_000, step);
+            sent.push_back(Sent { stamp, ..packet(step / gap, step, 1_000, true, 0) });
+        }
+        if step >= 50_000 && (step - 50_000) % answer == 0 {
+            if let Some(packet) = sent.pop_front() {
+                cc.on_acked(&packet, true);
+                cc.on_ack(step, &rtt);
+            }
+        }
+    }
+    assert!(sent.is_empty() && cc.in_flight == 0);
+    cc.delivery_rate
+}
+
+// draft-ietf-ccwg-bbr-07 section 4.1: the slower of sending and acknowledging counts.
+fn test_delivery_rate() {
+    assert!(delivery_rate(200, 1_000, 2_000) == 500_000);
+    assert!(delivery_rate(200, 1_000, 1_000) == 1_000_000);
+    // ACKs that arrive in a bunch do not make the path faster than what was sent on it.
+    assert!(delivery_rate(200, 1_000, 100) <= 1_020_000);
+    // Too short a time says nothing: the first answer came sooner than any before.
+    let mut cc = reno(1_200);
+    let stamp = cc.on_sent(1_000, 0);
+    cc.on_acked(&Sent { stamp, ..packet(0, 0, 1_000, true, 0) }, true);
+    let mut rtt = Rtt::new(50_000);
+    rtt.update(50_000, 0);
+    cc.on_ack(49_999, &rtt);
+    assert!(cc.delivery_rate == 0);
+}
+
+// What is sent after the application had nothing more is marked, until that has arrived.
+fn test_idle() {
+    let mut cc = reno(1_200);
+    let rtt = Rtt::new(50_000);
+    let first = cc.on_sent(1_000, 0);
+    assert!(!first.limited && first.in_flight == 1_000);
+    cc.idle();
+    let second = cc.on_sent(1_000, 10);
+    assert!(second.limited && second.in_flight == 2_000);
+    for (stamp, limited) in [(first, true), (second, false)] {
+        cc.on_acked(&Sent { stamp, ..packet(0, 0, 1_000, true, 0) }, true);
+        cc.on_ack(100, &rtt);
+        let stamp = cc.on_sent(1_000, 100);
+        assert!(stamp.limited == limited);
     }
 }
 
@@ -534,7 +596,7 @@ fn assert_eq_pns(actual: &[Sent<u64>], expected: &[u64]) {
 fn check_lost(
     lost: &[Sent<u64>],
     states: &mut Vec<u8>,
-    cc: &mut NewReno,
+    cc: &mut Congestion,
     times: &[u64],
     largest: Option<u64>,
     threshold: u64,
@@ -560,7 +622,7 @@ fn check_lost(
         let pn = lost[k].pn as usize;
         assert!(states[pn] == 0);
         states[pn] = 2;
-        cc.on_lost(lost[k].bytes);
+        cc.on_lost(&lost[k]);
         k += 1;
     }
 }
@@ -608,7 +670,7 @@ fn test_random() {
     rtt.update(2_000, 0);
     let delay = rtt.loss_delay();
     let mut sent: SentPackets<u64> = SentPackets::new(threshold);
-    let mut cc = NewReno::new(1200);
+    let mut cc = reno(1200);
     let mut states: Vec<u8> = Vec::new();
     let mut times: Vec<u64> = Vec::new();
     let mut sizes: Vec<u64> = Vec::new();
@@ -647,7 +709,7 @@ fn test_random() {
                     while k < acked.len() {
                         let pn = acked[k].pn as usize;
                         states[pn] = 1;
-                        cc.on_acked(acked[k].bytes, acked[k].time, rng.next(2) == 0);
+                        cc.on_acked(&acked[k], rng.next(2) == 0);
                         k += 1;
                     }
                     update_largest(&ranges, &mut largest);
@@ -657,12 +719,12 @@ fn test_random() {
                     let el = rng.next(3) != 0;
                     let bytes = if !el && rng.next(2) == 0 { 0 } else { 80 + rng.next(400) };
                     assert!(sent.next_pn() == Some(pn));
-                    sent.record(packet(pn, clock, bytes, el, pn));
+                    let stamp = cc.on_sent(bytes, clock);
+                    sent.record(Sent { stamp, ..packet(pn, clock, bytes, el, pn) });
                     states.push(0);
                     times.push(clock);
                     sizes.push(bytes);
                     eliciting.push(el);
-                    cc.on_sent(bytes);
                 }
             } else if op < 7 {
                 let ranges = make_ack(&mut rng, recorded);
@@ -699,7 +761,7 @@ fn test_random() {
                         let pn = acked[k].pn as usize;
                         assert!(states[pn] == 0);
                         states[pn] = 1;
-                        cc.on_acked(acked[k].bytes, acked[k].time, rng.next(2) == 0);
+                        cc.on_acked(&acked[k], rng.next(2) == 0);
                         k += 1;
                     }
                     update_largest(&ranges, &mut largest);
@@ -886,6 +948,8 @@ fn main() {
     test_newreno();
     test_avoidance_keeps_the_rest();
     test_resize();
+    test_delivery_rate();
+    test_idle();
     test_loss_thresholds();
     test_late_ack_and_unsent();
     test_omitted();

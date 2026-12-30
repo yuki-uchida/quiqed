@@ -1,0 +1,93 @@
+#![dialect(Rust)]
+// How fast a path delivers, draft-ietf-ccwg-bbr-07 section 4.1: what arrived between two moments, over the time
+// that sending or acknowledging it took, whichever was longer. Times are microseconds.
+
+// What a packet keeps of the moment when it was sent.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    pub delivered: u64,
+    pub delivered_at: u64,
+    pub first_sent: u64,
+    // With the packet itself.
+    pub in_flight: u64,
+    pub lost: u64,
+    // The application had not enough to send, so that the rate says little about the path.
+    pub limited: bool,
+}
+
+// What the packets of one ACK say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sample {
+    // The newest packet that the ACK is for.
+    pub stamp: Stamp,
+    pub sent_at: u64,
+    // Bytes delivered since that packet was sent, and in what time.
+    pub delivered: u64,
+    pub interval: u64,
+}
+
+impl Sample {
+    // Bytes per second.
+    pub fn rate(&self) -> u64 {
+        self.delivered.saturating_mul(1_000_000) / self.interval.max(1)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rate {
+    pub delivered: u64,
+    pub lost: u64,
+    delivered_at: u64,
+    first_sent: u64,
+    // Packets are limited until this much is delivered.
+    limited_until: Option<u64>,
+    newest: Option<(Stamp, u64)>,
+}
+
+impl Rate {
+    pub fn new() -> Self {
+        Self { delivered: 0, lost: 0, delivered_at: 0, first_sent: 0, limited_until: None, newest: None }
+    }
+
+    // `in_flight` is without the packet.
+    pub fn on_sent(&mut self, bytes: u64, now: u64, in_flight: u64) -> Stamp {
+        if in_flight == 0 {
+            self.first_sent = now;
+            self.delivered_at = now;
+        }
+        Stamp {
+            delivered: self.delivered,
+            delivered_at: self.delivered_at,
+            first_sent: self.first_sent,
+            in_flight: in_flight.saturating_add(bytes),
+            lost: self.lost,
+            limited: self.limited_until.is_some(),
+        }
+    }
+
+    // The packets of an ACK come in the order in which they were sent.
+    pub fn on_acked(&mut self, bytes: u64, sent_at: u64, stamp: Stamp) {
+        self.delivered = self.delivered.saturating_add(bytes);
+        self.newest = Some((stamp, sent_at));
+    }
+
+    // After all packets of an ACK. None if nothing arrived, or in less time than the path can take.
+    pub fn sample(&mut self, now: u64, min_rtt: u64) -> Option<Sample> {
+        if self.limited_until.map_or(false, |until| self.delivered > until) {
+            self.limited_until = None;
+        }
+        let (stamp, sent_at) = self.newest.take()?;
+        self.delivered_at = now;
+        self.first_sent = sent_at;
+        let interval = sent_at.saturating_sub(stamp.first_sent).max(now.saturating_sub(stamp.delivered_at));
+        if interval < min_rtt.max(1) {
+            return None;
+        }
+        Some(Sample { stamp, sent_at, delivered: self.delivered - stamp.delivered, interval })
+    }
+
+    // There was nothing to send although more could be in flight.
+    pub fn idle(&mut self, in_flight: u64) {
+        self.limited_until = Some(self.delivered.saturating_add(in_flight));
+    }
+}

@@ -1,0 +1,54 @@
+namespace quiqed.engine.rate
+
+// Sends packets of 1,000 bytes one every `gap`, and acknowledges each `answer` after the one before, the first one
+// after a round trip. Returns the rate that the last one gives.
+priv fn measured(count: u64, rtt: u64, gap: u64, answer: u64) -> u64 {
+    let rate = Rate.new()
+    let stamps: Vec<Stamp> = []
+    let acked: u64 = 0
+    let last: u64 = 0
+    while acked < count {
+        let ack_at = rtt + acked * answer
+        let sent_at = stamps.len() * gap
+        if stamps.len() < count && sent_at <= ack_at {
+            stamps.push(rate.on_sent(1000, sent_at, (stamps.len() - acked) * 1000))
+        } else {
+            rate.on_acked(1000, acked * gap, stamps[acked])
+            if rate.sample(ack_at, rtt) is .Some(sample) {
+                last = sample.rate()
+            }
+            acked += 1
+        }
+    }
+    last
+}
+
+// draft-ietf-ccwg-bbr-07 section 4.1.
+test "the delivery rate is that of the slower of sending and acknowledging" {
+    verify.property(seed: 47, trials: 500) { mut t =>
+        let rtt = 10_000 + t.pick(90_000)
+        // At most 100 packets a round trip, so that the last ones are sent after the first ACKs.
+        let gap = 1000 + t.pick(1000)
+        // ACKs never come before their packets were sent.
+        let answer = gap + t.pick(2000)
+        t.show("rtt, gap, answer", "${(rtt, gap, answer)}")
+        let rate = measured(300, rtt, gap, answer)
+        let right = 1_000_000_000 / answer
+        rate <= right + right / 5 && rate >= right - right / 5
+    }
+}
+
+test "what follows a pause of the application is marked until it has arrived" {
+    let rate = Rate.new()
+    let first = rate.on_sent(1000, 0, 0)
+    assert !first.limited && first.in_flight == 1000
+    rate.idle(1000)
+    let second = rate.on_sent(1000, 10, 1000)
+    assert second.limited && second.in_flight == 2000
+    rate.on_acked(1000, 0, first)
+    let _ = rate.sample(100, 0)
+    assert rate.on_sent(1000, 100, 1000).limited
+    rate.on_acked(1000, 10, second)
+    let _ = rate.sample(110, 0)
+    assert !rate.on_sent(1000, 110, 1000).limited
+}

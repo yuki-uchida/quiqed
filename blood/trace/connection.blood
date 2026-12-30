@@ -294,6 +294,7 @@ priv fn conn_put_paths(mut t: Trace, now: u64, is_server: bool, conn: quiqed.eng
         let mtu = conn.paths[i].mtu.size
         let rtt = conn.paths[i].rtt.smoothed
         let window = conn.paths[i].congestion.window
+        let delivery_rate = conn.paths[i].congestion.delivery_rate
         let bytes_sent = conn.paths[i].bytes_sent
         let bytes_received = conn.paths[i].bytes_received
         let lost_packets = conn.paths[i].lost_packets
@@ -320,6 +321,8 @@ priv fn conn_put_paths(mut t: Trace, now: u64, is_server: bool, conn: quiqed.eng
         t.num(rtt)
         t.text(",window:")
         t.num(window)
+        t.text(",delivery_rate:")
+        t.num(delivery_rate)
         t.text(",bytes_sent:")
         t.num(bytes_sent)
         t.text(",bytes_received:")
@@ -1969,8 +1972,9 @@ priv fn conn_transmit_side(
     }
 }
 
-priv fn conn_make_config(spec: ConnRunSpec) -> quiqed.engine.connection.Config {
+priv fn conn_make_config(spec: ConnRunSpec, congestion: quiqed.engine.congestion.Algorithm) -> quiqed.engine.connection.Config {
     let c = quiqed.engine.connection.Config.new()
+    c.congestion = congestion
     c.params.max_idle_timeout = spec.idle_ms
     c.params.initial_max_data = spec.window
     c.params.initial_max_stream_data_bidi_local = spec.window
@@ -2013,7 +2017,7 @@ priv fn conn_print_recv(
     t.nl()
 }
 
-priv fn conn_run_one(mut t: Trace, index: u64) {
+priv fn conn_run_one(mut t: Trace, index: u64, congestion: quiqed.engine.congestion.Algorithm) {
     let spec = conn_spec_for(index)
     t.text("connection run index=")
     t.num(index)
@@ -2027,6 +2031,8 @@ priv fn conn_run_one(mut t: Trace, index: u64) {
     t.num(spec.window)
     t.text(" threshold=")
     t.num(spec.packet_threshold)
+    t.text(" congestion=")
+    t.text(congestion.name())
     t.nl()
     let seed = t.lcg.full()
     let client_ids = quiqed.engine.connection.Ids {
@@ -2041,8 +2047,8 @@ priv fn conn_run_one(mut t: Trace, index: u64) {
         retry: if spec.retry_at > 0 { .Some(conn_cid_of(4, 8)) } else { .None },
         peer: .Some(conn_cid_of(1, 8)),
     }
-    let client_config = conn_make_config(spec)
-    let server_config = conn_make_config(spec)
+    let client_config = conn_make_config(spec, congestion)
+    let server_config = conn_make_config(spec, congestion)
     let cp = client_config.params_for(.Client, client_ids)
     let sp = server_config.params_for(.Server, server_ids)
     let cp_wire = quiqed.engine.params.encode(cp)
@@ -2291,7 +2297,15 @@ priv fn conn_run_one(mut t: Trace, index: u64) {
 pub fn Trace.trace_connection(mut t: Trace) {
     let index: u64 = 0
     while index < 84 {
-        conn_run_one(mut t, index)
+        conn_run_one(mut t, index, .NewReno)
         index += 1
+    }
+    // Loss, a silent path, bursts, and data that waits for the pacer, with every other algorithm.
+    for algorithm in quiqed.engine.congestion.ALGORITHMS {
+        if algorithm != .NewReno {
+            for index in [1u64, 2, 4, 10, 58, 64, 83] {
+                conn_run_one(mut t, index, algorithm)
+            }
+        }
     }
 }
