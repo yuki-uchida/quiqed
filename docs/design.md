@@ -19,7 +19,7 @@ mtu.rt           the search for the size of datagrams that a path carries
 params.rt        transport parameters
 path_frames.rt   the frames of MPQUIC (RFC 10069)
 encode.rt        writing the frames of QUIC v1
-ranges.rt        sets of ranges of packet numbers and byte offsets
+ranges.rt        sets of ranges of packet numbers
 crypto.rt        the boundary to TLS (a trait)
 early.rt         what 0-RTT takes over from an earlier connection
 retry.rt         Retry packets and their tokens
@@ -32,7 +32,7 @@ The engine has no I/O and no clock. Only `Connection` in `connection.rt` holds t
 ## Common rules
 
 - Times and durations are microseconds in a `u64`. The caller chooses the origin.
-- Ranges are `[start, end)`. Packet numbers and byte offsets use the same `RangeSet`.
+- Ranges are `[start, end)`. Sets of packet numbers are a `RangeSet`, a sorted list. The acknowledged and lost offsets of a send buffer are in a map instead, because there can be very many and each one goes in and out on its own.
 - No value from the peer causes a panic. An allocation in proportion to a length is made only after the length has been checked against a limit.
 - The source stays within what both Rattle's `#![dialect(Rust)]` and rustc compile. It uses no external crates, no `unsafe` and no async code.
 - Checks are in `<module>_check.rt` and print `<module> ok` at the end.

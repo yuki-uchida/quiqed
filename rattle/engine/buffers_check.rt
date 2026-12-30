@@ -742,10 +742,10 @@ fn random_network() {
     assert!(bare_fin > 0);
 }
 
-// A lost chunk does not walk through all acknowledged and lost ranges, and the count of what is
-// unsent stays right.
+// Neither losing chunks nor sending them again walks through or moves all acknowledged and lost
+// ranges, and the count of what is unsent stays right.
 fn lost_pieces_cost_nothing() {
-    let len = 1u64 << 20;
+    let len = 1u64 << 21;
     let mut s = SendBuffer::new();
     s.write(&vec![7; len as usize]);
     let sent: Vec<Chunk> = (0..len).map(|at| expect(&mut s, 1, len, at, 1, false)).collect();
@@ -765,6 +765,29 @@ fn lost_pieces_cost_nothing() {
     expect(&mut s, 10, len, 2, 1, false);
     s.acked(&sent[4]);
     assert!(s.unsent() == len / 2 - 3);
+    // Half of the pieces go out again, are lost again and come back before the others.
+    let pieces: Vec<Chunk> = sent.iter().step_by(2).copied().collect();
+    let quarter = pieces.len() / 4;
+    for chunk in &pieces[3..2 * quarter] {
+        expect(&mut s, 10, len, chunk.offset, 1, false);
+    }
+    for chunk in &pieces[..2 * quarter] {
+        s.lost(chunk);
+    }
+    assert!(s.unsent() == len / 2 - 1);
+    // Half of those had arrived after all.
+    for chunk in &pieces[..quarter] {
+        s.acked(chunk);
+    }
+    assert!(s.buffered() as u64 == len / 4 * 3 && s.unsent() == len / 8 * 3);
+    for chunk in &pieces[quarter..] {
+        expect(&mut s, 10, len, chunk.offset, 1, false);
+    }
+    assert!(s.poll(10, len).is_none() && s.unsent() == 0);
+    for chunk in &pieces[quarter..] {
+        s.acked(chunk);
+    }
+    assert!(s.buffered() == 0);
 }
 
 fn memory_follows_what_is_buffered() {
@@ -803,7 +826,7 @@ fn memory_follows_what_is_buffered() {
 // RFC 9000 section 21.7: a peer that leaves a gap after every byte of a whole window, the last byte
 // first. With a list of the pieces this took minutes.
 fn gaps_cost_nothing() {
-    let len = 1u64 << 20;
+    let len = 1u64 << 21;
     let mut r = RecvBuffer::new();
     for at in (0..len / 2).rev() {
         assert!(r.insert(2 * at + 1, &[at as u8], at == len / 2 - 1).is_ok());

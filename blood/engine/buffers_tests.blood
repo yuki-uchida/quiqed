@@ -377,10 +377,10 @@ test "a receive buffer reads the stream in order and keeps the final size" {
     }
 }
 
-// A lost chunk does not walk through all acknowledged and lost ranges, and the count of what is
-// unsent stays right.
+// Neither losing chunks nor sending them again walks through or moves all acknowledged and lost
+// ranges, and the count of what is unsent stays right.
 test "lost pieces cost a send buffer nothing" {
-    let len: u64 = 1 << 20
+    let len: u64 = 1 << 21
     let s = SendBuffer.new()
     s.write(Vec.filled(len, 7u8))
     for at in 0..len {
@@ -402,15 +402,42 @@ test "lost pieces cost a send buffer nothing" {
     assert s.poll(10, len) == .Some(Chunk { offset: 2, len: 1, fin: false })
     s.acked(Chunk { offset: 4, len: 1, fin: false })
     assert s.unsent() == len / 2 - 3
-    // Once the rest is acknowledged, the lists of ranges hold no memory either.
-    assert s.acked.ranges.cap() > 1000 && s.lost.ranges.cap() > 1000
+    // Half of the pieces go out again, are lost again and come back before the others.
+    for i in 3..len / 4 {
+        assert s.poll(10, len) == .Some(Chunk { offset: 2 * i, len: 1, fin: false })
+    }
+    for i in 0..len / 4 {
+        s.lost(Chunk { offset: 2 * i, len: 1, fin: false })
+    }
+    assert s.unsent() == len / 2 - 1
+    // Half of those had arrived after all.
+    for i in 0..len / 8 {
+        s.acked(Chunk { offset: 2 * i, len: 1, fin: false })
+    }
+    assert s.buffered() == len * 3 / 4 && s.unsent() == len * 3 / 8
+    for i in len / 8..len / 2 {
+        assert s.poll(10, len) == .Some(Chunk { offset: 2 * i, len: 1, fin: false })
+    }
+    assert s.poll(10, len) == .None && s.unsent() == 0
+    for i in len / 8..len / 4 {
+        s.acked(Chunk { offset: 2 * i, len: 1, fin: false })
+    }
+    assert s.buffered() == len / 2
+    // The rest from the last to the first, so that both maps are empty when the memory goes back.
+    // Maps that had kept theirs would then take in a range without asking for more.
     let i = len / 2
-    while i > 0 {
+    while i > len / 4 {
         i -= 1
         s.acked(Chunk { offset: 2 * i, len: 1, fin: false })
     }
-    assert s.buffered() == 0 && s.unsent() == 0
-    assert s.acked.ranges.cap() < 100 && s.lost.ranges.cap() < 100
+    assert s.buffered() == 0
+    s.write(b"abc")
+    let _ = s.poll(3, len + 3)
+    let before = std.perf.heap_allocs()
+    s.lost(Chunk { offset: len, len: 1, fin: false })
+    let between = std.perf.heap_allocs()
+    s.acked(Chunk { offset: len + 2, len: 1, fin: false })
+    assert between > before && std.perf.heap_allocs() > between
 }
 
 // Sends up to `max` bytes and has them acknowledged.

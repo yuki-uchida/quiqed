@@ -1,7 +1,6 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use super::core::MAX_VARINT;
-use super::ranges::RangeSet;
 use super::stream::StreamError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,9 +20,9 @@ pub struct SendBuffer {
     base: u64,
     final_size: Option<u64>,
     sent: u64,
-    acked: RangeSet,
+    acked: Pieces,
     acked_fin: bool,
-    lost: RangeSet,
+    lost: Pieces,
     // Bytes in `lost`, kept as a count.
     lost_bytes: u64,
     lost_fin: bool,
@@ -37,9 +36,9 @@ impl SendBuffer {
             base: 0,
             final_size: None,
             sent: 0,
-            acked: RangeSet::new(),
+            acked: Pieces::new(),
             acked_fin: false,
-            lost: RangeSet::new(),
+            lost: Pieces::new(),
             lost_bytes: 0,
             lost_fin: false,
             fin_sent: false,
@@ -99,7 +98,7 @@ impl SendBuffer {
         if self.final_size.is_some()
             && !self.acked_fin
             && self.sent == end
-            && self.lost.is_empty()
+            && self.lost_bytes == 0
             && (self.lost_fin || !self.fin_sent)
         {
             self.fin_sent = true;
@@ -122,32 +121,30 @@ impl SendBuffer {
         let start = chunk.offset.max(self.base).min(total);
         let stop = (chunk.offset + chunk.len as u64).min(total);
         if start < stop {
-            self.acked.insert(start, stop);
             self.lost_bytes -= self.lost.remove(start, stop);
+            if start > self.base {
+                self.acked.insert(start, stop);
+            } else {
+                // Nothing before `up` is needed any more. Most ACKs end here and never use the map.
+                let mut up = stop;
+                while let Some((a, b)) = self.acked.first() {
+                    if a > up {
+                        break;
+                    }
+                    self.acked.remove(a, b);
+                    up = up.max(b);
+                }
+                self.data.drain(..(up - self.base) as usize);
+                self.base = up;
+            }
         }
         if chunk.fin && self.final_size.is_some() {
             self.acked_fin = true;
             self.lost_fin = false;
         }
-        loop {
-            match self.acked.first() {
-                Some((start, stop)) if start <= self.base => {
-                    let up = stop.min(self.end());
-                    if up > self.base {
-                        self.data.drain(..(up - self.base) as usize);
-                        self.base = up;
-                    }
-                    self.acked.remove(start, stop);
-                }
-                _ => break,
-            }
-        }
         // A buffer that stays about as full keeps its memory: three quarters have to be unused.
         if self.data.capacity() > KEPT.max(4 * self.data.len()) {
             self.data.shrink_to(2 * self.data.len());
-            // Their copies hold no more than what is in them.
-            self.acked = self.acked.clone();
-            self.lost = self.lost.clone();
         }
     }
 
@@ -157,23 +154,13 @@ impl SendBuffer {
         let stop = (chunk.offset + chunk.len as u64).min(total);
         if start < stop {
             self.lost_bytes += self.lost.insert(start, stop);
-            // The first acknowledged range that ends after the start of the chunk.
-            let mut i = 0;
-            let mut high = self.acked.len();
-            while i < high {
-                let mid = i + (high - i) / 2;
-                if self.acked.get(mid).map_or(false, |(_, b)| b <= start) {
-                    i = mid + 1;
-                } else {
-                    high = mid;
-                }
-            }
-            while let Some((a, b)) = self.acked.get(i) {
+            let mut from = start;
+            while let Some((a, b)) = self.acked.reaching(from + 1) {
                 if a >= stop {
                     break;
                 }
                 self.lost_bytes -= self.lost.remove(a.max(start), b.min(stop));
-                i += 1;
+                from = b;
             }
         }
         if chunk.fin && !self.acked_fin {
@@ -189,7 +176,7 @@ impl SendBuffer {
     }
 
     pub fn pending(&self, limit: u64) -> bool {
-        if !self.lost.is_empty() {
+        if self.lost_bytes > 0 {
             return true;
         }
         let end = self.end();
@@ -226,6 +213,69 @@ impl SendBuffer {
 
     pub fn done(&self) -> bool {
         self.final_size.is_some() && self.acked_fin && self.base == self.end()
+    }
+}
+
+// A set of offsets as `RangeSet` is, but its ranges lie in a map from their end to their start. The
+// lost bytes go out from the front and come back there when they are lost again. In a sorted list
+// each of these steps would move all later ranges.
+struct Pieces {
+    ends: BTreeMap<u64, u64>,
+}
+
+impl Pieces {
+    fn new() -> Self {
+        Self { ends: BTreeMap::new() }
+    }
+
+    fn first(&self) -> Option<(u64, u64)> {
+        self.reaching(0)
+    }
+
+    // The first range whose end is not below `n`.
+    fn reaching(&self, n: u64) -> Option<(u64, u64)> {
+        self.ends.range(n..).next().map(|(end, start)| (*start, *end))
+    }
+
+    // Whether all of [start, end) are in it.
+    fn covers(&self, start: u64, end: u64) -> bool {
+        self.reaching(start).map_or(false, |(a, b)| a <= start && end <= b)
+    }
+
+    // Adds [start, end), which is not empty, and returns how many offsets were new.
+    fn insert(&mut self, start: u64, end: u64) -> u64 {
+        let (mut low, mut high, mut known) = (start, end, 0);
+        while let Some((a, b)) = self.reaching(start) {
+            if a > end {
+                break;
+            }
+            self.ends.remove(&b);
+            known += b.min(end) - a.max(start);
+            low = low.min(a);
+            high = high.max(b);
+        }
+        self.ends.insert(high, low);
+        end - start - known
+    }
+
+    // Removes [start, end) and returns how many offsets were present.
+    fn remove(&mut self, start: u64, end: u64) -> u64 {
+        let mut removed = 0;
+        while let Some((a, b)) = self.reaching(start + 1) {
+            if a >= end {
+                break;
+            }
+            removed += b.min(end) - a.max(start);
+            if a < start {
+                self.ends.insert(start, a);
+            }
+            if end < b {
+                self.ends.insert(b, end);
+                break;
+            }
+            self.ends.remove(&b);
+        }
+        removed
     }
 }
 
