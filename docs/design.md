@@ -317,6 +317,7 @@ Left out:
 Where the drafts leave a choice, or do not work as written:
 
 - What they call fast recovery is the recovery period of RFC 9002, which lasts one round trip. A retransmission timeout is persistent congestion. The window is then one datagram more than what is in flight, but at least the 2 datagrams of RFC 9002. It stays so until the next ACK, and the old window comes back only with a packet that was sent afterwards.
+- After persistent congestion BBR also measures the lowest round trip anew, which the drafts do not ask for. RFC 9002 (5.2) advises it, because the route may have changed. On a longer route, the old value would keep the window too small for seconds.
 - The wait of 2 to 3 seconds between two searches is random in the drafts. Here it comes from the time and the bytes delivered so far. Paths differ in that, the two languages do not.
 - A search also starts after as many rounds as datagrams are in flight, as NewReno would have grown by then. At least 4 count, or a very short path would do nothing but search.
 - What is in flight counts as having reached the limit when no whole datagram fits below it any more, before the ACK is taken off. Otherwise it never reaches it.
