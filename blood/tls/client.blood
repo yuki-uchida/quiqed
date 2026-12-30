@@ -9,6 +9,8 @@ pub const CERTIFICATE_SCHEMES: [u16; 9] = [0x0403, 0x0503, 0x0807, 0x0804, 0x080
 
 /// Tickets kept until the application takes their sessions.
 priv const SESSIONS: u64 = 4
+/// The tickets of one connection that become sessions. Each session has a copy of the server's certificates.
+priv const TICKETS: u64 = 32
 /// No session is kept longer (RFC 8446, 4.6.1).
 priv const WEEK_MS: u64 = 604_800_000
 
@@ -70,7 +72,10 @@ pub struct Client {
     /// The resumption master secret, which the PSKs of later tickets come from.
     resumption: quiqed.crypto.hash.Digest
     /// Sessions that nobody has taken yet, the oldest first.
+    /// Without the certificates, which `next_session` adds.
     sessions: Vec<quiqed.tls.session.Session>
+    /// How many sessions there have been.
+    made: u64
     pub selected: Option<Vec<u8>>
     pub peer_params: Option<Vec<u8>>
 }
@@ -128,6 +133,7 @@ pub fn Client.new(
         resumed: false,
         resumption: empty,
         sessions: Vec.with_capacity(SESSIONS + 1),
+        made: 0,
         selected: .None,
         peer_params: .None,
     }
@@ -713,7 +719,7 @@ priv fn Client.ticket(mut c: Client, body: [u8]) -> () fails { quiqed.engine.cry
         }
     }
     // Zero says to throw it away (RFC 8446, 4.6.1), and a longer one is not offered (docs/tls.md).
-    if ticket.lifetime == 0 || ticket.ticket.len() > quiqed.tls.resumption.MAX_TICKET {
+    if ticket.lifetime == 0 || ticket.ticket.len() > quiqed.tls.resumption.MAX_TICKET || c.made == TICKETS {
         return
     }
     let early: Option<quiqed.tls.session.EarlySession> = .None
@@ -725,22 +731,30 @@ priv fn Client.ticket(mut c: Client, body: [u8]) -> () fails { quiqed.engine.cry
             }
         }
     }
+    c.made += 1
     c.sessions.push(quiqed.tls.session.Session {
         suite: c.suite,
         secret: quiqed.tls.schedule.ticket_secret(c.suite.hash(), c.resumption, ticket.nonce),
         ticket: ticket.ticket.clone(),
         age_add: ticket.age_add,
         lifetime: ticket.lifetime,
-        chain: c.chain.clone(),
+        chain: [],
         early,
     })
     if c.sessions.len() > SESSIONS {
-        let _ = c.next_session()
+        let _ = c.oldest()
     }
 }
 
 /// Takes the oldest session that has not been taken.
 pub fn Client.next_session(mut c: Client) -> Option<quiqed.tls.session.Session> {
+    let session = c.oldest()?
+    session.chain = c.chain.clone()
+    .Some(session)
+}
+
+// Takes the oldest session out of the list, still without the certificates.
+priv fn Client.oldest(mut c: Client) -> Option<quiqed.tls.session.Session> {
     if c.sessions.is_empty() {
         return .None
     }
