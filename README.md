@@ -55,7 +55,6 @@ At least one other QUIC library has each of these features, but quiqed does not.
 |---|---|---|
 | ECN: marking, reporting, validation and the reaction to congestion | RFC 9000 13.4 | Quinn, msquic, quic-go |
 | BBR | draft-ietf-ccwg-bbr | noq, quiche, picoquic |
-| Choosing the congestion control | RFC 9002 7 | Quinn, msquic, neqo |
 | Receive windows that grow by themselves. Ours keep the size they start with, 1 MiB by default | RFC 9000 4.2 | quiche, quic-go, msquic |
 | Moving a connection to another local address without multiple paths. A server does follow a client whose address changes | RFC 9000 9 | Quinn, quiche, quic-go |
 | `NEW_TOKEN`: sending it, keeping it and using it for the next connection | RFC 9000 8.1.3 | Quinn, quic-go, neqo |
