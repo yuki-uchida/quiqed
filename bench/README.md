@@ -58,7 +58,7 @@ Measured on 2026-12-30, Apple M6. In three quarters of the samples other program
 
 What is the same:
 
-- **Small requests.** Rattle and Blood handle four to six and a half times as many as Quinn, and s2n-quic about twice as many.
+- **Small requests.** Rattle and Blood handle four to six and a half times as many as Quinn, and s2n-quic two to two and a half times as many.
 - **Efficiency.** Rattle and Blood need the least processor time for a large transfer.
 
 What is not:
