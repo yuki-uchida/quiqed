@@ -7,7 +7,7 @@ description: quiqedのPRをCodeRabbitにレビューしてもらう手順。呼�
 
 # PRをCodeRabbitにレビューしてもらう
 
-使うのは、[PRの手順](../../../AGENTS.ja.md#変更をmainへ入れる手順)の2でCodeRabbitがいるPRだけ。2のほかのレビューに加えて行う。
+CodeRabbitを呼び出すのは、[PRの手順](../../../AGENTS.ja.md#変更をmainへ入れる手順)の2で必要なPRと、ユーザーが求めたときだけ。2のほかのレビューに加えて行う。「未解決のスレッド」は、どのPRでも使う。
 
 ## 呼び出す
 
@@ -40,7 +40,7 @@ gh api "repos/{owner}/{repo}/commits/$sha/check-runs?check_name=CodeRabbit" \
 | `Review failed`、`Review cancelled`、エラー | 終わっていない。`@coderabbitai full review`で呼び出す。失敗の後は、`review`だけだと、もうレビューしたと返ることがある |
 | そのほか | マージしない。CodeRabbitのコメントを読み、分からなければユーザーに聞く |
 
-呼び出して15分たっても何も出ないときは、CodeRabbitがこのリポジトリに入っていないことがある。レビューなしでマージせず、PRを開いたままユーザーに知らせる。
+呼び出して15分たっても何も出ないときは、CodeRabbitがこのリポジトリに入っていないことがある。CodeRabbitのレビューなしでマージせず、PRを開いたままユーザーに知らせる。
 
 ## 未解決のスレッド
 

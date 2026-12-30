@@ -7,7 +7,7 @@ description: How to have a PR of quiqed reviewed by CodeRabbit. Calling it, tell
 
 # Have a PR reviewed by CodeRabbit
 
-Use it only for a PR that needs it by step 2 of [the procedure for PRs](../../../AGENTS.md#how-a-change-gets-into-main). It comes on top of the other reviews of that step.
+Call CodeRabbit only for a PR that needs it by step 2 of [the procedure for PRs](../../../AGENTS.md#how-a-change-gets-into-main), or when the user asks for it. It comes on top of the other reviews of that step. The section "Unresolved threads" is for every PR.
 
 ## Call it
 
@@ -40,7 +40,7 @@ Do not go by the color of the check. It does not fail when the limit of reviews 
 | `Review failed`, `Review cancelled`, or an error | It is not finished. Call it with `@coderabbitai full review`. After a failure, `review` alone may say that the commit was reviewed already |
 | Anything else | Do not merge. Read CodeRabbit's comment, and ask the user if it is still unclear |
 
-If nothing appears for 15 minutes after the call, CodeRabbit may not be installed for this repository. Do not merge without a review. Leave the PR open and tell the user.
+If nothing appears for 15 minutes after the call, CodeRabbit may not be installed for this repository. Do not merge without its review. Leave the PR open and tell the user.
 
 ## Unresolved threads
 
