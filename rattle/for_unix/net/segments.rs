@@ -46,11 +46,9 @@ pub fn widen(udp: &UdpSocket) -> bool {
 /// From now on a datagram that is too large for a link on its way is lost, not cut.
 #[cfg(target_os = "linux")]
 pub fn keep_whole(udp: &UdpSocket, ipv4: bool) -> bool {
-    if ipv4 {
-        set(udp, IPPROTO_IP, IP_MTU_DISCOVER, IP_PMTUDISC_PROBE)
-    } else {
-        set(udp, IPPROTO_IPV6, IPV6_MTU_DISCOVER, IP_PMTUDISC_PROBE)
-    }
+    // A dual-stack socket uses the IPv4 setting for mapped addresses.
+    set(udp, IPPROTO_IP, IP_MTU_DISCOVER, IP_PMTUDISC_PROBE)
+        && (ipv4 || set(udp, IPPROTO_IPV6, IPV6_MTU_DISCOVER, IP_PMTUDISC_PROBE))
 }
 
 #[cfg(target_os = "macos")]

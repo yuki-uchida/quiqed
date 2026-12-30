@@ -4,6 +4,8 @@ use std::net::UdpSocket;
 use std::os::fd::AsRawFd;
 
 pub const CUTS: bool = false;
+// Linux caps SO_RCVBUF at net.core.rmem_max, even when setsockopt succeeds.
+pub const QUEUED_RUNS: usize = if cfg!(target_os = "linux") { 3 } else { 20 };
 
 #[cfg(target_os = "macos")]
 const CLOCK_PROCESS_CPUTIME_ID: i32 = 12;
