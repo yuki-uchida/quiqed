@@ -245,12 +245,19 @@ class Point:
     kept: bool = True
 
 
-def lines_panel(left, top, title, ticks, series, unit="%", reference=None, band=0, joined=True, ends=True):
+def lines_panel(left, top, title, ticks, series, unit="%", reference=None, band=0, joined=True, ends=True, closer=False):
     """The points of each series over the places that `ticks` names. `reference` is a value with a line and a name of its own.
-    With a `band`, what lies less than that from zero is shaded, and the axis goes as far down as up."""
+    With a `band`, what lies less than that from zero is shaded, and the axis goes as far down as up. With `closer`, the axis does not
+    start at zero if all values are in its upper half, so that lines that are close together do not cover each other."""
     height, wide = 130, PANEL - 90
     most = max([band * 1.5, *([reference[0]] if reference else []), *(abs(point.value) for found in series.values() for point in found)]) * 1.08 or 1
     least, step = -most if band else 0, nice(2 * most if band else most)
+    values = [*([reference[0]] if reference else []), *(point.value for found in series.values() for point in found)]
+    if closer and values and min(values) > most / 2:
+        # At least a tenth of the value from bottom to top, or the smallest change would look like a large one.
+        span = max(max(values) - min(values), most / 10)
+        step = nice(span)
+        least, most = (max(values) - span) // step * step, max(values) + span * 0.08
 
     def x(i):
         return left + 14 + (i / max(1, len(ticks) - 1)) * (wide - 28)
@@ -261,7 +268,7 @@ def lines_panel(left, top, title, ticks, series, unit="%", reference=None, band=
     parts = [text(left - 40, top - 14, title, "head")]
     if band:
         parts.append(f'<rect class="band" x="{left}" y="{y(band):.1f}" width="{wide}" height="{y(-band) - y(band):.1f}"/>')
-    for line in range(int(least / step), int(most / step) + 1):
+    for line in range(round(least / step) if closer else int(least / step), int(most / step) + 1):
         at = y(line * step)
         parts += [f'<line class="{"axis" if line == 0 else "grid"}" x1="{left}" x2="{left + wide}" y1="{at:.1f}" y2="{at:.1f}"/>',
                   text(left - 6, at + 4, f"{line * step:{'+' if band and line else ''}.10g}{unit}", "soft", "end")]

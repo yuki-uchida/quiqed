@@ -2,6 +2,7 @@
 history keeps every line when two runs overlap. With a FOLDER, the pages of the made-up histories stay there, to look at."""
 import copy
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -141,6 +142,7 @@ def check_pages(folder):
         entry["congestion"]["algorithms"] += ["new", "newer"]
         entry["congestion"]["results"].update({name: entry["congestion"]["results"]["cubic"] for name in ("new", "newer")})
     page = check_page("without-colours", unknown, folder)
+    assert report.TEXT[""]["not_judged"].format("new; newer") in page
     assert page.count(f'<polyline class="line a{len(report.COLOURS)} ') == 2 * page.count('<polyline class="line a0 ') > 0
 
     check_definitions(copy.deepcopy(history[-2:]), folder)
@@ -160,8 +162,26 @@ def check_definitions(entries, folder):
             algorithm: {one["id"]: {metric: 10.0 + at for metric in congestion.METRICS} for one in congestion.SCENARIOS} for algorithm in found["algorithms"]})
     unknown = {about["better"] for about in congestion.METRICS.values()} - set(report.TEXT[""]["better"])
     assert not unknown, f"the report has no words for {unknown}"
+    # A network with a limit of its own has to be one that is there.
+    named = {name for metrics in report.CHANCE.values() for chance in metrics.values() if isinstance(chance, dict) for name in chance} - {None}
+    assert named <= {one["id"] for one in congestion.SCENARIOS}, named
+    assert all(set(metrics) == set(congestion.METRICS) for metrics in report.CHANCE.values()), "a metric without a limit"
     page = check_page("real-definitions", entries, folder)
     assert all(report.html(about["name"]) in page for about in [*congestion.SCENARIOS, *congestion.METRICS.values()])
+
+
+def check_axis():
+    """Lines close together get an axis of their own, and stay inside the chart. Others start at zero."""
+    def drawn(*values):
+        parts = "".join(report.chart.lines_panel(50, 24, "", ["a", "b"], {str(at): [report.Point(0, one, "x"), report.Point(1, one, "x")]
+                                                                       for at, one in enumerate(values)}, unit="", ends=False, closer=True))
+        places = [float(one) for one in re.findall(r'cy="([\d.]+)"', parts)]
+        assert all(24 <= one <= 154 for one in places), (values, places)
+        return max(places) - min(places), ">0</text>" in parts
+
+    assert drawn(94, 97)[0] > 30 and not drawn(94, 97)[1]
+    assert drawn(97, 97.1)[0] < 5, "a small difference looks like a large one"
+    assert drawn(10, 97)[1] and drawn(0, 0)[1]
 
 
 def check_marks():
@@ -171,12 +191,13 @@ def check_marks():
         entry = {"bench": measured(1, {(panel, "rattle"): change}, load)}
         assert report.change_of(entry, panel, "rattle")[2] == expected, (panel, change, load)
 
-    # Two standard deviations of one number are 0.2 for the goodput, so 0.57 between two commits is twice what chance does.
+    # Two standard deviations of one number are 0.1 for the goodput, so 0.28 between two commits is twice what chance does.
     for algorithm, scenario, metric, old, new, expected in [
-            ("newreno", "broadband", "goodput", 96, 95.5, ""), ("newreno", "broadband", "goodput", 96, 95.4, "slower"), ("cubic", "broadband", "goodput", 95, 96, "faster"),
-            ("newreno", "loss_1", "goodput", 10, 9, ""), ("newreno", "loss_1", "goodput", 10, 8, "slower"), ("cubic", "bloated", "queue_p50", 200, 250, "slower"),
+            ("newreno", "broadband", "goodput", 96, 95.75, ""), ("newreno", "broadband", "goodput", 96, 95.7, "slower"), ("cubic", "broadband", "goodput", 95, 96, "faster"),
+            ("newreno", "loss_1", "goodput", 10, 7.5, ""), ("newreno", "loss_1", "goodput", 10, 7.4, "slower"), ("cubic", "bloated", "queue_p50", 200, 250, "slower"),
             ("cubic", "beside_newreno", "share", 80, 60, "faster"), ("cubic", "beside_newreno", "share", 40, 20, "slower"),
-            ("bbr2", "broadband", "goodput", 96, 20, ""), ("newreno", "broadband", "new_metric", 1, 100, "")]:
+            ("bbr2", "loss_1", "goodput", 60, 30, ""), ("bbr2", "loss_1", "goodput", 60, 20, "slower"), ("bbr3", "broadband", "goodput", 95, 90, "slower"),
+            ("scream", "broadband", "queue_p50", 30, 25, "faster"), ("new", "broadband", "goodput", 96, 20, ""), ("newreno", "broadband", "new_metric", 1, 100, "")]:
         better = {"goodput": "more", "queue_p50": "less", "share": "half"}.get(metric, "more")
         assert report.verdict(algorithm, scenario, metric, better, old, new) == expected, (algorithm, scenario, metric, old, new)
 
@@ -243,6 +264,7 @@ def check_history(folder):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as own:
         check_pages(Path(sys.argv[1]) if len(sys.argv) > 1 else Path(own, "pages"))
+        check_axis()
         check_marks()
         check_history(Path(own))
     print("the report can be made from every history")

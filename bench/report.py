@@ -33,17 +33,23 @@ CLEARLY = 2
 # What decides the numbers of the simulation of congestion control. It uses nothing else of the library.
 SIMULATED = ["rattle/engine", "bench/congestion.py"]
 # How far chance moves its numbers: two standard deviations, in the unit of the metric, from the table in bench/README.md under
-# "Congestion control". The table rounds the one of the frames to 0. For BBR and SCReAM it is from before they were finished
-# and differs much from network to network, so no change of theirs is marked until it is measured again.
-CHANCE = {"goodput": 0.2, "queue_p50": 0.8, "queue_p95": 0.1, "lost": 0.1, "fairness": 2, "fair_after": 4.3, "share": 5, "frame_p95": 0.05}
-LARGER_CHANCE = {("goodput", "loss_1"): 0.6, ("goodput", "loss_3"): 0.6, ("lost", "loss_3"): 0.4}
-CHANCE_KNOWN = {"newreno", "cubic"}
+# "Congestion control". Where networks differ much, by network, with None for the others.
+CLASSIC = {"queue_p50": 0.7, "queue_p95": 0.4, "fairness": 1.4, "fair_after": 3.2, "share": 2.8, "frame_p95": 0.7,
+          "goodput": {"loss_1": 0.9, "loss_3": 0.9, None: 0.1}, "lost": {"loss_1": 0.3, "loss_3": 0.3, None: 0.1}}
+STEADY = {"queue_p50": 0.9, "queue_p95": 1.5, "fairness": 1, "fair_after": 2.9, "share": 0.8, "frame_p95": 0.7, "lost": 0.2,
+          "goodput": {"loss_1": 1, "loss_3": 1, None: 0.2}}
+CHANCE = {
+    "newreno": CLASSIC, "cubic": CLASSIC, "scream": STEADY, "bbr1": STEADY,
+    "bbr2": {"queue_p50": 1.1, "queue_p95": {"rate_drop": 46, None: 2.5}, "fairness": 4.4, "fair_after": 9.2, "share": 6.1, "frame_p95": 4, "lost": 0.2,
+             "goodput": {"loss_1": 12, "shallow": 7, None: 1.2}},
+    "bbr3": {"queue_p50": 1.7, "queue_p95": {"loss_1": 8, None: 1}, "fairness": 0.6, "fair_after": 3.3, "share": 1.9, "frame_p95": 0.7, "lost": 0.2,
+             "goodput": {"loss_1": 4.5, "loss_3": 4.5, None: 0.6}}}
 # How many runs the charts and the table show, and how many commits the charts of the congestion control.
 RUNS, LISTED, COMMITS = 60, 20, 30
 # The order decides the colour, so a new algorithm goes to the end.
 ALGORITHMS = {"newreno": "NewReno", "cubic": "CUBIC", "bbr1": "BBRv1", "bbr2": "BBRv2", "bbr3": "BBRv3", "scream": "SCReAMv2"}
-# For light and dark. Neighbours stay apart for the colour-blind too, and none is the one of Rattle or Blood.
-COLOURS = [("#00b894", "#00a888"), ("#f2a600", "#d28e05"), ("#ee7fac", "#e24d8b"), ("#008a17", "#0aac23"), ("#6a4ce2", "#9887ef"), ("#ec4647", "#eb6263")]
+# For light and dark. All six stay apart for the two common kinds of colour-blindness too, and none is the one of Rattle or Blood.
+COLOURS = [("#1d9999", "#198585"), ("#bb881a", "#e2a520"), ("#16556a", "#a6e2fb"), ("#8688fe", "#635aea"), ("#7935c6", "#ba93fb"), ("#901308", "#d42515")]
 
 
 # The history
@@ -158,10 +164,12 @@ TEXT = {"": {
                        "the one of the commit measured before it is in brackets.",
     "chance_text": "But any change of the engine also changes what chance does, so a small difference between two commits means nothing. "
                    "A change is called better or worse only if it is more than {clearly} times what about 95 of 100 comparisons stay within by chance. "
-                   "That is known only for {known}. For the others a changed number stands there without a verdict.",
+                   "How much that is depends on the algorithm and the network. BBRv2 moves most.",
+    "not_judged": "For {} it was not measured yet, so a changed number stands there without a verdict.",
     "marked_commits": "Better or worse in the commits shown here:", "unmarked_commits": "No change in the commits shown here is that large.",
     "scenario": "Scenario", "scenarios": "The scenarios", "scenarios_head": ["Scenario", "What happens", "Rate (Mbit/s)", "RTT (ms)", "Buffer (ms)", "Loss (%)", "Flows"],
     "better": {"more": "more is better", "less": "less is better", "half": "closest to 50% is best"}, "and": " and ", "was": " (was {}{})", "verdict": {"": "", "faster": ", better", "slower": ", worse"}, "trend": "{} over the commits",
+    "axes": "Where the values are close together, the axis does not start at zero.",
     "about_text": "The page is made from the newest main and the history of CI after every measurement: when code or the way of measuring reaches main, "
                   "once a week, and by hand. The measurements on the development computers are added by hand together with the change that they are about.",
     "links": [("The runs", "actions/workflows/bench.yml"), ("The history of CI, one line for each run", f"tree/{BRANCH}"),
@@ -198,10 +206,12 @@ TEXT = {"": {
                        "いちばん新しい結果はコミット{commit}。変わった値には、その前に測ったコミットの値をかっこの中に書く。",
     "chance_text": "ただし、エンジンをどう変えても偶然の出方が変わるので、コミットどうしの小さな差に意味はない。"
                    "偶然だけの比較100回のうち約95回が収まる差の{clearly}倍を超えたときだけ、改善か悪化と書く。"
-                   "その大きさが分かっているのは{known}だけ。ほかは、変わった値を、判定なしで示す。",
+                   "その大きさは、方式と回線によって違う。いちばん動くのはBBRv2。",
+    "not_judged": "{}では、まだ測っていないので、変わった値を判定なしで示す。",
     "marked_commits": "ここに示すコミットで、改善か悪化と言えるもの：", "unmarked_commits": "ここに示すコミットに、それほど大きな変化はない。",
     "scenario": "場面", "scenarios": "場面の説明", "scenarios_head": ["場面", "内容", "速さ（Mbit/秒）", "RTT（ミリ秒）", "バッファー（ミリ秒）", "損失（%）", "フロー"],
     "better": {"more": "大きいほどよい", "less": "小さいほどよい", "half": "50%に近いほどよい"}, "and": "と", "was": "（前は{}{}）", "verdict": {"": "", "faster": "、改善", "slower": "、悪化"}, "trend": "{}の、コミットごとの移り変わり",
+    "axes": "値が近いところに集まっているグラフの軸は、0から始まらない。",
     "about_text": "このページは、測定のたびに、最新のmainとCIの履歴から作る。測るのは、コードか測り方の変更がmainに入ったとき、週に1度、そして手で始めたとき。"
                   "開発用のPCでの測定は、対象の変更と一緒に手で加える。",
     "links": [("実行の一覧", "actions/workflows/bench.yml"), ("CIの履歴（1回の実行が1行）", f"tree/{BRANCH}"),
@@ -224,7 +234,7 @@ h3 { font-size: 17px; margin: 28px 0 4px } h4 { font-size: 15px; margin: 20px 0 
 figure { margin: 0 } figcaption { font-size: 14px } svg { display: block; width: 100%%; max-width: 460px; height: auto }
 .scroll { overflow-x: auto; margin: 8px 0 } table { border-collapse: collapse; font-size: 14px; line-height: 1.45 }
 th, td { padding: 6px 8px; border-bottom: 1px solid var(--rule); text-align: left; vertical-align: top } th { font-weight: 600 } .number { text-align: right } td.number, .short { white-space: nowrap } td.number { font-variant-numeric: tabular-nums }
-.wide td, .runs td { min-width: 100px } .changes td:nth-child(5), .scenarios td:nth-child(2) { min-width: 200px } .scenarios td:first-child { min-width: 120px } .scenarios th.number { min-width: 84px } summary { cursor: pointer; margin: 8px 0; color: var(--link) }
+.wide td, .runs td { min-width: 100px } .changes td:nth-child(5), .scenarios td:nth-child(2) { min-width: 200px } .scenarios td:first-child { min-width: 120px } .scenarios th.number { min-width: 84px } .wide :is(th, td):first-child { position: sticky; left: 0; background: var(--back) } summary { cursor: pointer; margin: 8px 0; color: var(--link) }
 .legend { display: flex; flex-wrap: wrap; gap: 2px 16px; font-size: 14px; margin: 8px 0 } .dot { display: inline-block; width: 10px; height: 10px; border-radius: 5px; margin-right: 6px; background: var(--c) }
 .dot.rattle { --c: #257de0 } .dot.blood { --c: #f47230 } .dot.open { border: 2px solid var(--soft); background: none }
 .meter { display: block; height: 3px; min-width: 1px; margin: 3px 0 0 auto; border-radius: 2px; background: var(--c) }
@@ -396,9 +406,11 @@ def number(value):
 
 def verdict(algorithm, scenario, metric, better, old, new):
     """The style of a change that is clearly larger than chance: "faster" for better and "slower" for worse, as in CI."""
-    chance = LARGER_CHANCE.get((metric, scenario), CHANCE.get(metric))
+    chance = CHANCE.get(algorithm, {}).get(metric)
+    if isinstance(chance, dict):
+        chance = chance.get(scenario, chance[None])
     # Both numbers have the error, so their difference has 1.4 times as much.
-    if algorithm not in CHANCE_KNOWN or chance is None or abs(new - old) <= CLEARLY * 2**0.5 * chance:
+    if chance is None or abs(new - old) <= CLEARLY * 2**0.5 * chance:
         return ""
     gain = {"more": new - old, "less": old - new, "half": abs(old - 50) - abs(new - 50)}.get(better, 0)
     return "faster" if gain > 0 else "slower" if gain < 0 else ""
@@ -424,6 +436,7 @@ def congestion(entries, words, text):
 
     order = [*(name for name in ALGORITHMS if name in newest["algorithms"]), *(name for name in newest["algorithms"] if name not in ALGORITHMS)]
     known = list(ALGORITHMS)[:len(COLOURS)]
+    unjudged = [ALGORITHMS.get(name, name) for name in order if name not in CHANCE]
     styles = {name: f"a{known.index(name) if name in known else len(COLOURS)}" for name in order}
     shown = {name: ALGORITHMS.get(name, name) for name in order}
     colours = legend(*((styles[name], shown[name]) for name in order))
@@ -441,7 +454,8 @@ def congestion(entries, words, text):
              for at in reversed(range(len(results))) for name in order for scenario in newest["scenarios"] for metric, about in newest["metrics"].items()
              for _, found, style in [changed(at, name, scenario, metric, about["better"])] if style]
     out = [f"<p>{text['congestion_text'].format(commit=commit(newest['revision'], newest['changed'], words))}</p>",
-           f"<p>{text['chance_text'].format(clearly=CLEARLY, known=text['and'].join(ALGORITHMS[name] for name in ALGORITHMS if name in CHANCE_KNOWN))}</p>",
+           f"<p>{text['chance_text'].format(clearly=CLEARLY)}</p>",
+           *([f"<p>{html(text['not_judged'].format(words.between.join(unjudged)))}</p>"] if unjudged else []),
            *([] if len(results) < 2 else [f"<p>{text['marked_commits']}</p><ul>", *marks, "</ul>"] if marks else [f"<p>{text['unmarked_commits']}</p>"]),
            details(text["scenarios"], table(text["scenarios_head"], [
                # The rate is in bytes per second.
@@ -473,7 +487,7 @@ def congestion(entries, words, text):
             title = scenario[f"name{local}"]
             trends.append(f"<figcaption>{html(title)}</figcaption>" + picture(title, 190, chart.lines_panel(
                 50, 24, "", [result["revision"][:7] for result in results], series, unit="",
-                reference=(50, "50%") if half else None, ends=False)))
+                reference=(50, "50%") if half else None, ends=False, closer=True)))
         if rows:
             name = about[f"name{local}"]
             unit = words.about.format(words.between.join(filter(None, [about["unit"], text["better"].get(about["better"])])))
@@ -481,7 +495,7 @@ def congestion(entries, words, text):
                     table([text["scenario"], *(Html(f'<span class="dot {styles[one]}"></span>{html(shown[one])}') for one in order)],
                           rows, range(1, 1 + len(order)), "wide")]
             if len(results) > 1:
-                out.append(details(text["trend"].format(name), colours, charts(*trends)))
+                out.append(details(text["trend"].format(name), colours, f'<p class="note">{text["axes"]}</p>', charts(*trends)))
     return out
 
 
