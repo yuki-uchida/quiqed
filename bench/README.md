@@ -43,13 +43,13 @@ The two systems do not give the same picture. Below is the newest measurement of
 | Median, and beside Quinn | System | Rattle | Blood | Quinn | noq | s2n-quic |
 |---|---|---:|---:|---:|---:|---:|
 | Large transfer (MiB/s) | Windows | 284<br>145% | 241<br>123% | 195<br>100% | 172<br>88% | 145<br>74% |
-|  | macOS | 350<br>88% | 356<br>89% | 398<br>100% | 384<br>96% | 346<br>87% |
+|  | macOS | 350<br>89% | 350<br>89% | 394<br>100% | 380<br>96% | 343<br>87% |
 | Large transfer, efficiency (MiB per CPU second) | Windows | 168<br>184% | 142<br>155% | 91.6<br>100% | 86.9<br>95% | 66.2<br>72% |
-|  | macOS | 200<br>144% | 203<br>146% | 139<br>100% | 137<br>99% | 174<br>125% |
+|  | macOS | 200<br>143% | 200<br>144% | 139<br>100% | 138<br>99% | 173<br>124% |
 | Small requests (per second, 1,000 bytes each) | Windows | 159,236<br>814% | 104,895<br>537% | 19,551<br>100% | 19,740<br>101% | 44,620<br>228% |
-|  | macOS | 196,534<br>604% | 183,475<br>563% | 32,561<br>100% | 29,699<br>91% | 83,936<br>258% |
+|  | macOS | 199,740<br>656% | 185,353<br>609% | 30,456<br>100% | 35,406<br>116% | 84,269<br>277% |
 | New connections (per second, one after another) | Windows | 954<br>233% | 873<br>213% | 410<br>100% | 421<br>103% | 460<br>112% |
-|  | macOS | 2,019<br>75% | 1,857<br>69% | 2,679<br>100% | 2,596<br>97% | 3,239<br>121% |
+|  | macOS | 2,103<br>77% | 1,986<br>72% | 2,740<br>100% | 2,615<br>95% | 3,345<br>122% |
 
 Measured on 2026-12-30, Intel Core i7-10700F. In three quarters of the samples other programs used 12% of the CPU or less.
 
@@ -58,13 +58,13 @@ Measured on 2026-12-30, Apple M6. In three quarters of the samples other program
 
 What is the same:
 
-- **Small requests.** Rattle and Blood handle five to eight times as many as Quinn, and s2n-quic two to two and a half times as many.
+- **Small requests.** Rattle and Blood handle five to eight times as many as Quinn, and s2n-quic two to almost three times as many.
 - **Efficiency.** Rattle and Blood need the least processor time for a large transfer.
 
 What is not:
 
 - **Large transfer: the lead of Rattle and Blood is gone.** Windows takes a run of datagrams with one call, which made Rattle 171% and Blood 76% faster (number 4 in the log). macOS has no public call for that, so every library sends its datagrams one by one. There, system calls take 75% of the processor time of Quinn, 81% of that of s2n-quic, and half of that of Rattle and Blood. A build of Quinn that uses a private call of Apple for several datagrams (`fast-apple-datapath`, off by default) went from 394 to 520 MiB/s.
-- **New connections: Rattle and Blood fall behind.** In the first measurement on the Mac they reached 43% and 30% of Quinn. From the Windows computer to the Mac, the processor time for one connection had fallen to about a half with them, but to between a sixth and an eighth with the other three. Much of that time went into P-256 and X25519, and in Blood also into 64 system calls for random bytes, because macOS gives at most 256 bytes per call. Several changes on 2026-12-30 made these cheaper, and SHA-2 and ML-KEM too (see the chart of the changes on the Mac). A gap remains. In processor time for one connection Rattle is now about a tenth behind Quinn, and Blood about a fifth. The rest is that Quinn does more of the work of client and server at the same time: with it both together use more than one processor. The amount matters as well: a run on the Mac makes many more connections, and a program there is slow at first (see below). The other three also use aws-lc, whose source turns on its fast assembly for X25519 and ML-KEM only on systems such as Linux and macOS, not on Windows. We did not test how much that explains.
+- **New connections: Rattle and Blood fall behind.** In the first measurement on the Mac they reached 43% and 30% of Quinn. From the Windows computer to the Mac, the processor time for one connection had fallen to about a half with them, but to between a sixth and an eighth with the other three. Much of that time went into P-256 and X25519, and in Blood also into 64 system calls for random bytes, because macOS gives at most 256 bytes per call. Several changes on 2026-12-30 made these cheaper, and SHA-2 and ML-KEM too (see the chart of the changes on the Mac). A gap remains. In processor time for one connection Rattle is now about a twentieth behind Quinn, and Blood about an eighth. The rest is that Quinn does more of the work of client and server at the same time: with it both together use more than one processor. The amount matters as well: a run on the Mac makes many more connections, and a program there is slow at first (see below). The other three also use aws-lc, whose source turns on its fast assembly for X25519 and ML-KEM only on systems such as Linux and macOS, not on Windows. We did not test how much that explains.
 
 What to keep in mind:
 
