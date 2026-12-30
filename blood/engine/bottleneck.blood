@@ -1,7 +1,7 @@
 namespace quiqed.engine.bottleneck
 
 // A path in memory, to try out and to trace the congestion control: a link that lets `rate` bytes per second through,
-// a queue of `queue` bytes before it, and a round trip of `rtt` besides. Every packet is acknowledged on its own.
+// a queue of `queue` bytes before it, and a round trip of `rtt` besides.
 
 const MTU: u64 = 1_200
 
@@ -11,8 +11,10 @@ pub struct Bottleneck {
     pub rtt: u64
     // One packet in so many is lost besides those that find the queue full, 0 for none.
     pub lose_one_in: u64
-    // The application has something to send.
-    pub busy: bool
+    // ACKs arrive only at multiples of this time, one for all packets until then.
+    pub gather: u64
+    // How many datagrams the application still has to send.
+    pub unsent: u64
     pub now: u64
     pub congestion: quiqed.engine.congestion.Congestion
     pub delivered: u64
@@ -33,7 +35,8 @@ pub fn Bottleneck.new(algorithm: quiqed.engine.congestion.Algorithm, rate: u64, 
         queue,
         rtt,
         lose_one_in: 0,
-        busy: true,
+        gather: 1,
+        unsent: std.u64.MAX,
         now: 1_000_000,
         congestion: quiqed.engine.congestion.Congestion.new(algorithm, MTU),
         delivered: 0,
@@ -56,7 +59,7 @@ pub fn Bottleneck.step(mut b: Bottleneck, end: u64) {
         if b.congestion.available() < MTU {
             break
         }
-        if !b.busy {
+        if b.unsent == 0 {
             b.congestion.idle()
             break
         }
@@ -68,7 +71,7 @@ pub fn Bottleneck.step(mut b: Bottleneck, end: u64) {
     }
     if b.answers.front() is .Some(answer) {
         next = std.num.min(next, answer.0)
-    } else if b.busy && b.congestion.available() < MTU {
+    } else if b.unsent > 0 && b.congestion.available() < MTU {
         // Everything was lost: a probe.
         b.now += b.estimate.pto(0)
         b.send()
@@ -79,7 +82,7 @@ pub fn Bottleneck.step(mut b: Bottleneck, end: u64) {
     }
     b.now = next
     let ranges = quiqed.engine.ranges.RangeSet.new()
-    if b.answers.front() is .Some(answer) && answer.0 <= b.now {
+    while b.answers.front() is .Some(answer) && answer.0 <= b.now {
         ranges.insert(answer.1, answer.1 + 1)
         let _ = b.answers.pop_front()
     }
@@ -111,6 +114,7 @@ pub fn Bottleneck.run(mut b: Bottleneck, time: u64) {
 }
 
 priv fn Bottleneck.send(mut b: Bottleneck) {
+    b.unsent -= 1
     let pn = b.sent.next_pn() ?? 0
     let smoothed = b.estimate.smoothed
     let stamp = b.congestion.on_sent(MTU, b.now)
@@ -123,5 +127,5 @@ priv fn Bottleneck.send(mut b: Bottleneck) {
     }
     b.waited = std.num.max(b.waited, wait)
     b.free_at = b.now + wait + MTU * 1_000_000 / b.rate
-    b.answers.push_back((b.free_at + b.rtt, pn))
+    b.answers.push_back(((b.free_at + b.rtt + b.gather - 1) / b.gather * b.gather, pn))
 }

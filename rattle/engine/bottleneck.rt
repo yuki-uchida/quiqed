@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 // A path in memory, to try out and to trace the congestion control: a link that lets `rate` bytes per second through,
-// a queue of `queue` bytes before it, and a round trip of `rtt` besides. Every packet is acknowledged on its own.
+// a queue of `queue` bytes before it, and a round trip of `rtt` besides.
 use std::collections::VecDeque;
 
 use super::ranges::RangeSet;
@@ -14,8 +14,10 @@ pub struct Bottleneck {
     pub rtt: u64,
     // One packet in so many is lost besides those that find the queue full, 0 for none.
     pub lose_one_in: u64,
-    // The application has something to send.
-    pub busy: bool,
+    // ACKs arrive only at multiples of this time, one for all packets until then.
+    pub gather: u64,
+    // How many datagrams the application still has to send.
+    pub unsent: u64,
     pub now: u64,
     pub congestion: Congestion,
     pub delivered: u64,
@@ -37,7 +39,8 @@ impl Bottleneck {
             queue,
             rtt,
             lose_one_in: 0,
-            busy: true,
+            gather: 1,
+            unsent: u64::MAX,
             now: 1_000_000,
             congestion: Congestion::new(algorithm, MTU),
             delivered: 0,
@@ -60,7 +63,7 @@ impl Bottleneck {
             if self.congestion.available() < MTU {
                 break;
             }
-            if !self.busy {
+            if self.unsent == 0 {
                 self.congestion.idle();
                 break;
             }
@@ -72,7 +75,7 @@ impl Bottleneck {
         }
         if let Some((at, _)) = self.answers.front() {
             next = next.min(*at);
-        } else if self.busy && self.congestion.available() < MTU {
+        } else if self.unsent > 0 && self.congestion.available() < MTU {
             // Everything was lost: a probe.
             self.now += self.estimate.pto(0);
             self.send();
@@ -82,17 +85,15 @@ impl Bottleneck {
             next = next.min(at.max(self.now));
         }
         self.now = next;
-        let answer = match self.answers.front() {
-            Some((at, pn)) if *at <= self.now => Some(*pn),
-            _ => None,
-        };
-        let mut acked = Vec::new();
-        if let Some(pn) = answer {
+        let mut ranges = RangeSet::new();
+        while let Some((at, pn)) = self.answers.front() {
+            if *at > self.now {
+                break;
+            }
+            ranges.insert(*pn, *pn + 1);
             self.answers.pop_front();
-            let mut ranges = RangeSet::new();
-            ranges.insert(pn, pn + 1);
-            acked = self.sent.ack(&ranges).unwrap_or(Vec::new());
         }
+        let acked = self.sent.ack(&ranges).unwrap_or(Vec::new());
         for packet in &acked {
             self.estimate.update(self.now - packet.time, 0);
             self.delivered += packet.bytes;
@@ -116,6 +117,7 @@ impl Bottleneck {
     }
 
     fn send(&mut self) {
+        self.unsent -= 1;
         let pn = self.sent.next_pn().unwrap_or(0);
         let smoothed = self.estimate.smoothed;
         let stamp = self.congestion.on_sent(MTU, self.now);
@@ -128,6 +130,6 @@ impl Bottleneck {
         }
         self.waited = self.waited.max(wait);
         self.free_at = self.now + wait + MTU * 1_000_000 / self.rate;
-        self.answers.push_back((self.free_at + self.rtt, pn));
+        self.answers.push_back(((self.free_at + self.rtt + self.gather - 1) / self.gather * self.gather, pn));
     }
 }

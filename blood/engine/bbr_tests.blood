@@ -1,0 +1,446 @@
+namespace quiqed.engine.bbr
+
+// BBR on a simulated link, against the rules of draft-ietf-ccwg-bbr-07 (version 3) and
+// draft-cardwell-iccrg-bbr-congestion-control-02 (version 2). Sections are those of version 3.
+
+const BOTH: [quiqed.engine.congestion.Algorithm; 2] = [.Bbr3, .Bbr2]
+const MTU: u64 = 1_200
+const NONE: u64 = std.u64.MAX
+const SECOND: u64 = 1_000_000
+// 10 Mbit/s and 40 ms: 50,000 bytes are under way when the link is full.
+const RATE: u64 = 1_250_000
+const RTT: u64 = 40_000
+const BDP: u64 = 50_000
+
+priv fn model(congestion: quiqed.engine.congestion.Congestion) -> Bbr {
+    match congestion.control {
+        .Bbr(bbr) => bbr,
+        _ => Bbr.new(.Three, 0),
+    }
+}
+
+priv fn state(link: quiqed.engine.bottleneck.Bottleneck) -> State {
+    model(link.congestion).state
+}
+
+// Runs until the state begins, and returns when that is.
+priv fn reach(mut link: quiqed.engine.bottleneck.Bottleneck, wanted: State) -> u64 {
+    let end = link.now + 30 * SECOND
+    while state(link) == wanted && link.now < end {
+        link.step(end)
+    }
+    while state(link) != wanted {
+        assert link.now < end
+        link.step(end)
+    }
+    link.now
+}
+
+priv fn near(value: u64, wanted: u64, percent: u64) -> bool {
+    (std.num.max(value, wanted) - std.num.min(value, wanted)) * 100 <= wanted * percent
+}
+
+// Sections 5.3.1 and 5.6.2: Startup sends at 2.77 times the rate, first of the initial window in 1 ms, then of the
+// initial window in the first round trip. It ends once three rounds have not brought a quarter more.
+test "Startup finds the rate of the link and ends" {
+    for algorithm in BOTH {
+        let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, RATE, 4 * BDP, RTT)
+        let initial = link.congestion.window
+        assert model(link.congestion).pacing_rate == initial * 277 / 100 * 1_000
+        while link.delivered == 0 {
+            link.step(link.now + SECOND)
+        }
+        let rtt = model(link.congestion).min_rtt
+        assert rtt == RTT + MTU * SECOND / RATE
+        assert model(link.congestion).pacing_rate == initial * 277 / 100 * SECOND / rtt
+
+        let start = link.now
+        let full_since: u64 = 0
+        while state(link) == .Startup {
+            link.step(link.now + SECOND)
+            let bbr = model(link.congestion)
+            if full_since == 0 && bbr.bw > RATE * 9 / 10 {
+                full_since = bbr.round_count
+            }
+        }
+        // 12,000 bytes have to grow to 50,000, and three rounds go by after it.
+        assert link.now - start < 15 * RTT
+        let rounds = model(link.congestion).round_count - full_since
+        assert rounds >= 2 && rounds <= 4
+        assert state(link) == .Drain && link.lost == 0
+        assert near(model(link.congestion).bw, RATE, 5)
+        // Section 5.3.2: Drain sends at half the rate until no more is under way than the link carries.
+        assert link.congestion.in_flight > BDP * 3 / 2
+        assert model(link.congestion).pacing_rate == model(link.congestion).bw * 50 / 100 * 99 / 100
+        reach(mut link, .Cruise)
+        assert near(link.congestion.in_flight, BDP, 10)
+    }
+}
+
+// Section 5.3.3: the search goes round Refill, Up, Down and Cruise, each with its own rate.
+test "the search goes round, each part with its own rate" {
+    for algorithm in BOTH {
+        let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, RATE, 4 * BDP, RTT)
+        reach(mut link, .Cruise)
+        for _ in 0..4 {
+            // The queue is empty but for what the pacer sends at once.
+            link.waited = 0
+            reach(mut link, .Refill)
+            assert link.waited < 25_000
+            assert rate_is(link, 100)
+            // One round of Refill, so that Up starts with a full pipe.
+            let round = model(link.congestion).round_count
+            reach(mut link, .Up)
+            assert model(link.congestion).round_count == round + 1
+            assert rate_is(link, 125)
+            // More than a quarter too much has to be under way before Up ends.
+            reach(mut link, .Down)
+            assert link.congestion.in_flight > BDP * 5 / 4 && link.lost == 0
+            assert rate_is(link, 90)
+            reach(mut link, .Cruise)
+            assert link.congestion.in_flight < BDP * 11 / 10 && rate_is(link, 100)
+        }
+        assert near(link.delivered, RATE * (link.now - SECOND) / SECOND, 8)
+    }
+}
+
+priv fn rate_is(link: quiqed.engine.bottleneck.Bottleneck, gain: u64) -> bool {
+    let bbr = model(link.congestion)
+    bbr.pacing_rate == bbr.bw * gain / 100 * 99 / 100
+}
+
+// Section 5.3.3.8: the search starts again after 2 to 3 seconds, a random time, but no later than NewReno would have
+// grown by what the link carries: a datagram in each round.
+test "the search starts again after a random time, or as often as NewReno would grow" {
+    for algorithm in BOTH {
+        // 200 ms: 63 rounds would be longer than 3 seconds.
+        let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, RATE, 250_000, 200_000)
+        let shortest = NONE
+        let longest: u64 = 0
+        for _ in 0..12 {
+            let start = reach(mut link, .Down)
+            let disturbed = false
+            while state(link) != .Refill {
+                link.step(link.now + SECOND)
+                disturbed = disturbed || state(link) == .ProbeRtt
+            }
+            if !disturbed {
+                shortest = std.num.min(shortest, link.now - start)
+                longest = std.num.max(longest, link.now - start)
+            }
+        }
+        assert shortest >= 2 * SECOND && longest <= 3 * SECOND + 200_000
+        assert longest - shortest > SECOND / 5
+        // 10 ms: 12,500 bytes are 10 datagrams.
+        let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, RATE, 50_000, 10_000)
+        for _ in 0..8 {
+            reach(mut link, .Down)
+            let round = model(link.congestion).round_count
+            reach(mut link, .Refill)
+            let rounds = model(link.congestion).round_count - round
+            assert rounds == 10 || rounds == 11
+        }
+    }
+}
+
+// Section 5.5.5: more bandwidth is found by the search, and less is believed once two cycles have not seen the old.
+test "more and less bandwidth is noticed" {
+    for algorithm in BOTH {
+        let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, RATE, 8 * BDP, RTT)
+        reach(mut link, .Cruise)
+        link.rate = 4 * RATE
+        link.run(6 * SECOND)
+        assert near(model(link.congestion).bw, 4 * RATE, 5)
+        link.rate = RATE
+        link.run(SECOND)
+        assert model(link.congestion).bw > 2 * RATE
+        link.run(11 * SECOND)
+        assert near(model(link.congestion).bw, RATE, 5)
+    }
+}
+
+// Section 5.5.10.2: losses that the queue does not explain hardly slow it down until they are more than 2%.
+test "random losses hardly slow it down until they are too many" {
+    let shares: [(quiqed.engine.congestion.Algorithm, u64, u64); 2] = [(.Bbr3, 75, 15), (.Bbr2, 60, 15)]
+    for (algorithm, least, most) in shares {
+        assert used(algorithm, 100) > least
+        assert used(algorithm, 20) < most
+    }
+    assert used(quiqed.engine.congestion.Algorithm.NewReno, 100) < 15
+}
+
+priv fn used(algorithm: quiqed.engine.congestion.Algorithm, lose_one_in: u64) -> u64 {
+    let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, 8 * RATE, 8 * BDP, RTT)
+    link.lose_one_in = lose_one_in
+    link.run(20 * SECOND)
+    link.delivered * 100 / (8 * RATE) / 20
+}
+
+// Section 5.3.1.3: a round with many losses ends Startup before three rounds have gone by without growth. Only
+// version 3 learns from it how much may be in flight.
+test "losses end Startup" {
+    for algorithm in BOTH {
+        let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, RATE, BDP / 4, RTT)
+        reach(mut link, .Drain)
+        let bbr = model(link.congestion)
+        assert bbr.round_count == 5 && bbr.full_bw_reached
+        if algorithm == .Bbr3 {
+            assert near(bbr.inflight_longterm, BDP * 5 / 4, 5)
+        } else {
+            assert bbr.inflight_longterm == NONE
+        }
+    }
+}
+
+// Sections 5.3.3.9 and 5.5.10.2: what was in flight when Up lost too much is the limit from then on, Cruise stays 15%
+// below it, and Up raises it again, faster in each round.
+test "what lost too much is a limit that rises again" {
+    for algorithm in BOTH {
+        let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, RATE, BDP / 4, RTT)
+        while model(link.congestion).inflight_longterm == NONE || state(link) != .Up {
+            link.step(link.now + SECOND)
+        }
+        reach(mut link, .Cruise)
+        let limit = model(link.congestion).inflight_longterm
+        assert near(limit, BDP * 5 / 4, 8)
+        link.step(link.now + SECOND)
+        assert link.congestion.window == limit - limit * 15 / 100
+        // Version 3 comes back at once when Up only stopped because the time before had lost too much.
+        let quickest = NONE
+        for _ in 0..12 {
+            reach(mut link, .Down)
+            let round = model(link.congestion).round_count
+            reach(mut link, .Refill)
+            quickest = std.num.min(quickest, model(link.congestion).round_count - round)
+        }
+        assert (quickest <= 2) == (algorithm == .Bbr3)
+
+        link.rate = 16 * RATE
+        link.queue = 16 * BDP
+        reach(mut link, .Up)
+        let limit = model(link.congestion).inflight_longterm
+        let round = model(link.congestion).round_count
+        while state(link) != .Down {
+            // Never by more than what an ACK is for.
+            let before = model(link.congestion).inflight_longterm
+            link.step(link.now + SECOND)
+            assert model(link.congestion).inflight_longterm <= before + MTU
+        }
+        let rounds = model(link.congestion).round_count - round
+        let grown = (model(link.congestion).inflight_longterm - limit) / MTU
+        assert grown >= rounds && grown < 1 << rounds
+    }
+}
+
+// Section 5.5.10.3: outside the search, a round with a loss lowers the rate to what still arrives, but by no more
+// than 30%. The next search starts without that limit.
+test "losses outside the search lower the rate for a time" {
+    for algorithm in BOTH {
+        let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, RATE, BDP / 4, RTT)
+        reach(mut link, .Cruise)
+        reach(mut link, .Down)
+        reach(mut link, .Cruise)
+        link.rate = RATE / 4
+        let last = RATE
+        let steps: u64 = 0
+        while state(link) == .Cruise {
+            let bbr = model(link.congestion)
+            if bbr.bw_shortterm < last {
+                assert bbr.bw_shortterm >= last * 70 / 100 && bbr.bw == bbr.bw_shortterm
+                last = bbr.bw_shortterm
+                steps += 1
+            }
+            link.step(link.now + SECOND)
+        }
+        assert steps >= 3 && last < RATE / 2 && last >= RATE / 4
+        assert state(link) == .Refill
+        let bbr = model(link.congestion)
+        assert bbr.bw_shortterm == NONE && bbr.inflight_shortterm == NONE && bbr.bw > last
+    }
+}
+
+// Section 5.3.4: every 10 seconds, in version 2 every 5, half of what the link carries is in flight for 200 ms. A longer
+// round trip is believed after 10 seconds.
+test "ProbeRTT empties the queue for 200 ms" {
+    for algorithm in BOTH {
+        let interval = if algorithm == .Bbr3 { 10 * SECOND } else { 5 * SECOND }
+        let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, RATE, 4 * BDP, RTT)
+        let last = link.now
+        for _ in 0..3 {
+            let start = reach(mut link, .ProbeRtt)
+            assert start - last > interval && start - last < interval + SECOND / 2
+            last = start
+            let least = NONE
+            while state(link) == .ProbeRtt {
+                least = std.num.min(least, link.congestion.in_flight)
+                link.step(link.now + SECOND)
+            }
+            assert least > BDP * 45 / 100 && least <= BDP / 2
+            assert link.now - start > 200_000 && link.now - start < 250_000
+            assert state(link) == .Cruise && link.congestion.window > BDP * 2
+        }
+        link.rtt = 2 * RTT
+        link.run(9 * SECOND)
+        assert model(link.congestion).min_rtt < RTT * 11 / 10
+        link.run(2 * SECOND)
+        assert model(link.congestion).min_rtt >= 2 * RTT
+    }
+}
+
+// Section 5.4.1: after a silence it sends at the rate of the path, not faster. The silence has emptied the queue, so
+// ProbeRTT has nothing left to do.
+test "a silent application says nothing about the path" {
+    for algorithm in BOTH {
+        let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, RATE, 4 * BDP, RTT)
+        reach(mut link, .Up)
+        link.unsent = 0
+        link.run(15 * SECOND)
+        assert link.congestion.in_flight == 0 && rate_is(link, 125)
+        link.unsent = NONE
+        link.step(link.now + 1)
+        assert link.congestion.in_flight > 0 && rate_is(link, 100)
+        link.run(2 * RTT)
+        assert state(link) != .ProbeRtt && near(model(link.congestion).bw, RATE, 5)
+
+        reach(mut link, .ProbeRtt)
+        link.run(100_000)
+        link.unsent = 0
+        link.run(SECOND)
+        assert state(link) == .ProbeRtt
+        link.unsent = NONE
+        link.step(link.now + 1)
+        assert state(link) == .Cruise
+
+        // An application that sends a third of the rate says nothing about the path.
+        for _ in 0..2_000 {
+            link.unsent = 1
+            link.run(3_000)
+        }
+        assert link.congestion.in_flight < BDP / 2 && near(model(link.congestion).bw, RATE, 5)
+    }
+}
+
+// What the window has beyond twice of what the link carries.
+priv fn extra(link: quiqed.engine.bottleneck.Bottleneck) -> u64 {
+    let bbr = model(link.congestion)
+    link.congestion.window - 2 * bbr.bw * bbr.min_rtt / SECOND
+}
+
+// Section 5.5.9: if an ACK comes for many packets at a time, more has to be in flight than the rate asks for. Ten
+// rounds after the last one it is forgotten.
+test "gathered ACKs widen the window" {
+    for algorithm in BOTH {
+        let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, RATE, 4 * BDP, RTT)
+        reach(mut link, .Cruise)
+        link.run(SECOND)
+        assert extra(link) <= MTU
+        link.gather = 20_000
+        link.run(SECOND)
+        assert extra(link) > RATE * 15_000 / SECOND
+        link.gather = 1
+        link.run(4 * SECOND)
+        assert extra(link) <= MTU
+    }
+}
+
+// Section 5.6.4.4: only version 2 sends no more than arrives for a round after a loss. After persistent congestion
+// both start with a datagram more than what is in flight. Then the window is what it was.
+test "the window comes back after a recovery period" {
+    for algorithm in BOTH {
+        let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, RATE, 4 * BDP, RTT)
+        reach(mut link, .Cruise)
+        link.run(RTT)
+        let window = link.congestion.window
+        let low = link.congestion.in_flight + MTU
+        link.congestion.on_congestion(link.now, link.now)
+        assert link.congestion.window == if algorithm == .Bbr2 { low } else { window }
+        link.run(RTT / 2)
+        assert (link.congestion.window < BDP * 3 / 2) == (algorithm == .Bbr2)
+        link.run(RTT)
+        assert link.congestion.window == window
+
+        let low = link.congestion.in_flight + MTU
+        link.congestion.on_persistent()
+        assert link.congestion.window == low
+        link.run(2 * RTT)
+        assert link.congestion.window == window
+
+        let fresh = quiqed.engine.congestion.Congestion.new(algorithm, MTU)
+        fresh.on_persistent()
+        assert fresh.window == 2 * MTU
+    }
+}
+
+// An ACK that only repeats what is known changes nothing, in no state and at no time.
+test "an ACK without news changes nothing" {
+    for algorithm in BOTH {
+        let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, RATE, BDP / 4, RTT)
+        let rtt = quiqed.engine.recovery.Rtt.new(100_000)
+        rtt.update(RTT, 0)
+        while link.now < 15 * SECOND {
+            link.step(link.now + SECOND)
+            let before = link.congestion
+            link.congestion.on_ack(link.now, rtt)
+            link.congestion.on_ack(link.now + 20 * SECOND, rtt)
+            assert link.congestion == before
+        }
+    }
+}
+
+// Whatever happens, nothing overflows, and a datagram can still be sent some day.
+test "extreme values do no harm" {
+    verify.property(seed: 7, trials: 400) { mut t =>
+        let algorithm = BOTH[t.pick(2)]
+        let congestion = quiqed.engine.congestion.Congestion.new(algorithm, MTU)
+        let rtt = quiqed.engine.recovery.Rtt.new(100_000)
+        let now: u64 = 0
+        let sent: Vec<quiqed.engine.recovery.Sent<u64>> = []
+        let limits: [u64; 3] = [1_500, 1 << 32, std.u64.MAX]
+        let largest = limits[t.pick(3)]
+        let holds = true
+        for pn in 0..300 {
+            now += match t.pick(4) {
+                0 => 0,
+                1 => 1,
+                2 => t.pick(50_000),
+                _ => t.pick(1 << 33) << t.pick(20),
+            }
+            let bytes: u64 = match t.pick(4) {
+                0 => 0,
+                1 => MTU,
+                2 => t.pick(MTU),
+                _ => t.pick(largest),
+            }
+            let stamp = congestion.on_sent(bytes, now)
+            sent.push(quiqed.engine.recovery.Sent { pn, time: now, bytes, eliciting: true, stamp, payload: 0 })
+            let index = t.pick(sent.len())
+            match t.pick(8) {
+                0 | 1 | 2 => {
+                    let packet = sent.remove(index)?
+                    rtt.update(now - packet.time, 0)
+                    congestion.on_acked(packet, true)
+                    congestion.on_ack(now, rtt)
+                }
+                3 => {
+                    let packet = sent.remove(index)?
+                    congestion.on_lost(packet, now)
+                    congestion.on_congestion(packet.time, now)
+                }
+                4 => congestion.idle(),
+                5 => {
+                    if t.pick(10) == 0 {
+                        congestion.on_persistent()
+                    }
+                }
+                6 => {
+                    let packet = sent.remove(index)?
+                    congestion.forget(packet.bytes)
+                }
+                _ => {}
+            }
+            holds = holds && congestion.window >= 2 * MTU
+            holds = holds && congestion.pace(rtt.smoothed) >= MTU && congestion.pace(0) >= MTU
+        }
+        holds
+    }
+}

@@ -76,9 +76,9 @@ impl RecvBuffer {
 
 // recovery.rt
 impl Rtt { new(initial), update(latest, ack_delay), restart(latest, ack_delay), pto(max_ack_delay) -> u64 }
-pub enum Algorithm { NewReno }  // ALL, name(), from_name(name)
-impl Congestion { new(algorithm, mtu), resize(mtu), on_sent(bytes, now) -> Stamp, on_acked, on_ack(now, rtt), on_lost, on_congestion(sent_at, now), on_persistent, forget, idle, slow_start() -> bool, available() -> u64 }
-impl Pacer { new(mtu), resize(mtu), on_sent, credit(now, window, rtt) -> u64, ready_at(window, rtt) -> u64 }
+pub enum Algorithm { NewReno, Bbr3, Bbr2 }  // ALL, name(), from_name(name)
+impl Congestion { new(algorithm, mtu), resize(mtu), on_sent(bytes, now) -> Stamp, on_acked, on_ack(now, rtt), on_lost(packet, now), on_congestion(sent_at, now), on_persistent, forget, idle, slow_start() -> bool, available() -> u64, pace(rtt) -> u64 }
+impl Pacer { new(mtu), resize(mtu), on_sent, credit(now, pace, rtt) -> u64, ready_at(pace, rtt) -> u64 }
 pub struct Sent<T> { pub pn: u64, pub time: u64, pub bytes: u64, pub eliciting: bool, pub stamp: Stamp, pub payload: T }
 impl SentPackets<T> {
     pub fn new(packet_threshold: u64) -> Self;
@@ -270,6 +270,8 @@ RFC 9001と9002が実装に任せている点、またはそのとおりでは�
 | 名前 | 仕様 | 仕組み |
 |---|---|---|
 | `newreno`（既定） | RFC 9002 7章 | 損失のあとウィンドウを半分にし、その後は1往復に1データグラムずつ広げる |
+| `bbr3` | draft-ietf-ccwg-bbr-07 | いちばん高い配送レートと、いちばん短い往復時間を測る。その速さで送り、送信中の量は経路に入る量の約2倍までにする。損失は2%を超えてから効く。[BBR](#bbr)を参照 |
+| `bbr2` | draft-cardwell-iccrg-bbr-congestion-control-02 | 1つ前の版 |
 
 どのアルゴリズムにも要るものは`Congestion`が持つ。送信中のバイト数、回復期間、2データグラムというウィンドウの下限、最初のしきい値を探す段階（スロースタート）。それを使って何をするかは、アルゴリズムごとの`Control`にある。接続の処理は次のことを知らせる。
 
@@ -281,9 +283,47 @@ RFC 9001と9002が実装に任せている点、またはそのとおりでは�
 | `on_persistent` | 持続的輻輳（RFC 9002 7.6） |
 | `idle` | ウィンドウが空いているのに、アプリケーションに送るものがないとき。相手のフロー制御で止まっているだけなら知らせない |
 
+すでに分かっていることを繰り返すだけのACKでは、何も変わらない。`pace`は、`Pacer`が1往復に分けて送るバイト数を返す。ウィンドウか、BBRでは速さから決まる量になる。
+
 `Stamp`から経路ごとの配送レート（draft-ietf-ccwg-bbr-07 4.1章）が分かり、`PathStats::delivery_rate`に出る。届いたバイト数を、送るのにかかった時間と確認にかかった時間の長い方で割ったもの。最小のRTTより短い測定は捨てる。
 
 アルゴリズムを足すには、両方の言語で`Algorithm`と`Control`に加える。2つの版の比較と、試験用プログラムの`--congestion`は、それだけで新しいものも対象にする。
+
+### BBR
+
+2つの版は1つのモジュール`bbr.rt`と`bbr.blood`にあり、ドラフトの関数を1つずつ写している。違いは次のとおり。
+
+| | `bbr3` | `bbr2` |
+|---|---|---|
+| 速さが伸びなくなってStartupが終わる | 最新のACKの速さで判断する | これまでの最高の速さで判断する |
+| 損失でStartupが終わる | 1周に6パケット失われたとき。送信中だった量が上限になる | 1周に損失の切れ目が3つあるとき。上限は決めない |
+| Drain | 長くても3周 | 待ち行列が空になるまで |
+| 速さを探す段階（Up）の終わり | 速さが伸びなくなったとき | 1往復が過ぎ、経路に入る量の1.25倍が送信中になったとき |
+| 探すときのウィンドウ | 経路に入る量の2.25倍 | 2倍 |
+| 失いすぎた探索のあと | 次の探索は、上限に届いたらすぐにやめる。それで問題がなければ、すぐにもう一度探す | 特別なことはしない |
+| 失いすぎに気づくとき | パケットが失われたとき | 確認されたときにも気づく |
+| 損失を数える1周の始まり | 最初の損失から | 続けて数える。最初の損失から始めるのはStartupだけ |
+| 探索を終わらせた損失 | ほかには影響しない | そのあとの1周の速さも下げる |
+| 短い往復時間を探すために、200 msの間、送信中の量を減らす | 10秒ごと | 5秒ごと |
+| 損失のあと | ウィンドウは変えない | 1周の間、届いた分だけを送る |
+| 多くのパケットをまとめたACKでウィンドウを広げる | Startupでは1周、その後は10周の間 | いつも10周の間 |
+
+入れていないもの:
+
+- **ECN。** 接続の処理が印を読まない。
+- **一度に送る量**（`send_quantum`、`offload_budget`）。どのアルゴリズムでも`Pacer`が決める。Windowsはプログラムを15.6 msごとにしか起こさないので、20 ms分までためる。少なくとも10データグラムになる。ドラフトの考えは約1 ms分。バッファーがこれより小さいと、パケットが失われる。
+- **損失が間違いだったときに、反応を取り消すこと。** 接続の処理は失われたパケットを忘れるので、あとで確認されても気づかない。
+
+ドラフトが決めていないところと、書かれたとおりでは動かないところは、次のようにした。
+
+- 高速回復にあたるのはRFC 9002の回復期間で、1往復で終わる。再送タイムアウトにあたるのは持続的輻輳。そのときのウィンドウは、送信中の量に1データグラムを足したもの。ただしRFC 9002の下限の2データグラムを下回らない。
+- 探索と探索の間の2〜3秒は、ドラフトでは乱数で決める。ここでは、時刻と、それまでに届いたバイト数から決める。経路ごとに違い、2つの言語では同じになる。
+- 送信中のデータグラムの数だけ周が過ぎたときにも、NewRenoならその分だけ広がっているので、探索を始める。数は4以上とする。そうしないと、とても短い経路では探索しかしなくなる。
+- 送信中の量が上限に届いたと見なすのは、ACKの分を引く前に、上限までにもう1データグラムも入らないとき。そうしないと、届くことがない。
+- 速さは1往復に1データグラムを下回らない。測定のない探索は、最高の速さの記録を押し出さない。どちらも、経路が止まったままになるのを防ぐ。
+- 第2版のドラフトには、値が決まらない上限`bw_hi`があり、書かれたとおりなら`inflight_hi`が上がらない。第3版と同じく、これを入れない。
+
+50データグラムも入らない経路では、1つ失われただけで2%を超える。そのため、偶然の損失で遅くなりやすい。
 
 ## 暗号
 

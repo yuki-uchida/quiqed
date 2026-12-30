@@ -177,6 +177,15 @@ MISTAKES = [
      "        ids.unsent.push_back(ids.before[0].sequence)\n", ""),
     ("early streams counted one too many", "engine/connection.blood",
      "(id >> 2) < c.early_streams", "(id >> 2) <= c.early_streams"),
+    ("BBR searches at the same moment on every path", "engine/bbr.blood", "2_000_000 + (random >> 1) % 1_000_000", "2_000_000"),
+    ("BBR 3 does not stop early after too many losses", "engine/bbr.blood",
+     "if b.probe_too_high && reached > b.inflight_longterm {", "if false {"),
+    ("BBR raises its limit in even steps", "engine/bbr.blood", "    b.up_rounds = std.num.min(b.up_rounds + 1, 30)\n", ""),
+    ("BBR 2 sends more than arrives after a loss", "engine/bbr.blood",
+     "    if b.version == .Two {\n        let acked", "    if false {\n        let acked"),
+    ("BBR 2 waits as long as BBR 3 for a lower round trip", "engine/bbr.blood",
+     "PROBE_RTT_INTERVAL: u64 = 5_000_000", "PROBE_RTT_INTERVAL: u64 = 10_000_000"),
+    ("BBR forgets that ACKs came together", "engine/bbr.blood", ".saturating_add(b.extra_acked)", ""),
 ]
 
 
@@ -242,6 +251,7 @@ def validate(lines):
     validate_choice(connection)
     validate_sizes(connection)
     validate_peer(lines)
+    validate_bbr(lines)
     return counts
 
 
@@ -277,6 +287,19 @@ def validate_peer(lines):
     packets, accepted, frames = (int(total[key]) for key in ("packets", "accepted", "frames"))
     if packets < 2000 or frames < 3000 or accepted * 3 < packets:
         raise AssertionError(peer[-1])
+
+
+def validate_bbr(lines):
+    """Both versions reach every state, and every limit of the model is set at some time."""
+    wanted = {"startup", "drain", "down", "cruise", "refill", "up", "probe-rtt"}
+    for name in ("bbr3", "bbr2"):
+        found = [line.split(" bbr=")[1].split(",") for line in lines if line.startswith(f"recovery {name} part=")]
+        states = {numbers[0] for numbers in found}
+        if states != wanted:
+            raise AssertionError(f"{name} never reaches {sorted(wanted - states)}")
+        for index, limit in enumerate(("bw_shortterm", "inflight_shortterm", "inflight_longterm"), 5):
+            if all(numbers[index] == str(2**64 - 1) for numbers in found):
+                raise AssertionError(f"{name} never sets {limit}")
 
 
 def compare(rattle_lines, blood_lines):

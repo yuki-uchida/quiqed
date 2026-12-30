@@ -196,7 +196,7 @@ pub fn Bbr.new(version: Version, initial_window: u64) -> Bbr {
 // What the pacer spreads over a round trip. It sends 5/4 of that, so this is 4/5 of what the rate gives, but
 // at least a datagram: a rate near 0 would stop the path for good.
 pub fn Bbr.pace(b: Bbr, rtt: u64, mtu: u64) -> u64 {
-    std.num.max((b.pacing_rate.saturating_mul(rtt) / 1_250_000), mtu)
+    std.num.max(b.pacing_rate.saturating_mul(rtt) / 1_250_000, mtu)
 }
 
 // The packet with this stamp has left (HandleRestartFromIdle, section 5.4.1).
@@ -236,7 +236,7 @@ pub fn Bbr.on_ack(mut b: Bbr, ack: Ack, mut path: Path, mut rate: quiqed.engine.
     b.check_startup_done(ack, path, rate)
     b.check_drain_done(path, rate)
     if b.full_bw_reached && !b.adapt_longterm(acked, ack, path, rate) {
-        b.update_phase(ack, path, rate)
+        b.update_phase(acked, ack, path, rate)
     }
     b.update_min_rtt(ack.rtt, path)
     b.check_probe_rtt(mut path, mut rate)
@@ -458,7 +458,7 @@ priv fn Bbr.check_drain_done(mut b: Bbr, path: Path, rate: quiqed.engine.rate.Ra
 }
 
 // UpdateProbeBWCyclePhase, section 5.3.3.9.
-priv fn Bbr.update_phase(mut b: Bbr, ack: Ack, path: Path, rate: quiqed.engine.rate.Rate) {
+priv fn Bbr.update_phase(mut b: Bbr, acked: u64, ack: Ack, path: Path, rate: quiqed.engine.rate.Rate) {
     match b.state {
         .Down | .Cruise => {
             if b.time_to_probe(path) {
@@ -476,7 +476,7 @@ priv fn Bbr.update_phase(mut b: Bbr, ack: Ack, path: Path, rate: quiqed.engine.r
             }
         }
         .Up => {
-            if b.time_to_go_down(ack, path) {
+            if b.time_to_go_down(acked, ack, path) {
                 b.probe_too_high = false
                 b.start_down(path, rate)
             }
@@ -535,12 +535,14 @@ priv fn Bbr.time_to_probe(b: Bbr, path: Path) -> bool {
 }
 
 // IsTimeToGoDown, section 5.3.3.9.
-priv fn Bbr.time_to_go_down(mut b: Bbr, ack: Ack, path: Path) -> bool {
+priv fn Bbr.time_to_go_down(mut b: Bbr, acked: u64, ack: Ack, path: Path) -> bool {
     if b.version == .Two {
         return path.now > b.cycle_at.saturating_add(b.min_rtt)
             && path.in_flight > b.inflight(b.max_bw, 125, path)
     }
-    if b.probe_too_high && path.in_flight >= b.inflight_longterm {
+    // Before this ACK, no whole datagram fitted below the limit any more.
+    let reached = path.in_flight.saturating_add(acked).saturating_add(path.mtu)
+    if b.probe_too_high && reached > b.inflight_longterm {
         b.probe_precautionary = true
         return true
     }
@@ -560,8 +562,8 @@ priv fn Bbr.window_was_full(b: Bbr, ack: Ack) -> bool {
 
 // RaiseInflightLongtermSlope, section 5.3.3.9.
 priv fn Bbr.raise_slope(mut b: Bbr, path: Path) {
-    b.up_acked_per_step = std.num.max(std.num.max((path.window >> b.up_rounds), path.mtu), 1)
-    b.up_rounds = std.num.min((b.up_rounds + 1), 30)
+    b.up_acked_per_step = std.num.max(std.num.max(path.window >> b.up_rounds, path.mtu), 1)
+    b.up_rounds = std.num.min(b.up_rounds + 1, 30)
 }
 
 // ProbeInflightLongtermUpward, section 5.3.3.9.
