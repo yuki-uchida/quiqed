@@ -181,6 +181,7 @@ MISTAKES = [
     ("SCReAM gives way to a queue that gets shorter", "engine/scream.blood", " && s.delay >= s.delay_before", ""),
     ("SCReAM keeps the lowest round trip for ever", "engine/scream.blood",
      "    s.forget_delay()\n    let time", "    let time"),
+    ("SCReAM widens the window by what was lost before persistent congestion", "engine/scream.blood", "    s.settled = settled\n    s.drain", "    s.drain"),
     ("SCReAM grows without being used", "engine/scream.blood", "{ grown } else { window }", "{ grown } else { grown }"),
     ("SCReAM paces without a lowest rate", "engine/scream.blood",
      "std.num.max(window, rtt.saturating_mul(LEAST_PACE) / 1_000_000)", "window"),

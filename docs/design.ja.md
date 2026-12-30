@@ -77,7 +77,7 @@ impl RecvBuffer {
 // recovery.rt
 impl Rtt { new(initial), update(latest, ack_delay), restart(latest, ack_delay), pto(max_ack_delay) -> u64 }
 pub enum Algorithm { NewReno, Scream }  // ALL, name(), from_name(name)
-impl Congestion { new(algorithm, mtu), resize(mtu), on_sent(bytes, now) -> Stamp, on_acked, on_ack(now, rtt), on_lost, on_congestion(sent_at, now), on_persistent, forget, idle, slow_start() -> bool, available() -> u64, pace(rtt) -> u64 }
+impl Congestion { new(algorithm, mtu), resize(mtu), on_sent(bytes, now) -> Stamp, on_acked, on_ack(now, rtt), on_lost, on_congestion(sent_at, now), on_persistent, forget, idle, slow_start() -> bool, limit() -> u64, available() -> u64, pace(rtt) -> u64 }
 impl Pacer { new(mtu), resize(mtu), on_sent, credit(now, window, rtt) -> u64, ready_at(window, rtt) -> u64 }
 pub struct Sent<T> { pub pn: u64, pub time: u64, pub bytes: u64, pub eliciting: bool, pub stamp: Stamp, pub payload: T }
 impl SentPackets<T> {
