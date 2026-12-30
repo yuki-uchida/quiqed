@@ -1273,7 +1273,8 @@ def build_and_run(mutate: int = 0, runs: int = RUNS, ops: int = OPS):
         path = SRC / name
         if not path.is_file():
             raise SetupError(f"missing Rattle module: {path}")
-        files[name] = path.read_text(encoding="utf-8")
+        for file in [path, *path.with_suffix("").glob("*.rt")]:
+            files[file.relative_to(SRC).as_posix()] = file.read_text(encoding="utf-8")
     instrument_sources(files)
     label = ""
     if mutate:
@@ -1282,6 +1283,7 @@ def build_and_run(mutate: int = 0, runs: int = RUNS, ops: int = OPS):
     with tempfile.TemporaryDirectory(prefix="nonce-check-", dir=WORK) as temp:
         root = Path(temp)
         for name, text in files.items():
+            root.joinpath(name).parent.mkdir(exist_ok=True)
             root.joinpath(name).write_text(text, encoding="utf-8", newline="\n")
         root.joinpath("driver.rt").write_text(driver_source(runs, ops),
                                               encoding="utf-8", newline="\n")
@@ -1293,7 +1295,7 @@ def build_and_run(mutate: int = 0, runs: int = RUNS, ops: int = OPS):
         except subprocess.TimeoutExpired as exc:
             raise CheckError("Rattle build timed out") from exc
         if built.returncode:
-            raise CheckError(
+            raise SetupError(
                 f"Rattle build failed ({built.returncode}):\n"
                 f"{built.stdout[-2000:]}{built.stderr[-2000:]}")
         exe = root / "out.exe"

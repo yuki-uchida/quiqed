@@ -749,7 +749,7 @@ def run_check(mutate: str | None = None) -> Counter:
         except subprocess.TimeoutExpired as exc:
             raise CheckError("Rattle build timed out") from exc
         if built.returncode:
-            raise CheckError(
+            raise SetupError(
                 f"Rattle build failed ({built.returncode}):\n"
                 f"{built.stdout[-2000:]}{built.stderr[-2000:]}")
         if not exe.is_file():
