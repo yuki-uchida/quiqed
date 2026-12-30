@@ -35,8 +35,8 @@ Do not go by the color of the check. It does not fail when the limit of reviews 
 |---|---|
 | `Finished` | It is finished. Deal with the findings |
 | `Review queued`, `Review in progress`, or nothing | Wait. In T3 Code use `watch_pull_request`, elsewhere look once a minute |
-| `Review rate limited` | **Nothing was reviewed.** Wait until the time in CodeRabbit's comment and call it again. Do not call it repeatedly before that |
-| `Review skipped`, `Review paused`, `Incremental review skipped`, `No files to review`, `Too many files to review` | Nothing was reviewed. If the result is from before your call, wait. If it is from after your call, fix the reason given in the comment and call it with `@coderabbitai full review` |
+| `Review rate limited` | **Nothing was reviewed.** Ask for the time with the comment `@coderabbitai reviews remaining?`, wait until then and call it again. Do not call it repeatedly before that |
+| `Review skipped`, `Review paused`, `Incremental review skipped`, `No files to review`, `Too many files to review` | Nothing was reviewed. If the result is from before your call, wait. If it is from after your call, fix the reason, which the title or the summary of the check (`.output.summary`) gives, and call it with `@coderabbitai full review` |
 | `Review failed`, `Review cancelled`, or an error | It is not finished. Call it with `@coderabbitai full review`. After a failure, `review` alone may say that the commit was reviewed already |
 | Anything else | Do not merge. Read CodeRabbit's comment, and ask the user if it is still unclear |
 
