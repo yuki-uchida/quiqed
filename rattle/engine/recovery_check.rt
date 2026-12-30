@@ -103,7 +103,7 @@ fn test_newreno() {
     cc.on_acked(&packet(0, 20, 2_400, true, 0), false);
     assert!(cc.window == 13_200 && cc.in_flight == 8_400);
     assert!(cc.available() == 4_800);
-    cc.on_lost(&packet(0, 0, 1_200, true, 0));
+    cc.on_lost(&packet(0, 0, 1_200, true, 0), 0);
     assert!(cc.in_flight == 7_200);
     cc.forget(50_000);
     assert!(cc.in_flight == 0);
@@ -790,7 +790,7 @@ fn check_lost(
         let pn = lost[k].pn as usize;
         assert!(states[pn] == 0);
         states[pn] = 2;
-        cc.on_lost(&lost[k]);
+        cc.on_lost(&lost[k], now);
         k += 1;
     }
 }
@@ -1108,6 +1108,459 @@ fn test_coarse_timer() {
     assert!(now <= 10 * rtt);
 }
 
+fn scream(mtu: u64, window: u64) -> Congestion {
+    let mut cc = Congestion::new(Algorithm::Scream, mtu);
+    cc.window = window;
+    cc
+}
+
+// Acknowledges at `now` a flight of `bytes` that left `latest` before.
+fn answer(cc: &mut Congestion, rtt: &mut Rtt, bytes: u64, latest: u64, now: u64) {
+    let time = now - latest;
+    let stamp = cc.on_sent(bytes, time);
+    cc.on_acked(&Sent { stamp, ..packet(0, time, bytes, true, 0) }, true);
+    rtt.update(latest, 0);
+    cc.on_ack(now, rtt);
+}
+
+// draft-ietf-ccwg-rfc8298bis-screamv2-03 section 4.2.2.1.
+fn test_scream_loss() {
+    let mut cc = scream(1_200, 100_000);
+    let mut rtt = Rtt::new(100_000);
+    // Nothing grows by an ACK of one byte.
+    answer(&mut cc, &mut rtt, 1, 50_000, 1_000_000);
+    cc.on_congestion(1_000_001, 1_010_000);
+    assert!(cc.window == 69_999 && cc.events == 1);
+    // Another flight loses packets less than a round trip later: the window waits, and gives way only once.
+    cc.on_congestion(1_010_001, 1_020_000);
+    cc.on_congestion(1_010_002, 1_020_000);
+    assert!(cc.window == 69_999 && cc.events == 2);
+    answer(&mut cc, &mut rtt, 1, 50_000, 1_059_999);
+    assert!(cc.window == 69_999);
+    answer(&mut cc, &mut rtt, 1, 50_000, 1_060_000);
+    assert!(cc.window == 48_999);
+    answer(&mut cc, &mut rtt, 1, 50_000, 1_200_000);
+    assert!(cc.window == 48_999);
+    // MIN_REF_WND, and never less than two datagrams.
+    for (mtu, least) in [(1_200, 3_000), (2_000, 4_000)] {
+        let mut cc = scream(mtu, 5_000);
+        for at in 0..5 {
+            cc.on_congestion(at + 1, at + 1);
+        }
+        assert!(cc.window == least);
+    }
+}
+
+// Sections 4.2.1.4 and 4.2.2.1: from half the target the window gives way, by half of itself at the target.
+fn test_scream_delay() {
+    let after = |delays: &[u64]| {
+        let mut cc = scream(1_200, 1_000_000);
+        let mut rtt = Rtt::new(100_000);
+        answer(&mut cc, &mut rtt, 1, 50_000, 1_000_000);
+        let mut now = 1_000_000;
+        for delay in delays {
+            now += 200_000;
+            answer(&mut cc, &mut rtt, 1, 50_000 + delay, now);
+        }
+        assert!(cc.events == 0);
+        cc.window
+    };
+    assert!(after(&[30_000; 50]) == 1_000_000);
+    // The average is a quarter of a sudden delay at first: 30 and 45 ms.
+    assert!(after(&[120_000]) == 1_000_000);
+    let window = after(&[180_000]);
+    assert!(window >= 749_990 && window <= 750_010, "{}", window);
+    assert!(after(&[400_000]) <= 500_010 && after(&[400_000]) >= 499_990);
+    // A queue that gets shorter needs no help: 100, then 60 and 50 ms.
+    let window = after(&[400_000]);
+    assert!(after(&[400_000, 60_000, 50_000]) == window);
+    assert!(after(&[400_000, 60_000, 50_000, 58_000]) < window);
+
+    // The smallest window is that of a loss, and larger datagrams do not bring the initial one back.
+    for (mtu, least) in [(1_200, 3_000), (2_000, 4_000)] {
+        let mut cc = scream(mtu, 5_000);
+        let mut rtt = Rtt::new(100_000);
+        for at in 1..20 {
+            answer(&mut cc, &mut rtt, 1, if at == 1 { 50_000 } else { 200_000 }, at * 1_000_000);
+        }
+        assert!(cc.window == least);
+        cc.resize(mtu + 1);
+        assert!(cc.window < least + 3);
+    }
+}
+
+// Section 4.2.2.2.
+fn test_scream_growth() {
+    let grown = |window: u64, latest: u64, used: u64| {
+        let mut cc = scream(1_200, window);
+        answer(&mut cc, &mut Rtt::new(100_000), used, latest, 1_000_000);
+        cc.window - window
+    };
+    // A datagram and 2% per round trip, a tenth of that when it is a tenth of VIRTUAL_RTT.
+    let share = grown(120_000, 50_000, 120_000);
+    assert!(share >= 3_590 && share <= 3_600, "{}", share);
+    let share = grown(120_000, 2_500, 120_000);
+    assert!(share >= 358 && share <= 360, "{}", share);
+    // Only while the application had two thirds of it in flight.
+    assert!(grown(120_000, 50_000, 81_000) > 0 && grown(120_000, 50_000, 80_000) == 0);
+
+    // After congestion a fifth of a datagram near the window that was too large, and without the 2%.
+    let mut cc = scream(1_200, 120_000);
+    let mut rtt = Rtt::new(100_000);
+    answer(&mut cc, &mut rtt, 1, 50_000, 1_000_000);
+    cc.on_congestion(1_000_001, 1_010_000);
+    answer(&mut cc, &mut rtt, 84_000, 50_000, 1_060_000);
+    assert!(cc.window >= 85_200 && cc.window <= 85_230, "{}", cc.window);
+    cc.window = 120_000;
+    answer(&mut cc, &mut rtt, 120_000, 50_000, 1_110_000);
+    assert!(cc.window >= 120_240 && cc.window <= 120_260, "{}", cc.window);
+
+    // Losses in a row leave the first window as the one that was too large, but not for more than 50 round trips.
+    for (second, near) in [(1_070_000, false), (4_000_000, true)] {
+        let mut cc = scream(1_200, 120_000);
+        let mut rtt = Rtt::new(100_000);
+        answer(&mut cc, &mut rtt, 1, 50_000, 1_000_000);
+        cc.on_congestion(1_000_001, 1_010_000);
+        cc.on_congestion(1_010_001, second);
+        cc.window = 84_000;
+        answer(&mut cc, &mut rtt, 84_000, 50_000, second + 50_000);
+        assert!((cc.window < 84_300) == near, "{}", cc.window);
+    }
+
+    // Many small ACKs count as much as one.
+    let mut cc = scream(1_200, 1_000_000);
+    let mut rtt = Rtt::new(100_000);
+    cc.on_sent(1_000_000, 900_000);
+    for _ in 0..1_000 {
+        answer(&mut cc, &mut rtt, 100, 50_000, 1_000_000);
+    }
+    assert!(cc.window >= 1_002_100 && cc.window <= 1_002_130, "{}", cc.window);
+}
+
+// Sections 4.3.1 and 4.3.2: more than the window may be in flight, and the pacer never falls below 75 kbit/s.
+fn test_scream_limits() {
+    let mut cc = scream(1_200, 3_000);
+    assert!(cc.available() == 9_000);
+    cc.on_sent(4_000, 0);
+    assert!(cc.available() == 5_000);
+    assert!(cc.pace(100_000) == 3_000 && cc.pace(1_000_000) == 7_500);
+    assert!(reno(1_200).pace(1_000_000) == 12_000);
+}
+
+// No times or sizes, however strange, make it stop.
+fn test_scream_extremes() {
+    let values = [0, 1, 25_000, 1 << 40, u64::MAX / 2, u64::MAX];
+    for mtu in [1, 1_200, 1 << 40] {
+        for first in values {
+            for second in values {
+                let mut cc = scream(mtu, first);
+                let mut rtt = Rtt::new(second);
+                for now in [first, second, 0, u64::MAX, first / 2] {
+                    let stamp = cc.on_sent(second, now);
+                    cc.on_acked(&Sent { stamp, ..packet(0, now, second / 2, true, 0) }, true);
+                    rtt.update(first ^ now, second);
+                    cc.on_congestion(now, second);
+                    cc.on_ack(now, &rtt);
+                    assert!(cc.available() <= u64::MAX && cc.pace(first) >= cc.window);
+                }
+            }
+        }
+    }
+}
+
+// A path with a bottleneck: bytes per second, the round trip without a queue, how many bytes the queue holds.
+#[derive(Clone, Copy)]
+struct Link {
+    rate: u64,
+    rtt: u64,
+    queue: u64,
+}
+
+// A sender of packets of 1,200 bytes, in steps of half a millisecond.
+struct Transfer {
+    cc: Congestion,
+    pacer: Pacer,
+    rtt: Rtt,
+    now: u64,
+    // What the application has written and not sent.
+    backlog: u64,
+    // When the queue of the link is empty.
+    free_at: u64,
+    // Packets under way with the time of their answer, or None if the queue was full.
+    sent: VecDeque<(Option<u64>, Sent<u64>)>,
+    delivered: u64,
+    lost: u64,
+    // Of the packets since the last look: their number, the time in the queue of all together and the longest.
+    packets: u64,
+    queued: u64,
+    longest: u64,
+}
+
+impl Transfer {
+    fn new() -> Self {
+        Self {
+            cc: Congestion::new(Algorithm::Scream, 1_200),
+            pacer: Pacer::new(1_200),
+            rtt: Rtt::new(100_000),
+            now: 0,
+            backlog: 0,
+            free_at: 0,
+            sent: VecDeque::new(),
+            delivered: 0,
+            lost: 0,
+            packets: 0,
+            queued: 0,
+            longest: 0,
+        }
+    }
+
+    fn answers(&mut self) {
+        let mut due = 0;
+        for (i, (at, _)) in self.sent.iter().enumerate() {
+            if at.map_or(false, |at| at <= self.now) {
+                due = i + 1;
+            }
+        }
+        if due == 0 {
+            return;
+        }
+        let mut missing = Vec::new();
+        for _ in 0..due {
+            let (at, packet) = self.sent.pop_front().unwrap();
+            match at {
+                Some(at) => {
+                    self.rtt.update(at - packet.time, 0);
+                    self.cc.on_acked(&packet, true);
+                    self.delivered += packet.bytes;
+                }
+                None => missing.push(packet),
+            }
+        }
+        for packet in missing {
+            self.cc.on_lost(&packet, self.now);
+            self.cc.on_congestion(packet.time, self.now);
+            self.lost += packet.bytes;
+        }
+        self.cc.on_ack(self.now, &self.rtt);
+    }
+
+    fn send(&mut self, link: Link) {
+        while self.backlog >= 1_200 && self.cc.available() >= 1_200 {
+            let pace = self.cc.pace(self.rtt.smoothed);
+            if self.pacer.credit(self.now, pace, self.rtt.smoothed) < 1_200 {
+                return;
+            }
+            self.pacer.on_sent(1_200, self.now, pace, self.rtt.smoothed);
+            let stamp = self.cc.on_sent(1_200, self.now);
+            let wait = self.free_at.saturating_sub(self.now);
+            let mut at = None;
+            if wait * link.rate / 1_000_000 <= link.queue {
+                self.free_at = self.now + wait + 1_200_000_000 / link.rate;
+                at = Some(self.free_at + link.rtt);
+                self.packets += 1;
+                self.queued += wait;
+                self.longest = self.longest.max(wait);
+            }
+            self.sent.push_back((at, Sent { stamp, ..packet(0, self.now, 1_200, true, 0) }));
+            self.backlog -= 1_200;
+        }
+    }
+
+    // `frame` bytes every 33 ms, or without an end. Returns the bytes per second that arrived.
+    fn run(&mut self, link: Link, frame: Option<u64>, time: u64) -> u64 {
+        let before = self.delivered;
+        self.packets = 0;
+        self.queued = 0;
+        self.longest = 0;
+        for _ in 0..time / 500 {
+            match frame {
+                Some(bytes) if self.now % 33_000 == 0 => self.backlog += bytes,
+                Some(_) => {}
+                None => self.backlog = 1 << 40,
+            }
+            self.answers();
+            self.send(link);
+            self.now += 500;
+        }
+        (self.delivered - before) * 1_000_000 / time
+    }
+
+    fn mean(&self) -> u64 {
+        self.queued / self.packets.max(1)
+    }
+}
+
+// Section 4.5.1: after a queue delay of 20 ms for hundreds of round trips half the window goes out for a while.
+fn test_scream_drain() {
+    let mut cc = scream(1_200, 100_000);
+    let mut rtt = Rtt::new(100_000);
+    let mut now = 1_000_000;
+    answer(&mut cc, &mut rtt, 1, 50_000, now);
+    let mut trips = 0;
+    while cc.window == 100_000 {
+        now += 100_000;
+        trips += 1;
+        answer(&mut cc, &mut rtt, 1, 70_000, now);
+    }
+    assert!(trips > 300 && trips < 400 && cc.window == 50_000, "{}", trips);
+    // Then the rate is that from before: the window follows the RTT if a queue is gone, and is whole if it was none.
+    for (latest, least) in [(50_000, 71_400), (70_000, 99_900)] {
+        let (mut cc, mut rtt) = (cc.clone(), rtt.clone());
+        for step in 1..35 {
+            answer(&mut cc, &mut rtt, 1_000, latest, now + step * 10_000);
+        }
+        assert!(cc.window == 50_000);
+        answer(&mut cc, &mut rtt, 1, latest, now + 360_000);
+        assert!(cc.window >= least && cc.window <= least + 1_000, "{}", cc.window);
+    }
+    // A loss meanwhile finds the window reduced already, and it stays so.
+    cc.on_congestion(now, now);
+    answer(&mut cc, &mut rtt, 1, 50_000, now + 360_000);
+    assert!(cc.window == 50_000);
+}
+
+// After persistent congestion the path may be another one, whose longer round trip is no queue.
+fn test_scream_persistent() {
+    let mut cc = scream(1_200, 100_000);
+    let mut rtt = Rtt::new(100_000);
+    answer(&mut cc, &mut rtt, 1, 50_000, 1_000_000);
+    cc.on_persistent();
+    assert!(cc.window == 2_400);
+    cc.window = 100_000;
+    for at in 2..20 {
+        answer(&mut cc, &mut rtt, 1, 200_000, at * 1_000_000);
+    }
+    assert!(cc.window == 100_000);
+}
+
+// The ACK that shows persistent congestion does not count the packets lost before it for a wider window.
+fn test_scream_lost_flight() {
+    let mut cc = scream(1_200, 100_000);
+    let mut rtt = Rtt::new(100_000);
+    answer(&mut cc, &mut rtt, 1, 50_000, 1_000_000);
+    let mut flight = Vec::new();
+    for pn in 0..250 {
+        let stamp = cc.on_sent(1_200, 1_000_000 + pn);
+        flight.push(Sent { stamp, ..packet(pn, 1_000_000 + pn, 1_200, true, 0) });
+    }
+    let stamp = cc.on_sent(1_200, 3_000_000);
+    cc.on_acked(&Sent { stamp, ..packet(250, 3_000_000, 1_200, true, 0) }, true);
+    rtt.update(50_000, 0);
+    for packet in &flight {
+        cc.on_lost(packet, 3_050_000);
+        cc.on_congestion(packet.time, 3_050_000);
+    }
+    cc.on_persistent();
+    cc.on_ack(3_050_000, &rtt);
+    assert!(cc.window == 2_400 && cc.in_flight == 0, "{}", cc.window);
+}
+
+// With packets both ways many ACKs give no RTT, as the newest number that they name had only an ACK in it. A long
+// RTT from before them is not measured again each time.
+fn test_scream_old_rtt() {
+    let mut cc = scream(1_200, 100_000);
+    let mut rtt = Rtt::new(100_000);
+    answer(&mut cc, &mut rtt, 1, 60_000, 1_000_000);
+    answer(&mut cc, &mut rtt, 1, 150_000, 1_200_000);
+    for step in 1..20 {
+        let now = 1_200_000 + step * 100_000;
+        let stamp = cc.on_sent(1, now - 60_000);
+        cc.on_acked(&Sent { stamp, ..packet(0, now - 60_000, 1, true, 0) }, true);
+        cc.on_ack(now, &rtt);
+    }
+    assert!(rtt.latest == 150_000 && cc.window == 100_000, "{}", cc.window);
+}
+
+// An ACK that repeats another one says nothing new, however late it comes: with a queue that is too long and a loss
+// that waits, and while the queue drains.
+fn test_scream_repeated_ack() {
+    let mut rtt = Rtt::new(100_000);
+    let mut waits = scream(1_200, 100_000);
+    answer(&mut waits, &mut rtt, 1, 50_000, 1_000_000);
+    answer(&mut waits, &mut rtt, 1, 250_000, 2_000_000);
+    waits.on_congestion(2_000_001, 2_000_001);
+    assert!(waits.events == 1 && waits.window > 50_000);
+
+    let mut drains = scream(1_200, 100_000);
+    let mut now = 1_000_000;
+    answer(&mut drains, &mut rtt, 1, 50_000, now);
+    while drains.window == 100_000 {
+        now += 100_000;
+        answer(&mut drains, &mut rtt, 1, 70_000, now);
+    }
+    for (mut cc, now) in [(waits, 2_000_001), (drains, now)] {
+        let before = cc.clone();
+        for later in [2, 30_000, 10_000_000] {
+            cc.on_ack(now + later, &rtt);
+            assert!(cc == before);
+        }
+    }
+}
+
+const LINK: Link = Link { rate: 1_250_000, rtt: 50_000, queue: 1 << 30 };
+
+// A transfer without an end uses the path and keeps the queue at half of the target delay, or at most full.
+fn test_scream_transfer() {
+    for (link, queued) in [
+        (LINK, 33_000),
+        (Link { queue: 30_000, ..LINK }, 24_000),
+        (Link { rate: 12_500_000, ..LINK }, 33_000),
+        // The lowest RTT is measured with some of the queue still there.
+        (Link { rtt: 1_000, ..LINK }, 45_000),
+        (Link { rtt: 200_000, ..LINK }, 33_000),
+    ] {
+        let mut transfer = Transfer::new();
+        transfer.run(link, None, 15_000_000);
+        let rate = transfer.run(link, None, 40_000_000);
+        assert!(rate * 100 >= link.rate * 97, "{} of {}", rate, link.rate);
+        assert!(transfer.mean() <= queued, "{}", transfer.mean());
+    }
+}
+
+// Video at a fixed rate below that of the path: frames leave at once, and the window stops at what they need.
+fn test_scream_video() {
+    let mut transfer = Transfer::new();
+    transfer.run(LINK, Some(10_000), 10_000_000);
+    let window = transfer.cc.window;
+    let rate = transfer.run(LINK, Some(10_000), 20_000_000);
+    assert!(rate >= 300_000 && transfer.backlog < 1_200 && transfer.lost == 0);
+    assert!(transfer.longest <= 10_000 && transfer.cc.window == window && window < 60_000, "{}", window);
+}
+
+// An encoder that follows the rate to aim for, 30 frames per second, on a path that gets slower and faster again.
+fn test_scream_encoder() {
+    let slow = Link { rate: 400_000, ..LINK };
+    let mut transfer = Transfer::new();
+    for (link, queued) in [(LINK, 30_000), (slow, 35_000), (LINK, 30_000)] {
+        // Five seconds to find the new rate, then five that count.
+        for measured in [false, true] {
+            let mut arrived = 0;
+            let mut waited = 0;
+            for _ in 0..25 {
+                let aim = transfer.cc.window * 1_000_000 / transfer.rtt.smoothed * 5 / 6;
+                arrived += transfer.run(link, Some(aim * 33 / 1_000), 198_000) / 25;
+                waited += transfer.mean() / 25;
+            }
+            if measured {
+                assert!(arrived * 100 >= link.rate * 85, "{} of {}", arrived, link.rate);
+                assert!(waited <= queued && transfer.backlog < 60_000, "{} {}", waited, transfer.backlog);
+            }
+        }
+    }
+    assert!(transfer.lost == 0);
+}
+
+// Section 4.5.1: a longer route looks like a queue at first. The lowest RTT is measured anew, and all is as before.
+fn test_scream_longer_route() {
+    let far = Link { rtt: 120_000, ..LINK };
+    let mut transfer = Transfer::new();
+    transfer.run(LINK, None, 10_000_000);
+    transfer.run(far, None, 3_000_000);
+    assert!(transfer.cc.window < 10_000);
+    transfer.run(far, None, 12_000_000);
+    assert!(transfer.run(far, None, 5_000_000) * 100 >= far.rate * 97);
+}
+
 fn main() {
     test_coarse_timer();
     test_rtt();
@@ -1131,5 +1584,19 @@ fn main() {
     test_in_flight();
     test_persistent();
     test_random();
+    test_scream_loss();
+    test_scream_delay();
+    test_scream_growth();
+    test_scream_limits();
+    test_scream_extremes();
+    test_scream_drain();
+    test_scream_persistent();
+    test_scream_repeated_ack();
+    test_scream_old_rtt();
+    test_scream_lost_flight();
+    test_scream_transfer();
+    test_scream_video();
+    test_scream_encoder();
+    test_scream_longer_route();
     println!("recovery ok");
 }

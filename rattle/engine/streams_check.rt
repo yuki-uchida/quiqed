@@ -367,6 +367,72 @@ fn send_directed() {
     assert!(w.event().is_none());
 }
 
+// Whether a limit holds data back while some is on its way, for each kind of limit.
+fn flowing_needs_data_on_its_way() {
+    let mut peer = server_params();
+    peer.initial_max_stream_data_bidi_remote = 50;
+    let start = |peer: &Params, window: u64| {
+        let mut s = Streams::new(Side::Client, &client_params(), window);
+        s.set_peer(peer);
+        s
+    };
+    let send = |s: &mut Streams| {
+        let mut records: Vec<StreamRecord> = Vec::new();
+        while s.pending() {
+            s.fill(&mut Vec::new(), 1_000, &mut records);
+        }
+        records.retain(|r| matches!(r, StreamRecord::Stream { .. }));
+        records
+    };
+    // The limit of a stream. What another one sends does not count.
+    let mut s = start(&peer, 1_000);
+    let (a, b) = (s.open(Dir::Bi).unwrap(), s.open(Dir::Bi).unwrap());
+    assert!(s.write(a, &[1; 60]) == Ok(50) && s.write(a, &[1; 10]) == Ok(0));
+    assert!(!s.flowing());
+    let sent = send(&mut s);
+    assert!(s.flowing());
+    s.lost(&sent[0]);
+    assert!(!s.flowing());
+    let again = send(&mut s);
+    assert!(s.flowing());
+    assert!(s.write(b, &[2; 5]) == Ok(5) && send(&mut s).len() == 1);
+    s.acked(&again[0]);
+    assert!(!s.flowing());
+    // The peer allows more. Until the application writes again, it has more to send.
+    s.on_frame(&Frame::MaxStreamData { id: a, limit: 100 }).unwrap();
+    assert!(s.write(a, &[1; 60]) == Ok(50) && send(&mut s).len() == 1 && s.flowing());
+    s.on_frame(&Frame::MaxStreamData { id: a, limit: 101 }).unwrap();
+    assert!(s.flowing());
+    assert!(s.write(a, &[1]) == Ok(1) && send(&mut s).len() == 1 && !s.flowing());
+    assert!(s.write(a, &[1]) == Ok(0) && s.flowing());
+    assert!(s.finish(a).is_ok() && !s.flowing());
+    assert!(s.write(b, &[2; 45]) == Ok(45) && send(&mut s).len() == 2 && s.write(b, &[2]) == Ok(0) && s.flowing());
+    assert!(s.reset(b, 1).is_ok() && !s.flowing());
+    // The limit of the connection, and the send window.
+    peer.initial_max_stream_data_bidi_remote = 500;
+    peer.initial_max_data = 100;
+    let mut s = start(&peer, 1_000);
+    let a = s.open(Dir::Bi).unwrap();
+    assert!(s.write(a, &[1; 150]) == Ok(150) && !s.flowing());
+    let sent = send(&mut s);
+    assert!(s.flowing());
+    s.acked(&sent[0]);
+    assert!(s.waiting() == 50 && !s.flowing());
+    peer.initial_max_data = 1_000;
+    let mut s = start(&peer, 100);
+    let a = s.open(Dir::Bi).unwrap();
+    assert!(s.write(a, &[1; 50]) == Ok(50));
+    let first = send(&mut s);
+    assert!(s.write(a, &[1; 50]) == Ok(50) && s.write(a, &[1]) == Ok(0));
+    let second = send(&mut s);
+    assert!(s.flowing());
+    // There is room again, which the application has not used yet.
+    s.acked(&first[0]);
+    assert!(s.waiting() == 0 && s.flowing());
+    s.acked(&second[0]);
+    assert!(!s.flowing());
+}
+
 // The count of what waits to be sent follows writing, sending, loss, ACKs and resets.
 fn waiting_is_counted() {
     let local = client_params();
@@ -2111,6 +2177,7 @@ fn main() {
     recv_directed();
     send_directed();
     waiting_is_counted();
+    flowing_needs_data_on_its_way();
     flow_directed();
     stop_reset_directed();
     recv_windows_directed();

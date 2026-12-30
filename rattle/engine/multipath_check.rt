@@ -30,6 +30,7 @@ use crate::connection::{
 use crate::connection_net::*;
 use crate::crypto::{Crypto, Level};
 use crate::fake_crypto::FakeCrypto;
+use crate::recovery::{Algorithm, Congestion, Sent};
 use crate::streams::{Dir, Read};
 
 fn mp_config(max_paths: u32) -> Config {
@@ -1828,6 +1829,47 @@ fn the_last_path_is_used_at_once() {
     }
 }
 
+// The window of the peer is full of what is on its way on path 0. Path 1 only carries a PING now and then, whose rate
+// says nothing about it.
+fn only_the_path_with_data_is_full() {
+    let mut config = mp_config(2);
+    config.params.initial_max_data = 100_000;
+    let mut p = pair_with(config.clone(), config, 571);
+    let mut net = links2(10_000, 5_000_000, 10_000, 5_000_000);
+    let mut now = 0u64;
+    handshake_mp(&mut p, &mut net, &mut now);
+    assert!(p.client.open_path(now, 1) == Ok(1));
+    settle(&mut p, &mut net, &mut now, 500_000);
+    assert!(p.client.set_path_status(1, true).is_ok());
+    let stream = p.client.streams().open(Dir::Uni).unwrap();
+    let mut buf = vec![0u8; 1 << 16];
+    for step in 0..1_000 {
+        while p.client.streams().waiting() < 100_000 {
+            assert!(p.client.streams().write(stream, &[1; 10_000]) == Ok(10_000));
+        }
+        p.client.paths.get_mut(&1).unwrap().ping_due |= step % 100 == 0;
+        wake(&mut net, false, now);
+        settle(&mut p, &mut net, &mut now, 1_000);
+        while let Ok(Read::Data(_)) = p.server.streams().read(stream, &mut buf) {}
+        wake(&mut net, true, now);
+    }
+    for (path, limited) in [(0, false), (1, true)] {
+        let path = &mut p.client.paths.get_mut(&path).unwrap().congestion;
+        assert!(path.on_sent(1_200, now).limited == limited);
+    }
+
+    // Nor is a slow path full while data waits for a faster one.
+    let (mut p, now) = one_slow_transfer();
+    let fast = &mut p.client.paths.get_mut(&1).unwrap().congestion;
+    fast.in_flight = fast.window;
+    let mut slow = Congestion::new(Algorithm::NewReno, 1_200);
+    slow.in_flight = 4_000;
+    p.client.paths.get_mut(&0).unwrap().congestion = slow;
+    assert!(p.client.streams().write(2, &[7; 1_000]) == Ok(1_000));
+    assert!(p.client.transmit(now, &mut Vec::new()).is_none() && p.client.streams().pending());
+    assert!(p.client.paths.get_mut(&0).unwrap().congestion.on_sent(1_200, now).limited);
+}
+
 // RFC 9000 section 21.4: now and then a number stays unused, and an ACK that names it ends the connection.
 fn an_ack_for_a_number_left_unused() {
     for path in 0..2u32 {
@@ -2020,6 +2062,17 @@ fn the_slow_path_takes(
     false
 }
 
+// BBR with a full window, which has seen a round trip of 10 ms.
+fn bbr_on_the_fast_path(client: &mut Connection<FakeCrypto>, window: u64) {
+    let p = client.paths.get_mut(&1).unwrap();
+    p.congestion = Congestion::new(Algorithm::Bbr1, 1_200);
+    let stamp = p.congestion.on_sent(1_200, 0);
+    p.congestion.on_acked(&Sent { pn: 0, time: 0, bytes: 1_200, eliciting: true, stamp, payload: () }, true);
+    p.congestion.on_ack(10_000, &p.rtt);
+    p.congestion.window = window;
+    p.congestion.in_flight = window;
+}
+
 fn the_slow_path_takes_what_the_fast_one_would_not_bring_sooner() {
     let keep: fn(&mut Connection<FakeCrypto>) = |_| {};
     let all = 1 << 20;
@@ -2030,6 +2083,14 @@ fn the_slow_path_takes_what_the_fast_one_would_not_bring_sooner() {
     }
     assert!(!the_slow_path_takes(80_000, 79_999, false, keep));
     assert!(the_slow_path_takes(80_001, 80_000, false, keep));
+    // BBR has a window of about twice what it sends in a round trip. What counts is its pace, here 27 705 bytes for
+    // 10 ms, of which the pacer sends 5/4, or a smaller window.
+    let paced: fn(&mut Connection<FakeCrypto>) = |c| bbr_on_the_fast_path(c, 60_000);
+    assert!(!the_slow_path_takes(110_819, all, false, paced));
+    assert!(the_slow_path_takes(110_820, all, false, paced));
+    let narrow: fn(&mut Connection<FakeCrypto>) = |c| bbr_on_the_fast_path(c, 20_000);
+    assert!(!the_slow_path_takes(79_999, all, false, narrow));
+    assert!(the_slow_path_takes(80_000, all, false, narrow));
     // Datagrams wait as stream data does.
     let datagrams: fn(&mut Connection<FakeCrypto>) = |client| {
         for _ in 0..30 {
@@ -2121,8 +2182,8 @@ fn slow_transfer(paths: u32) -> (Pair, u64) {
 fn leave_credit(conn: &mut Connection<FakeCrypto>, now: u64, path: u32, bytes: u64) {
     let p = conn.paths.get_mut(&path).unwrap();
     let spent = p.credit(now) - bytes;
-    p.pacer
-        .on_sent(spent, now, p.congestion.window, p.rtt.smoothed);
+    let rtt = p.rtt.smoothed;
+    p.pacer.on_sent(spent, now, p.congestion.pace(rtt), rtt);
 }
 
 // The full packets that go on a path now.
@@ -2651,6 +2712,7 @@ fn main() {
     nothing_goes_twice_while_the_fast_path_is_held();
     what_is_not_taken_over_yet_is_sent_again_when_lost();
     an_ack_for_a_path_never_used();
+    only_the_path_with_data_is_full();
     an_ack_for_a_number_left_unused();
     an_ack_of_a_closed_path_waits_for_an_id();
     no_handshake_timer_outlives_path_zero();

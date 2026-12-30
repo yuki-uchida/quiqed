@@ -97,6 +97,10 @@ priv struct SendSide {
     // A write found the send window full, or the limit of the peer reached.
     blocked: bool
     limited: bool
+    // The last write was not taken whole: until the next one, the application has more to send.
+    more: bool
+    // Counted in `flowing`.
+    flows: bool
     place: Place
     // Whether `parked` names this stream. It may be ready again before that list is emptied.
     parked: bool
@@ -140,6 +144,8 @@ priv fn SendSide.new(limit: u64) -> SendSide {
         stopped: .None,
         blocked: false,
         limited: false,
+        more: false,
+        flows: false,
         place: .Idle,
         parked: false,
     }
@@ -185,6 +191,8 @@ pub struct Streams {
     buffered: u64
     // Bytes that wait to be sent, for the first time or again, kept as a count.
     unsent_bytes: u64
+    // Streams for which the application has more while some of their data is on its way.
+    flowing: u64
     // Whether the last write was taken only in part: there is more than is held here.
     pub blocked_connection: u64
     pub blocked_stream: u64
@@ -257,6 +265,7 @@ pub fn Streams.new(side: quiqed.engine.crypto.Side, local: quiqed.engine.params.
         data_blocked_at: .None,
         buffered: 0,
         unsent_bytes: 0,
+        flowing: 0,
         blocked_connection: 0,
         blocked_stream: 0,
         streams: Vec.new(),
@@ -585,6 +594,21 @@ priv fn Streams.make_ready(mut s: Streams, id: u64) {
     }
 }
 
+// After any change to what the stream in this place has under way, or to whether the application has more for it.
+priv fn Streams.count_flowing(mut s: Streams, i: u64) {
+    let flows = s.streams[i].send.more
+        && s.streams[i].send.buffer.buffered() > s.streams[i].send.buffer.unsent()
+    if s.streams[i].send.flows == flows {
+        return
+    }
+    s.streams[i].send.flows = flows
+    if flows {
+        s.flowing += 1
+    } else {
+        s.flowing -= 1
+    }
+}
+
 priv fn Streams.wake_writers(mut s: Streams) {
     if s.buffered >= s.send_window || s.writers.is_empty() {
         return
@@ -782,6 +806,9 @@ pub fn Streams.write(mut s: Streams, id: u64, data: [u8]) -> u64 fails { WriteEr
     }
     let room = std.u64.saturating_sub(s.streams[idx].send.limit, s.streams[idx].send.buffer.end())
     let accepted = mn(mn(data.len(), window), room)
+    let more = accepted < data.len()
+    let changed = s.streams[idx].send.more != more
+    s.streams[idx].send.more = more
     if accepted > 0 {
         s.streams[idx].send.buffer.write(data[..accepted])
         s.buffered = std.u64.saturating_add(s.buffered, accepted)
@@ -796,6 +823,9 @@ pub fn Streams.write(mut s: Streams, id: u64, data: [u8]) -> u64 fails { WriteEr
         s.streams[idx].send.limited = true
         s.blocked_stream += 1
         s.control_insert(Control.StreamDataBlocked(id))
+    }
+    if changed {
+        s.count_flowing(idx)
     }
     accepted
 }
@@ -821,6 +851,8 @@ pub fn Streams.finish(mut s: Streams, id: u64) -> () fails { WriteError } {
     }
     s.streams[idx].send.buffer.finish()
     s.streams[idx].send.finished = true
+    s.streams[idx].send.more = false
+    s.count_flowing(idx)
     s.make_ready(id)
 }
 
@@ -869,6 +901,7 @@ priv fn Streams.reset_send(mut s: Streams, id: u64, code: u64) -> bool {
     s.buffered = std.u64.saturating_sub(s.buffered, freed)
     s.unsent_bytes -= waited
     s.control_insert(Control.Reset(id))
+    s.count_flowing(idx)
     s.stop_waiting(idx)
     s.wake_writers()
     true
@@ -1103,6 +1136,13 @@ pub fn Streams.waiting(s: Streams) -> u64 {
     }
 }
 
+// Whether the peer's flow control or the send window holds data back while some is on its way. Sending then goes
+// on at the speed of that window, like at that of a path. Without anything under way it stands still.
+// Data that could go at once counts as held back too: see `pending`.
+pub fn Streams.flowing(s: Streams) -> bool {
+    s.flowing > 0 || s.waiting() > 0 && s.buffered > s.unsent_bytes
+}
+
 pub fn Streams.emit_controls(mut s: Streams, mut out: Vec<u8>, limit: u64, mut sent: Vec<StreamRecord>) {
     loop {
         if s.control.len() == 0 {
@@ -1296,6 +1336,9 @@ pub fn Streams.fill(mut s: Streams, mut out: Vec<u8>, limit: u64, mut sent: Vec<
         s.conn_sent += growth
         s.unsent_bytes -= chunk.len
         sent.push(StreamRecord.Stream { id, chunk })
+        if s.streams[idx].send.more {
+            s.count_flowing(idx)
+        }
         s.make_ready(id)
     }
 }
@@ -1321,6 +1364,9 @@ pub fn Streams.acked(mut s: Streams, record: StreamRecord) {
                     settled = waited - s.streams[idx].send.buffer.unsent()
                     let after = s.streams[idx].send.buffer.buffered()
                     freed = std.u64.saturating_sub(before, after)
+                    if s.streams[idx].send.more {
+                        s.count_flowing(idx)
+                    }
                     finished_now = !was_done && s.streams[idx].send.buffer.done()
                     if s.streams[idx].send.place == Place.Ready
                         && !s.streams[idx].send.buffer.pending(s.streams[idx].send.limit)
@@ -1440,6 +1486,7 @@ pub fn Streams.lost(mut s: Streams, record: StreamRecord) {
             s.streams[i].send.buffer.lost(chunk)
             let again = s.streams[i].send.buffer.unsent() - waited
             s.unsent_bytes = std.u64.saturating_add(s.unsent_bytes, again)
+            s.count_flowing(i)
             s.make_ready(id)
         }
         .Reset(id) => s.control_insert(Control.Reset(id)),

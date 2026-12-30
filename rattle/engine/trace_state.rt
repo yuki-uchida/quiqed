@@ -3,9 +3,10 @@ use super::buffers::{Chunk, RecvBuffer, SendBuffer};
 use super::cids::{LocalIds, RemoteIds};
 use super::core::MAX_VARINT;
 use super::mtu::Mtu;
-use super::recovery::{persistent_congestion, Algorithm, Congestion, Pacer, Rtt, Sent, SentPackets, Stamp};
+use super::recovery::{persistent_congestion, Algorithm, Congestion, Control, Pacer, Rtt, Sent, SentPackets, Stamp};
 use super::ranges::RangeSet;
 use super::stream::StreamError;
+use super::trace_bottleneck::{put_control, trace_bottleneck};
 use super::{put_bool, put_hex, put_opt_u64, put_set, put_u64, Lcg};
 use std::collections::VecDeque;
 
@@ -281,6 +282,7 @@ fn put_recovery_state(
     put_u64(out, cc.available());
     out.push(',');
     put_u64(out, cc.delivery_rate);
+    put_control(out, cc);
     out.push('\n');
 }
 
@@ -390,7 +392,7 @@ fn trace_recovery(out: &mut String, lcg: &mut Lcg, algorithm: Algorithm) {
                     put_u64(out, lost[i].pn);
                     out.push('@');
                     put_u64(out, lost[i].time);
-                    cc.on_lost(&lost[i]);
+                    cc.on_lost(&lost[i], now);
                     i += 1;
                 }
             } else if op == 8 {
@@ -701,14 +703,104 @@ fn trace_pacer(out: &mut String) {
 }
 
 fn trace_recovery_group(out: &mut String, lcg: &mut Lcg) {
-    for algorithm in Algorithm::ALL {
+    for (i, algorithm) in Algorithm::ALL.iter().enumerate() {
+        let before = lcg.seed;
         trace_recovery(out, lcg, *algorithm);
         trace_path(out, *algorithm);
+        // An algorithm after the first two leaves the random numbers of all later scenes as they were.
+        if i > 1 {
+            lcg.seed = before;
+        }
     }
     trace_persistent(out, lcg);
     trace_first_loss(out);
     trace_restart(out);
     trace_pacer(out);
+    trace_scream(out);
+    trace_bottleneck(out);
+}
+
+// Flights over a path whose queue is short, long or in between for many round trips, so that every rule of
+// SCReAM comes up: reductions by delay and by loss, late ones, and a base that is measured anew.
+fn trace_scream(out: &mut String) {
+    // Random numbers of its own, so that the traces after it stay as they are.
+    let mut lcg = Lcg { seed: 1 };
+    for round in 0..4u64 {
+        let mtu = 1_200 + lcg.next(300);
+        let base = 1_000 + lcg.next(60_000);
+        let mut rtt = Rtt::new(100_000);
+        let mut cc = Congestion::new(Algorithm::Scream, mtu);
+        let mut clock = lcg.next(1_000_000);
+        let mut queue = 0u64;
+        for step in 0..700u64 {
+            if lcg.next(150) == 0 {
+                queue = lcg.next(4) * 20_000;
+            }
+            let mut flight: Vec<Sent<u64>> = Vec::new();
+            let most = 1 + lcg.next(40);
+            while cc.available() >= mtu && (flight.len() as u64) < most {
+                let pn = flight.len() as u64;
+                let stamp = cc.on_sent(mtu, clock);
+                flight.push(Sent { pn, time: clock, bytes: mtu, eliciting: true, stamp, payload: pn });
+            }
+            clock += base + queue;
+            let mut lost = lcg.next(30) == 0 && flight.len() > 1;
+            let parts = 1 + lcg.next(3);
+            for (i, packet) in flight.iter().enumerate() {
+                if lost && i > 0 {
+                    cc.on_lost(&flight[0], clock);
+                    cc.on_congestion(flight[0].time, clock);
+                    lost = false;
+                }
+                if i > 0 || !lost {
+                    cc.on_acked(packet, true);
+                }
+                if i as u64 % 10 < parts {
+                    clock += lcg.next(3_000);
+                    rtt.update(clock - packet.time, 0);
+                    cc.on_ack(clock, &rtt);
+                }
+            }
+            if lcg.next(300) == 0 {
+                cc.on_persistent();
+            }
+            out.push_str("recovery scream r=");
+            put_u64(out, round);
+            out.push_str(" step=");
+            put_u64(out, step);
+            out.push_str(" clock=");
+            put_u64(out, clock);
+            out.push_str(" cc=");
+            put_u64(out, cc.window);
+            out.push(',');
+            put_u64(out, cc.in_flight);
+            out.push(',');
+            put_u64(out, cc.available());
+            out.push(',');
+            put_u64(out, cc.pace(rtt.smoothed));
+            out.push(',');
+            put_u64(out, cc.pace(10_000_000));
+            out.push(',');
+            put_u64(out, cc.events);
+            if let Control::Scream(s) = &cc.control {
+                out.push_str(" base=");
+                put_opt_u64(out, s.base);
+                out.push_str(" delay=");
+                put_u64(out, s.delay);
+                out.push(',');
+                put_u64(out, s.delay_before);
+                out.push_str(" standing=");
+                put_u64(out, s.standing);
+                out.push_str(" peak=");
+                put_u64(out, s.peak);
+                out.push_str(" lost=");
+                put_bool(out, s.lost);
+                out.push_str(" drain=");
+                put_opt_u64(out, s.drain.map(|(until, _, _)| until));
+            }
+            out.push('\n');
+        }
+    }
 }
 
 // A path of 10, then 5 and at last, over a shorter way, 40 Mbit/s with a buffer of 60 ms. In between the application is
@@ -769,7 +861,7 @@ fn trace_path(out: &mut String, algorithm: Algorithm) {
             now += 20_000_000;
         }
         if lost {
-            cc.on_lost(&packet);
+            cc.on_lost(&packet, now);
             cc.on_congestion(packet.time, now);
         } else {
             rtt.update(now - packet.time, 0);

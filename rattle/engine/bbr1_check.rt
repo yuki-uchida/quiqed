@@ -1,0 +1,421 @@
+#![dialect(Rust)]
+// BBR version 1 over a simulated bottleneck, and call by call. The sections are those of
+// draft-cardwell-iccrg-bbr-congestion-control-00.
+mod bottleneck;
+mod ranges;
+mod recovery;
+
+use crate::bottleneck::Bottleneck;
+use crate::recovery::{Algorithm, Congestion, Rtt, Sent, Stamp};
+
+const MTU: u64 = 1_200;
+const SECOND: u64 = 1_000_000;
+
+// What the algorithm says of itself.
+struct Seen {
+    state: &'static str,
+    recovery: u64,
+    gain: u64,
+    pacing_rate: u64,
+    bandwidth: u64,
+    min_rtt: u64,
+    prior_window: u64,
+}
+
+fn seen(cc: &Congestion) -> Seen {
+    let (state, numbers) = cc.numbers();
+    Seen {
+        state,
+        recovery: numbers[0],
+        gain: numbers[1],
+        pacing_rate: numbers[2],
+        bandwidth: numbers[3],
+        min_rtt: numbers[4],
+        prior_window: numbers[6],
+    }
+}
+
+fn close(value: u64, wanted: u64, percent: u64) -> bool {
+    value.abs_diff(wanted) <= wanted * percent / 100
+}
+
+// Until the next event.
+fn step(p: &mut Bottleneck) -> Seen {
+    p.step(p.now + SECOND);
+    seen(&p.congestion)
+}
+
+fn run(p: &mut Bottleneck, time: u64) -> Seen {
+    p.run(time);
+    seen(&p.congestion)
+}
+
+// Until something is seen. Returns how long that took.
+fn run_until(p: &mut Bottleneck, at_most: u64, wanted: impl Fn(&Seen) -> bool) -> u64 {
+    let start = p.now;
+    while !wanted(&step(p)) {
+        assert!(p.now - start < at_most, "not seen after {}", at_most);
+    }
+    p.now - start
+}
+
+fn run_to(p: &mut Bottleneck, state: &str, at_most: u64) -> u64 {
+    run_until(p, at_most, |s| s.state == state)
+}
+
+fn bbr(rate: u64, delay: u64, buffer: u64) -> Bottleneck {
+    Bottleneck::new(Algorithm::Bbr1, rate, buffer, delay)
+}
+
+// Section 4.3.2 to 4.3.4: Startup finds the bandwidth in a few rounds, Drain empties the queue that it left, and
+// ProbeBW fills the link with a short queue.
+fn test_bulk() {
+    let mut p = bbr(10_000_000, 40_000, 2_000_000);
+    // Doubling from 12,000 bytes to the 400,000 that the path holds takes 5 rounds. That it is over shows after 3
+    // more, which take longer the longer the queue is.
+    assert!(run_to(&mut p, "drain", 1_000_000) < 5 * 40_000 + 4 * 116_000);
+    assert!(close(seen(&p.congestion).bandwidth, 10_000_000, 2));
+    assert!(p.congestion.in_flight > 2 * 400_000);
+    run_to(&mut p, "probe-bw", 200_000);
+    assert!(close(p.congestion.in_flight, 400_000, 5));
+    let before = p.delivered;
+    let s = run(&mut p, 4_000_000);
+    assert!(p.delivered - before > 39_000_000 && p.congestion.events == 0);
+    assert!(s.state == "probe-bw" && close(s.bandwidth, 10_000_000, 1) && close(s.min_rtt, 40_100, 1));
+    // Twice what the path holds, and three times what the link sends in a millisecond.
+    assert!(close(p.congestion.window, 2 * 401_000 + 30_000, 2));
+}
+
+// Section 4.3.4.3: 5/4, 3/4 and six times 1, each for a round trip. Section 4.3.4.2: never begins with 3/4.
+fn test_cycle() {
+    let mut starts = Vec::new();
+    for later in 0..7 {
+        let mut p = bbr(5_000_000, 30_000, 1_000_000);
+        p.now += later;
+        run_to(&mut p, "probe-bw", 2_000_000);
+        let first = seen(&p.congestion);
+        assert!(first.gain != 750);
+        starts.push(first.gain);
+        run_until(&mut p, 1_000_000, |s| s.gain == 1_250);
+        for (gain, rounds) in [(1_250, 1), (750, 1), (1_000, 6), (1_250, 1)] {
+            let start = p.now;
+            let s = seen(&p.congestion);
+            assert!(s.gain == gain && s.pacing_rate == s.bandwidth * gain / 1_000);
+            run_until(&mut p, 1_000_000, |s| s.gain != gain);
+            // The first waits until enough is in flight, and the second ends early when little is.
+            let took = p.now - start;
+            let whole = rounds * s.min_rtt;
+            let most = if gain == 1_250 { whole * 3 / 2 } else { whole + rounds * 1_000 };
+            assert!(took <= most && (gain == 750 || took >= whole), "{} for {}", gain, took);
+        }
+    }
+    assert!(starts.contains(&1_250) && starts.contains(&1_000));
+}
+
+// Section 4.3.5: after 10 s without a lower round trip, 4 packets for 200 ms and a round trip. Then the window is back.
+fn test_probe_rtt() {
+    let mut p = bbr(5_000_000, 40_000, 1_000_000);
+    run_to(&mut p, "probe-bw", 2_000_000);
+    assert!(run_to(&mut p, "probe-rtt", 11_000_000) > 9_000_000);
+    let window = seen(&p.congestion).prior_window;
+    assert!(window > 400_000 && p.congestion.window == 4 * MTU);
+    // The way got longer. Only now that shows, without the queue.
+    p.rtt = 60_000;
+    let took = run_to(&mut p, "probe-bw", 1_000_000);
+    assert!(took > 240_000 && took < 400_000, "{}", took);
+    let s = seen(&p.congestion);
+    // With so little in flight the bandwidth is not taken for lower.
+    assert!(close(s.bandwidth, 5_000_000, 2) && p.congestion.window >= window * 9 / 10);
+    assert!(run_to(&mut p, "probe-rtt", 11_000_000) > 9_900_000);
+    run_to(&mut p, "probe-bw", 1_000_000);
+    assert!(close(seen(&p.congestion).min_rtt, 60_200, 1));
+
+    // Many round trips with little in flight are not taken for a lower bandwidth, and one takes longer than 200 ms.
+    for (rate, delay, least, most) in [(2_000_000, 5_000, 205_000, 220_000), (20_000, 300_000, 780_000, 900_000)] {
+        let mut p = bbr(rate, delay, 2_000_000);
+        run_to(&mut p, "probe-rtt", 20_000_000);
+        let took = run_to(&mut p, "probe-bw", 2_000_000);
+        assert!(took >= least && took <= most, "{}", took);
+        assert!(close(seen(&p.congestion).bandwidth, rate, 2));
+    }
+}
+
+// Section 4.1.1.2: a lower bandwidth counts once the higher one is 10 rounds old.
+fn test_bandwidth_filter() {
+    let mut p = bbr(4_000_000, 50_000, 4_000_000);
+    run(&mut p, 3_000_000);
+    p.rate = 2_000_000;
+    let start = p.congestion.numbers().1[5];
+    run_until(&mut p, 5_000_000, |s| s.bandwidth <= 3_900_000);
+    let rounds = p.congestion.numbers().1[5] - start;
+    assert!(rounds >= 9 && rounds <= 12, "{}", rounds);
+    run(&mut p, 5_000_000);
+    assert!(close(seen(&p.congestion).bandwidth, 2_000_000, 5));
+    // More is found within a few cycles, each of which adds a quarter.
+    p.rate = 4_000_000;
+    run(&mut p, 3_000_000);
+    assert!(close(seen(&p.congestion).bandwidth, 4_000_000, 5));
+}
+
+// Loss is no sign of a full link by itself.
+fn test_random_loss() {
+    let arrived = |algorithm| {
+        let mut p = Bottleneck::new(algorithm, 5_000_000, 200_000, 40_000);
+        p.lose_one_in = 50;
+        p.run(5_000_000);
+        p.delivered
+    };
+    assert!(arrived(Algorithm::Bbr1) > 25_000_000 * 80 / 100);
+    assert!(arrived(Algorithm::NewReno) < 25_000_000 * 20 / 100);
+}
+
+// Section 3.5.2: only what arrives counts, however many packets one ACK is for. One that repeats what is known
+// changes nothing, not even long after.
+fn test_acks() {
+    for gather in [1, 5_000, 20_000] {
+        let mut p = bbr(5_000_000, 40_000, 1_000_000);
+        p.gather = gather;
+        run_to(&mut p, "probe-bw", 2_000_000);
+        let before = p.delivered;
+        let s = run(&mut p, 4_000_000);
+        assert!(p.delivered - before > 19_000_000 && close(s.bandwidth, 5_000_000, 5), "{} for {}", s.bandwidth, gather);
+    }
+    // One ACK for all that was in flight: that was enough to end the phase that asks for more.
+    let mut p = bbr(5_000_000, 40_000, 1_000_000);
+    run_to(&mut p, "probe-bw", 2_000_000);
+    run_until(&mut p, 1_000_000, |s| s.gain == 1_250);
+    let stamp = p.congestion.on_sent(400_000, p.now);
+    while p.congestion.in_flight > 0 {
+        p.congestion.on_acked(&packet(p.now, stamp), true);
+    }
+    p.congestion.on_ack(p.now + 100_000, &p.estimate);
+    assert!(seen(&p.congestion).gain == 750);
+    let mut p = bbr(5_000_000, 40_000, 1_000_000);
+    for state in ["startup", "drain", "probe-bw", "probe-rtt"] {
+        run_to(&mut p, state, 12_000_000);
+        let before = p.congestion.clone();
+        for later in [0, 50_000, 300_000, 20_000_000] {
+            p.congestion.on_ack(p.now + later, &p.estimate);
+        }
+        assert!(p.congestion == before, "{}", state);
+    }
+}
+
+// The rate of an application that sends in bursts, or always a little, is below that of the path, also while the path
+// gets longer. The transfer that follows still has to find the bandwidth.
+fn test_little_data() {
+    let cases = [
+        (10_000_000, 100_000, 100_000, 500_000, 0),
+        (20_000_000, 100_000, 300_000, 1_000_000, 0),
+        (20_000_000, 200_000, 300_000, 1_000_000, 0),
+        (3_125_000, 40_000, 4_000, 20_000, 60_000),
+        (3_125_000, 40_000, 20_000, 100_000, 60_000),
+    ];
+    for (rate, delay, bytes, pause, longer) in cases {
+        let mut p = bbr(rate, delay, 1_000_000);
+        p.unsent = 0;
+        let start = p.now;
+        while p.now < start + 8_000_000 {
+            p.rtt = delay + longer * (p.now - start) / 8_000_000;
+            p.unsent += bytes / MTU;
+            assert!(run(&mut p, pause).state == "startup");
+        }
+        p.unsent = u64::MAX;
+        run_to(&mut p, "probe-bw", 5_000_000);
+        assert!(close(seen(&p.congestion).bandwidth, rate, 5));
+    }
+}
+
+// Section 4.1.1.4: what the application holds back says nothing about the path. Section 4.3.4.4: after a pause it goes
+// on at the bandwidth, and the pause counts as an attempt to empty the queue.
+fn test_application() {
+    let mut p = bbr(5_000_000, 40_000, 1_000_000);
+    p.unsent = 0;
+    for _ in 0..40 {
+        p.unsent += 5;
+        assert!(run(&mut p, 100_000).state == "startup");
+    }
+    p.unsent = u64::MAX;
+    run_to(&mut p, "probe-bw", 2_000_000);
+    run(&mut p, 500_000);
+    let known = seen(&p.congestion).bandwidth;
+    p.unsent = 0;
+    for _ in 0..40 {
+        p.unsent += 5;
+        run(&mut p, 100_000);
+    }
+    assert!(seen(&p.congestion).bandwidth == known);
+    // It pauses in the phase that sends faster, until the lowest round trip is too old.
+    p.unsent = u64::MAX;
+    run_until(&mut p, 1_000_000, |s| s.gain == 1_250);
+    p.unsent = 0;
+    let s = run(&mut p, 11_000_000);
+    assert!(p.congestion.in_flight == 0 && s.pacing_rate > s.bandwidth);
+    p.unsent = 1;
+    p.step(p.now + 1);
+    let s = seen(&p.congestion);
+    assert!(p.congestion.in_flight == MTU && s.pacing_rate == s.bandwidth);
+    assert!(run(&mut p, 100_000).state == "probe-bw");
+}
+
+fn packet(time: u64, stamp: Stamp) -> Sent<u64> {
+    Sent { pn: 0, time, bytes: MTU, eliciting: true, stamp, payload: 0 }
+}
+
+// Section 4.2.3.4, call by call.
+fn test_recovery() {
+    let mut p = bbr(5_000_000, 40_000, 1_000_000);
+    run_to(&mut p, "probe-bw", 2_000_000);
+    run(&mut p, 500_000);
+    let (mut cc, rtt, now) = (p.congestion, p.estimate, p.now);
+    let (window, flight, model) = (cc.window, cc.in_flight, seen(&cc).bandwidth);
+    // Two packets arrive, and three are lost with them.
+    let stamp = cc.on_sent(0, now);
+    for _ in 0..2 {
+        cc.on_acked(&packet(now - 41_000, stamp), true);
+    }
+    for _ in 0..3 {
+        cc.on_lost(&packet(now - 42_000, stamp), now);
+        cc.on_congestion(now - 42_000, now);
+    }
+    cc.on_ack(now, &rtt);
+    // As much as arrived may go.
+    assert!(cc.events == 1 && cc.in_flight == flight - 5 * MTU && cc.window == cc.in_flight + 2 * MTU);
+    assert!(seen(&cc).recovery == 1 && seen(&cc).prior_window == window);
+    // What was sent before the loss does not end the first round, and nor does it open the window further.
+    let sent = [cc.on_sent(MTU, now + 1), cc.on_sent(MTU, now + 2), cc.on_sent(MTU, now + 3)];
+    cc.on_acked(&packet(now - 31_000, stamp), true);
+    cc.on_ack(now + 10_000, &rtt);
+    assert!(seen(&cc).recovery == 1 && cc.available() == MTU);
+    // One sent since is lost: the window grows by what arrives, less what is lost.
+    let before = cc.window;
+    cc.on_lost(&packet(now + 1, sent[0]), now + 41_000);
+    cc.on_congestion(now + 1, now + 41_000);
+    assert!(seen(&cc).recovery == 2 && cc.window == before - MTU && cc.events == 2);
+    cc.on_acked(&packet(now + 2, sent[1]), true);
+    cc.on_ack(now + 41_000, &rtt);
+    assert!(seen(&cc).recovery == 2 && cc.window == before);
+    // One sent after that arrives: all is as before.
+    let stamp = cc.on_sent(MTU, now + 41_001);
+    cc.on_acked(&packet(now + 41_001, stamp), true);
+    cc.on_ack(now + 82_100, &rtt);
+    assert!(seen(&cc).recovery == 0 && close(cc.window, window, 2));
+
+    // A timer finds a loss: one packet may go to repair it.
+    let stamp = cc.on_sent(MTU, now + 82_101);
+    cc.on_lost(&packet(now + 82_101, stamp), now + 82_102);
+    cc.on_congestion(now + 82_101, now + 82_102);
+    assert!(seen(&cc).recovery == 1 && cc.available() == MTU);
+
+    // Persistent congestion: from the smallest window on by what arrives, with the bandwidth that is known.
+    cc.on_persistent();
+    assert!(cc.window == 2 * MTU && seen(&cc).recovery == 0);
+    let stamp = cc.on_sent(MTU, now + 82_103);
+    cc.on_acked(&packet(now + 82_103, stamp), true);
+    cc.on_ack(now + 123_200, &rtt);
+    assert!(cc.window == 4 * MTU && close(seen(&cc).bandwidth, model, 2));
+    let stamp = cc.on_sent(MTU, now + 123_201);
+    cc.on_acked(&packet(now + 123_201, stamp), true);
+    cc.on_ack(now + 164_300, &rtt);
+    assert!(cc.window == 5 * MTU);
+}
+
+// One probe arrives over a longer way after everything else was lost. That also ends ProbeRTT, but does
+// not bring back the window from before.
+fn test_persistent() {
+    for (state, time) in [("startup", 120_000), ("probe-bw", 1_000_000), ("probe-rtt", 150_000)] {
+        let mut p = bbr(5_000_000, 40_000, 1_000_000);
+        run_to(&mut p, state, 12_000_000);
+        assert!(run(&mut p, time).state == state);
+        let (mut cc, rtt, sent, now) = (p.congestion, p.estimate, p.now, p.now + 2_000_000);
+        assert!(cc.in_flight >= 4 * MTU);
+        let stamp = cc.on_sent(MTU, now - 150_000);
+        cc.on_acked(&packet(now - 150_000, stamp), true);
+        while cc.in_flight > 0 {
+            cc.on_lost(&packet(sent, stamp), now);
+            cc.on_congestion(sent, now);
+        }
+        cc.on_persistent();
+        cc.on_ack(now, &rtt);
+        assert!(cc.window == 2 * MTU && seen(&cc).min_rtt == 150_000 && seen(&cc).state != "probe-rtt");
+        // The next one opens it.
+        let stamp = cc.on_sent(MTU, now + 1);
+        assert!(cc.window == 2 * MTU);
+        cc.on_acked(&packet(now + 1, stamp), true);
+        cc.on_ack(now + 150_001, &rtt);
+        assert!(cc.window == 4 * MTU);
+    }
+}
+
+// Section 4.2.1: as if the round trip took a millisecond, and from the first measurement on with that.
+fn test_first_rate() {
+    let mut cc = Congestion::new(Algorithm::Bbr1, MTU);
+    assert!(cc.window == 12_000 && seen(&cc).pacing_rate == 34_632_000);
+    // The pacer sends 5/4 of the window in a round trip.
+    assert!(cc.pace(100_000) == 34_632_000 / 10 * 4 / 5);
+    let stamp = cc.on_sent(MTU, 0);
+    let mut rtt = Rtt::new(333_000);
+    rtt.update(50_000, 0);
+    cc.on_acked(&packet(0, stamp), true);
+    cc.on_ack(50_000, &rtt);
+    // A single packet in a round trip does not make it slower.
+    assert!(seen(&cc).pacing_rate == 12_000 * 20 * 2_886 / 1_000);
+    assert!(Congestion::new(Algorithm::NewReno, MTU).pace(100_000) == 12_000);
+}
+
+// No time and no size makes it stop or overflow, and there is always room for a packet.
+fn test_extremes() {
+    let mut seed = 5u64;
+    let mut random = |limit: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % limit
+    };
+    for _ in 0..200 {
+        let mtu = [1, 1_200, 65_527, u64::MAX][random(4) as usize];
+        let mut cc = Congestion::new(Algorithm::Bbr1, mtu);
+        let mut rtt = Rtt::new(333_000);
+        let mut sent = Vec::new();
+        for _ in 0..200 {
+            let now = [0, random(1_000_000), 20_000_000 + random(100), u64::MAX][random(4) as usize];
+            let bytes = [0, 1, 1_200, u64::MAX / 4][random(4) as usize];
+            match random(7) {
+                0 | 1 => {
+                    let stamp = cc.on_sent(bytes, now);
+                    sent.push(Sent { bytes, ..packet(now, stamp) });
+                }
+                2 | 3 => {
+                    if let Some(packet) = sent.pop() {
+                        cc.on_acked(&packet, true);
+                    }
+                    rtt.update([0, 1, 50_000, u64::MAX][random(4) as usize], 0);
+                    cc.on_ack(now, &rtt);
+                }
+                4 => {
+                    if let Some(packet) = sent.pop() {
+                        cc.on_lost(&packet, now);
+                        cc.on_congestion(packet.time, now);
+                    }
+                }
+                5 => cc.on_persistent(),
+                _ => cc.idle(),
+            }
+            assert!(cc.window >= mtu && cc.pace(rtt.smoothed) > 0);
+        }
+    }
+}
+
+fn main() {
+    test_first_rate();
+    test_recovery();
+    test_persistent();
+    test_little_data();
+    test_bulk();
+    test_cycle();
+    test_probe_rtt();
+    test_bandwidth_filter();
+    test_random_loss();
+    test_acks();
+    test_application();
+    test_extremes();
+    println!("bbr1 ok");
+}

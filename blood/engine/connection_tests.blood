@@ -37,19 +37,23 @@ fn exchange(mut client: Connection<quiqed.engine.fake_crypto.FakeCrypto>, mut se
     let end = now + time
     while now < end {
         now += step
-        while line.pop_front() is .Some(flight) {
-            if flight.due > now {
-                line.push_front(flight)
-                break
-            }
-            let datagram = flight.datagram.clone()
-            if flight.to_server { server.receive(now, route, mut datagram) } else { client.receive(now, 0, mut datagram) }
-        }
-        client.on_timeout(now)
-        server.on_timeout(now)
+        arrive(mut client, mut server, now, route, mut line)
         launch(mut client, now, now + delay, true, mut line)
         launch(mut server, now, now + delay, false, mut line)
     }
+}
+
+fn arrive(mut client: Connection<quiqed.engine.fake_crypto.FakeCrypto>, mut server: Connection<quiqed.engine.fake_crypto.FakeCrypto>, now: u64, route: u32, mut line: std.VecDeque<Flight>) {
+    while line.pop_front() is .Some(flight) {
+        if flight.due > now {
+            line.push_front(flight)
+            break
+        }
+        let datagram = flight.datagram.clone()
+        if flight.to_server { server.receive(now, route, mut datagram) } else { client.receive(now, 0, mut datagram) }
+    }
+    client.on_timeout(now)
+    server.on_timeout(now)
 }
 
 // A ServerHello with a post-quantum key share does not fit beside a Handshake packet. A
@@ -236,6 +240,25 @@ test "a slower path takes only what the faster one would not bring there sooner"
     assert !takes(79_999, false, 80_000)
     assert takes(80_000, false, 80_001)
 
+    // BBR has a window of about twice what it sends in a round trip. What counts is its pace, here 27 705 bytes for
+    // 10 ms, of which the pacer sends 5/4, or a smaller window.
+    for (window, sends) in [(60_000u64, 110_820u64), (20_000, 80_000)] {
+        for less: u64 in [0u64, 1] {
+            let (client, now) = beside_a_full_path(all, false, sends - less)
+            let cc = quiqed.engine.congestion.Congestion.new(.Bbr1, 1_200)
+            let stamp = cc.on_sent(1_200, 0)
+            let packet: quiqed.engine.recovery.Sent<u64> = quiqed.engine.recovery.Sent {
+                pn: 0, time: 0, bytes: 1_200, eliciting: true, stamp, payload: 0,
+            }
+            cc.on_acked(packet, true)
+            cc.on_ack(10_000, client.paths[1].rtt)
+            cc.window = window
+            cc.in_flight = window
+            client.paths[1].congestion = cc
+            assert path_0_takes(mut client, now) == (less == 0)
+        }
+    }
+
     // Datagrams wait as stream data does.
     for written: u64 in [49_999u64, 50_000] {
         let (client, now) = beside_a_full_path(all, false, written)
@@ -421,9 +444,9 @@ fn write_stream(mut client: Connection<quiqed.engine.fake_crypto.FakeCrypto>, wr
 // Uses up what the pacer of a path allows, but for so many bytes.
 fn leave_credit(mut client: Connection<quiqed.engine.fake_crypto.FakeCrypto>, now: u64, path: u64, bytes: u64) {
     let spent = client.paths[path].credit(now) - bytes
-    let window = client.paths[path].congestion.window
     let rtt = client.paths[path].rtt.smoothed
-    client.paths[path].pacer.on_sent(spent, now, window, rtt)
+    let pace = client.paths[path].congestion.pace(rtt)
+    client.paths[path].pacer.on_sent(spent, now, pace, rtt)
 }
 
 fn full_packets(mut client: Connection<quiqed.engine.fake_crypto.FakeCrypto>, now: u64, route: u32) -> u64 {
@@ -450,23 +473,157 @@ fn from_server(mut server: Connection<quiqed.engine.fake_crypto.FakeCrypto>, pay
     packet
 }
 
-// draft-ietf-ccwg-bbr-07 section 4.1.1.3.1: a rate says little about the path when the application had nothing
-// to send, but not when the peer's flow control held data back.
-test "only a lack of data marks the delivery rate" {
-    for limited in [true, false] {
+// A rate says little about the path when there was nothing to send, or flow control held everything back. While some
+// of it is on its way, the window of the peer is a limit like one of the path.
+test "a path that could send more marks the delivery rate" {
+    let cases: [(u64, u64, u64, bool); 4] = [
+        (20_000, 1_000_000, 500_000, true),
+        (200_000, 30_000, 500_000, true),
+        (200_000, 30_000, 20_000, false),
+        (200_000, 1_000_000, 30_000, false),
+    ]
+    for (bytes, allowed, time, limited) in cases {
         let small = Config.new()
-        small.params.initial_max_data = 30_000
+        small.params.initial_max_data = allowed
         let (client, server) = pair(Config.new(), small, 0)
         let now: u64 = 0
         exchange(mut client, mut server, mut now, 500_000, 5_000, 5_000, 0)
-        let data: Vec<u8> = Vec.new()
-        data.resize_u8(if limited { 20_000 } else { 200_000 }, 1)
-        let .Some(stream) = client.streams.open(.Uni) else { assert false; return }
-        try { let _ = client.streams.write(stream, data.view_of())? } catch { _ => assert false }
-        exchange(mut client, mut server, mut now, 500_000, 5_000, 5_000, 0)
+        write_stream(mut client, bytes)
+        exchange(mut client, mut server, mut now, time, 5_000, 5_000, 0)
         let path = client.paths[0].congestion
-        assert path.in_flight == 0
+        assert (path.in_flight == 0) == limited
         assert path.on_sent(1200, now).limited == limited
+    }
+}
+
+fn wrote(mut client: Connection<quiqed.engine.fake_crypto.FakeCrypto>, stream: u64, bytes: u64) -> u64 {
+    let data: Vec<u8> = Vec.new()
+    data.resize_u8(bytes, 7)
+    try { client.streams.write(stream, data.view_of())? } catch { _ => std.u64.MAX }
+}
+
+// A second of a transfer that only a window stops, over a link of 5 MB/s and 10 ms each way. Like a program with `step`
+// of net/udp, this one reads and writes after what arrived was answered. A second path gets a PING now and then.
+fn transfer(mut client: Connection<quiqed.engine.fake_crypto.FakeCrypto>, mut server: Connection<quiqed.engine.fake_crypto.FakeCrypto>, stream: u64, mut now: u64) {
+    let up: std.VecDeque<Flight> = std.VecDeque.new()
+    let down: std.VecDeque<Flight> = std.VecDeque.new()
+    let free: u64 = 0
+    let place: [u8; 4096] = [0; 4096]
+    for step in 0..1_000 {
+        now += 1_000
+        arrive(mut client, mut server, now, 0, mut up)
+        arrive(mut client, mut server, now, 0, mut down)
+        for written in [false, true] {
+            if written {
+                while server.streams.readable(stream) > 0 {
+                    try { let _ = server.streams.read(stream, mut place)? } catch { _ => assert false }
+                }
+                // The write that finds no room is the one that says so.
+                while client.streams.waiting() < 300_000 && wrote(mut client, stream, 10_000) > 0 {}
+                if step % 100 == 0 && client.paths.len() == 2 { client.paths[1].ping_due = true }
+            }
+            let out: Vec<u8> = Vec.new()
+            while client.transmit(now, mut out) is .Some(_) {
+                free = std.num.max(free, now) + out.len() / 5
+                up.push_back(Flight { due: free + 10_000, to_server: true, datagram: out.clone() })
+            }
+            launch(mut server, now, now + 10_000, false, mut down)
+        }
+    }
+}
+
+// Each of the windows holds more than the link, but less than BBR would send in Startup. So its data is always on its
+// way, and BBR has nothing more to look for.
+test "BBR finds the bandwidth behind a window" {
+    for which: u64 in 0..3 {
+        let config = Config.new()
+        config.congestion = .Bbr1
+        if which == 0 { config.params.initial_max_data = 200_000 }
+        if which == 1 { config.params.initial_max_stream_data_uni = 200_000 }
+        if which == 2 { config.send_window = 150_000 }
+        let (client, server) = pair(config, config, 0)
+        let now: u64 = 0
+        exchange(mut client, mut server, mut now, 500_000, 5_000, 5_000, 0)
+        let .Some(stream) = client.streams.open(.Uni) else { assert false; return }
+        transfer(mut client, mut server, stream, mut now)
+        let (state, numbers) = client.paths[0].congestion.numbers()
+        assert state == "probe-bw" && numbers[3] > 4_500_000
+    }
+}
+
+// The window of the peer is full of what is on its way on path 0. Path 1 only carries a PING now and then, whose rate
+// says nothing about it.
+test "only the path with data is full" {
+    let config = Config.new()
+    config.max_paths = 2
+    config.params.initial_max_data = 100_000
+    let (client, server) = pair(config, config, 0)
+    let now: u64 = 0
+    exchange(mut client, mut server, mut now, 200_000, 5_000, 5_000, 0)
+    try { let _ = client.open_path(now, 1)? } catch { _ => assert false }
+    exchange(mut client, mut server, mut now, 500_000, 5_000, 5_000, 0)
+    try { client.set_path_status(1, true)? } catch { _ => assert false }
+    let .Some(stream) = client.streams.open(.Uni) else { assert false; return }
+    transfer(mut client, mut server, stream, mut now)
+    for (path, limited) in [(0u64, false), (1, true)] {
+        let congestion = client.paths[path].congestion
+        assert congestion.on_sent(1_200, now).limited == limited
+    }
+}
+
+test "a slow path is not full while data waits for a faster one" {
+    let (client, _, now) = one_slow_transfer()
+    client.paths[1].congestion.in_flight = client.paths[1].congestion.window
+    let slow = quiqed.engine.congestion.Congestion.new(.NewReno, 1_200)
+    slow.in_flight = 3_000
+    client.paths[0].congestion = slow
+    write_stream(mut client, 1_000)
+    let out: Vec<u8> = Vec.new()
+    assert client.transmit(now, mut out).is_none() && client.streams.pending()
+    let congestion = client.paths[0].congestion
+    assert congestion.on_sent(1_200, now).limited
+}
+
+// Small datagrams, and a little data of another stream, still go while the peer's flow control holds a stream back. They
+// say nothing about the path.
+test "BBR keeps the bandwidth while the peer's flow control blocks" {
+    for of_connection in [true, false] {
+        let config = Config.new()
+        config.congestion = .Bbr1
+        if of_connection {
+            config.params.initial_max_data = 300_000
+        } else {
+            config.params.initial_max_stream_data_uni = 300_000
+        }
+        config.params.max_datagram_frame_size = 1_500
+        let (client, server) = pair(config, config, 0)
+        let now: u64 = 0
+        exchange(mut client, mut server, mut now, 500_000, 5_000, 5_000, 0)
+        let .Some(full) = client.streams.open(.Uni) else { assert false; return }
+        let .Some(other) = client.streams.open(.Uni) else { assert false; return }
+        let taken: u64 = if of_connection { 400_000 } else { 300_000 }
+        assert wrote(mut client, full, 400_000) == taken
+        assert of_connection || wrote(mut client, full, 1) == 0
+        exchange(mut client, mut server, mut now, 1_000_000, 5_000, 5_000, 0)
+        assert client.streams.waiting() == taken - 300_000 && !client.streams.pending()
+        let (_, before) = client.paths[0].congestion.numbers()
+        let line: std.VecDeque<Flight> = std.VecDeque.new()
+        for _ in 0..200 {
+            if of_connection {
+                let data: Vec<u8> = Vec.new()
+                data.resize_u8(100, 1)
+                try { client.send_datagram(data, false)? } catch { _ => assert false }
+            } else {
+                assert wrote(mut client, other, 100) == 100
+            }
+            // More often than once in a round trip, so that something is always on its way.
+            now += 5_000
+            arrive(mut client, mut server, now, 0, mut line)
+            launch(mut client, now, now + 5_000, true, mut line)
+            launch(mut server, now, now + 5_000, false, mut line)
+        }
+        let (_, after) = client.paths[0].congestion.numbers()
+        assert before[3] > 100_000 && after[3] == before[3]
     }
 }
 
