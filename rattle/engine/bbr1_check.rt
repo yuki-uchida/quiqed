@@ -1,0 +1,191 @@
+#![dialect(Rust)]
+// BBR version 1 over a simulated bottleneck, and call by call. The sections are those of
+// draft-cardwell-iccrg-bbr-congestion-control-00.
+mod ranges;
+mod recovery;
+
+use std::collections::VecDeque;
+
+use crate::ranges::RangeSet;
+use crate::recovery::{Algorithm, Congestion, Pacer, Rtt, Sent, SentPackets, Stamp};
+
+const MTU: u64 = 1_200;
+const TICK: u64 = 100;
+
+// A sender behind a link that sends `rate` bytes per second, keeps `buffer` bytes waiting and drops the rest. What
+// goes through is acknowledged `delay` later.
+struct Path {
+    rate: u64,
+    delay: u64,
+    buffer: u64,
+    // One packet in so many is lost, 0 for none.
+    loses: u64,
+    // Bytes that the application still has.
+    data: u64,
+    now: u64,
+    free_at: u64,
+    arriving: VecDeque<(u64, u64)>,
+    arrived: u64,
+    cc: Congestion,
+    pacer: Pacer,
+    rtt: Rtt,
+    sent: SentPackets<u64>,
+}
+
+// What the algorithm says of itself.
+struct Seen {
+    state: &'static str,
+    recovery: u64,
+    gain: u64,
+    pacing_rate: u64,
+    bandwidth: u64,
+    min_rtt: u64,
+    prior_window: u64,
+}
+
+fn seen(cc: &Congestion) -> Seen {
+    let (state, numbers) = cc.numbers();
+    Seen {
+        state,
+        recovery: numbers[0],
+        gain: numbers[1],
+        pacing_rate: numbers[2],
+        bandwidth: numbers[3],
+        min_rtt: numbers[4],
+        prior_window: numbers[6],
+    }
+}
+
+fn close(value: u64, wanted: u64, percent: u64) -> bool {
+    value.abs_diff(wanted) <= wanted * percent / 100
+}
+
+impl Path {
+    fn new(algorithm: Algorithm, rate: u64, delay: u64, buffer: u64) -> Self {
+        Self {
+            rate,
+            delay,
+            buffer,
+            loses: 0,
+            data: u64::MAX,
+            now: 0,
+            free_at: 0,
+            arriving: VecDeque::new(),
+            arrived: 0,
+            cc: Congestion::new(algorithm, MTU),
+            pacer: Pacer::new(MTU),
+            rtt: Rtt::new(333_000),
+            sent: SentPackets::new(3),
+        }
+    }
+
+    fn receive(&mut self) {
+        let mut ranges = RangeSet::new();
+        while let Some((at, pn)) = self.arriving.front().copied() {
+            if at > self.now {
+                break;
+            }
+            self.arriving.pop_front();
+            ranges.insert(pn, pn + 1);
+        }
+        let acked = match self.sent.ack(&ranges) {
+            Ok(acked) => acked,
+            Err(_) => panic!("never sent"),
+        };
+        if let Some(newest) = acked.last() {
+            self.rtt.update(self.now - newest.time, 0);
+        }
+        for packet in &acked {
+            self.arrived += packet.bytes;
+            self.cc.on_acked(packet, true);
+        }
+        for packet in self.sent.detect_lost(self.now, &self.rtt) {
+            self.cc.on_lost(&packet);
+            self.cc.on_congestion(packet.time, self.now);
+        }
+        if !acked.is_empty() {
+            self.cc.on_ack(self.now, &self.rtt);
+        }
+    }
+
+    fn send(&mut self) {
+        while self.cc.available() >= MTU {
+            if self.data < MTU {
+                return self.cc.idle();
+            }
+            let pace = self.cc.pace(self.rtt.smoothed);
+            if self.pacer.credit(self.now, pace, self.rtt.smoothed) < MTU {
+                return;
+            }
+            self.data -= MTU;
+            let pn = self.sent.next_pn().unwrap_or(0);
+            let stamp = self.cc.on_sent(MTU, self.now);
+            self.pacer.on_sent(MTU, self.now, self.cc.pace(self.rtt.smoothed), self.rtt.smoothed);
+            self.sent.record(Sent { pn, time: self.now, bytes: MTU, eliciting: true, stamp, payload: pn });
+            let start = self.free_at.max(self.now);
+            let waiting = (start - self.now) * self.rate / 1_000_000;
+            // Spread by a prime, so that no phase of the algorithm meets the same losses again and again.
+            let lost = self.loses > 0 && pn * 7_919 % 10_007 % self.loses == 0;
+            if waiting + MTU <= self.buffer && !lost {
+                self.free_at = start + MTU * 1_000_000 / self.rate;
+                self.arriving.push_back((self.free_at + self.delay, pn));
+            }
+        }
+    }
+
+    fn step(&mut self) -> Seen {
+        self.now += TICK;
+        self.receive();
+        self.send();
+        seen(&self.cc)
+    }
+
+    fn run(&mut self, time: u64) -> Seen {
+        for _ in 1..time / TICK {
+            self.step();
+        }
+        self.step()
+    }
+
+    // Until it is in this state. Returns how long that took.
+    fn run_to(&mut self, state: &str, at_most: u64) -> u64 {
+        let start = self.now;
+        while self.step().state != state {
+            assert!(self.now - start < at_most, "no {} after {}", state, at_most);
+        }
+        self.now - start
+    }
+}
+
+fn bbr(rate: u64, delay: u64, buffer: u64) -> Path {
+    Path::new(Algorithm::Bbr1, rate, delay, buffer)
+}
+
+fn main() {
+    let mut p = bbr(10_000_000, 40_000, 2_000_000);
+    let mut last = (String::new(), 0, 0);
+    let mut was = 0;
+    while p.now < 26_000_000 {
+        let s = p.step();
+        let now = (s.state.to_string(), s.gain, s.recovery);
+        if now != last && (p.now < 2_000_000 || s.state != "probe-bw" || last.0 != now.0) {
+            println!("{} {:?} bw={} pace={} w={} fl={} rtt={} arrived={} ev={}", p.now, now, s.bandwidth, s.pacing_rate, p.cc.window, p.cc.in_flight, s.min_rtt, p.arrived - was, p.cc.events);
+            was = p.arrived;
+        }
+        last = now;
+    }
+    println!("total {} of {}", p.arrived, 260_000_000);
+    for (b, l) in [(400_000, 0), (100_000, 0), (20_000, 0), (400_000, 100), (400_000, 20)] {
+        for a in Algorithm::ALL {
+            let mut p = Path::new(*a, 10_000_000, 40_000, b);
+            p.loses = l;
+            while p.now < 9_000_000 {
+                p.now += TICK;
+                p.receive();
+                p.send();
+            }
+            println!("{} buffer {} loses {} -> {}% events {}", a.name(), b, l, p.arrived * 100 / 90_000_000, p.cc.events);
+        }
+    }
+    println!("bbr1 ok");
+}
