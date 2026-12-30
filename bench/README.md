@@ -42,16 +42,16 @@ The two systems do not give the same picture. Below is the newest measurement of
 <!-- systems: python bench/bench.py draw -->
 | Median, and beside Quinn | System | Rattle | Blood | Quinn | noq | s2n-quic |
 |---|---|---:|---:|---:|---:|---:|
-| Large transfer (MiB/s) | Windows | 285<br>141% | 254<br>126% | 202<br>100% | 196<br>97% | 148<br>73% |
+| Large transfer (MiB/s) | Windows | 211<br>149% | 181<br>128% | 142<br>100% | 121<br>85% | 106<br>75% |
 |  | macOS | 348<br>87% | 355<br>89% | 400<br>100% | 385<br>96% | 345<br>86% |
-| Large transfer, efficiency (MiB per CPU second) | Windows | 173<br>185% | 149<br>159% | 93.4<br>100% | 93.1<br>100% | 64.0<br>69% |
+| Large transfer, efficiency (MiB per CPU second) | Windows | 121<br>170% | 101<br>142% | 71.1<br>100% | 58.9<br>83% | 43.8<br>62% |
 |  | macOS | 200<br>143% | 202<br>144% | 140<br>100% | 139<br>99% | 175<br>125% |
-| Small requests (per second, 1,000 bytes each) | Windows | 158,144<br>791% | 105,485<br>528% | 19,994<br>100% | 19,110<br>96% | 44,620<br>223% |
+| Small requests (per second, 1,000 bytes each) | Windows | 127,960<br>646% | 82,862<br>419% | 19,799<br>100% | 20,813<br>105% | 38,748<br>196% |
 |  | macOS | 195,770<br>594% | 183,956<br>559% | 32,936<br>100% | 29,313<br>89% | 83,919<br>255% |
-| New connections (per second, one after another) | Windows | 630<br>155% | 417<br>103% | 407<br>100% | 391<br>96% | 426<br>105% |
+| New connections (per second, one after another) | Windows | 731<br>236% | 502<br>162% | 309<br>100% | 335<br>108% | 394<br>127% |
 |  | macOS | 1,667<br>62% | 1,305<br>49% | 2,689<br>100% | 2,598<br>97% | 3,299<br>123% |
 
-Measured on 2026-12-29, Intel Core i7-10700F. In three quarters of the samples other programs used 9% of the CPU or less.
+Measured on 2026-12-30, Intel Core i7-10700F. In three quarters of the samples other programs used 17% of the CPU or less.
 
 Measured on 2026-12-30, Apple M6. In three quarters of the samples other programs used 5% of the CPU or less.
 <!-- /systems -->
@@ -131,6 +131,10 @@ The percentages are the values of Rattle / Blood, with Quinn in the same rounds 
 | 8 | 2026-12-29 | 1fab257 | both | Widen the socket buffers to 4 MiB | No measurable difference | 124% / 112% | 157% / 125% | 713% / 489% | 153% / 101% |
 | 9 | 2026-12-29 | d89a109 | both | Search for the datagram size that the path carries, and grow from 1,200 to 1,452 bytes | New connections Blood -3% | 141% / 122% | 199% / 155% | 796% / 527% | 149% / 97% |
 | 10 | 2026-12-29 | 2541f13 | both | Send and accept 0-RTT | No measurable difference | 141% / 126% | 185% / 159% | 791% / 528% | 155% / 103% |
+| 11 | 2026-12-30 | c91ed72 | both | Divide by the prime of P-256 with one multiplication per step; Blood makes code for the lengths of the curves | New connections Blood +18% | 143% / 120% | 185% / 144% | 708% / 506% | 159% / 119% |
+| 12 | 2026-12-30 | ccf2ef0 | both | Know multiples of the base points of P-256 and the like in advance, and double with 8 multiplications, not 14 | No measurable difference | 147% / 129% | 176% / 139% | 629% / 397% | 163% / 114% |
+| 13 | 2026-12-30 | df5ab4b | both | Compute public keys of X25519 from multiples of the base point known in advance | No measurable difference | 150% / 130% | 196% / 169% | 709% / 494% | 157% / 153% |
+| 14 | 2026-12-30 | 5b8c84e | Blood | Compute the random bytes of peer from one key of the system, not from 16 KiB drawn for each connection | No measurable difference | 149% / 128% | 170% / 142% | 646% / 419% | 236% / 162% |
 <!-- /bench -->
 
 ![The speed of Rattle and Blood beside Quinn over time on a Mac, with a list of the changes](mac-history.svg)
