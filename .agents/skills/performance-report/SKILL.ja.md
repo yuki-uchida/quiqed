@@ -54,8 +54,8 @@ gh workflow run bench.yml --ref BRANCH       # ブランチで測ってページ
 
 - **`measure`が失敗した**：その測定は記録されず、ページには前の結果が残る。コードか`bench.py`の間違いなら直す。PCのせいなら、`gh run rerun ID --failed`でやり直す。
 - **`congestion`が失敗した**：ページには前の数値が残る。次の実行は、何も変えていなくても、自分でやり直す。最後の数値と比べて決めるため。
-- **`TOO BUSY`**：記録はされるが、ページにそう書かれ、印は付かない。`gh run rerun ID`で測り直す。ページには、その実行の最後の結果が出る。
+- **`TOO BUSY`**：記録はされるが、ページにそう書かれ、印は付かず、グラフにも出ない。`gh run rerun ID`で測り直す。ページには、その実行の最後の結果が出る。
 - **`record`が失敗した**：結果は、実行の成果物`measured-bench`と`measured-congestion`に90日間残っている。`gh run rerun ID --failed`で記録する。
 - **`report`が取り消された**：後の実行も待っていて、そのページにすべて入っている。何もしなくてよい。
-- **`deploy`が失敗した**：リポジトリの設定で、Pagesの公開元が「GitHub Actions」になっていて、環境`github-pages`が`main`を許している必要がある。
+- **`deploy`が失敗した**：リポジトリの設定で、Pagesの公開元が「GitHub Actions」になっていて、環境`github-pages`が`main`を許している必要がある。直したら、`gh workflow run report.yml`で公開する。
 - **月曜に動かない**：リポジトリで60日間何も起きないと、GitHubは定期実行を止める。`gh workflow enable bench.yml`でまた動く。

@@ -201,7 +201,7 @@ python bench/congestion.py --check               # シミュレーションそ�
 
 GitHubのPCで測った結果は、上の記録には入れない。`main`の変更はPRからだけなので、ブランチ[`performance-data`](https://github.com/yuki-uchida/quiqed/tree/performance-data)に入れる。[性能レポート](https://yuki-uchida.github.io/quiqed/index.ja.html)は、これと上の記録から作る。作り方と、言ってよいことは、[スキルperformance-report](../.agents/skills/performance-report/SKILL.ja.md)にある。
 
-`main`で`.github/workflows/bench.yml`が動くたびに、その年のファイル（`2027.jsonl`など）にJSONを1行足す。行は書き換えない。2つの実行が同時に終わったら、2つ目は、1つ目が残したものに足す。順番は行の順ではなく`number`の順で、同じ`run`の行がいくつかあれば、最後のものを使う。
+`main`で`.github/workflows/bench.yml`が動くたびに、その年のファイル（`2027.jsonl`など）にJSONを1行足す。行は書き換えない。2つの実行が同時に終わったら、2つ目は、1つ目が残したものに足す。順番は行の順ではなく`number`の順で、同じ`run`の行がいくつかあれば、キーごとに最後の値を使う。
 
 | キー | 内容 |
 |---|---|

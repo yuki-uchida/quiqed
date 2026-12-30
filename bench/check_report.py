@@ -8,6 +8,7 @@ import tempfile
 from html.parser import HTMLParser
 from pathlib import Path
 
+import congestion
 import report
 
 MADE = {"when": "2027-01-01 00:00 UTC", "commit": "0" * 40, "changed": False, "run": "1"}
@@ -124,6 +125,20 @@ def check_pages(folder):
     other[1]["congestion"]["scenarios"][0]["rate"] *= 2
     assert "(was 12,345, worse)" not in check_page("other-scenario", other, folder)
 
+    # A run on a busy computer is in the table, but not in the charts.
+    busy = copy.deepcopy(history[-3:])
+    busy[1]["bench"]["others_load"] = 0.5
+    page = check_page("busy", busy, folder)
+    assert f"<title>#{busy[0]['number']} " in page and f"<title>#{busy[1]['number']} " not in page and report.TEXT[""]["busy"] in page
+
+    # Algorithms without a colour look alike, but each one has a line of its own.
+    unknown = copy.deepcopy(history[-2:])
+    for entry in unknown:
+        entry["congestion"]["algorithms"] += ["new", "newer"]
+        entry["congestion"]["results"].update({name: entry["congestion"]["results"]["cubic"] for name in ("new", "newer")})
+    page = check_page("without-colours", unknown, folder)
+    assert page.count(f'<polyline class="line a{len(report.COLOURS)} ') == 2 * page.count('<polyline class="line a0 ') > 0
+
     check_definitions(copy.deepcopy(history[-2:]), folder)
 
     hostile = copy.deepcopy(history[-1:])
@@ -135,12 +150,6 @@ def check_pages(folder):
 
 def check_definitions(entries, folder):
     """The scenarios and metrics that bench/congestion.py really has, with made-up numbers."""
-    try:
-        import congestion
-    except ModuleNotFoundError as error:
-        # Until it is there, the page leaves the section out.
-        assert error.name == "congestion", error
-        return
     for at, entry in enumerate(entries):
         found = entry["congestion"]
         found.update(scenarios=congestion.SCENARIOS, metrics=congestion.METRICS, results={
@@ -208,10 +217,11 @@ def check_history(folder):
         return report.git("rev-parse", "--short=7", "HEAD").decode().strip()
 
     commit("rattle/engine/core.rt")
-    assert not report.congestion_due(remote), "there is no simulation yet"
     revision = commit("bench/congestion.py")
     assert report.congestion_due(remote), "there are no numbers yet"
     report.record({"run": 5, "number": 5, "congestion": {"revision": revision}}, remote, 2028)
+    add(5, year=2028)
+    assert {"bench", "congestion"} <= set(report.history(remote)[-1]), "the run was repeated without the simulation"
     commit("blood/engine/core.blood")
     add(6, year=2028)
     assert not report.congestion_due(remote)

@@ -62,18 +62,20 @@ def fetched(remote):
 
 
 def history(remote="origin"):
-    """What CI measured, in the order in which the runs were started. Of a run that was repeated, the last result."""
+    """What CI measured, in the order in which the runs were started. Of a run that was repeated, the last result of each kind,
+    because the simulation may have run only the first time."""
     tip = fetched(remote)
     names = git("ls-tree", "--name-only", tip).decode().split() if tip else []
     entries = [json.loads(line) for name in names if name.endswith(".jsonl") for line in git("show", f"{tip}:{name}").splitlines()]
-    return sorted({entry["run"]: entry for entry in entries}.values(), key=lambda entry: entry["number"])
+    runs = {}
+    for entry in entries:
+        runs.setdefault(entry["run"], {}).update(entry)
+    return sorted(runs.values(), key=lambda entry: entry["number"])
 
 
 def congestion_due(remote="origin"):
     """Whether the simulation would give other numbers than those in the history. Not whether this push changed something,
     or what a failed run left out would stay out."""
-    if not (ROOT / SIMULATED[-1]).exists():
-        return False
     known = [entry["congestion"]["revision"] for entry in history(remote) if "congestion" in entry]
     # A revision that is not here any more counts as another one.
     return not known or subprocess.run(["git", "diff", "--quiet", known[-1], "HEAD", "--", *SIMULATED], cwd=ROOT).returncode != 0
@@ -140,7 +142,8 @@ TEXT = {"": {
     "ci_text": "Each change of the code is measured on a computer of GitHub, in the same rounds as the version before it and the other libraries. "
                "The computers differ from run to run. So this shows no speeds, only ratios within one run, and even these depend on the processor.",
     "ci_none": "No run has added its result yet.",
-    "beside": "Beside Quinn in the same rounds (100%)", "beside_text": "One point for each run. They are not connected, because the processors differ.",
+    "beside": "Beside Quinn in the same rounds (100%)", "beside_text": "One point for each run. They are not connected, because the processors differ. "
+                   "Runs on a computer that was too busy have no points, here and in the charts below.",
     "change": "Beside the version before the change",
     "change_text": "Small differences mean nothing: a program can be a fifth faster or slower from one start to the next. Of 100 comparisons of the same code, "
                    "95 stay within the shaded range (about {bulk}% for large transfers, {requests}% for small requests, {connections}% for new connections, "
@@ -180,7 +183,8 @@ TEXT = {"": {
     "ci_text": "コードの変更ごとに、GitHubのPCで、変更前の版とほかのライブラリを同じ回の中で測る。"
                "PCは実行ごとに違う。そのため速さそのものは示さず、1回の実行の中での比だけを示す。その比も、プロセッサによって変わる。",
     "ci_none": "結果を加えた実行は、まだない。",
-    "beside": "同じ回のQuinnとの比（Quinnが100%）", "beside_text": "点1つが1回の実行。プロセッサが違うので、線では結ばない。",
+    "beside": "同じ回のQuinnとの比（Quinnが100%）", "beside_text": "点1つが1回の実行。プロセッサが違うので、線では結ばない。"
+                   "PCが混みすぎていた実行の点は、ここにも下のグラフにも描かない。",
     "change": "変更前の版との差",
     "change_text": "小さな差に意味はない。同じプログラムでも、起動ごとに2割ほど速さが変わることがある。同じコードどうしの比較は、100回のうち95回が色を付けた範囲に収まる"
                    "（大きな転送で約{bulk}%、小さな要求で約{requests}%、新しい接続で約{connections}%。3種類のプロセッサでの3回の実行からの見積もり）。"
@@ -343,6 +347,8 @@ def ci(entries, words, text):
         title, series = words.panels[at][0], {library: [] for library in OWN}
         for library, points in series.items():
             for i, entry in enumerate(entries):
+                if entry["bench"]["others_load"] > chart.BUSY:
+                    continue
                 number, shown = value(entry, name, library)
                 if number is not None:
                     note = f"#{entry['number']} {entry['bench']['revision']}, {entry['bench']['machine']}: {NAMES[library]} {shown}"
@@ -453,11 +459,12 @@ def congestion(entries, words, text):
                 cells.append(Html(found + bar))
             rows.append([scenario[f"name{local}"], *cells])
             series = {}
-            for name in order:
+            for at_name, name in enumerate(order):
                 values = [(i, value(result, name, scenario, metric)) for i, result in enumerate(results)]
                 values = [(i, one) for i, one in values if one is not None]
                 # Points only where something changed, and at both ends.
-                series[styles[name]] = series.get(styles[name], []) + [
+                # Those without a colour share a style, so a number keeps their lines apart.
+                series[f"{styles[name]} n{at_name}"] = [
                     Point(i, one, f"{results[i]['revision'][:7]} {shown[name]}: {number(one)} {about['unit']}"
                           if at in (0, len(values) - 1) or one != values[at - 1][1] else "") for at, (i, one) in enumerate(values)]
             title = scenario[f"name{local}"]

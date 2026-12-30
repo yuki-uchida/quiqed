@@ -201,7 +201,7 @@ The percentages are the values of Rattle / Blood, with Quinn in the same rounds 
 
 What GitHub's computers measure does not go into the logs above. It goes into the branch [`performance-data`](https://github.com/yuki-uchida/quiqed/tree/performance-data), because `main` takes changes only by PR. The [performance report](https://yuki-uchida.github.io/quiqed/) is made from it and from the logs. [The skill performance-report](../.agents/skills/performance-report/SKILL.md) says how, and what may be concluded.
 
-Each run of `.github/workflows/bench.yml` on `main` adds one line of JSON to the file of its year, such as `2027.jsonl`. Lines are never changed. If two runs end at the same time, the second one adds its line to what the first one left. The order is that of `number`, not that of the lines, and of several lines with the same `run` the last one counts.
+Each run of `.github/workflows/bench.yml` on `main` adds one line of JSON to the file of its year, such as `2027.jsonl`. Lines are never changed. If two runs end at the same time, the second one adds its line to what the first one left. The order is that of `number`, not that of the lines, and of several lines with the same `run` the last value of each key counts.
 
 | Key | Content |
 |---|---|

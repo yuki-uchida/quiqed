@@ -54,8 +54,8 @@ After every change to the page, look at it yourself: both languages, wide and as
 
 - **`measure` fails**: nothing of that measurement is recorded, and the page keeps the older ones. If it is a mistake of the code or of `bench.py`, correct it. If it was the computer, start the run again with `gh run rerun ID --failed`.
 - **`congestion` fails**: the page keeps the numbers from before. The next run tries again by itself, also if it changes nothing, because it compares with the last numbers.
-- **`TOO BUSY`**: the run is recorded, but the page says so and marks nothing in it. `gh run rerun ID` measures again. The page shows the last result of a run.
+- **`TOO BUSY`**: the run is recorded, but the page says so, marks nothing in it and leaves it out of the charts. `gh run rerun ID` measures again. The page shows the last result of a run.
 - **`record` fails**: the result is still in the artifacts `measured-bench` and `measured-congestion` of the run, for 90 days. `gh run rerun ID --failed` records it.
 - **`report` is cancelled**: a later run was waiting too, and its page has everything. Nothing to do.
-- **`deploy` fails**: in the settings of the repository, Pages has to have "GitHub Actions" as its source, and the environment `github-pages` has to allow `main`.
+- **`deploy` fails**: in the settings of the repository, Pages has to have "GitHub Actions" as its source, and the environment `github-pages` has to allow `main`. Then `gh workflow run report.yml` publishes the page.
 - **No run on Monday**: GitHub switches a schedule off when nothing happened in a repository for 60 days. `gh workflow enable bench.yml` switches it on again.
