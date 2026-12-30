@@ -19,7 +19,7 @@ mtu.rt           経路が運べるデータグラムの大きさの探索
 params.rt        トランスポートパラメーター
 path_frames.rt   MPQUIC（RFC 10069）のフレーム
 encode.rt        QUIC v1のフレーム書き出し
-ranges.rt        パケット番号とバイト位置の区間集合
+ranges.rt        パケット番号の区間集合
 crypto.rt        TLSとの境界（トレイト）
 early.rt         0-RTTのために前の接続から引き継ぐもの
 retry.rt         Retryのパケットとトークン
@@ -32,7 +32,7 @@ I/Oも時計も持たない。接続の状態は`connection.rt`の`Connection`�
 ## 共通の約束
 
 - 時刻と期間は`u64`のマイクロ秒。起点は呼び出し側が決める。
-- 区間は`[start, end)`。パケット番号とバイト位置に同じ`RangeSet`を使う。
+- 区間は`[start, end)`。パケット番号の集合は、整列したリストの`RangeSet`で持つ。送信バッファの確認済みの位置と失われた位置は、代わりに対応表で持つ。区間がとても多くなることがあり、1つずつ出し入れするため。
 - 相手から届いた値でパニックしない。長さに比例した確保は、上限を検査してから行う。
 - ソースはRattleの`#![dialect(Rust)]`とrustcの両方でコンパイルできる範囲で書く。外部クレート、`unsafe`、非同期処理は使わない。
 - 検査は`<module>_check.rt`に書き、最後に`<module> ok`と出力する。
@@ -83,7 +83,9 @@ impl SentPackets<T> {
     pub fn new(packet_threshold: u64) -> Self;
     pub fn next_pn(&self) -> Option<u64>;
     pub fn record(&mut self, packet: Sent<T>);
-    pub fn ack(&mut self, ranges: &RangeSet) -> Result<Vec<Sent<T>>, Unsent>;
+    pub fn omit_due(&self) -> bool;
+    pub fn omit(&mut self, random: u64);            // 次の番号を使わずに残し、その次に残す番号を選ぶ
+    pub fn ack(&mut self, ranges: &RangeSet) -> Result<Vec<Sent<T>>, Unsent>; // 使わなかった番号へのACKは拒む
     pub fn detect_lost(&mut self, now: u64, rtt: &Rtt) -> Vec<Sent<T>>;
     pub fn loss_time(&self) -> Option<u64>;
     pub fn take_all(&mut self) -> Vec<Sent<T>>;
@@ -122,6 +124,7 @@ impl RemoteIds {                                    // 相手からもらったI
     pub fn before(&self) -> Option<&[u8]>;          // 残したID。なければいまのID
     pub fn release(&mut self);                      // 残したIDを返す
     pub fn is_reset(&self, token: &[u8]) -> bool;
+    pub fn tokens(&self, out: &mut Vec<[u8; 16]>); // is_resetが知っているものを加える
     pub fn retiring(&self) -> bool;                 // 返すIDの通知が残っている
     pub fn write_retire(&mut self, out: &mut Vec<u8>, limit: usize, path: Option<u32>) -> Option<u64>;
     pub fn lost_retire(&mut self, sequence: u64);
@@ -252,6 +255,7 @@ RFC 9001と9002が実装に任せている点、またはそのとおりでは�
 - InitialとHandshakeの空間に応答待ちのパケットがないときは、輻輳ウィンドウが一杯でも1つ送れる。サーバーの最初の返事が続けて失われると、相手が読めないパケットだけでウィンドウが埋まり、必要な1つを送れなくなるため。
 - 復号に失敗したパケットは接続全体で数え、2の36乗を超えたら`AEAD_LIMIT_REACHED`で閉じる。TLS 1.3の暗号のうち最も小さい上限を、どの暗号にも使う。
 - 詰め物はあるがACKを求めるものがないパケット（`PATH_CHALLENGE`への応答など）は、送信中の量に数えない。RFC 9002 2は数えるとしている。相手には確認する義務がないので、数えると後で損失とみなし、何も失われていないのにウィンドウを縮めることになる。
+- 経路のパケット番号をときどき使わずに残し、それを含むACKが来たら`PROTOCOL_VIOLATION`で接続を閉じる（RFC 9000 21.4）。次にどれを残すかは、TLSから受け取る乱数で選ぶ。間隔は平均で送信中のパケットの数だけあり、少なくとも64にする。送信中のパケットの中に1つほど入り、番号の抜けを見た相手がすぐに返すACKは少なくて済む。覚えておくのは最後の16個。16個がすべて、まだ記録のあるパケットの間にあれば、いくつか片付くまで新しく残さない。だから、ACKに意味があるうちに忘れることはない。損失の判定では、パケットとして数えない。輻輳ウィンドウに上限は設けない。設けると、速くて遠い回線の正直な相手まで遅くなるため。
 - 鍵の更新では、1つ前の鍵を次の更新まで持つ。RFC 9001は3 PTOほどで捨てるよう勧めている。新しい鍵のパケットとして受け取るのは、まだ見ていない大きい番号のものだけ。今の鍵で届いた番号より大きい番号のパケットが前の鍵で届いたら、`KEY_UPDATE_ERROR`で接続を閉じる（RFC 9001 6.4）。
 - 次の更新は、今の鍵で送ったパケットのACKがどれか1本の経路で届けば始めてよい。閉じている途中の経路のACKも数え、記録を消した経路のものは数えない。仕様は、そのACKから最大のPTOの3倍を待つよう勧めている（マルチパス拡張 2.5、SHOULD）。待たないのは、更新の間隔が既定で約840万パケットあり、その間に3 PTOが過ぎるため。`key_update_after`を小さくすると、遅い経路の古いパケットを開けずに捨てることがある。捨てたパケットは損失として送り直す。
 - ストリームがリセットされるか止められたら、読んでいないバイトのぶんのフロー制御のウィンドウを返し、そのバイトをすぐに解放する。その後に届いたものは、位置と最終サイズを確かめて数えるだけにする。終わりまで読んだストリームも、バッファを残さない。

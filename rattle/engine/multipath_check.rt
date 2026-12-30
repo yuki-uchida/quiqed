@@ -1828,6 +1828,53 @@ fn the_last_path_is_used_at_once() {
     }
 }
 
+// RFC 9000 section 21.4: now and then a number stays unused, and an ACK that names it ends the connection.
+fn an_ack_for_a_number_left_unused() {
+    for path in 0..2u32 {
+        let mut places = Vec::new();
+        for seed in [301, 302, 303] {
+            let (mut p, _, mut now) = two_path_net(seed, 10_000, 1_000_000, 10_000, 1_000_000);
+            let mut buf: Vec<u8> = Vec::new();
+            let unused = loop {
+                now += 1_000;
+                let next = p.client.paths[&path].space.sent.next_pn().unwrap();
+                p.client.paths.get_mut(&path).unwrap().ping_due = true;
+                while let Some(route) = p.client.transmit(now, &mut buf) {
+                    p.server.receive(now, route, &mut buf);
+                }
+                // The one packet with the PING, and perhaps a number before it.
+                let used = p.client.paths[&path].space.sent.next_pn().unwrap() - next;
+                assert!(used == 1 || used == 2);
+                if used == 2 {
+                    break next;
+                }
+                assert!(next < 1_000);
+                while let Some(route) = p.server.transmit(now, &mut buf) {
+                    p.client.receive(now, route, &mut buf);
+                }
+            };
+            places.push(unused);
+            // All but that number, then that one too.
+            let id = path as u64;
+            for (numbers, closes) in [
+                (vec![0x3e, id, unused + 1, 0, 1, 0, 0, unused - 1], false),
+                (vec![0x3e, id, unused + 1, 0, 0, unused + 1], true),
+            ] {
+                let mut payload = Vec::new();
+                assert!(encode::numbers(&mut payload, 100, &numbers));
+                let mut ack = crafted_path(&mut p.server, 0, &payload);
+                p.client.receive(now, 0, &mut ack);
+                match &p.client.state {
+                    State::Closing { close, .. } => assert!(closes && close.code == PROTOCOL_VIOLATION),
+                    _ => assert!(!closes, "path {} still open", path),
+                }
+            }
+        }
+        // Other random numbers, other places.
+        assert!(places[0] != places[1] || places[1] != places[2], "{:?}", places);
+    }
+}
+
 // The answer to a packet from before the path became suspect. Only an answer to a later one
 // clears the path, so the probes that ask for it have to go on.
 fn a_late_answer_does_not_end_the_probes() {
@@ -2604,6 +2651,7 @@ fn main() {
     nothing_goes_twice_while_the_fast_path_is_held();
     what_is_not_taken_over_yet_is_sent_again_when_lost();
     an_ack_for_a_path_never_used();
+    an_ack_for_a_number_left_unused();
     an_ack_of_a_closed_path_waits_for_an_id();
     no_handshake_timer_outlives_path_zero();
     control_frames_pass_a_transfer();

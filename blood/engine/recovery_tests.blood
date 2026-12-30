@@ -367,3 +367,72 @@ test "the pacer spreads the window over the round trip" {
         true
     }
 }
+
+priv fn one_range(start: u64, end: u64) -> quiqed.engine.ranges.RangeSet {
+    let ranges = quiqed.engine.ranges.RangeSet.new()
+    ranges.insert(start, end)
+    ranges
+}
+
+// RFC 9000 section 21.4: a peer that acknowledges a number that no packet had does not know what arrived.
+test "an ACK of a number left unused is refused, and the number is no lost or late packet" {
+    let rtt = Rtt.new(1_000_000)
+    rtt.update(1_000_000, 0)
+    // Numbers 1 and 3 stay unused.
+    let sp: SentPackets<u64> = SentPackets.new(3)
+    sp.omit(0)
+    assert sp.next_pn() == .Some(0) && !sp.omit_due()
+    for pn: u64 in [0u64, 2, 4, 5] {
+        if pn == 2 || pn == 4 {
+            assert sp.omit_due()
+            sp.omit(if pn == 2 { 0 } else { 9 })
+        }
+        assert !sp.omit_due()
+        sp.record(Sent { pn, time: 10 * pn, bytes: 100, eliciting: true, payload: pn })
+    }
+    for range in [(1u64, 2u64), (0u64, 5u64), (2u64, 4u64), (3u64, 6u64)] {
+        assert acked_or_refused(mut sp, one_range(range.0, range.1)).is_none()
+        assert sp.largest_acked().is_none()
+    }
+    let honest = one_range(2, 3)
+    honest.insert(4, 5)
+    assert acked_or_refused(mut sp, honest) is .Some(both) && both.len() == 2
+    // Of the four numbers above 0 only two were packets.
+    assert sp.detect_lost(100, rtt).len() == 0
+    honest.insert(5, 6)
+    assert acked_or_refused(mut sp, honest) is .Some(one) && one.len() == 1
+    assert sp.detect_lost(100, rtt).len() == 1
+    // It is still known when everything around it is settled.
+    assert acked_or_refused(mut sp, one_range(1, 2)).is_none()
+}
+
+test "numbers left unused are all known in a flight without an answer, and there is an end to them" {
+    verify.property(seed: 214, trials: 20) { mut t =>
+        let sp: SentPackets<u64> = SentPackets.new(3)
+        let unused: Vec<u64> = []
+        // They come close together here.
+        for _ in 0..1_000u64 {
+            if sp.omit_due() {
+                let before = sp.next_pn() ?? 0
+                sp.omit(t.pick(20))
+                if sp.next_pn() != .Some(before) { unused.push(before) }
+            }
+            let pn = sp.next_pn() ?? 0
+            sp.record(Sent { pn, time: pn, bytes: 100, eliciting: true, payload: pn })
+        }
+        if unused.len() != 16 { return false }
+        for pn in unused {
+            if acked_or_refused(mut sp, one_range(pn, pn + 1)).is_some() { return false }
+        }
+        // Once the flight is settled, others take their place: about one in 64 without anything in flight.
+        let _ = sp.take_all()
+        while !sp.omit_due() { sp.skip() }
+        let before = sp.next_pn() ?? 0
+        for _ in 0..20_000u64 {
+            if sp.omit_due() { sp.omit(t.pick(1_000_000_007)) }
+            sp.skip()
+        }
+        let count = (sp.next_pn() ?? 0) - before - 20_000
+        count > 200 && count < 450
+    }
+}

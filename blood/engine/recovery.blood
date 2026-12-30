@@ -96,7 +96,14 @@ pub struct SentPackets<T> {
     packet_threshold: u64
     largest: Option<u64>
     loss_time: Option<u64>
+    // The next number to leave unused, 0 before the first is chosen, and the newest ones left unused.
+    omit_at: u64
+    omitted: Vec<u64>
 }
+
+// How many numbers are left out on average: one in a flight, but not more than one in so many.
+const OMIT_EVERY: u64 = 64
+const MAX_OMITTED: u64 = 16
 
 pub fn SentPackets.new<T>(packet_threshold: u64) -> SentPackets<T> {
     SentPackets {
@@ -105,6 +112,8 @@ pub fn SentPackets.new<T>(packet_threshold: u64) -> SentPackets<T> {
         packet_threshold,
         largest: .None,
         loss_time: .None,
+        omit_at: 0,
+        omitted: Vec.new(),
     }
 }
 
@@ -130,7 +139,33 @@ pub fn SentPackets.skip<T>(mut sp: SentPackets<T>) {
     sp.next += 1
 }
 
-// Newly acknowledged packets in ascending order. Ranges that reach a
+pub fn SentPackets.omit_due<T>(sp: SentPackets<T>) -> bool {
+    sp.next >= sp.omit_at && sp.next < MAX_PN
+}
+
+// Leaves the next number unused, so that a peer that acknowledges what it did not receive gives
+// itself away (RFC 9000 section 21.4), and chooses the one after it with `random`. The first
+// call only chooses. Every one among the packets still tracked is remembered: with no room
+// for another, none is left out.
+pub fn SentPackets.omit<T>(mut sp: SentPackets<T>, random: u64) {
+    if sp.omit_at > 0 {
+        let settled = match sp.packets.front() {
+            .Some(packet) => sp.omitted.len() > 0 && sp.omitted[0] < packet.pn,
+            .None => true,
+        }
+        if sp.omitted.len() == MAX_OMITTED && settled {
+            let _ = sp.omitted.try_remove(0)
+        }
+        if sp.omitted.len() < MAX_OMITTED {
+            sp.omitted.push(sp.next)
+            sp.next += 1
+        }
+    }
+    let every = hi(sp.packets.len(), OMIT_EVERY)
+    sp.omit_at = sp.next + 1 + random % (2 * every)
+}
+
+// Newly acknowledged packets in ascending order. Ranges that hold a
 // packet number never sent are rejected without changing anything. Lost and
 // discarded packets are already gone, so a late or duplicate ACK returns an
 // empty list and is not an error.
@@ -142,6 +177,15 @@ pub fn SentPackets.ack<T>(mut sp: SentPackets<T>, ranges: quiqed.engine.ranges.R
     }
     if end > sp.next {
         fail .Unsent
+    }
+    // Newest first: most ACKs name none of the older ones.
+    let first = (ranges.first() ?? (0, 0)).0
+    let recent = sp.omitted.len()
+    while recent > 0 && sp.omitted[recent - 1] >= first {
+        recent -= 1
+        if ranges.contains(sp.omitted[recent]) {
+            fail .Unsent
+        }
     }
     sp.largest = match sp.largest {
         .Some(old) => .Some(hi(old, end - 1)),
@@ -210,7 +254,12 @@ pub fn SentPackets.detect_lost<T>(mut sp: SentPackets<T>, now: u64, rtt: Rtt) ->
     let kept: Vec<Sent<T>> = Vec.new()
     while sp.pop_below(largest) is .Some(packet) {
         let at = std.u64.saturating_add(packet.time, delay)
-        if largest - packet.pn >= sp.packet_threshold || at <= now {
+        // A number left unused is no packet that arrived before this one.
+        let unused: u64 = 0
+        for pn in sp.omitted {
+            if packet.pn < pn && pn < largest { unused += 1 }
+        }
+        if largest - packet.pn - unused >= sp.packet_threshold || at <= now {
             lost.push(packet)
         } else {
             sp.loss_time = match sp.loss_time {
@@ -250,8 +299,9 @@ pub fn SentPackets.take_all<T>(mut sp: SentPackets<T>) -> Vec<Sent<T>> {
     out
 }
 
-// RFC 9002 section 7.6. `lost` is ascending by packet number; consecutive
-// packet numbers mean no acknowledged packet lay between them. `duration` is
+// RFC 9002 section 7.6. `lost` is ascending by the order in which the packets
+// were sent. Consecutive orders mean no acknowledged packet lay between them;
+// packet numbers would not do, as some are left unused. `duration` is
 // the persistent congestion period from section 7.6.1.
 pub fn persistent_congestion(
     lost: [(u64, u64, bool)],
