@@ -250,6 +250,7 @@ The `.rt` files in `rattle/crypto/` compile with both Rattle and rustc. Neither 
 - No secret value decides a branch or an array index, and none is divided. Choices use the masks of `constant_time.rt`, and tables are read in full every time.
 - The top of each file says what is secret. Functions used only for verification do not run in constant time.
 - Expanded keys for traffic, and the intermediate values listed in [the design of TLS](tls.md), are overwritten after use.
-- There is no separate function per kind. The size or the curve is an argument. One multiplication in `montgomery.rt` serves P-256 up to P-521.
+- There is no separate function per kind. The size or the curve is an argument. The one exception is the prime of P-256, which every handshake with the usual certificates needs thousands of times: `mul` in `montgomery.rt` divides by it in a way of its own. One multiplication serves all other numbers, up to P-521 and RSA.
+- Multiples of the base points of the curves are known in advance, so that signing and making a key hardly double. Rattle computes them when a curve is first used, which happens once in a program. In Blood the compiler computes them. It allows 64 MiB of memory for each constant, which is not enough for all those of P-384, so Blood does without them there.
 
 Correctness is checked with the public data of Wycheproof, agreement of both versions on random input, and the laws of arithmetic at the borders where carries occur (`rattle/crypto/*_check.rt`). That timing does not leak keys rests only on the coding rules above. There is no test for it.

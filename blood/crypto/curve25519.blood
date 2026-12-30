@@ -6,7 +6,6 @@ namespace quiqed.crypto.curve25519
 
 const ZERO: quiqed.crypto.field25519.Fe = .{ limbs: [0, 0, 0, 0, 0] }
 const ONE: quiqed.crypto.field25519.Fe = .{ limbs: [1, 0, 0, 0, 0] }
-const NINE: quiqed.crypto.field25519.Fe = .{ limbs: [9, 0, 0, 0, 0] }
 const A24: quiqed.crypto.field25519.Fe = .{ limbs: [121665, 0, 0, 0, 0] }
 /// -121665 / 121666.
 const D: quiqed.crypto.field25519.Fe = .{ limbs: [929955233495203, 466365720129213, 1662059464998953, 2033849074728123, 1442794654840575] }
@@ -32,9 +31,19 @@ const BASE: Point = .{
     t: .{ limbs: [1841354044333475, 16398895984059, 755974180946558, 900171276175154, 1821297809914039] },
 }
 
-priv struct Term {
-    scalar: [u64; 4]
-    point: Point
+// The first 16 multiples of the base point, of 2^16 times it, and so on. The compiler computes them.
+const BASE_MULTIPLES: [[Point; 16]; 16] = base_multiples()
+
+priv fn base_multiples() -> [[Point; 16]; 16] {
+    let out: [[Point; 16]; 16] = [[IDENTITY; 16]; 16]
+    let point = BASE
+    for i in 0..16 {
+        out[i] = multiples(point)
+        for _ in 0..4 {
+            point = sixteenfold(point)
+        }
+    }
+    out
 }
 
 /// Little-endian.
@@ -115,7 +124,11 @@ pub fn x25519_public(private: [u8]) -> Option<Vec<u8>> {
     if private.len() != 32 {
         return .None
     }
-    .Some(ladder(clamp(words4(private)), NINE))
+    // The same multiple on the curve of Ed25519, where the multiples of the base point are known in advance. A
+    // clamped number is no multiple of ORDER, so the point is not the identity and has a u.
+    let point = times_base(clamp(words4(private)))
+    let below = quiqed.crypto.field25519.invert(quiqed.crypto.field25519.sub(point.z, point.y))
+    .Some(bytes(quiqed.crypto.field25519.to_words(quiqed.crypto.field25519.mul(quiqed.crypto.field25519.add(point.z, point.y), below))))
 }
 
 /// `.None` for keys that do not have 32 bytes, and when the peer sent a point of small order,
@@ -172,45 +185,63 @@ priv fn double(p: Point) -> Point {
     }
 }
 
-/// The sum of the points, each times its scalar.
-priv fn multiply(terms: [Term]) -> Point {
-    let tables: Vec<Point> = Vec.with_capacity(16 * terms.len())
-    for term in terms {
-        let multiple = IDENTITY
-        for _ in 0..16 {
-            tables.push(multiple)
-            multiple = plus(multiple, term.point)
-        }
-    }
-    let out = IDENTITY
-    for k in 0..64u64 {
-        let i = 63 - k
-        for _ in 0..4 {
-            out = double(out)
-        }
-        for n in 0..terms.len() {
-            let digit = terms[n].scalar[i / 16] >> (4 * (i % 16)) & 15
-            // Reads the whole table, since the place that is read could be seen in the cache.
-            let chosen = IDENTITY
-            for j in 0..16u64 {
-                let this = quiqed.crypto.constant_time.is_zero(digit ^ j)
-                let entry = tables[16 * n + j]
-                chosen = .{
-                    x: select(this, entry.x, chosen.x),
-                    y: select(this, entry.y, chosen.y),
-                    z: select(this, entry.z, chosen.z),
-                    t: select(this, entry.t, chosen.t),
-                }
-            }
-            out = plus(out, chosen)
-        }
+/// The point times 16.
+priv fn sixteenfold(point: Point) -> Point {
+    let out = point
+    for _ in 0..4 {
+        out = double(out)
     }
     out
 }
 
+/// 0 to 15 times the point.
+priv fn multiples(point: Point) -> [Point; 16] {
+    let out: [Point; 16] = [IDENTITY; 16]
+    for i in 1..16 {
+        out[i] = plus(out[i - 1], point)
+    }
+    out
+}
+
+/// The multiple that the `i`th 4 bits of the scalar choose.
+priv fn choose(multiples: [Point; 16], scalar: [u64; 4], i: u64) -> Point {
+    let digit = scalar[i / 16] >> (4 * (i % 16)) & 15
+    // Reads the whole table, since the place that is read could be seen in the cache.
+    let chosen = IDENTITY
+    for j in 0..16u64 {
+        let this = quiqed.crypto.constant_time.is_zero(digit ^ j)
+        let entry = multiples[j]
+        chosen = .{
+            x: select(this, entry.x, chosen.x),
+            y: select(this, entry.y, chosen.y),
+            z: select(this, entry.z, chosen.z),
+            t: select(this, entry.t, chosen.t),
+        }
+    }
+    chosen
+}
+
+/// The point times the scalar.
 priv fn times(scalar: [u64; 4], point: Point) -> Point {
-    let terms: [Term; 1] = [.{ scalar, point }]
-    multiply(terms)
+    let multiples = multiples(point)
+    let out = IDENTITY
+    for k in 0..64u64 {
+        out = plus(sixteenfold(out), choose(multiples, scalar, 63 - k))
+    }
+    out
+}
+
+/// The base point times the scalar.
+priv fn times_base(scalar: [u64; 4]) -> Point {
+    let out = IDENTITY
+    // Every table serves the 4 bits at the same place in its 16, so that few steps have to double.
+    for k in 0..4u64 {
+        out = sixteenfold(out)
+        for j in 0..16u64 {
+            out = plus(out, choose(BASE_MULTIPLES[j], scalar, 4 * j + 3 - k))
+        }
+    }
+    out
 }
 
 priv fn encode(p: Point) -> Vec<u8> {
@@ -323,7 +354,7 @@ pub fn ed25519_public(seed: [u8]) -> Option<Vec<u8>> {
     if seed.len() != 32 {
         return .None
     }
-    .Some(encode(times(clamp(words4(sha512(seed).as_slice())), BASE)))
+    .Some(encode(times_base(clamp(words4(sha512(seed).as_slice())))))
 }
 
 /// Computes the public key again: signing with a wrong one would give away the private key.
@@ -333,9 +364,9 @@ pub fn ed25519_sign(seed: [u8], message: [u8]) -> Option<Vec<u8>> {
     }
     let secret = sha512(seed)
     let scalar = clamp(words4(secret.as_slice()))
-    let public = encode(times(scalar, BASE))
+    let public = encode(times_base(scalar))
     let nonce = challenge(secret.as_slice()[32..], message, b"")
-    let out = encode(times(nonce, BASE))
+    let out = encode(times_base(nonce))
     let k = challenge(out, public, message)
     for byte in bytes(multiply_add(k, scalar, nonce)) {
         out.push(byte)
@@ -360,6 +391,5 @@ pub fn ed25519_verify(public: [u8], message: [u8], signature: [u8]) -> bool {
         t: quiqed.crypto.field25519.sub(ZERO, a.t),
     }
     let k = challenge(signature[..32], public, message)
-    let terms: [Term; 2] = [.{ scalar, point: BASE }, .{ scalar: k, point: negative }]
-    encode(multiply(terms)).view_of() == signature[..32]
+    encode(plus(times_base(scalar), times(k, negative))).view_of() == signature[..32]
 }

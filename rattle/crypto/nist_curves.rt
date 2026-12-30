@@ -2,6 +2,8 @@
 //!
 //! Private keys, nonces and all that is computed from them are secret, and the time does not
 //! depend on them. Numbers are big-endian bytes, public keys 04 || x || y.
+use std::sync::OnceLock;
+
 use super::constant_time::is_zero;
 use super::montgomery::{from_bytes, minus, to_bytes, Modulus};
 
@@ -31,12 +33,14 @@ struct Group<const N: usize> {
     p: Modulus<N>,
     order: Modulus<N>,
     b: [u64; N],
-    base: Point<N>,
+    /// The first 16 multiples of the base point, of 2^32 times it, and so on up to the length of a number.
+    base: Vec<[Point<N>; 16]>,
     len: usize,
 }
 
-fn p256() -> Option<Group<4>> {
-    Group::new(
+fn p256() -> Option<&'static Group<4>> {
+    static P256: OnceLock<Option<Group<4>>> = OnceLock::new();
+    P256.get_or_init(|| Group::new(
         [
             0xffffffffffffffff, 0x00000000ffffffff, 0x0000000000000000, 0xffffffff00000001,
         ],
@@ -52,11 +56,12 @@ fn p256() -> Option<Group<4>> {
         [
             0xcbb6406837bf51f5, 0x2bce33576b315ece, 0x8ee7eb4a7c0f9e16, 0x4fe342e2fe1a7f9b,
         ],
-    )
+    )).as_ref()
 }
 
-fn p384() -> Option<Group<6>> {
-    Group::new(
+fn p384() -> Option<&'static Group<6>> {
+    static P384: OnceLock<Option<Group<6>>> = OnceLock::new();
+    P384.get_or_init(|| Group::new(
         [
             0x00000000ffffffff, 0xffffffff00000000, 0xfffffffffffffffe, 0xffffffffffffffff,
             0xffffffffffffffff, 0xffffffffffffffff,
@@ -77,11 +82,12 @@ fn p384() -> Option<Group<6>> {
             0x7a431d7c90ea0e5f, 0x0a60b1ce1d7e819d, 0xe9da3113b5f0b8c0, 0xf8f41dbd289a147c,
             0x5d9e98bf9292dc29, 0x3617de4a96262c6f,
         ],
-    )
+    )).as_ref()
 }
 
-fn p521() -> Option<Group<9>> {
-    Group::new(
+fn p521() -> Option<&'static Group<9>> {
+    static P521: OnceLock<Option<Group<9>>> = OnceLock::new();
+    P521.get_or_init(|| Group::new(
         [
             0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff,
             0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff,
@@ -107,7 +113,7 @@ fn p521() -> Option<Group<9>> {
             0x17afbd17273e662c, 0x98f54449579b4468, 0x5c8a5fb42c7d1bd9, 0x39296a789a3bc004,
             0x0000000000000118,
         ],
-    )
+    )).as_ref()
 }
 
 fn any<const N: usize>(x: &[u64; N]) -> u64 {
@@ -121,9 +127,16 @@ fn any<const N: usize>(x: &[u64; N]) -> u64 {
 impl<const N: usize> Group<N> {
     fn new(p: [u64; N], order: [u64; N], b: [u64; N], x: [u64; N], y: [u64; N]) -> Option<Group<N>> {
         let p = Modulus::new(p)?;
-        let base = [p.enter(&x), p.enter(&y), p.one];
+        let mut point = [p.enter(&x), p.enter(&y), p.one];
         let len = (p.bits + 7) / 8;
-        Some(Group { order: Modulus::new(order)?, b: p.enter(&b), base, len, p })
+        let mut out = Group { order: Modulus::new(order)?, b: p.enter(&b), base: Vec::new(), len, p };
+        for _ in 0..len.div_ceil(4) {
+            out.base.push(out.multiples(&point));
+            for _ in 0..8 {
+                point = out.sixteenfold(&point);
+            }
+        }
+        Some(out)
     }
 
     fn triple(&self, a: &[u64; N]) -> [u64; N] {
@@ -151,35 +164,80 @@ impl<const N: usize> Group<N> {
         ]
     }
 
-    /// The sum of the points, each times its number.
-    fn multiply(&self, terms: &[([u64; N], Point<N>)]) -> Point<N> {
-        let identity = [[0; N], self.p.one, [0; N]];
-        let mut tables = Vec::new();
-        for (_, point) in terms {
-            let mut table = [identity; 16];
-            for i in 1..16 {
-                table[i] = self.plus(&table[i - 1], point);
-            }
-            tables.push(table);
+    /// The point times 16.
+    fn sixteenfold(&self, [x, y, z]: &Point<N>) -> Point<N> {
+        let p = &self.p;
+        // Doubling costs less while x = X / Z^2 and y = Y / Z^3 (dbl-2001-b of the Explicit-Formulas Database). It is
+        // right for all points of these curves, since none is its own negative. The identity has Z = 0 and keeps it.
+        let (mut x, mut y, mut z) = (p.mul(x, z), p.mul(y, &p.mul(z, z)), *z);
+        for _ in 0..4 {
+            let (zz, yy) = (p.mul(&z, &z), p.mul(&y, &y));
+            let xyy = p.mul(&x, &yy);
+            let slope = self.triple(&p.mul(&p.sub(&x, &zz), &p.add(&x, &zz)));
+            let xyy2 = p.add(&xyy, &xyy);
+            let xyy4 = p.add(&xyy2, &xyy2);
+            x = p.sub(&p.mul(&slope, &slope), &p.add(&xyy4, &xyy4));
+            let yz = p.add(&y, &z);
+            z = p.sub(&p.mul(&yz, &yz), &p.add(&yy, &zz));
+            let yy2 = p.add(&yy, &yy);
+            let yyyy4 = p.mul(&yy2, &yy2);
+            y = p.sub(&p.mul(&slope, &p.sub(&xyy4, &x)), &p.add(&yyyy4, &yyyy4));
         }
-        let mut out = identity;
-        for i in (0..2 * self.len).rev() {
-            for _ in 0..4 {
-                out = self.plus(&out, &out);
-            }
-            for n in 0..terms.len() {
-                let digit = terms[n].0[i / 16] >> (4 * (i % 16)) & 15;
-                // Reads the whole table, since the place that is read could be seen in the cache.
-                let mut chosen = [[0; N]; 3];
-                for k in 0..16 {
-                    let this = is_zero(digit ^ k as u64);
-                    for c in 0..3 {
-                        for j in 0..N {
-                            chosen[c][j] |= this & tables[n][k][c][j];
-                        }
-                    }
+        // `plus` needs a Y other than 0 for the identity.
+        let identity = is_zero(any(&z));
+        for j in 0..N {
+            y[j] |= identity & p.one[j];
+        }
+        [p.mul(&x, &z), y, p.mul(&z, &p.mul(&z, &z))]
+    }
+
+    fn identity(&self) -> Point<N> {
+        [[0; N], self.p.one, [0; N]]
+    }
+
+    /// 0 to 15 times the point.
+    fn multiples(&self, point: &Point<N>) -> [Point<N>; 16] {
+        let mut out = [self.identity(); 16];
+        for i in 1..16 {
+            out[i] = self.plus(&out[i - 1], point);
+        }
+        out
+    }
+
+    /// The multiple that the `i`th 4 bits of the number choose.
+    fn choose(multiples: &[Point<N>; 16], number: &[u64; N], i: usize) -> Point<N> {
+        let digit = number[i / 16] >> (4 * (i % 16)) & 15;
+        // Reads the whole table, since the place that is read could be seen in the cache.
+        let mut chosen = [[0; N]; 3];
+        for k in 0..16 {
+            let this = is_zero(digit ^ k as u64);
+            for c in 0..3 {
+                for j in 0..N {
+                    chosen[c][j] |= this & multiples[k][c][j];
                 }
-                out = self.plus(&out, &chosen);
+            }
+        }
+        chosen
+    }
+
+    /// The point times the number.
+    fn multiply(&self, number: &[u64; N], point: &Point<N>) -> Point<N> {
+        let multiples = self.multiples(point);
+        let mut out = self.identity();
+        for i in (0..2 * self.len).rev() {
+            out = self.plus(&self.sixteenfold(&out), &Self::choose(&multiples, number, i));
+        }
+        out
+    }
+
+    /// The base point times the number.
+    fn multiply_base(&self, number: &[u64; N]) -> Point<N> {
+        let mut out = self.identity();
+        // Every table serves the 4 bits at the same place in its 32, so that few steps have to double.
+        for i in (0..8).rev() {
+            out = self.sixteenfold(&out);
+            for j in 0..self.base.len() {
+                out = self.plus(&out, &Self::choose(&self.base[j], number, 8 * j + i));
             }
         }
         out
@@ -233,7 +291,7 @@ impl<const N: usize> Group<N> {
     }
 
     fn public(&self, private: &[u8]) -> Option<Vec<u8>> {
-        let (x, y) = self.affine(&self.multiply(&[(self.scalar(private)?, self.base)]));
+        let (x, y) = self.affine(&self.multiply_base(&self.scalar(private)?));
         let mut out = vec![4];
         out.extend_from_slice(&to_bytes(&x, self.len));
         out.extend_from_slice(&to_bytes(&y, self.len));
@@ -241,7 +299,7 @@ impl<const N: usize> Group<N> {
     }
 
     fn ecdh(&self, private: &[u8], peer: &[u8]) -> Option<Vec<u8>> {
-        let shared = self.multiply(&[(self.scalar(private)?, self.point(peer)?)]);
+        let shared = self.multiply(&self.scalar(private)?, &self.point(peer)?);
         Some(to_bytes(&self.affine(&shared).0, self.len))
     }
 
@@ -249,7 +307,7 @@ impl<const N: usize> Group<N> {
         let n = &self.order;
         let private = self.scalar(private)?;
         let nonce = self.scalar(nonce)?;
-        let r = self.reduce(&self.affine(&self.multiply(&[(nonce, self.base)])).0);
+        let r = self.reduce(&self.affine(&self.multiply_base(&nonce)).0);
         // One factor of each product is times R, so the results are plain numbers.
         let sum = n.add(&self.digest(digest), &n.mul(&n.enter(&r), &private));
         let s = n.mul(&n.invert(&n.enter(&nonce)), &sum);
@@ -269,7 +327,7 @@ impl<const N: usize> Group<N> {
         let u = n.mul(&inverse, &self.digest(digest));
         let v = n.mul(&inverse, &r);
         // The identity gives x = 0, which is no valid r.
-        let sum = self.multiply(&[(u, self.base), (v, public)]);
+        let sum = self.plus(&self.multiply_base(&u), &self.multiply(&v, &public));
         Some(self.reduce(&self.affine(&sum).0) == r)
     }
 }

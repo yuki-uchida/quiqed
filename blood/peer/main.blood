@@ -8,8 +8,6 @@ const ALPN: str = "hq-interop"
 const PERIOD: u64 = 251
 const CHUNK: u64 = 65536
 const CID_LEN: u64 = 8
-// Random bytes that a connection has at hand.
-const STOCK: u64 = 16384
 // How often the server looks whether its input has ended, in microseconds.
 const INPUT_CHECK: u64 = 50_000
 
@@ -25,19 +23,26 @@ priv enum EarlyData {
     Refuse
 }
 
-// Random bytes of the operating system (std.sys.Random), drawn ahead: the traits of TLS and of the
-// engine have no `needs`, so nothing can ask the system from inside a connection. Every turn of the
-// program stocks each connection again, long before it runs out.
-priv struct Stock {
-    bytes: Vec<u8>
+// Random bytes for one connection, computed from a key of the operating system (std.sys.Random): the traits of TLS and
+// of the engine have no `needs`, so nothing can ask the system from inside a connection. A stock drawn ahead could run
+// out, and macOS gives only 256 bytes with each system call. Every block of ChaCha20 gives the next key and then up to
+// 32 bytes, so what was given out before cannot be computed from the key that is left.
+priv struct Generator {
+    key: [u8; 32]
 }
 
-impl quiqed.tls.signature.Random for Stock {
-    fn fill(mut s: Stock, mut out: [u8]) {
-        // Without random bytes nothing may be sent.
-        assert s.bytes.len() >= out.len()
-        for i in 0..out.len() {
-            out[i] = s.bytes.pop() ?? 0
+impl quiqed.tls.signature.Random for Generator {
+    fn fill(mut g: Generator, mut out: [u8]) {
+        let at: u64 = 0
+        while at < out.len() {
+            let block = quiqed.crypto.chacha.block(g.key, 0, [0u8; 12])
+            for i in 0..32u64 {
+                g.key[i] = block[i]
+                if at + i < out.len() {
+                    out[at + i] = block[32 + i]
+                }
+            }
+            at += 32
         }
     }
 }
@@ -55,18 +60,6 @@ priv fn random_key() -> [u8; 32] needs { std.sys.Random } fails { Failure } {
     let key = [0u8; 32]
     for i: u64 in 0..32 { key[i] = bytes[i] }
     key
-}
-
-// Stocks a connection again once half of its random bytes are gone.
-priv fn restock(
-    mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Stock>>,
-) needs { std.sys.Random } fails { Failure } {
-    let used: u64 = 0
-    c.tls.with_source { (mut s: Stock) -> () => used = STOCK - s.bytes.len() }
-    if used > STOCK / 2 {
-        let drawn = random_bytes(used)?
-        c.tls.with_source { (mut s: Stock) -> () => s.bytes.push_bytes(drawn.view_of()) }
-    }
 }
 
 priv fn config(paths: u64) -> quiqed.engine.connection.Config {
@@ -117,7 +110,7 @@ priv struct Answer {
 // Reads the request and writes as much of the answer as the stream takes.
 priv fn Answer.go_on(
     mut a: Answer,
-    mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Stock>>,
+    mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Generator>>,
     data: [u8],
     mut buf: Vec<u8>,
 ) {
@@ -195,7 +188,7 @@ priv fn server(listen: str, certificates: str, key: str, paths: u64, retry: bool
         tickets: .None,
     }
     let ticket_key = random_key()?
-    let endpoint: quiqed.net.endpoint.Endpoint<quiqed.tls.session.Tls<Stock>> =
+    let endpoint: quiqed.net.endpoint.Endpoint<quiqed.tls.session.Tls<Generator>> =
         quiqed.net.endpoint.Endpoint.new(.Some(config(paths)))
     if retry {
         endpoint.token_key = .Some(random_key()?)
@@ -231,7 +224,7 @@ priv fn server(listen: str, certificates: str, key: str, paths: u64, retry: bool
             while driver.endpoint.incoming(random_bytes(CID_LEN)?) is .Some(first) {
                 // Without a key the attempt comes back at once.
                 let .Some(attempt) = driver.endpoint.retry(move first, driver.now()) else { continue }
-                let random = Stock { bytes: random_bytes(STOCK)? }
+                let random = Generator { key: random_key()? }
                 let ticket_time = started + (std.sys.Clock.now() - began) / 1_000_000
                 tls.tickets = .Some(quiqed.tls.session.Tickets { key: ticket_key, now: ticket_time, early: early_from })
                 let session = quiqed.tls.session.Tls.server(tls, attempt.params.clone(), attempt.original.view_of(), move random)
@@ -245,24 +238,21 @@ priv fn server(listen: str, certificates: str, key: str, paths: u64, retry: bool
                 }
             }
             for handle in connections {
-                let turn = driver.endpoint.connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Stock>>) -> Result<Vec<u64>, Failure> =>
-                    try {
-                        restock(mut c)?
-                        let ids: Vec<u64> = Vec.new()
-                        while c.streams.accept(.Bi) is .Some(id) {
-                            ids.push(id)
-                        }
-                        ids
+                let turn = driver.endpoint.connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Generator>>) -> Vec<u64> =>
+                    let ids: Vec<u64> = Vec.new()
+                    while c.streams.accept(.Bi) is .Some(id) {
+                        ids.push(id)
                     }
+                    ids
                 }
                 let .Some(accepted) = turn else { continue }
-                for stream in accepted? {
+                for stream in accepted {
                     answers.push(Answer { connection: handle, stream, request: std.bytes.Bytes.new(), size: .None, sent: 0, done: false })
                 }
             }
             for a in mut answers {
                 let handle = a.connection
-                let _ = driver.endpoint.connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Stock>>) -> () =>
+                let _ = driver.endpoint.connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Generator>>) -> () =>
                     a.go_on(mut c, data.view_of(), mut buf)
                 }
             }
@@ -302,7 +292,7 @@ priv struct Request {
 
 // Opens the streams that the server allows and reads what has arrived; true once all is there.
 priv fn fetch(
-    mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Stock>>,
+    mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Generator>>,
     request: Request,
     mut fetches: Fetches,
     data: [u8],
@@ -398,7 +388,7 @@ priv fn client(address: str, name: str, root: str, request: Request, locals: [st
         early: request.early != .None,
     }
     let peer = quiqed.net.udp.from_socket(std.sys.SocketAddr.parse(address)?)
-    let endpoint: quiqed.net.endpoint.Endpoint<quiqed.tls.session.Tls<Stock>> =
+    let endpoint: quiqed.net.endpoint.Endpoint<quiqed.tls.session.Tls<Generator>> =
         quiqed.net.endpoint.Endpoint.new(.None)
     let driver = quiqed.net.udp.Driver.new(move endpoint)?
     defer quiqed.net.udp.Driver.close(move driver)
@@ -440,7 +430,7 @@ priv fn client(address: str, name: str, root: str, request: Request, locals: [st
 
 // Gets everything over one new connection and closes it. Gives the last ticket of the server too.
 priv fn download(
-    mut driver: quiqed.net.udp.Driver<quiqed.tls.session.Tls<Stock>>,
+    mut driver: quiqed.net.udp.Driver<quiqed.tls.session.Tls<Generator>>,
     tls: quiqed.tls.session.ClientConfig,
     peer: quiqed.net.endpoint.Address,
     request: Request,
@@ -456,7 +446,7 @@ priv fn download(
 } fails { Failure, std.sys.IoError } {
     let settings = config(1 + locals.len())
     let start = quiqed.net.endpoint.Endpoint.prepare(settings, random_bytes(CID_LEN)?, random_bytes(CID_LEN)?)
-    let random = Stock { bytes: random_bytes(STOCK)? }
+    let random = Generator { key: random_key()? }
     let session = quiqed.tls.session.Tls.client(tls, start.params.clone(), start.original.view_of(), move random)
     let now = driver.now()
     let handle = driver.endpoint.connect(move settings, move start, move session, 0, peer, now)
@@ -467,7 +457,7 @@ priv fn download(
     // Early data goes with the ClientHello, so the requests are written before anything is sent.
     let early = tls.early && tls.session.is_some()
     if early {
-        let written = driver.endpoint.connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Stock>>) -> Result<bool, Failure> =>
+        let written = driver.endpoint.connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Generator>>) -> Result<bool, Failure> =>
             try {
                 if c.tls.early() != .Offered {
                     fail Failure { reason: "the ticket allows no early data" }
@@ -511,7 +501,7 @@ priv fn download(
             }
             paths += 1
         }
-        let fetched = driver.endpoint.connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Stock>>) -> Result<bool, Failure> =>
+        let fetched = driver.endpoint.connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Generator>>) -> Result<bool, Failure> =>
             try {
                 if tls.session.is_some() && !c.tls.resumed() {
                     fail Failure { reason: "the server did not resume" }
@@ -522,14 +512,13 @@ priv fn download(
                 if early && request.early == .Refuse && c.tls.early() != .Refused {
                     fail Failure { reason: "the server did not refuse the early data" }
                 }
-                restock(mut c)?
                 fetch(mut c, request, mut fetches, data, mut buf)?
             }
         }
         if fetched is .Some(result) && result? {
             let now = driver.now()
             let last: Option<quiqed.tls.session.Session> = .None
-            let _ = driver.endpoint.connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Stock>>) -> () =>
+            let _ = driver.endpoint.connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.tls.session.Tls<Generator>>) -> () =>
                 while c.tls.session() is .Some(session) {
                     last = .Some(session)
                 }

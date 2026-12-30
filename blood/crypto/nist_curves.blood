@@ -38,13 +38,11 @@ priv struct Point {
     z: [u64; 6]
 }
 
-priv struct Term {
-    number: [u64; 6]
-    point: Point
-}
+const ZERO: Point = .{ x: [0, 0, 0, 0, 0, 0], y: [0, 0, 0, 0, 0, 0], z: [0, 0, 0, 0, 0, 0] }
 
 /// The points of y^2 = x^3 - 3 x + b modulo a prime p. Their number is a prime, too.
 priv struct Group {
+    curve: Curve
     p: quiqed.crypto.montgomery.Modulus
     order: quiqed.crypto.montgomery.Modulus
     b: [u64; 6]
@@ -122,10 +120,27 @@ priv fn group(curve: Curve) -> Option<Group> {
     let limbs = curve.len() / 8
     let p = quiqed.crypto.montgomery.Modulus.new(p[..limbs])?
     let order = quiqed.crypto.montgomery.Modulus.new(order[..limbs])?
-    let one: [u64; 6] = [1, 0, 0, 0, 0, 0]
-    let base = Point { x: enter(p, x), y: enter(p, y), z: enter(p, one) }
+    let base = Point { x: enter(p, x), y: enter(p, y), z: enter(p, [1, 0, 0, 0, 0, 0]) }
     let b = enter(p, b)
-    .Some(.{ p, order, b, base, len: curve.len() })
+    .Some(.{ curve, p, order, b, base, len: curve.len() })
+}
+
+// The first 16 multiples of the base point of P-256, of 2^32 times it, and so on up to the length of a number. The
+// compiler computes them. Those of P-384 are more than it can compute for one constant (64 MiB of memory).
+const P256_BASE: [[Point; 16]; 8] = base_multiples()
+
+priv fn base_multiples() -> [[Point; 16]; 8] {
+    let out: [[Point; 16]; 8] = [[ZERO; 16]; 8]
+    if group(.P256) is .Some(g) {
+        let point = g.base
+        for i in 0..8 {
+            out[i] = g.multiples(point)
+            for _ in 0..8 {
+                point = g.sixteenfold(point)
+            }
+        }
+    }
+    out
 }
 
 /// Algorithm 4 of Renes, Costello and Batina (https://eprint.iacr.org/2015/1060). It is right
@@ -152,54 +167,90 @@ priv fn Group.plus(g: Group, l: Point, r: Point) -> Point {
     }
 }
 
-priv fn pick(mask: u64, a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
-    let out: [u64; 6] = [0; 6]
+/// The point times 16.
+priv fn Group.sixteenfold(g: Group, point: Point) -> Point {
+    let p: view quiqed.crypto.montgomery.Modulus = g.p
+    // Doubling costs less while x = X / Z^2 and y = Y / Z^3 (dbl-2001-b of the Explicit-Formulas Database). It is
+    // right for all points of these curves, since none is its own negative. The identity has Z = 0 and keeps it.
+    let x = mul(p, point.x, point.z)
+    let y = mul(p, point.y, mul(p, point.z, point.z))
+    let z = point.z
+    for _ in 0..4 {
+        let zz = mul(p, z, z)
+        let yy = mul(p, y, y)
+        let xyy = mul(p, x, yy)
+        let slope = triple(p, mul(p, sub(p, x, zz), add(p, x, zz)))
+        let xyy2 = add(p, xyy, xyy)
+        let xyy4 = add(p, xyy2, xyy2)
+        x = sub(p, mul(p, slope, slope), add(p, xyy4, xyy4))
+        let yz = add(p, y, z)
+        z = sub(p, mul(p, yz, yz), add(p, yy, zz))
+        let yy2 = add(p, yy, yy)
+        let yyyy4 = mul(p, yy2, yy2)
+        y = sub(p, mul(p, slope, sub(p, xyy4, x)), add(p, yyyy4, yyyy4))
+    }
+    // `plus` needs a Y other than 0 for the identity.
+    let identity = zero(z)
     for i in 0..6 {
-        out[i] = quiqed.crypto.constant_time.select(mask, a[i], b[i])
+        y[i] |= identity & g.base.z[i]
+    }
+    .{ x: mul(p, x, z), y, z: mul(p, z, mul(p, z, z)) }
+}
+
+priv fn Group.identity(g: Group) -> Point {
+    .{ x: ZERO.x, y: g.base.z, z: ZERO.z }
+}
+
+/// 0 to 15 times the point.
+priv fn Group.multiples(g: Group, point: Point) -> [Point; 16] {
+    let out: [Point; 16] = [g.identity(); 16]
+    for i in 1..16 {
+        out[i] = g.plus(out[i - 1], point)
     }
     out
 }
 
-/// The sum of the points, each times its number.
-priv fn Group.multiply(g: Group, terms: [Term]) -> Point {
-    let zeros: [u64; 6] = [0; 6]
-    let identity = Point { x: zeros, y: enter(g.p, [1, 0, 0, 0, 0, 0]), z: zeros }
-    let tables: Vec<Point> = Vec.with_capacity(16 * terms.len())
-    for term in terms {
-        let multiple = identity
-        for _ in 0..16 {
-            tables.push(multiple)
-            multiple = g.plus(multiple, term.point)
+/// The multiple that the `i`th 4 bits of the number choose.
+priv fn choose(multiples: [Point; 16], number: [u64; 6], i: u64) -> Point {
+    let digit = number[i / 16] >> (4 * (i % 16)) & 15
+    // Reads the whole table, since the place that is read could be seen in the cache.
+    let chosen = ZERO
+    for k in 0..16u64 {
+        let this = quiqed.crypto.constant_time.is_zero(digit ^ k)
+        for j in 0..6 {
+            chosen.x[j] |= this & multiples[k].x[j]
+            chosen.y[j] |= this & multiples[k].y[j]
+            chosen.z[j] |= this & multiples[k].z[j]
         }
     }
-    let out = identity
-    for k in 0..2 * g.len {
-        let i = 2 * g.len - 1 - k
-        for _ in 0..4 {
-            out = g.plus(out, out)
-        }
-        for n in 0..terms.len() {
-            let digit = terms[n].number[i / 16] >> (4 * (i % 16)) & 15
-            // Reads the whole table, since the place that is read could be seen in the cache.
-            let chosen = identity
-            for j in 0..16u64 {
-                let this = quiqed.crypto.constant_time.is_zero(digit ^ j)
-                let entry = tables[16 * n + j]
-                chosen = .{
-                    x: pick(this, entry.x, chosen.x),
-                    y: pick(this, entry.y, chosen.y),
-                    z: pick(this, entry.z, chosen.z),
-                }
-            }
-            out = g.plus(out, chosen)
-        }
-    }
-    out
+    chosen
 }
 
+/// The point times the number.
 priv fn Group.times(g: Group, number: [u64; 6], point: Point) -> Point {
-    let terms: [Term; 1] = [.{ number, point }]
-    g.multiply(terms)
+    let multiples = g.multiples(point)
+    let out = g.identity()
+    for k in 0..2 * g.len {
+        out = g.plus(g.sixteenfold(out), choose(multiples, number, 2 * g.len - 1 - k))
+    }
+    out
+}
+
+/// The base point times the number.
+priv fn Group.times_base(g: Group, number: [u64; 6]) -> Point {
+    if g.curve != .P256 {
+        return g.times(number, g.base)
+    }
+    let out = g.identity()
+    // Every table serves the 4 bits at the same place in its 32, so that few steps have to double.
+    for k in 0..8u64 {
+        let i = 7 - k
+        out = g.sixteenfold(out)
+        for j in 0..8 {
+            out = g.plus(out, choose(P256_BASE[j], number, 8 * j + i))
+        }
+    }
+    out
 }
 
 /// x and y.
@@ -223,12 +274,11 @@ priv fn Group.point(g: Group, public: [u8]) -> Option<Point> {
     }
     let x = enter(g.p, x)
     let y = enter(g.p, y)
-    let one = enter(g.p, [1, 0, 0, 0, 0, 0])
-    let right = add(g.p, mul(g.p, x, sub(g.p, mul(g.p, x, x), triple(g.p, one))), g.b)
+    let right = add(g.p, mul(g.p, x, sub(g.p, mul(g.p, x, x), triple(g.p, g.base.z))), g.b)
     if mul(g.p, y, y) != right {
         return .None
     }
-    .Some(.{ x, y, z: one })
+    .Some(.{ x, y, z: g.base.z })
 }
 
 /// A number from 1 to `order - 1`, and `.None` for all others. Only that may show.
@@ -265,7 +315,7 @@ priv fn Group.bytes(g: Group, x: [u64; 6]) -> Vec<u8> {
 /// `.None` when the private key is not a number from 1 to the order of the curve - 1.
 pub fn public(curve: Curve, private: [u8]) -> Option<Vec<u8>> {
     let g = group(curve)?
-    let (x, y) = g.affine(g.times(g.scalar(private)?, g.base))
+    let (x, y) = g.affine(g.times_base(g.scalar(private)?))
     let out: Vec<u8> = [4]
     for byte in g.bytes(x) {
         out.push(byte)
@@ -295,7 +345,7 @@ pub fn ecdsa_sign(curve: Curve, private: [u8], digest: [u8], nonce: [u8]) -> Opt
     let g = group(curve)?
     let private = g.scalar(private)?
     let nonce = g.scalar(nonce)?
-    let (x, _) = g.affine(g.times(nonce, g.base))
+    let (x, _) = g.affine(g.times_base(nonce))
     let r = g.reduce(x)
     // One factor of each product is times R, so the results are plain numbers.
     let sum = add(g.order, g.digest(digest), mul(g.order, enter(g.order, r), private))
@@ -319,7 +369,6 @@ pub fn ecdsa_verify(curve: Curve, public: [u8], digest: [u8], r: [u8], s: [u8]) 
     let u = mul(g.order, inverse, g.digest(digest))
     let v = mul(g.order, inverse, r)
     // The identity gives x = 0, which is no valid r.
-    let terms: [Term; 2] = [.{ number: u, point: g.base }, .{ number: v, point: key }]
-    let (x, _) = g.affine(g.multiply(terms))
+    let (x, _) = g.affine(g.plus(g.times_base(u), g.times(v, key)))
     g.reduce(x) == r
 }
