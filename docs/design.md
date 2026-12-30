@@ -279,7 +279,7 @@ These are the rules where RFC 9001 and 9002 leave the choice to the implementati
 | `on_acked`, then `on_ack` | For each packet of an ACK, then once for the whole ACK, after the losses that it shows |
 | `on_lost`, `on_congestion` | For each lost packet. A lost question for the datagram size is not reported |
 | `on_persistent` | Persistent congestion (RFC 9002 7.6) |
-| `idle` | Nothing is left to send although window and pacing are open |
+| `idle` | The window is open, but the application gives nothing to send. Data that the peer's flow control holds back does not count as that |
 
 The stamps give the delivery rate of each path (draft-ietf-ccwg-bbr-07 section 4.1), which `PathStats::delivery_rate` shows: the bytes that arrived, over the time that sending or acknowledging them took, whichever is longer. A measurement shorter than the lowest RTT is dropped.
 
