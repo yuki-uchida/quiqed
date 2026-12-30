@@ -19,6 +19,8 @@ OWN = ["rattle", "blood"]
 # The logs of the computers on which the libraries are developed, by system. The first one is what the README shows.
 LOGS = {"Windows": BENCH / "log.jsonl", "macOS": BENCH / "mac.jsonl"}
 RELEASES = {"Windows": BENCH / "releases.jsonl", "macOS": BENCH / "mac-releases.jsonl"}
+# The most of the computer that others may use during a sample.
+BUSY = 0.3
 # A table stands between two of these, by the log that it is made from.
 MARKS = {"log": ("<!-- bench: python bench/bench.py draw -->", "<!-- /bench -->"),
          "systems": ("<!-- systems: python bench/bench.py draw -->", "<!-- /systems -->"),
@@ -55,12 +57,12 @@ def lightness(run):
 
 
 # What a panel shows: the kind of work and the value of one run. More is always better.
-PANELS = [
-    ("bulk", KINDS["bulk"].speed),
-    ("bulk", lightness),
-    ("requests", KINDS["requests"].speed),
-    ("connections", KINDS["connections"].speed),
-]
+PANELS = {
+    "bulk": ("bulk", KINDS["bulk"].speed),
+    "efficiency": ("bulk", lightness),
+    "requests": ("requests", KINDS["requests"].speed),
+    "connections": ("connections", KINDS["connections"].speed),
+}
 
 
 @dataclass
@@ -148,10 +150,10 @@ def text(x, y, value, style="", anchor="start"):
     return f'<text x="{x:.1f}" y="{y:.1f}" class="{style}" text-anchor="{anchor}">{escape(value)}</text>'
 
 
-def svg(height, title, parts):
-    return "\n".join([f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {height}" width="{WIDTH}" height="{height}" role="img">',
-                      f"<title>{escape(title)}</title>", f"<style>{STYLE}</style>",
-                      f'<rect class="back" width="{WIDTH}" height="{height}"/>', *parts, "</svg>", ""])
+def svg(height, title, parts, width=WIDTH, style=f"<style>{STYLE}</style>"):
+    return "\n".join([f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="img">',
+                      f"<title>{escape(title)}</title>", style,
+                      f'<rect class="back" width="{width}" height="{height}"/>', *parts, "</svg>", ""])
 
 
 def long_as(value):
@@ -180,21 +182,25 @@ def moved(old, new):
     return ""
 
 
+def latest_panel(entry, words, at, left, top):
+    """The speeds of all libraries in the panel with this number."""
+    (kind, value), (title, _, unit) = list(PANELS.values())[at], words.panels[at]
+    parts = [text(left, top, title, "head"), text(left + long_as(title) + 12, top, unit, "soft")]
+    middles = {name: median(values(entry, kind, value, name)) for name in NAMES if values(entry, kind, value, name)}
+    for row, (name, middle) in enumerate(middles.items()):
+        y, long = top + 14 + row * 26, middle / max(middles.values()) * (PANEL - 150)
+        style = name if name in OWN else "other"
+        span = words.span.format(*(shown(end(values(entry, kind, value, name))) for end in (min, max)))
+        parts += [text(left + 64, y + 13, NAMES[name], "", "end"),
+                  bar(left + 72, y, long, style, f"{NAMES[name]} {shown(middle)}{words.about.format(span)} {unit}"),
+                  text(left + 72 + long + 8, y + 13, shown(middle), "soft")]
+    parts.append(f'<line class="axis" x1="{left + 72}" x2="{left + 72}" y1="{top + 10}" y2="{top + 14 + len(middles) * 26 - 6}"/>')
+    return parts
+
+
 def latest_chart(entry, words):
-    parts = []
-    for at, ((kind, value), (title, _, unit)) in enumerate(zip(PANELS, words.panels)):
-        left, top = 10 + at % 2 * (PANEL + GAP - 20), 28 + at // 2 * 180
-        parts += [text(left, top, title, "head"), text(left + long_as(title) + 12, top, unit, "soft")]
-        middles = {name: median(values(entry, kind, value, name)) for name in NAMES if values(entry, kind, value, name)}
-        for row, (name, middle) in enumerate(middles.items()):
-            y, long = top + 14 + row * 26, middle / max(middles.values()) * (PANEL - 150)
-            style = name if name in OWN else "other"
-            span = words.span.format(*(shown(end(values(entry, kind, value, name))) for end in (min, max)))
-            parts += [text(left + 64, y + 13, NAMES[name], "", "end"),
-                      bar(left + 72, y, long, style, f"{NAMES[name]} {shown(middle)}{words.about.format(span)} {unit}"),
-                      text(left + 72 + long + 8, y + 13, shown(middle), "soft")]
-        parts.append(f'<line class="axis" x1="{left + 72}" x2="{left + 72}" y1="{top + 10}" y2="{top + 14 + len(middles) * 26 - 6}"/>')
-    return svg(366, words.latest, parts)
+    return svg(366, words.latest, [part for at in range(len(PANELS))
+                                   for part in latest_panel(entry, words, at, 10 + at % 2 * (PANEL + GAP - 20), 28 + at // 2 * 180)])
 
 
 def beside_quinn(entry, kind, value, name):
@@ -206,7 +212,7 @@ def effects(entry, words):
     """What the change did to the libraries it is about, where the runs before and after do not overlap."""
     names = OWN if entry["library"] == "both" else [entry["library"]]
     found, seen = [], {}
-    for (kind, value), (_, title, _) in zip(PANELS, words.panels):
+    for (kind, value), (_, title, _) in zip(PANELS.values(), words.panels):
         changes = []
         for name in names:
             change = moved(values(entry, kind, value, f"{name} before"), values(entry, kind, value, name))
@@ -226,7 +232,88 @@ def whose(entry, words):
 
 def nice(top):
     """A round step for about four lines up to `top`."""
-    return next(step for step in (10, 20, 25, 50, 100, 200, 250, 500, 1000) if top / step <= 5)
+    return next(step for power in range(-6, 13) for step in (10**power, 2 * 10**power, 2.5 * 10**power, 5 * 10**power) if top / step <= 5)
+
+
+@dataclass
+class Point:
+    # Its place on the horizontal axis.
+    at: int
+    value: float
+    note: str
+    # Not on the line: a change that was taken back.
+    kept: bool = True
+
+
+def lines_panel(left, top, title, ticks, series, unit="%", reference=None, band=0, joined=True, ends=True, closer=False):
+    """The points of each series over the places that `ticks` names. `reference` is a value with a line and a name of its own.
+    With a `band`, what lies less than that from zero is shaded, and the axis goes as far down as up. With `closer`, the axis does not
+    start at zero if all values are in its upper half, so that lines that are close together do not cover each other."""
+    height, wide = 130, PANEL - 90
+    most = max([band * 1.5, *([reference[0]] if reference else []), *(abs(point.value) for found in series.values() for point in found)]) * 1.08 or 1
+    least, step = -most if band else 0, nice(2 * most if band else most)
+    values = [*([reference[0]] if reference else []), *(point.value for found in series.values() for point in found)]
+    if closer and values and min(values) > most / 2:
+        # At least a tenth of the value from bottom to top, or the smallest change would look like a large one.
+        span = max(max(values) - min(values), most / 10)
+        step = nice(span)
+        least, most = (max(values) - span) // step * step, max(values) + span * 0.08
+
+    def x(i):
+        return left + 14 + (i / max(1, len(ticks) - 1)) * (wide - 28)
+
+    def y(value):
+        return top + height - (value - least) / (most - least) * height
+
+    parts = [text(left - 40, top - 14, title, "head")]
+    if band:
+        parts.append(f'<rect class="band" x="{left}" y="{y(band):.1f}" width="{wide}" height="{y(-band) - y(band):.1f}"/>')
+    for line in range(round(least / step) if closer else int(least / step), int(most / step) + 1):
+        at = y(line * step)
+        parts += [f'<line class="{"axis" if line == 0 else "grid"}" x1="{left}" x2="{left + wide}" y1="{at:.1f}" y2="{at:.1f}"/>',
+                  text(left - 6, at + 4, f"{line * step:{'+' if band and line else ''}.10g}{unit}", "soft", "end")]
+    # Where names stand on the right.
+    taken = []
+    if reference:
+        at = y(reference[0])
+        parts += [f'<line class="reference" x1="{left}" x2="{left + wide}" y1="{at:.1f}" y2="{at:.1f}"/>',
+                  text(left + wide + 6, at + 4, reference[1], "soft")]
+        taken.append(at + 4)
+    for i in range(0, len(ticks), 1 + len(ticks) // min(16, int(wide / (max(map(long_as, ticks)) + 4)))):
+        parts.append(text(x(i), top + height + 17, ticks[i], "soft", "middle"))
+    last = []
+    for name, found in series.items():
+        kept = [point for point in found if point.kept]
+        if joined and len(kept) > 1:
+            parts.append(f'<polyline class="line {name}" points="{" ".join(f"{x(point.at):.1f},{y(point.value):.1f}" for point in kept)}"/>')
+        for point in found:
+            if not point.note:
+                continue
+            style = f'class="{name} ring" r="5"' if point.kept else f'class="open {name}" r="4"'
+            parts.append(f'<circle {style} cx="{x(point.at):.1f}" cy="{y(point.value):.1f}"><title>{escape(point.note)}</title></circle>')
+        if kept and ends:
+            last.append([y(kept[-1].value) + 4, f"{kept[-1].value:.0f}{unit}", name])
+    # The last values stand beside their points. Where these are close to the line of the reference or to each other,
+    # they move away from the line, the nearest one first.
+    for at_y, label, name in sorted(last, key=lambda end: abs(end[0] - taken[0]) if reference else end[0]):
+        away = 1 if not reference or at_y >= taken[0] else -1
+        while any(abs(at_y - other) < 14 for other in taken):
+            at_y += away
+        taken.append(at_y)
+        parts += [f'<circle class="{name}" cx="{left + wide + 10}" cy="{at_y - 4:.1f}" r="4"/>', text(left + wide + 18, at_y, label)]
+    return parts
+
+
+def history_panel(entries, words, at, left, top):
+    """Rattle and Blood beside Quinn over the entries of a log, in the panel with this number."""
+    (kind, value), (title, *_) = list(PANELS.values())[at], words.panels[at]
+    series = {name: [] for name in OWN}
+    for name, points in series.items():
+        for i, entry in enumerate(entries):
+            ratio = beside_quinn(entry, kind, value, name)
+            if ratio is not None and (entry["kept"] or entry["library"] in (name, "both")):
+                points.append(Point(i, ratio, f"{i + 1}. {entry[words.change]}: {NAMES[name]} {ratio:.0f}%", entry["kept"]))
+    return lines_panel(left, top, title, [str(i + 1) for i in range(len(entries))], series, reference=(100, "Quinn"))
 
 
 LISTED = 14
@@ -258,50 +345,8 @@ def history_chart(entries, words):
     for x, name in (570, "rattle"), (650, "blood"):
         parts += [f'<circle class="{name}" cx="{x}" cy="20" r="5"/>', text(x + 10, 24, NAMES[name])]
     parts += ['<circle class="open" cx="730" cy="20" r="4"/>', text(740, 24, words.taken_back, "soft")]
-    height, wide = 130, PANEL - 90
-    for at, ((kind, value), (title, *_)) in enumerate(zip(PANELS, words.panels)):
-        left, top = 50 + at % 2 * (PANEL + GAP - 30), 74 + at // 2 * 205
-        points = {name: [(i, beside_quinn(entry, kind, value, name), entry) for i, entry in enumerate(entries)] for name in OWN}
-        points = {name: [point for point in found if point[1] is not None] for name, found in points.items()}
-        most = max([100, *(ratio for found in points.values() for _, ratio, _ in found)]) * 1.08
-        step = nice(most)
-
-        def x(i):
-            return left + 14 + (i / max(1, len(entries) - 1)) * (wide - 28)
-
-        def y(ratio):
-            return top + height - ratio / most * height
-
-        parts.append(text(left - 40, top - 14, title, "head"))
-        for line in range(0, int(most) + 1, step):
-            parts += [f'<line class="{"axis" if line == 0 else "grid"}" x1="{left}" x2="{left + wide}" y1="{y(line):.1f}" y2="{y(line):.1f}"/>',
-                      text(left - 6, y(line) + 4, f"{line}%", "soft", "end")]
-        parts += [f'<line class="reference" x1="{left}" x2="{left + wide}" y1="{y(100):.1f}" y2="{y(100):.1f}"/>',
-                  text(left + wide + 6, y(100) + 4, "Quinn", "soft")]
-        for i in range(0, len(entries), 1 + len(entries) // 16):
-            parts.append(text(x(i), top + height + 17, str(i + 1), "soft", "middle"))
-        ends = []
-        for name, found in points.items():
-            kept = [(i, ratio) for i, ratio, entry in found if entry["kept"]]
-            if len(kept) > 1:
-                parts.append(f'<polyline class="line {name}" points="{" ".join(f"{x(i):.1f},{y(ratio):.1f}" for i, ratio in kept)}"/>')
-            for i, ratio, entry in found:
-                if not entry["kept"] and entry["library"] not in (name, "both"):
-                    continue
-                note = f"<title>{i + 1}. {escape(entry[words.change])}: {NAMES[name]} {ratio:.0f}%</title>"
-                style = f'class="{name} ring" r="5"' if entry["kept"] else f'class="open {name}" r="4"'
-                parts.append(f'<circle {style} cx="{x(i):.1f}" cy="{y(ratio):.1f}">{note}</circle>')
-            if kept:
-                ends.append([y(kept[-1][1]) + 4, f"{kept[-1][1]:.0f}%", name])
-        # The last values stand beside their points. Where these are close to Quinn's line or to each other, they move
-        # away from the line, the nearest one first.
-        taken = [y(100) + 4]
-        for at_y, label, name in sorted(ends, key=lambda end: abs(end[0] - taken[0])):
-            away = 1 if at_y >= taken[0] else -1
-            while any(abs(at_y - other) < 14 for other in taken):
-                at_y += away
-            taken.append(at_y)
-            parts += [f'<circle class="{name}" cx="{left + wide + 10}" cy="{at_y - 4:.1f}" r="4"/>', text(left + wide + 18, at_y, label)]
+    for at in range(len(PANELS)):
+        parts += history_panel(entries, words, at, 50 + at % 2 * (PANEL + GAP - 30), 74 + at // 2 * 205)
     top = 74 + 2 * 205 - 12
     first = max(0, len(entries) - LISTED)
     parts.append(text(10, top, words.newest.format(LISTED) if first else words.changes, "head"))
@@ -323,41 +368,49 @@ def in_order(entry):
     return out
 
 
-def releases_chart(entry, words):
+def releases_height(entry):
+    return 60 + len(entry["dates"]) * 22 + len({name.split()[0] for name in entry["dates"]}) * 28
+
+
+def releases_panel(entry, words, at, left, top):
+    """The speeds of all releases in the panel with this number."""
+    (kind, value), (title, _, unit) = list(PANELS.values())[at], words.panels[at]
     known = in_order(entry)
-    libraries = list(dict.fromkeys(library for library, *_ in known))
-    high = 60 + len(known) * 22 + len(libraries) * 28
-    parts = []
-    for at, ((kind, value), (title, _, unit)) in enumerate(zip(PANELS, words.panels)):
-        left, top = 10 + at % 2 * (PANEL + GAP - 20), 28 + at // 2 * high
-        parts += [text(left, top, title, "head"), text(left + long_as(title) + 12, top, unit, "soft")]
-        most = max(median(values(entry, kind, value, f"{library} {version}")) for library, version, _ in known)
-        y = top + 8
-        for row, (library, version, older) in enumerate(known):
-            if older is None:
-                y += 20 if row == 0 else 28
-                parts.append(text(left, y, NAMES[library]))
-                y += 8
-            found = values(entry, kind, value, f"{library} {version}")
-            middle, change = median(found), moved(values(entry, kind, value, f"{library} {older}"), found)
-            newest = row + 1 == len(known) or known[row + 1][0] != library
-            long = middle / most * (PANEL - 210)
-            note = f"{NAMES[library]} {version}{words.about.format(entry['dates'][f'{library} {version}'])} "
-            note += f"{shown(middle)}{words.about.format(words.span.format(shown(min(found)), shown(max(found))))} {unit}"
-            parts += [text(left + 64, y + 13, version, "soft", "end"), bar(left + 72, y, long, "newest" if newest else "other", note),
-                      text(left + 80 + long, y + 13, shown(middle) + (words.about.format(change) if change else ""), "soft")]
-            y += 22
-    return svg(2 * high, words.releases, parts)
+    parts = [text(left, top, title, "head"), text(left + long_as(title) + 12, top, unit, "soft")]
+    most = max(median(values(entry, kind, value, f"{library} {version}")) for library, version, _ in known)
+    y = top + 8
+    for row, (library, version, older) in enumerate(known):
+        if older is None:
+            y += 20 if row == 0 else 28
+            parts.append(text(left, y, NAMES[library]))
+            y += 8
+        found = values(entry, kind, value, f"{library} {version}")
+        middle, change = median(found), moved(values(entry, kind, value, f"{library} {older}"), found)
+        newest = row + 1 == len(known) or known[row + 1][0] != library
+        long = middle / most * (PANEL - 210)
+        note = f"{NAMES[library]} {version}{words.about.format(entry['dates'][f'{library} {version}'])} "
+        note += f"{shown(middle)}{words.about.format(words.span.format(shown(min(found)), shown(max(found))))} {unit}"
+        parts += [text(left + 64, y + 13, version, "soft", "end"), bar(left + 72, y, long, "newest" if newest else "other", note),
+                  text(left + 80 + long, y + 13, shown(middle) + (words.about.format(change) if change else ""), "soft")]
+        y += 22
+    return parts
+
+
+def releases_chart(entry, words):
+    high = releases_height(entry)
+    return svg(2 * high, words.releases, [part for at in range(len(PANELS))
+                                          for part in releases_panel(entry, words, at, 10 + at % 2 * (PANEL + GAP - 20), 28 + at // 2 * high)])
 
 
 def table(head, rows, numbers):
+    """A table in Markdown. `numbers` are the columns that stand on the right."""
     line = "|" + "|".join("---:" if at in numbers else "---" for at in range(len(head))) + "|"
-    return "\n".join(["| " + " | ".join(head) + " |", line, *("| " + " | ".join(row) + " |" for row in rows)])
+    return "\n".join(["| " + " | ".join(head) + " |", line, *("| " + " | ".join(cell.replace("|", "\\|") for cell in row) + " |" for row in rows)])
 
 
-def latest_table(entry, words):
+def latest_table(entry, words, table=table):
     rows = []
-    for (kind, value), (title, _, unit) in zip(PANELS, words.panels):
+    for (kind, value), (title, _, unit) in zip(PANELS.values(), words.panels):
         row = [title + words.about.format(unit)]
         for name in NAMES:
             found = values(entry, kind, value, name)
@@ -366,22 +419,22 @@ def latest_table(entry, words):
     return table([words.median, *NAMES.values()], rows, range(1, 1 + len(NAMES)))
 
 
-def history_table(entries, words):
+def history_table(entries, words, table=table):
     rows = []
     for at, entry in enumerate(entries):
         ratios = [" / ".join("" if ratio is None else f"{ratio:.0f}%" for ratio in (beside_quinn(entry, kind, value, name) for name in OWN))
-                  for kind, value in PANELS]
+                  for kind, value in PANELS.values()]
         revision = words.changed.format(entry["revision"]) if entry["changed"] else entry["revision"]
-        rows.append([str(at + 1), entry["measured"][:10], revision, whose(entry, words), entry[words.change].replace("|", "\\|"),
+        rows.append([str(at + 1), entry["measured"][:10], revision, whose(entry, words), entry[words.change],
                      effects(entry, words), *ratios])
     return table([*words.history_columns, *(title for title, *_ in words.panels)], rows, [0, 6, 7, 8, 9])
 
 
-def releases_table(entry, words):
+def releases_table(entry, words, table=table):
     rows = []
     for library, version, older in in_order(entry):
         row = [NAMES[library], version, entry["dates"][f"{library} {version}"]]
-        for kind, value in PANELS:
+        for kind, value in PANELS.values():
             found = values(entry, kind, value, f"{library} {version}")
             change = moved(values(entry, kind, value, f"{library} {older}"), found)
             row.append(f"{shown(median(found))}{words.about.format(change) if change else ''}<br>{words.span.format(shown(min(found)), shown(max(found)))}")
@@ -392,7 +445,7 @@ def releases_table(entry, words):
 def systems_table(entries, words):
     """The newest measurement of each system. The part beside Quinn shows how far the picture differs."""
     rows = []
-    for (kind, value), (title, _, unit) in zip(PANELS, words.panels):
+    for (kind, value), (title, _, unit) in zip(PANELS.values(), words.panels):
         for at, (system, entry) in enumerate(entries.items()):
             row = ["" if at else title + words.about.format(unit), system]
             for name in NAMES:

@@ -1,6 +1,6 @@
 # The record of speed
 
-[日本語](README.ja.md)
+[日本語](README.ja.md) · [Performance report](https://yuki-uchida.github.io/quiqed/)
 
 `bench.py` measures the Rattle and Blood versions beside Quinn, noq and s2n-quic. The results, and what was changed at that time, go into `log.jsonl` as one line each, and the charts and tables are made from it. Lines are never rewritten. On a Mac the same commands, with `.tools/python/bin/python`, use `mac.jsonl` and `mac-releases.jsonl` instead, because only what one computer measured can be compared over time.
 
@@ -61,18 +61,20 @@ A server sends data to its client as fast as the algorithm lets it. On the way i
 - As in a real program, a side is asked for packets only when one has arrived for it, one of its timers has run out or its application has written something. Asked at other moments, the pacer would let smaller bursts go than it does in reality.
 - Every run stops with an error if the sender ever waits for flow control or for data in a transfer, if a wrong byte arrives, if a packet waits longer than the buffer allows, or if bytes are missing between what was sent, dropped and received. `--check` also compares speed and queue delay with what can be computed in advance for a sender with a fixed window, looks whether one of two transfers gains from the order in which they are simulated, and runs everything twice.
 
-The same version always gives the same numbers, but any change to the engine can change what chance does. So a small difference between two versions says nothing. The table shows how far a number may be off by chance: two standard deviations, in the network where it is largest, in the unit of the number. It comes from 12 other seeds with one transfer and 24 with two. BBR and SCReAM were not finished then.
+The same version always gives the same numbers, but any change to the engine can change what chance does. So a small difference between two versions says nothing. The table shows how far a number may be off by chance: two standard deviations, in the network where it is largest, in the unit of the number. It comes from 24 other seeds with one transfer and 36 with two, each run on its own, on 2026-12-31. BBRv2 moves most. The performance report uses the same values (`CHANCE` in `report.py`).
 
-| | NewReno and CUBIC | SCReAM and BBR versions 1 to 3 |
-|---|---|---|
-| `goodput` | 0.6 with random loss, elsewhere 0.2 | 13 (BBRv2, 1% loss), 8 (BBRv3, 3% loss), 5 (BBRv2, shallow buffer), elsewhere 1.8 |
-| `queue_p50` | 0.8 | 2.6 |
-| `queue_p95` | 0.1 | 31 (BBRv2, the rate drops), 8 (BBRv3, 1% loss), elsewhere 2.4 |
-| `lost` | 0.4 with 3% loss, elsewhere 0.1 | 0.2 |
-| `fairness` | 2 | 3.6 |
-| `fair_after` | 4.3 | 8 |
-| `share` | 5 | 3 |
-| `frame_p95` | 0 | 6 (BBRv2), elsewhere 0 |
+| | NewReno and CUBIC | SCReAM and BBRv1 | BBRv2 | BBRv3 |
+|---|---|---|---|---|
+| `goodput` | 0.9 with random loss, elsewhere 0.1 | 1 with random loss, elsewhere 0.2 | 12 with 1% loss, 7 with the shallow buffer, elsewhere 1.2 | 4.5 with random loss, elsewhere 0.6 |
+| `queue_p50` | 0.7 | 0.9 | 1.1 | 1.7 |
+| `queue_p95` | 0.7 | 1.5 | 70 when the rate drops, elsewhere 2.5 | 8 with 1% loss, elsewhere 1 |
+| `lost` | 0.3 with random loss, elsewhere 0.1 | 0.2 | 0.2 | 0.2 |
+| `fairness` | 1.4 | 1 | 4.4 | 0.6 |
+| `fair_after` | 3.2 | 2.9 | 9.2 | 3.3 |
+| `share` | 2.8 | 0.8 | 6.1 | 1.9 |
+| `frame_p95` | 0.7 | 0.7 | 4 | 0.7 |
+
+Delays change in steps of one datagram, up to 1.9 ms on the slowest link. So `queue_p95` and `frame_p95` have at least 0.7, also where the seeds showed less.
 
 Both versions have this error, so a difference between them has to be about 1.4 times as large to mean something.
 
@@ -196,3 +198,17 @@ The percentages are the values of Rattle / Blood, with Quinn in the same rounds 
 <!-- /bench -->
 
 ![The speed of Rattle and Blood beside Quinn over time on a Mac, with a list of the changes](mac-history.svg)
+
+## The history of CI
+
+What GitHub's computers measure does not go into the logs above. It goes into the branch [`performance-data`](https://github.com/yuki-uchida/quiqed/tree/performance-data), because `main` takes changes only by PR. The [performance report](https://yuki-uchida.github.io/quiqed/) is made from it and from the logs. [The skill performance-report](../.agents/skills/performance-report/SKILL.md) says how, and what may be concluded.
+
+Each run of `.github/workflows/bench.yml` on `main` adds one line of JSON to the file of its year, such as `2027.jsonl`. Lines are never changed. If two runs end at the same time, the second one adds its line to what the first one left. The order is that of `number`, not that of the lines, and of several lines with the same `run` the last value of each key counts.
+
+| Key | Content |
+|---|---|
+| `run`, `number` | The ID of the run, which its address ends with, and its number |
+| `bench` | As in `log.jsonl`: `measured`, `machine`, `others_load`, `rounds_given_up`, `revision`, `before`, `versions`. In place of the samples `medians`: for each kind of work and program the median of the 20 rounds. Do not compare these speeds between runs. Missing if the measurement failed |
+| `congestion` | What `congestion.py --json` wrote, unchanged. Missing if nothing that decides its numbers changed since the last ones, or if it failed |
+
+The single samples stay with the run for 90 days, as the artifact `measured-bench`. In the branch they would make every clone larger.

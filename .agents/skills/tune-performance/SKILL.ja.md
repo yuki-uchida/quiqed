@@ -63,13 +63,14 @@ description: quiqedのRattle版とBlood版の速さを、Quinnなどほかのラ
 
 - 相手: `interop/<名前>/`に`docs/endpoint.md`の`peer`を書き、`bench.py`の`OTHERS`と`chart.py`の`NAMES`に足す。中身の確かめ方と、読み取りに使うバッファの大きさ（64 KiB）を、ほかと同じにする。
 - 種類: `bench.py`の`KINDS`と`arguments`、`chart.py`の`KINDS`と`PANELS`に足す。古い記録にはその値がなく、グラフの線は途中から始まる。`draw`は、両方のOSで`releases --keep`を動かし直すまで使えない。
+- どちらも[性能レポート](../performance-report/SKILL.ja.md)に出る。そこで要ることも見る。
 
 ## CI
 
-`.github/workflows/bench.yml`が、変更の前と後をGitHubのWindowsで測り、結果をその実行のページに出す。GitHubのPCは実行のたびに性能が違うので、この数字は`log.jsonl`にもREADMEにもグラフにも入れない。同じ実行の中の、変更前と変更後の差だけを見る。
+`.github/workflows/bench.yml`が、変更の前と後をGitHubのWindowsで測り、結果をその実行のページに出す。GitHubのPCは実行のたびに性能が違うので、この数字は`log.jsonl`にもREADMEにもグラフにも入れない。同じ実行の中の、変更前と変更後の差だけを見る。その比の移り変わりは、[性能レポート](../performance-report/SKILL.ja.md)に出る。
 
 動かすのは`windows-2022`。`windows-latest`（2025）では、測定中にWindowsとDefenderの更新が走り、CPUの61%を使った。`windows-2022`では、7回の実行のどれも、測った回の4分の3で、ほかのプログラムが使ったのは2%までだった。更新はこちらでも走ることがあり（[GitHubへの報告](https://github.com/actions/runner-images/issues/15542)）、そのときは`measure`がその周を測り直す。
 
 ほかのプログラムが動いていなくても、GitHubでは小さな差に意味はない。GitHubのある種類のプロセッサでは、同じプログラムが、起動するたびに、小さな要求に毎秒約13万か約15.5万のどちらかで答えた。5周では、同じコードどうしで14.6%の差が出たことがある。そこでGitHubでは20周測る。すると、見た中でいちばんぶれるプロセッサでも、同じコードどうしを100回比べたうちの95回は、差が、大きなデータで約3%、要求で約12%、新しい接続で約1%に収まる（5周では7%、19%、1%。3種類のプロセッサでの3回の実行からの推定）。差がこれよりはっきり大きくなければ、手元のPCで測る。
 
-コードか測り方の変更が`main`に入ると動く。手動でも動かせる。
+コードか測り方の変更が`main`に入ったときと、週に1度動く。手動でも動かせる。

@@ -4,7 +4,7 @@
 
 **QUICをRattleとBloodで1つずつ書き、互いに確かめ合うプロジェクト。**
 
-[English](README.md)
+[English](README.md) · [性能レポート](https://yuki-uchida.github.io/quiqed/index.ja.html)
 
 quiqed（QUIC + Q.E.D.）は、同じ機能を持つ2つのQUICライブラリです。1つは[Rattle](https://github.com/rattle-foundation/rattle)だけ、もう1つは[Blood](https://github.com/anomalyco/blood)だけで書いています。どちらもMultipath QUICに対応し、TLS 1.3と暗号も自作です。
 
@@ -85,6 +85,8 @@ Bloodの接続の処理はRattle版を移植したものなので、そこでは
 
 速くするための変更は、Quinn、noq、s2n-quicと同じ回に測り、結果を[記録](bench/log.jsonl)に残しています。
 
+ライブラリの性能を公開し続けることも、このプロジェクトの目的の1つです。**[性能レポート](https://yuki-uchida.github.io/quiqed/index.ja.html)**には、最新の結果、その移り変わり、ほかのライブラリの版ごとの速さ、CIが変更のたびと毎週測る結果があります。ページはCIが自動で作り直します。
+
 ![5つのライブラリの速さの棒グラフ。値は下の表と同じ](bench/log-latest.ja.svg)
 
 <!-- bench: python bench/bench.py draw -->
@@ -154,7 +156,7 @@ blood/     Blood版。同じフォルダーに加えて、model/ モデル検査
 spec/      仕様書から作った問題。両方に出す
 proof/     AnTTの証明と、動くコードとの照合
 interop/   2つの版とQuinn、noqとの通信試験と、2つの版の動きを1行ずつ比べる試験
-bench/     ほかのQUICライブラリとの速さの比較、その記録とグラフ。計算上の回線での輻輳制御の比較
+bench/     ほかのQUICライブラリとの速さの比較、計算上の回線での輻輳制御の比較、性能レポート
 usage/     PRごとに、AIモデルが使ったトークン数
 docs/      計画と設計
 ```
