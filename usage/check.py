@@ -96,6 +96,9 @@ def main():
         sixth = {"pr": 6, "usage": []}
         assert usage.add(sixth, db, "helper", None, T(9), recorded)
         assert rows(sixth) == {"astra": (120, 100, 0, 6, 2, 0)}, rows(sixth)
+        sixth = {"pr": 6, "usage": []}
+        assert usage.add(sixth, db, "helper", None, T(9), {"main": [[T(4), T(6)]]})
+        assert rows(sixth) == {"astra": (220, 190, 0, 11, 4, 0)}, rows(sixth)
 
         assert "| **All** |  | 328 | 255 | 77.7% | 31 |" in usage.table(first), usage.table(first)
         assert "all numbers: 1." in usage.table(first)

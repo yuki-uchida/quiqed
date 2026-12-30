@@ -98,12 +98,12 @@ def requests_of(db, thread, known, recorded, seen):
 
 
 def add(entry, db, thread, since, until, recorded):
-    """Adds what is new to the entry of a PR. Without since, that is everything after the last record. False if there is nothing new."""
+    """Adds what is new to the entry of a PR. Without since, that is everything after the last record of the thread. False if there is nothing new."""
     known, above = [], [thread]
     while above:
         known += recorded.get(above[0], [])
         above = db.execute("select thread_id from orchestration_v2_projection_subagents where child_thread_id = ?", above[:1]).fetchone()
-    since = since or max((end for _, end in known), default="")
+    since = since or max((end for _, end in recorded.get(thread, [])), default="")
     usage = {(row["provider"], row["model"]): row for row in entry["usage"]}
     times = []
     for time, provider, model, counts in requests_of(db, thread, known, recorded, set()):
@@ -121,8 +121,9 @@ def add(entry, db, thread, since, until, recorded):
 
 def records():
     """The times that are recorded for each session, on any branch: its last PR may not be merged yet."""
-    tips = set(git("for-each-ref", "--format=%(objectname)", "refs/heads", "refs/remotes").split())
-    files = {line.split()[2] for tip in tips for line in git("ls-tree", tip, "usage/").splitlines() if line.endswith(".json")}
+    folders = git("cat-file", "--batch-check", input=git("for-each-ref", "--format=%(refname):usage", "refs/heads", "refs/remotes"))
+    trees = {line.split()[0] for line in folders.splitlines() if not line.endswith(" missing")}
+    files = {line.split()[2] for tree in trees for line in git("ls-tree", tree).splitlines() if line.endswith(".json")}
     texts = [git("cat-file", "blob", file) for file in files] + [file.read_text(encoding="utf-8") for file in (ROOT / "usage").glob("*.json")]
     recorded = {}
     for text in texts:
@@ -142,15 +143,15 @@ def table(entry):
         rate = f"{row['cache_read'] / row['input']:.1%}" if row["input"] else ""
         text.append(f"| {row['provider']} | {row['model']} | {row['input']:,} | {row['cache_read']:,} | {rate} | {row['output']:,} |")
     start, end = (entry[name][:16].replace("T", " ") for name in ("from", "until"))
-    text += ["", f"Everything that the sessions working on this PR and their sub-agents used from {start} to {end} UTC. "
+    text += ["", f"What the sessions working on this PR and their sub-agents used between {start} and {end} UTC. "
                  f"The hit rate is the part of the input that came from the cache. Kept in `usage/{entry['pr']}.json`."]
     if missing := rows[-1]["incomplete_turns"]:
         text.append(f"Turns for which the provider did not give all numbers: {missing}. The real use is higher.")
     return "\n".join(text)
 
 
-def git(*command):
-    return subprocess.run(["git", *command], cwd=ROOT, capture_output=True, encoding="utf-8", check=True).stdout
+def git(*command, input=None):
+    return subprocess.run(["git", *command], cwd=ROOT, input=input, capture_output=True, encoding="utf-8", check=True).stdout
 
 
 def gh(*command):
@@ -166,7 +167,8 @@ def main():
     parser.add_argument("pr", type=int, help="number of the PR")
     parser.add_argument("--thread", default=os.environ.get("T3CODE_THREAD_ID"), help="another T3 Code thread than the one this runs in")
     parser.add_argument("--since", type=moment, help="leave out what the thread did before, such as 2026-12-30T01:30Z")
-    parser.add_argument("--until", type=moment, default=datetime.now(timezone.utc).isoformat(), help="leave out what the thread did after")
+    now = moment(datetime.now(timezone.utc).isoformat())
+    parser.add_argument("--until", type=moment, default=now, help="leave out what the thread did after")
     parser.add_argument("--dry-run", action="store_true", help="only print the comment")
     options = parser.parse_args()
     state = HOME / ".t3/userdata/statev2.sqlite"
@@ -178,7 +180,7 @@ def main():
     file = ROOT / "usage" / f"{options.pr}.json"
     entry = json.loads(file.read_text(encoding="utf-8")) if file.exists() else {"pr": options.pr, "usage": []}
     db = sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)
-    new = add(entry, db, options.thread, options.since, options.until, records())
+    new = add(entry, db, options.thread, options.since, min(options.until, now), records())
     if not entry["usage"]:
         sys.exit("nothing to record: there are no new numbers since the last record of this thread")
     text = table(entry)
