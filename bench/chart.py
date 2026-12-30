@@ -407,11 +407,10 @@ def where(entry, words):
     return words.where.format(date=entry["measured"][:10], machine=entry["machine"], load=entry["others_load"])
 
 
-def files(log):
+def files():
     """Every drawn file and what belongs into it. The logs of all systems are drawn together, because the text compares them."""
     out, tables, newest = {}, {}, {}
-    ours = log in LOGS.values()
-    for system, path in (LOGS if ours else {"": log}).items():
+    for system, path in LOGS.items():
         entries = lines(path)
         kept = [entry for entry in entries if entry["kept"]]
         if kept:
@@ -419,9 +418,6 @@ def files(log):
             for words in ENGLISH, JAPANESE:
                 out[path.with_name(f"{path.stem}-latest{words.mark}.svg")] = latest_chart(kept[-1], words)
                 out[path.with_name(f"{path.stem}-history{words.mark}.svg")] = history_chart(entries, words)
-    # Only what the computers measured on which the libraries are developed belongs into the text.
-    if not ours:
-        return out
     for words in ENGLISH, JAPANESE:
         page = BENCH / f"README{words.mark}.md"
         tables[BENCH.parent / page.name, "log"] = f"{latest_table(newest['Windows'], words)}\n\n{where(newest['Windows'], words)}"
@@ -440,10 +436,10 @@ def files(log):
     return out
 
 
-def draw(log):
-    for path, made in files(log).items():
+def draw():
+    for path, made in files().items():
         path.write_text(made, encoding="utf-8")
 
 
-def outdated(log):
-    return [path.name for path, made in files(log).items() if not path.exists() or path.read_text(encoding="utf-8") != made]
+def outdated():
+    return [path.name for path, made in files().items() if not path.exists() or path.read_text(encoding="utf-8") != made]
