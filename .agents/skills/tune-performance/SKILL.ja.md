@@ -7,7 +7,7 @@ description: quiqedのRattle版とBlood版の速さを、Quinnなどほかのラ
 
 # 速さを測り、改善し、記録に残す
 
-道具は`bench/bench.py`、測るものと読み方は[bench/README.md](../../../bench/README.ja.md)、これまでの変更と結果は`bench/log.jsonl`とそこから作る表にある。始める前に表を読み、試してやめたものを繰り返さない。
+道具は`bench/bench.py`、測るものと読み方は[bench/README.ja.md](../../../bench/README.ja.md)、これまでの変更と結果は`bench/log.jsonl`とそこから作る表にある。始める前に表を読み、試してやめたものを繰り返さない。
 
 ## 進め方
 

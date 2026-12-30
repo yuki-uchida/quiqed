@@ -43,7 +43,7 @@ python spec/check.py rattle blood --random-handshake 8000 --seed 5   # ハンド
 | `ed25519-verify` | 公開鍵、メッセージ、署名 | `ok`か`no` |
 | `ecdh-public` | `p256`か`p384`、秘密鍵 | 圧縮していない公開鍵 |
 | `ecdh` | 曲線、秘密鍵、相手の公開鍵 | 共有の秘密。圧縮した鍵と曲線の外の点は`no` |
-| `ecdsa-sign` | 曲線、ハッシュ、秘密鍵、メッセージ、nonceの`k` | rとsを並べたもの。`k`が範囲の外なら`no` |
+| `ecdsa-sign` | 曲線、ハッシュ、秘密鍵、メッセージ、nonceの`k` | rとsを並べたもの。秘密鍵か`k`が範囲の外か、rかsが0なら`no` |
 | `ecdsa-verify` | 曲線、ハッシュ、公開鍵、メッセージ、rとsを並べたもの | `ok`か`no` |
 | **rsa** | | |
 | `rsa-pkcs1-verify` | ハッシュ、n、e、メッセージ、署名 | `ok`か`no` |

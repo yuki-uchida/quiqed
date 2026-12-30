@@ -2,7 +2,7 @@
 
 [English](design.md)
 
-`rattle/engine/`と`blood/engine/`の構成と、仕様が実装に任せている点の決め方。全体の計画は[plan.md](plan.ja.md)、TLSは[tls.md](tls.ja.md)、UDPとの間は[endpoint.md](endpoint.ja.md)にある。
+`rattle/engine/`と`blood/engine/`の構成と、仕様が実装に任せている点の決め方。全体の計画は[plan.ja.md](plan.ja.md)、TLSは[tls.ja.md](tls.ja.md)、UDPとの間は[endpoint.ja.md](endpoint.ja.md)にある。
 
 ## 構成
 
