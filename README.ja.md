@@ -66,7 +66,7 @@ Bloodの接続の処理はRattle版を移植したものなので、そこでは
 
 1台のWindowsのPCの中で測った値で、本物の回線での速さではありません。使う暗号も違います。RattleとBloodの版はChaCha20-Poly1305、ほかの3つはCPUの命令を使うAES-GCMです。「小さな要求」では、すべてのストリームを1本の接続で開きます。RattleとBloodの版は1つのスレッドで処理し、ほかの3つのプログラムは、よくある使い方に合わせて、ストリームごとにTokioのタスクを作ります。この使い方の違いも、数字に含まれています。
 
-**Macでは様子が違います。** 小さな要求では、RattleとBloodの版はMacでもQuinnのおよそ5倍以上です。しかし、大きな転送ではQuinnより1割ほど遅く、新しい接続ではQuinnの半分に届きません。2つのOSの結果と、違いの理由は[bench/README.ja.md](bench/README.ja.md#windowsとmacos)にあります。
+**Macでは様子が違います。** 小さな要求では、RattleとBloodの版はMacでもQuinnのおよそ5倍以上です。しかし、大きな転送ではQuinnより1割ほど遅く、新しい接続ではRattleがQuinnのおよそ6割、Bloodがおよそ半分です。2つのOSの結果と、違いの理由は[bench/README.ja.md](bench/README.ja.md#windowsとmacos)にあります。
 
 ![Quinnにくらべた速さの移り変わりと、行った変更の一覧](bench/log-history.ja.svg)
 

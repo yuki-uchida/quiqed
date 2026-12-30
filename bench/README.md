@@ -43,17 +43,17 @@ The two systems do not give the same picture. Below is the newest measurement of
 | Median, and beside Quinn | System | Rattle | Blood | Quinn | noq | s2n-quic |
 |---|---|---:|---:|---:|---:|---:|
 | Large transfer (MiB/s) | Windows | 285<br>141% | 254<br>126% | 202<br>100% | 196<br>97% | 148<br>73% |
-|  | macOS | 347<br>88% | 356<br>90% | 395<br>100% | 382<br>97% | 345<br>87% |
+|  | macOS | 348<br>87% | 355<br>89% | 400<br>100% | 385<br>96% | 345<br>86% |
 | Large transfer, efficiency (MiB per CPU second) | Windows | 173<br>185% | 149<br>159% | 93.4<br>100% | 93.1<br>100% | 64.0<br>69% |
-|  | macOS | 198<br>142% | 203<br>146% | 139<br>100% | 136<br>98% | 174<br>125% |
+|  | macOS | 200<br>143% | 202<br>144% | 140<br>100% | 139<br>99% | 175<br>125% |
 | Small requests (per second, 1,000 bytes each) | Windows | 158,144<br>791% | 105,485<br>528% | 19,994<br>100% | 19,110<br>96% | 44,620<br>223% |
-|  | macOS | 195,267<br>526% | 185,379<br>499% | 37,136<br>100% | 32,202<br>87% | 84,558<br>228% |
+|  | macOS | 195,770<br>594% | 183,956<br>559% | 32,936<br>100% | 29,313<br>89% | 83,919<br>255% |
 | New connections (per second, one after another) | Windows | 630<br>155% | 417<br>103% | 407<br>100% | 391<br>96% | 426<br>105% |
-|  | macOS | 1,161<br>43% | 821<br>30% | 2,710<br>100% | 2,596<br>96% | 3,254<br>120% |
+|  | macOS | 1,667<br>62% | 1,305<br>49% | 2,689<br>100% | 2,598<br>97% | 3,299<br>123% |
 
 Measured on 2026-12-29, Intel Core i7-10700F. In three quarters of the samples other programs used 9% of the CPU or less.
 
-Measured on 2026-12-29, Apple M6. In three quarters of the samples other programs used 5% of the CPU or less.
+Measured on 2026-12-30, Apple M6. In three quarters of the samples other programs used 5% of the CPU or less.
 <!-- /systems -->
 
 What is the same:
@@ -64,12 +64,12 @@ What is the same:
 What is not:
 
 - **Large transfer: the lead of Rattle and Blood is gone.** Windows takes a run of datagrams with one call, which made Rattle 171% and Blood 76% faster (number 4 in the log). macOS has no public call for that, so every library sends its datagrams one by one. There, system calls take 75% of the processor time of Quinn, 81% of that of s2n-quic, and half of that of Rattle and Blood. A build of Quinn that uses a private call of Apple for several datagrams (`fast-apple-datapath`, off by default) went from 394 to 520 MiB/s.
-- **New connections: Rattle and Blood fall far behind.** From the Windows computer to the Mac, the processor time for one connection fell to about a half with them, but to between a sixth and an eighth with the other three. Part of it is the amount: a run on the Mac makes many more connections, and a program there is slow at first. With the amounts of the Windows run the gap is smaller, but it stays (see below). The other three also use aws-lc, whose source turns on its fast assembly for X25519 and ML-KEM only on systems such as Linux and macOS, not on Windows. We did not test how much that explains.
+- **New connections: Rattle and Blood fall behind.** In the first measurement on the Mac they reached 43% and 30% of Quinn. From the Windows computer to the Mac, the processor time for one connection had fallen to about a half with them, but to between a sixth and an eighth with the other three. Much of that time went into P-256 and X25519, and in Blood also into 64 system calls for random bytes, because macOS gives at most 256 bytes per call. Four changes on 2026-12-30 made both cheaper (see the chart of the changes on the Mac). A gap remains. Part of it is the amount: a run on the Mac makes many more connections, and a program there is slow at first (see below). The other three also use aws-lc, whose source turns on its fast assembly for X25519 and ML-KEM only on systems such as Linux and macOS, not on Windows. We did not test how much that explains.
 
 What to keep in mind:
 
 - On the Mac, rustc builds the Rattle version, without the vectors that stable Rust does not have. With them the large transfer went from 345 to 376 MiB/s, still behind Quinn. New connections stayed the same.
-- The Mac did more work in each run, because the amount follows the time. With exactly the amounts of the Windows run, Rattle / Blood came to 106% / 108% in the large transfer, 543% / 514% in small requests and 82% / 57% in new connections. The numbers move, but the picture is the same: near Quinn, far ahead, behind.
+- The Mac did more work in each run, because the amount follows the time. Before the four changes, with exactly the amounts of the Windows run, Rattle / Blood came to 106% / 108% in the large transfer, 543% / 514% in small requests and 82% / 57% in new connections. The numbers move, but the picture is the same: near Quinn, far ahead, behind.
 - The two computers differ in more than the system. The ratios contain the processors too.
 
 So a change for speed has to be measured on both systems. The trials with other builds and amounts are not in the log.
