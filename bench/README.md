@@ -40,6 +40,7 @@ Every program is the `peer` of [docs/endpoint.md](../docs/endpoint.md), with the
 ```powershell
 python bench/congestion.py                       # tables of all algorithms
 python bench/congestion.py --only newreno        # only these, separated by commas
+python bench/congestion.py --seed 100            # with other seeds, to see what chance does
 python bench/congestion.py --json result.json    # everything in one file, for a report
 python bench/congestion.py --check               # checks the simulation itself (verify.py does it too)
 ```
@@ -56,8 +57,24 @@ A server sends data to its client as fast as the algorithm lets it. On the way i
 | `frame_p95` | How long 95 of 100 frames take at most to arrive |
 
 - The start of a transfer is measured on its own ("The first two seconds"). In the other networks the first seconds do not count.
-- Where chance matters, several seeds are run and taken together: 3 with random loss and 4 with two transfers, which start at random moments.
-- Every run stops with an error if the sender ever waits for flow control or for data in a transfer, if a wrong byte arrives, if a packet waits longer than the buffer allows, or if bytes are missing between what was sent, dropped and received. `--check` also compares speed and queue delay with what can be computed in advance for a sender with a fixed window, and runs everything twice.
+- Several seeds are run and taken together, 12 with two transfers and 4 with one. A seed decides which packets get lost at random, when the second transfer starts, and what the engine and the algorithms choose at random.
+- As in a real program, a side is asked for packets only when one has arrived for it, one of its timers has run out or its application has written something. Asked at other moments, the pacer would let smaller bursts go than it does in reality.
+- Every run stops with an error if the sender ever waits for flow control or for data in a transfer, if a wrong byte arrives, if a packet waits longer than the buffer allows, or if bytes are missing between what was sent, dropped and received. `--check` also compares speed and queue delay with what can be computed in advance for a sender with a fixed window, looks whether one of two transfers gains from the order in which they are simulated, and runs everything twice.
+
+The same version always gives the same numbers, but any change to the engine can change what chance does. So a small difference between two versions says nothing. The table shows how far a number may be off by chance: two standard deviations, in the network where it is largest, in the unit of the number. It comes from 12 other seeds with one transfer and 24 with two. BBR and SCReAM were not finished then.
+
+| | NewReno and CUBIC | SCReAM and BBR versions 1 to 3 |
+|---|---|---|
+| `goodput` | 0.6 with random loss, elsewhere 0.2 | 13 (BBRv2, 1% loss), 8 (BBRv3, 3% loss), 5 (BBRv2, shallow buffer), elsewhere 1.8 |
+| `queue_p50` | 0.8 | 2.6 |
+| `queue_p95` | 0.1 | 31 (BBRv2, the rate drops), 8 (BBRv3, 1% loss), elsewhere 2.4 |
+| `lost` | 0.4 with 3% loss, elsewhere 0.1 | 0.2 |
+| `fairness` | 2 | 3.6 |
+| `fair_after` | 4.3 | 8 |
+| `share` | 5 | 3 |
+| `frame_p95` | 0 | 6 (BBRv2), elsewhere 0 |
+
+Both versions have this error, so a difference between them has to be about 1.4 times as large to mean something.
 
 What it does not show:
 

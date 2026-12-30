@@ -1,6 +1,7 @@
 -- Flight: congestion control and bytes-in-flight model for one path
--- (one packet number space), modelling SentPackets in
--- rattle/engine/recovery.rt, NewReno in recovery/congestion.rt and how connection_send.rt / connection_receive.rt drive them.
+-- (one packet number space), modelling SentPackets in rattle/engine/recovery.rt,
+-- Congestion with NewReno and CUBIC in recovery/congestion.rt and cubic.rt, and how
+-- connection_send.rt / connection_receive.rt drive them.
 --
 -- State holds: the next packet number, the list of tracked packets (number and
 -- byte size), the counter `inFlight`, the congestion window, the fixed datagram
@@ -9,7 +10,7 @@
 -- depends on it.
 from std.Bool use Bool, false, true, false≢true, true≢false, cond, ◌&&◌, ◌||◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Nat use ℕ, suc, zero, one, two, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌≤◌, ◌<◌,
+from std.Nat use ℕ, suc, zero, one, two, ◌+◌, ◌*◌, ◌-◌, ◌≤◌, ◌<◌,
   zero-le, suc-le-suc, le_refl, le-suc, le_trans,
   le_of_suc-le-suc, not-suc-le-zero, lt_of_lt_of_le,
   not-le_of_lt, lt-suc_self, zero-lt-suc,
@@ -120,14 +121,15 @@ mtuOf (state nxt ts inf win mtu g) = mtu
 ghostOf : State → Numbers
 ghostOf (state nxt ts inf win mtu g) = g
 
--- Events on one path.
+-- Events on one path. How much an acknowledgment widens the window and what a
+-- congestion event leaves of it are the choice of the algorithm: any numbers here.
 data Event : Type 0 where
   send : ℕ → Event
   probe : ℕ → Event
   skip : Event
   ack : ℕ → ℕ → Event
   lose : ℕ → Event
-  congestion : Event
+  congestion : ℕ → Event
   collapse : Event
   reroute : ℕ → Event
   discard : Event
@@ -150,8 +152,8 @@ step (lose n) (state nxt ts inf win mtu g) =
   cond (has n ts)
     (state nxt (remove n ts) (inf - sizeOf n ts) win mtu (more n g))
     (state nxt ts inf win mtu g)
-step congestion (state nxt ts inf win mtu g) =
-  state nxt ts inf (max (win / two) (two * mtu)) mtu g
+step (congestion w) (state nxt ts inf win mtu g) =
+  state nxt ts inf (max w (two * mtu)) mtu g
 step collapse (state nxt ts inf win mtu g) =
   state nxt ts inf (two * mtu) mtu g
 step (reroute w) (state nxt ts inf win mtu g) =
@@ -860,8 +862,8 @@ good-step mtu (lose n) (state nxt ts inf win m g) gd =
     (sym gd.5)
     (good-lose-branch (has n ts) n mtu nxt inf win ts g refl
       (subst (λ mm. good mtu (state nxt ts inf win mm g)) gd.5 gd))
-good-step mtu congestion (state nxt ts inf win m g) gd =
-  (gd.0, gd.1, gd.2, gd.3, le-max_right (win / two) (two * m), gd.5)
+good-step mtu (congestion w) (state nxt ts inf win m g) gd =
+  (gd.0, gd.1, gd.2, gd.3, le-max_right w (two * m), gd.5)
 good-step mtu collapse (state nxt ts inf win m g) gd =
   (gd.0, gd.1, gd.2, gd.3, le_refl (two * m), gd.5)
 good-step mtu (reroute w) (state nxt ts inf win m g) gd =
@@ -935,7 +937,7 @@ ghost-mono-step (lose m) (state nxt ts inf win mtu g) n hs =
       (state nxt ts inf win mtu g))) ≡ true
     go true = or-true-right (equal n m) (seen n g) hs
     go false = hs
-ghost-mono-step congestion (state nxt ts inf win mtu g) n hs = hs
+ghost-mono-step (congestion w) (state nxt ts inf win mtu g) n hs = hs
 ghost-mono-step collapse (state nxt ts inf win mtu g) n hs = hs
 ghost-mono-step (reroute w) (state nxt ts inf win mtu g) n hs = hs
 ghost-mono-step discard (state nxt ts inf win mtu g) n hs =
@@ -1001,7 +1003,7 @@ tracked-step-unless-ghost (ack m gr) (state nxt ts inf win mtu g) n ht hg =
   tracked-step-unless-ghost-ack (has m ts) m gr n nxt inf win mtu ts g ht hg
 tracked-step-unless-ghost (lose m) (state nxt ts inf win mtu g) n ht hg =
   tracked-step-unless-ghost-lose (has m ts) m n nxt inf win mtu ts g ht hg
-tracked-step-unless-ghost congestion (state nxt ts inf win mtu g) n ht hg = ht
+tracked-step-unless-ghost (congestion w) (state nxt ts inf win mtu g) n ht hg = ht
 tracked-step-unless-ghost collapse (state nxt ts inf win mtu g) n ht hg = ht
 tracked-step-unless-ghost (reroute w) (state nxt ts inf win mtu g) n ht hg =
   subst (λ x. x ≡ true) (sym (has-zeroSizes n ts)) ht
@@ -1220,9 +1222,9 @@ example-late-ack :
 unfolding run step initial ltB has remove sizeOf equal
 example-late-ack = (refl, refl)
 
--- Example 5 (window floor): start at w=1, mtu=1 (window=2); congestion and collapse both hold at the floor 2.
+-- Example 5 (window floor): start at w=1, mtu=1 (window=2); a congestion event that leaves nothing and collapse both hold at the floor 2.
 example-window-floor :
-    let s = run (later congestion (later collapse finish)) (initial one one)
+    let s = run (later (congestion zero) (later collapse finish)) (initial one one)
     in windowOf s ≡ two
 unfolding run step initial windowOf
 example-window-floor = refl

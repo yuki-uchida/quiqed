@@ -575,12 +575,107 @@ priv fn Trace.trace_recovery_group(mut t: Trace) {
             t.lcg.seed = seed
         }
     }
+    for algorithm in quiqed.engine.congestion.ALGORITHMS {
+        t.trace_path(algorithm)
+    }
     t.trace_bbr(.Bbr3)
     t.trace_bbr(.Bbr2)
     t.trace_persistent()
     t.trace_first_loss()
     t.trace_restart()
     t.trace_pacer()
+}
+
+// When the answer to a packet arrives, or shows that it is lost.
+@derive(Copy)
+priv struct Arrival {
+    at: u64
+    lost: bool
+}
+
+// A path of 10, then 5 and at last, over a shorter way, 40 Mbit/s with a buffer of 60 ms. In between the application is
+// silent for a while and then has less to send than may be in flight, the path holds everything back for 20 seconds,
+// and persistent congestion comes once.
+priv fn Trace.trace_path(mut t: Trace, algorithm: quiqed.engine.congestion.Algorithm) {
+    let cc = quiqed.engine.congestion.Congestion.new(algorithm, 1200)
+    let rtt = quiqed.engine.recovery.Rtt.new(50_000)
+    let sent: std.VecDeque<quiqed.engine.recovery.Sent<Arrival>> = std.VecDeque.new()
+    let now: u64 = 0
+    let free: u64 = 0
+    let silent = false
+    let pn: u64 = 0
+    while pn < 24_000 {
+        let (time, delay): (u64, u64) = if pn < 12_000 {
+            (960, 50_000)
+        } else if pn < 20_000 {
+            (1920, 50_000)
+        } else {
+            (240, 2000)
+        }
+        let few = pn >= 8000 && pn < 9000
+        let room = if silent {
+            0
+        } else if few {
+            std.num.min(cc.window, 12_000)
+        } else {
+            cc.window
+        }
+        while cc.in_flight + 1200 <= room {
+            let start = std.num.max(free, now)
+            let lost = start - now > 60_000
+            if !lost {
+                free = start + time
+            }
+            let stamp = cc.on_sent(1200, now)
+            let payload = Arrival { at: start + time + delay, lost }
+            sent.push_back(quiqed.engine.recovery.Sent { pn, time: now, bytes: 1200, eliciting: true, stamp, payload })
+            pn += 1
+            if pn == 5000 {
+                silent = true
+                break
+            }
+        }
+        if sent.pop_front() is .Some(packet) {
+            // Halfway comes an ACK that repeats what the one before said.
+            cc.on_ack(now + packet.payload.at.saturating_sub(now) / 2, rtt)
+            now = std.num.max(now, packet.payload.at)
+            if packet.pn == 10_000 {
+                now += 20_000_000
+            }
+            if packet.payload.lost {
+                cc.on_lost(packet, now)
+                cc.on_congestion(packet.time, now)
+            } else {
+                rtt.update(now - packet.time, 0)
+                let limited = cc.in_flight + 3600 >= cc.window
+                cc.on_acked(packet, limited)
+            }
+            cc.on_ack(now, rtt)
+            if packet.pn == 16_000 {
+                cc.on_persistent()
+            }
+            if packet.pn % 40 == 0 {
+                t.text("recovery path ")
+                t.text(algorithm.name())
+                t.text(" pn=")
+                t.num(packet.pn)
+                t.text(" now=")
+                t.num(now)
+                t.text(" cc=")
+                t.num(cc.window)
+                t.ch(',')
+                t.num(cc.in_flight)
+                t.ch(',')
+                t.opt_u64(cc.threshold)
+                t.ch(',')
+                t.num(cc.events)
+                t.nl()
+            }
+        } else {
+            now += 3_000_000
+            silent = false
+        }
+    }
 }
 
 // A packet sent at time zero, looked at just before and just after its loss delay.

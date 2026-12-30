@@ -9,16 +9,19 @@ const INITIAL_WINDOW_FLOOR: u64 = 14_720
 pub enum Algorithm {
     // RFC 9002 section 7.
     NewReno
+    // RFC 9438.
+    Cubic
     // draft-ietf-ccwg-bbr-07 and draft-cardwell-iccrg-bbr-congestion-control-02.
     Bbr3
     Bbr2
 }
 
-pub const ALGORITHMS: [Algorithm; 3] = [Algorithm.NewReno, Algorithm.Bbr3, Algorithm.Bbr2]
+pub const ALGORITHMS: [Algorithm; 4] = [Algorithm.NewReno, Algorithm.Cubic, Algorithm.Bbr3, Algorithm.Bbr2]
 
 pub fn Algorithm.name(a: Algorithm) -> str {
     match a {
         .NewReno => "newreno",
+        .Cubic => "cubic",
         .Bbr3 => "bbr3",
         .Bbr2 => "bbr2",
     }
@@ -38,6 +41,7 @@ pub fn Algorithm.from_name(name: str) -> Option<Algorithm> {
 pub enum Control {
     // Bytes acknowledged that have not yet widened the window.
     NewReno(u64)
+    Cubic(quiqed.engine.cubic.Cubic)
     Bbr(quiqed.engine.bbr.Bbr)
 }
 
@@ -67,6 +71,7 @@ pub fn Congestion.new(algorithm: Algorithm, mtu: u64) -> Congestion {
         rate: quiqed.engine.rate.Rate.new(),
         control: match algorithm {
             .NewReno => Control.NewReno(0),
+            .Cubic => Control.Cubic(quiqed.engine.cubic.Cubic.new()),
             .Bbr3 => Control.Bbr(quiqed.engine.bbr.Bbr.new(.Three, initial_window(mtu))),
             .Bbr2 => Control.Bbr(quiqed.engine.bbr.Bbr.new(.Two, initial_window(mtu))),
         },
@@ -76,6 +81,11 @@ pub fn Congestion.new(algorithm: Algorithm, mtu: u64) -> Congestion {
 // Returns what the packet has to keep until it is acknowledged or lost.
 pub fn Congestion.on_sent(mut cc: Congestion, bytes: u64, now: u64) -> quiqed.engine.rate.Stamp {
     let stamp = cc.rate.on_sent(bytes, now, cc.in_flight)
+    if cc.in_flight == 0 && cc.control is .Cubic(old) {
+        let cubic = old
+        cubic.wake(now)
+        cc.control = .Cubic(cubic)
+    }
     cc.in_flight = cc.in_flight.saturating_add(bytes)
     if bytes > 0 && cc.control is .Bbr(old) {
         let path = cc.path(now)
@@ -90,7 +100,7 @@ pub fn Congestion.on_sent(mut cc: Congestion, bytes: u64, now: u64) -> quiqed.en
 // What the pacer spreads over a round trip.
 pub fn Congestion.pace(cc: Congestion, rtt: u64) -> u64 {
     match cc.control {
-        .NewReno(_) => cc.window,
+        .NewReno(_) | .Cubic(_) => cc.window,
         .Bbr(bbr) => bbr.pace(rtt, cc.mtu),
     }
 }
@@ -126,13 +136,18 @@ pub fn Congestion.on_acked<T>(mut cc: Congestion, packet: quiqed.engine.recovery
                 cc.control = .NewReno(credit)
             }
         }
+        .Cubic(old) => {
+            let cubic = old
+            cubic.on_acked(packet.bytes)
+            cc.control = .Cubic(cubic)
+        }
         .Bbr(_) => {}
     }
 }
 
 // After `on_acked` for all packets of an ACK.
 pub fn Congestion.on_ack(mut cc: Congestion, now: u64, rtt: quiqed.engine.recovery.Rtt) {
-    // An ACK may only repeat what is known.
+    // An ACK that repeats what others said before says nothing about the path or the application.
     let .Some(newest) = cc.rate.newest else { return }
     let rate: u64 = 0
     if cc.rate.sample(now, rtt.min) is .Some(sample) {
@@ -147,6 +162,11 @@ pub fn Congestion.on_ack(mut cc: Congestion, now: u64, rtt: quiqed.engine.recove
         bbr.on_ack(ack, mut path, mut cc.rate)
         cc.window = path.window
         cc.control = .Bbr(bbr)
+    }
+    if cc.control is .Cubic(old) {
+        let cubic = old
+        cc.window = cubic.on_ack(now, rtt.smoothed, cc.window, cc.mtu)
+        cc.control = .Cubic(cubic)
     }
 }
 
@@ -174,6 +194,12 @@ pub fn Congestion.on_congestion(mut cc: Congestion, sent_at: u64, now: u64) {
             cc.control = .NewReno(0)
             cc.window / 2
         }
+        .Cubic(old) => {
+            let cubic = old
+            let threshold = cubic.on_congestion(cc.window)
+            cc.control = .Cubic(cubic)
+            threshold
+        }
         .Bbr(old) => {
             let path = cc.path(now)
             let bbr = old
@@ -188,10 +214,15 @@ pub fn Congestion.on_congestion(mut cc: Congestion, sent_at: u64, now: u64) {
 }
 
 // Keeps the threshold of the preceding congestion event, so slow start
-// ends at half of the window that failed.
+// ends well below the window that failed.
 pub fn Congestion.on_persistent(mut cc: Congestion) {
     match cc.control {
         .NewReno(_) => { cc.control = .NewReno(0) }
+        .Cubic(old) => {
+            let cubic = old
+            cubic.on_persistent()
+            cc.control = .Cubic(cubic)
+        }
         .Bbr(old) => {
             // The time plays no part.
             let path = cc.path(0)
