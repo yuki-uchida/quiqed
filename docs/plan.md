@@ -18,6 +18,8 @@ The goal is to maintain two QUIC libraries with Multipath and the same features,
 
 A mistake found in one version is fixed in both, and the input is added to `spec/` or to the interoperability tests. A port copies mistakes too, so the result of one version is never the right answer for the other. TLS is written twice from the specifications, without looking at the other version.
 
+The [skill model-first](../.agents/skills/model-first/SKILL.md) says in which order a new feature uses these methods.
+
 ## When it is done
 
 1. A client and a server built with only the Rattle compiler, and a client and a server built with only the Blood compiler, complete the handshake, send and receive on streams, and close, in every combination with themselves, each other and an unchanged Quinn.
