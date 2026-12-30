@@ -1,0 +1,498 @@
+namespace quiqed.engine.bbr1
+
+// BBR version 1 over a simulated bottleneck, and call by call. The sections are those of
+// draft-cardwell-iccrg-bbr-congestion-control-00.
+const MTU: u64 = 1_200
+const TICK: u64 = 100
+
+// A sender behind a link that sends `rate` bytes per second, keeps `buffer` bytes waiting and drops the rest. What
+// goes through is acknowledged `delay` later.
+priv struct Path {
+    rate: u64
+    delay: u64
+    buffer: u64
+    // One packet in so many is lost, 0 for none.
+    loses: u64
+    // ACKs come at multiples of this time.
+    gather: u64
+    // Bytes that the application still has.
+    data: u64
+    now: u64
+    free_at: u64
+    arriving: std.VecDeque<(u64, u64)>
+    arrived: u64
+    cc: quiqed.engine.congestion.Congestion
+    pacer: quiqed.engine.recovery.Pacer
+    rtt: quiqed.engine.recovery.Rtt
+    sent: quiqed.engine.recovery.SentPackets<u64>
+}
+
+// What the algorithm says of itself.
+priv struct Seen {
+    state: str
+    recovery: u64
+    gain: u64
+    pacing_rate: u64
+    bandwidth: u64
+    min_rtt: u64
+    round: u64
+    prior_window: u64
+}
+
+priv fn seen(cc: quiqed.engine.congestion.Congestion) -> Seen {
+    let (state, n) = cc.numbers()
+    Seen {
+        state, recovery: n[0], gain: n[1], pacing_rate: n[2], bandwidth: n[3], min_rtt: n[4], round: n[5], prior_window: n[6],
+    }
+}
+
+priv fn close(value: u64, wanted: u64, percent: u64) -> bool {
+    std.num.max(value, wanted) - std.num.min(value, wanted) <= wanted * percent / 100
+}
+
+priv fn path(algorithm: quiqed.engine.congestion.Algorithm, rate: u64, delay: u64, buffer: u64) -> Path {
+    Path {
+        rate,
+        delay,
+        buffer,
+        loses: 0,
+        gather: TICK,
+        data: std.u64.MAX,
+        now: 0,
+        free_at: 0,
+        arriving: std.VecDeque.new(),
+        arrived: 0,
+        cc: quiqed.engine.congestion.Congestion.new(algorithm, MTU),
+        pacer: quiqed.engine.recovery.Pacer.new(MTU),
+        rtt: quiqed.engine.recovery.Rtt.new(333_000),
+        sent: quiqed.engine.recovery.SentPackets.new(3),
+    }
+}
+
+priv fn bbr(rate: u64, delay: u64, buffer: u64) -> Path {
+    path(.Bbr1, rate, delay, buffer)
+}
+
+priv fn Path.receive(mut p: Path) {
+    if p.now % p.gather != 0 {
+        return
+    }
+    let ranges = quiqed.engine.ranges.RangeSet.new()
+    while p.arriving.front() is .Some(next) {
+        let pn = next.1
+        if next.0 > p.now {
+            break
+        }
+        let _ = p.arriving.pop_front()
+        let _ = ranges.insert(pn, pn + 1)
+    }
+    let acked = p.sent.ack(ranges) catch { _ => [] }
+    if acked.len() > 0 {
+        p.rtt.update(p.now - acked[acked.len() - 1].time, 0)
+    }
+    for i in 0..acked.len() {
+        p.arrived += acked[i].bytes
+        p.cc.on_acked(acked[i], true)
+    }
+    let lost = p.sent.detect_lost(p.now, p.rtt)
+    for i in 0..lost.len() {
+        p.cc.on_lost(lost[i])
+        p.cc.on_congestion(lost[i].time, p.now)
+    }
+    if acked.len() > 0 {
+        p.cc.on_ack(p.now, p.rtt)
+    }
+}
+
+priv fn Path.send(mut p: Path) {
+    while p.cc.available() >= MTU {
+        let pn = p.sent.next_pn() ?? 0
+        if p.data < MTU {
+            p.cc.idle()
+            return
+        }
+        let rtt = p.rtt.smoothed
+        if p.pacer.credit(p.now, p.cc.pace(rtt), rtt) < MTU {
+            return
+        }
+        p.data -= MTU
+        let stamp = p.cc.on_sent(MTU, p.now)
+        p.pacer.on_sent(MTU, p.now, p.cc.pace(rtt), rtt)
+        p.sent.record(quiqed.engine.recovery.Sent {
+            pn, time: p.now, bytes: MTU, eliciting: true, stamp, payload: pn,
+        })
+        let start = std.num.max(p.free_at, p.now)
+        let waiting = (start - p.now) * p.rate / 1_000_000
+        // Spread by a prime, so that no phase of the algorithm meets the same losses again and again.
+        let lost = p.loses > 0 && pn * 7_919 % 10_007 % p.loses == 0
+        if waiting + MTU <= p.buffer && !lost {
+            p.free_at = start + MTU * 1_000_000 / p.rate
+            p.arriving.push_back((p.free_at + p.delay, pn))
+        }
+    }
+}
+
+priv fn Path.step(mut p: Path) -> Seen {
+    p.now += TICK
+    p.receive()
+    p.send()
+    seen(p.cc)
+}
+
+priv fn Path.run(mut p: Path, time: u64) -> Seen {
+    for _ in 1..time / TICK {
+        let _ = p.step()
+    }
+    p.step()
+}
+
+// Until something is seen. Returns how long that took.
+priv fn Path.run_until(mut p: Path, at_most: u64, wanted: Seen -> bool) -> u64 {
+    let start = p.now
+    while !wanted(p.step()) {
+        assert p.now - start < at_most
+    }
+    p.now - start
+}
+
+priv fn Path.run_to(mut p: Path, state: str, at_most: u64) -> u64 {
+    p.run_until(at_most) { s => s.state == state }
+}
+
+// Section 4.3.2 to 4.3.4.
+test "Startup finds the bandwidth, Drain empties its queue and ProbeBW fills the link with a short one" {
+    let p = bbr(10_000_000, 40_000, 2_000_000)
+    // Doubling from 12,000 bytes to the 400,000 that the path holds takes 5 rounds. That it is over shows after 3
+    // more, which take longer the longer the queue is.
+    assert p.run_to("drain", 1_000_000) < 5 * 40_000 + 4 * 116_000
+    assert close(seen(p.cc).bandwidth, 10_000_000, 2)
+    assert p.cc.in_flight > 2 * 400_000
+    let _ = p.run_to("probe-bw", 200_000)
+    assert close(p.cc.in_flight, 400_000, 5)
+    let before = p.arrived
+    let s = p.run(4_000_000)
+    assert p.arrived - before > 39_000_000 && p.cc.events == 0
+    assert s.state == "probe-bw" && close(s.bandwidth, 10_000_000, 1) && close(s.min_rtt, 40_100, 1)
+    // Twice what the path holds, and three times what the link sends in a millisecond.
+    assert close(p.cc.window, 2 * 401_000 + 30_000, 2)
+}
+
+// Section 4.3.4.3, and 4.3.4.2: never begins with 3/4.
+test "ProbeBW sends at 5/4, 3/4 and six times 1 of the bandwidth, each for a round trip" {
+    let faster = false
+    let even = false
+    for extra in 0..14 {
+        let p = bbr(5_000_000, 30_000 + extra * TICK, 1_000_000)
+        let _ = p.run_to("probe-bw", 2_000_000)
+        let first = seen(p.cc).gain
+        assert first != 750
+        faster = faster || first == 1_250
+        even = even || first == 1_000
+        let _ = p.run_until(1_000_000) { s => s.gain == 1_250 }
+        for (gain, rounds) in [(1_250u64, 1u64), (750, 1), (1_000, 6), (1_250, 1)] {
+            let s = seen(p.cc)
+            assert s.gain == gain && s.pacing_rate == s.bandwidth * gain / 1_000
+            let took = p.run_until(1_000_000) { s => s.gain != gain }
+            // The first waits until enough is in flight, and the second ends early when little is.
+            let whole = rounds * s.min_rtt
+            let most = if gain == 1_250 { whole * 3 / 2 } else { whole + rounds * 1_000 }
+            assert took <= most && (gain == 750 || took >= whole)
+        }
+    }
+    assert faster && even
+}
+
+// Section 4.3.5.
+test "ProbeRTT leaves 4 packets in flight for 200 ms and a round trip, then the window is back" {
+    let p = bbr(5_000_000, 40_000, 1_000_000)
+    let _ = p.run_to("probe-bw", 2_000_000)
+    assert p.run_to("probe-rtt", 11_000_000) > 9_000_000
+    let window = seen(p.cc).prior_window
+    assert window > 400_000 && p.cc.window == 4 * MTU
+    // The way got longer. Only now that shows, without the queue.
+    p.delay = 60_000
+    let took = p.run_to("probe-bw", 1_000_000)
+    assert took > 240_000 && took < 400_000
+    assert close(seen(p.cc).bandwidth, 5_000_000, 2) && p.cc.window >= window * 9 / 10
+    assert p.run_to("probe-rtt", 11_000_000) > 9_900_000
+    let _ = p.run_to("probe-bw", 1_000_000)
+    assert close(seen(p.cc).min_rtt, 60_200, 1)
+
+    // Many round trips with little in flight are not taken for a lower bandwidth, and one takes longer than 200 ms.
+    for (rate, delay, least, most) in [(2_000_000u64, 5_000u64, 205_000u64, 220_000u64), (20_000, 300_000, 780_000, 900_000)] {
+        let p = bbr(rate, delay, 2_000_000)
+        let _ = p.run_to("probe-rtt", 20_000_000)
+        let took = p.run_to("probe-bw", 2_000_000)
+        assert took >= least && took <= most
+        assert close(seen(p.cc).bandwidth, rate, 2)
+    }
+}
+
+// Section 4.1.1.2.
+test "a lower bandwidth counts once the higher one is 10 rounds old" {
+    let p = bbr(4_000_000, 50_000, 4_000_000)
+    let start = p.run(3_000_000).round
+    p.rate = 2_000_000
+    let _ = p.run_until(5_000_000) { s => s.bandwidth <= 3_900_000 }
+    let rounds = seen(p.cc).round - start
+    assert rounds >= 9 && rounds <= 12
+    assert close(p.run(5_000_000).bandwidth, 2_000_000, 5)
+    // More is found within a few cycles, each of which adds a quarter.
+    p.rate = 4_000_000
+    assert close(p.run(3_000_000).bandwidth, 4_000_000, 5)
+}
+
+test "loss is no sign of a full link by itself" {
+    for (algorithm, least, most) in [(quiqed.engine.congestion.Algorithm.Bbr1, 80u64, 100u64), (.NewReno, 0, 20)] {
+        let p = path(algorithm, 5_000_000, 40_000, 200_000)
+        p.loses = 50
+        while p.now < 5_000_000 {
+            p.now += TICK
+            p.receive()
+            p.send()
+        }
+        let percent = p.arrived * 100 / 25_000_000
+        assert percent >= least && percent <= most
+    }
+}
+
+// Section 3.5.2.
+test "only what arrives counts, however many packets an ACK is for, and one that repeats changes nothing" {
+    for gather in [TICK, 5_000, 20_000] {
+        let p = bbr(5_000_000, 40_000, 1_000_000)
+        p.gather = gather
+        let _ = p.run_to("probe-bw", 2_000_000)
+        let before = p.arrived
+        let s = p.run(4_000_000)
+        assert p.arrived - before > 19_000_000 && close(s.bandwidth, 5_000_000, 5)
+    }
+    // One ACK for all that was in flight: that was enough to end the phase that asks for more.
+    let p = bbr(5_000_000, 40_000, 1_000_000)
+    let _ = p.run_to("probe-bw", 2_000_000)
+    let _ = p.run_until(1_000_000) { s => s.gain == 1_250 }
+    let stamp = p.cc.on_sent(400_000, p.now)
+    while p.cc.in_flight > 0 {
+        p.cc.on_acked(packet(p.now, stamp), true)
+    }
+    p.cc.on_ack(p.now + 100_000, p.rtt)
+    assert seen(p.cc).gain == 750
+    let p = bbr(5_000_000, 40_000, 1_000_000)
+    for state in ["startup", "drain", "probe-bw", "probe-rtt"] {
+        let _ = p.run_to(state, 12_000_000)
+        let before = p.cc
+        for later in [0u64, 50_000, 300_000, 20_000_000] {
+            p.cc.on_ack(p.now + later, p.rtt)
+        }
+        assert p.cc == before
+    }
+}
+
+// The rate of an application that sends in bursts, or always a little, is below that of the path, also while the path
+// gets longer. The transfer that follows still has to find the bandwidth.
+test "Startup goes on while the application has little to send" {
+    let cases: [(u64, u64, u64, u64, u64); 5] = [
+        (10_000_000, 100_000, 100_000, 500_000, 0),
+        (20_000_000, 100_000, 300_000, 1_000_000, 0),
+        (20_000_000, 200_000, 300_000, 1_000_000, 0),
+        (3_125_000, 40_000, 4_000, 20_000, 60_000),
+        (3_125_000, 40_000, 20_000, 100_000, 60_000),
+    ]
+    for (rate, delay, bytes, pause, longer) in cases {
+        let p = bbr(rate, delay, 1_000_000)
+        p.data = 0
+        while p.now < 8_000_000 {
+            p.delay = delay + longer * p.now / 8_000_000
+            p.data += bytes
+            assert p.run(pause).state == "startup"
+        }
+        p.data = std.u64.MAX
+        let _ = p.run_to("probe-bw", 5_000_000)
+        assert close(seen(p.cc).bandwidth, rate, 5)
+    }
+}
+
+// Section 4.1.1.4: what the application holds back says nothing about the path. Section 4.3.4.4: after a pause it goes
+// on at the bandwidth, and the pause counts as an attempt to empty the queue.
+test "pauses of the application change nothing" {
+    let p = bbr(5_000_000, 40_000, 1_000_000)
+    p.data = 0
+    for _ in 0..40 {
+        p.data += 6_000
+        assert p.run(100_000).state == "startup"
+    }
+    p.data = std.u64.MAX
+    let _ = p.run_to("probe-bw", 2_000_000)
+    let known = p.run(500_000).bandwidth
+    p.data = 0
+    for _ in 0..40 {
+        p.data += 6_000
+        let _ = p.run(100_000)
+    }
+    assert seen(p.cc).bandwidth == known
+    // It pauses in the phase that sends faster, until the lowest round trip is too old.
+    p.data = std.u64.MAX
+    let _ = p.run_until(1_000_000) { s => s.gain == 1_250 }
+    p.data = 0
+    let s = p.run(11_000_000)
+    assert p.cc.in_flight == 0 && s.pacing_rate > s.bandwidth
+    p.data = MTU
+    let s = p.step()
+    assert p.cc.in_flight == MTU && s.pacing_rate == s.bandwidth
+    assert p.run(100_000).state == "probe-bw"
+}
+
+priv fn packet(time: u64, stamp: quiqed.engine.rate.Stamp) -> quiqed.engine.recovery.Sent<u64> {
+    quiqed.engine.recovery.Sent { pn: 0, time, bytes: MTU, eliciting: true, stamp, payload: 0 }
+}
+
+// Section 4.2.3.4.
+test "in a recovery only what arrives lets more go, and after it the window is back" {
+    let p = bbr(5_000_000, 40_000, 1_000_000)
+    let _ = p.run_to("probe-bw", 2_000_000)
+    let _ = p.run(500_000)
+    let cc = p.cc
+    let rtt = p.rtt
+    let now = p.now
+    let window = cc.window
+    let flight = cc.in_flight
+    let model = seen(cc).bandwidth
+    // Two packets arrive, and three are lost with them.
+    let stamp = cc.on_sent(0, now)
+    for _ in 0..2 {
+        cc.on_acked(packet(now - 41_000, stamp), true)
+    }
+    for _ in 0..3 {
+        cc.on_lost(packet(now - 42_000, stamp))
+        cc.on_congestion(now - 42_000, now)
+    }
+    cc.on_ack(now, rtt)
+    // As much as arrived may go.
+    assert cc.events == 1 && cc.in_flight == flight - 5 * MTU && cc.window == cc.in_flight + 2 * MTU
+    assert seen(cc).recovery == 1 && seen(cc).prior_window == window
+    // What was sent before the loss does not end the first round, and nor does it open the window further.
+    let first = cc.on_sent(MTU, now + 1)
+    let second = cc.on_sent(MTU, now + 2)
+    let _ = cc.on_sent(MTU, now + 3)
+    cc.on_acked(packet(now - 31_000, stamp), true)
+    cc.on_ack(now + 10_000, rtt)
+    assert seen(cc).recovery == 1 && cc.available() == MTU
+    // One sent since is lost: the window grows by what arrives, less what is lost.
+    let before = cc.window
+    cc.on_lost(packet(now + 1, first))
+    cc.on_congestion(now + 1, now + 41_000)
+    assert seen(cc).recovery == 2 && cc.window == before - MTU && cc.events == 2
+    cc.on_acked(packet(now + 2, second), true)
+    cc.on_ack(now + 41_000, rtt)
+    assert seen(cc).recovery == 2 && cc.window == before
+    // One sent after that arrives: all is as before.
+    let stamp = cc.on_sent(MTU, now + 41_001)
+    cc.on_acked(packet(now + 41_001, stamp), true)
+    cc.on_ack(now + 82_100, rtt)
+    assert seen(cc).recovery == 0 && close(cc.window, window, 2)
+
+    // A timer finds a loss: one packet may go to repair it.
+    let stamp = cc.on_sent(MTU, now + 82_101)
+    cc.on_lost(packet(now + 82_101, stamp))
+    cc.on_congestion(now + 82_101, now + 82_102)
+    assert seen(cc).recovery == 1 && cc.available() == MTU
+
+    // Persistent congestion: from the smallest window on by what arrives, with the bandwidth that is known.
+    cc.on_persistent()
+    assert cc.window == 2 * MTU && seen(cc).recovery == 0
+    let stamp = cc.on_sent(MTU, now + 82_103)
+    cc.on_acked(packet(now + 82_103, stamp), true)
+    cc.on_ack(now + 123_200, rtt)
+    assert cc.window == 4 * MTU && close(seen(cc).bandwidth, model, 2)
+    let stamp = cc.on_sent(MTU, now + 123_201)
+    cc.on_acked(packet(now + 123_201, stamp), true)
+    cc.on_ack(now + 164_300, rtt)
+    assert cc.window == 5 * MTU
+}
+
+// That also ends ProbeRTT, but does not bring back the window from before.
+test "a probe that arrives over a longer way after everything else was lost does not open the window, the next one does" {
+    for (state, time) in [("startup", 120_000u64), ("probe-bw", 1_000_000), ("probe-rtt", 150_000)] {
+        let p = bbr(5_000_000, 40_000, 1_000_000)
+        let _ = p.run_to(state, 12_000_000)
+        assert p.run(time).state == state
+        let cc = p.cc
+        let rtt = p.rtt
+        let sent = p.now
+        let now = p.now + 2_000_000
+        assert cc.in_flight >= 4 * MTU
+        let stamp = cc.on_sent(MTU, now - 150_000)
+        cc.on_acked(packet(now - 150_000, stamp), true)
+        while cc.in_flight > 0 {
+            cc.on_lost(packet(sent, stamp))
+            cc.on_congestion(sent, now)
+        }
+        cc.on_persistent()
+        cc.on_ack(now, rtt)
+        assert cc.window == 2 * MTU && seen(cc).min_rtt == 150_000 && seen(cc).state != "probe-rtt"
+        // The next one opens it.
+        let stamp = cc.on_sent(MTU, now + 1)
+        assert cc.window == 2 * MTU
+        cc.on_acked(packet(now + 1, stamp), true)
+        cc.on_ack(now + 150_001, rtt)
+        assert cc.window == 4 * MTU
+    }
+}
+
+// Section 4.2.1: as if the round trip took a millisecond, and from the first measurement on with that.
+test "the first rate comes from the first window and the round trip" {
+    let cc = quiqed.engine.congestion.Congestion.new(.Bbr1, MTU)
+    assert cc.window == 12_000 && seen(cc).pacing_rate == 34_632_000
+    // The pacer sends 5/4 of the window in a round trip.
+    assert cc.pace(100_000) == 34_632_000 / 10 * 4 / 5
+    let stamp = cc.on_sent(MTU, 0)
+    let rtt = quiqed.engine.recovery.Rtt.new(333_000)
+    rtt.update(50_000, 0)
+    cc.on_acked(packet(0, stamp), true)
+    cc.on_ack(50_000, rtt)
+    // A single packet in a round trip does not make it slower.
+    assert seen(cc).pacing_rate == 12_000 * 20 * 2_886 / 1_000
+    assert quiqed.engine.congestion.Congestion.new(.NewReno, MTU).pace(100_000) == 12_000
+}
+
+test "no time and no size makes it stop or overflow" {
+    verify.property(seed: 53, trials: 500) { mut t =>
+        let mtu = [1u64, 1_200, 65_527, std.u64.MAX][t.pick(4)]
+        let cc = quiqed.engine.congestion.Congestion.new(.Bbr1, mtu)
+        let rtt = quiqed.engine.recovery.Rtt.new(333_000)
+        let sent: Vec<quiqed.engine.recovery.Sent<u64>> = []
+        for _ in 0..t.pick(200) {
+            let now = [0u64, t.pick(1_000_000), 20_000_000 + t.pick(100), std.u64.MAX][t.pick(4)]
+            let bytes = [0u64, 1, 1_200, std.u64.MAX / 4][t.pick(4)]
+            match t.pick(7) {
+                0 | 1 => {
+                    let stamp = cc.on_sent(bytes, now)
+                    let one = packet(now, stamp)
+                    one.bytes = bytes
+                    sent.push(one)
+                }
+                2 | 3 => {
+                    if sent.len() > 0 {
+                        cc.on_acked(sent[sent.len() - 1], true)
+                        let _ = sent.try_remove(sent.len() - 1)
+                    }
+                    rtt.update([0u64, 1, 50_000, std.u64.MAX][t.pick(4)], 0)
+                    cc.on_ack(now, rtt)
+                }
+                4 => {
+                    if sent.len() > 0 {
+                        let time = sent[sent.len() - 1].time
+                        cc.on_lost(sent[sent.len() - 1])
+                        cc.on_congestion(time, now)
+                        let _ = sent.try_remove(sent.len() - 1)
+                    }
+                }
+                5 => cc.on_persistent(),
+                _ => cc.idle(),
+            }
+            if cc.window < mtu || cc.pace(rtt.smoothed) == 0 {
+                return false
+            }
+        }
+        true
+    }
+}

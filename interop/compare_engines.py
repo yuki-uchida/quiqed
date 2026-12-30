@@ -89,7 +89,7 @@ MISTAKES = [
      "if c.paths[i].id != path && c.paths[i].validated && c.paths[i].abandon_code.is_none() {",
      "if c.paths[i].id != path && c.paths[i].abandon_code.is_none() {"),
     ("faster path's round trip not taken off", "engine/connection_send.blood",
-     "c.paths[i].congestion.window, rtt - ahead)", "c.paths[i].congestion.window, rtt)"),
+     "saturating_mul(once, rtt - ahead)", "saturating_mul(once, rtt)"),
     ("slower path not held back enough", "engine/connection_send.blood",
      "waiting >= faster\n", "waiting >= faster / 2\n"),
     ("nothing taken over", "engine/connection_send.blood", "        c.take_over(now)\n", ""),
@@ -167,6 +167,10 @@ MISTAKES = [
     ("the lowest round trip outlives an outage", "engine/connection_receive.blood",
      "                c.paths[i].rtt.min = c.paths[i].rtt.latest\n", ""),
     ("old keys after new ones", "engine/connection_receive.blood", "if opened.stale {", "if false {"),
+    ("a stream still flows when all of it has arrived", "engine/streams.blood",
+     "                    if s.streams[idx].send.more {\n                        s.count_flowing(idx)\n                    }\n", ""),
+    ("what waits flows with nothing on its way", "engine/streams.blood",
+     "s.waiting() > 0 && s.buffered > s.unsent_bytes", "s.waiting() > 0"),
     ("a lost DATA_BLOCKED stays lost", "engine/streams.blood",
      ".DataBlocked(_) => s.control_insert(Control.DataBlocked),", ".DataBlocked(_) => {},"),
     ("a lost STREAM_DATA_BLOCKED stays lost", "engine/streams.blood",
@@ -196,6 +200,16 @@ MISTAKES = [
     ("SCReAM grows without being used", "engine/scream.blood", "{ grown } else { window }", "{ grown } else { grown }"),
     ("SCReAM paces without a lowest rate", "engine/scream.blood",
      "std.num.max(window, rtt.saturating_mul(LEAST_PACE) / 1_000_000)", "window"),
+    ("BBRv1 keeps every bandwidth", "engine/bbr1.blood", "        b.rates[(b.round - back) % BANDWIDTH_ROUNDS] = 0\n", "        let _ = back\n"),
+    ("BBRv1 takes the pauses of the application for a slow path", "engine/bbr1.blood",
+     "if rate < b.bandwidth && sample.stamp.limited {", "if false {"),
+    ("BBRv1 starts the cycle anywhere", "engine/bbr1.blood", "now % 7", "now % 8"),
+    ("BBRv1 pauses and measures the round trip all the same", "engine/bbr1.blood", "        b.idle_restart = true\n", ""),
+    ("BBRv1 does not hold back after a loss", "engine/bbr1.blood", "    b.recovery = .Conserve\n", ""),
+    ("BBRv1 stays with a small window after ProbeRTT", "engine/bbr1.blood",
+     "            window = std.num.max(window, b.prior_window)\n            if b.filled {", "            if b.filled {"),
+    ("BBRv1 is paced by its window", "engine/connection.blood",
+     "p.pacer.credit(now, p.congestion.pace(p.rtt.smoothed), p.rtt.smoothed)", "p.pacer.credit(now, p.congestion.window, p.rtt.smoothed)"),
 ]
 
 
@@ -261,6 +275,7 @@ def validate(lines):
     validate_scream(lines)
     validate_choice(connection)
     validate_sizes(connection)
+    validate_bbr1(lines)
     validate_peer(lines)
     return counts
 
@@ -292,6 +307,15 @@ def validate_sizes(connection):
     sizes = {int(size) for line in connection if line.startswith("connection paths ") for size in re.findall(r"mtu:(\d+)", line)}
     if not {1200, 1452} < sizes or len(sizes) < 6:
         raise AssertionError(f"datagram sizes of the paths: {sorted(sizes)}")
+
+
+def validate_bbr1(lines):
+    """The simulated bottleneck leads it into every state, with and without a loss to recover from."""
+    link = [line for line in lines if line.startswith("recovery bottleneck ")]
+    states = {found.groups() for line in link if (found := re.search(r"control=(startup|drain|probe-bw|probe-rtt),(\d)", line))}
+    missing = {(state, recovers) for state in ("startup", "drain", "probe-bw", "probe-rtt") for recovers in "01"} - states
+    if missing or not any(" persistent " in line and " control=" in line for line in link):
+        raise AssertionError(f"BBRv1 was never in {sorted(missing)}, or met no persistent congestion")
 
 
 def validate_peer(lines):

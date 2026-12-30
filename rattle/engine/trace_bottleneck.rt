@@ -1,0 +1,152 @@
+#![dialect(Rust)]
+// Congestion control over a simulated bottleneck for half a minute, long enough to reach what random calls do not.
+use super::recovery::{persistent_congestion, Algorithm, Congestion, Pacer, Rtt, Sent, SentPackets};
+use super::ranges::RangeSet;
+use super::{put_u64, Lcg};
+use std::collections::VecDeque;
+
+const MTU: u64 = 1_200;
+const TICK: u64 = 250;
+
+pub fn put_control(out: &mut String, cc: &Congestion) {
+    let (state, numbers) = cc.numbers();
+    if state == "" {
+        return;
+    }
+    out.push_str(" control=");
+    out.push_str(state);
+    for number in &numbers {
+        out.push(',');
+        put_u64(out, *number);
+    }
+}
+
+// The link sends `rate` bytes per second, keeps `buffer` bytes waiting and loses one packet in `loses`.
+fn trace_link(out: &mut String, lcg: &mut Lcg, algorithm: Algorithm, scene: u64) {
+    let mut rate = 200_000 + lcg.next(1_500_000);
+    let mut delay = 10_000 + lcg.next(60_000);
+    let buffer = 10_000 + lcg.next(150_000);
+    let loses = [0, 40, 400, 0][(scene % 4) as usize];
+    // What the application has, and gets each second. Little of it leaves the path idle.
+    let more = [u64::MAX, u64::MAX, 60_000, 700_000][(scene % 4) as usize];
+    let mut data = more;
+    let mut cc = Congestion::new(algorithm, MTU);
+    let mut pacer = Pacer::new(MTU);
+    let mut rtt = Rtt::new(333_000);
+    let mut sent: SentPackets<u64> = SentPackets::new(3);
+    let mut arriving: VecDeque<(u64, u64)> = VecDeque::new();
+    let mut free_at = 0u64;
+    let mut heard = 0u64;
+    let mut acks = 0u64;
+    let mut last = ("", 0, 0);
+    let mut now = 0u64;
+    while now < 28_000_000 {
+        now += TICK;
+        if now % 1_000_000 == 0 {
+            data = data.saturating_add(more);
+        }
+        if now == 13_000_000 {
+            rate /= 2;
+            delay += 20_000;
+        }
+        let mut ranges = RangeSet::new();
+        while let Some((at, pn)) = arriving.front().copied() {
+            if at > now {
+                break;
+            }
+            arriving.pop_front();
+            ranges.insert(pn, pn + 1);
+        }
+        let acked = sent.ack(&ranges).unwrap_or_default();
+        if let Some(newest) = acked.last() {
+            heard = now;
+            rtt.update(now - newest.time, 0);
+        }
+        for packet in &acked {
+            cc.on_acked(packet, true);
+        }
+        let mut lost: Vec<(u64, u64, bool)> = Vec::new();
+        for packet in sent.detect_lost(now, &rtt) {
+            lost.push((packet.pn, packet.time, true));
+            cc.on_lost(&packet);
+            cc.on_congestion(packet.time, now);
+        }
+        let persistent = persistent_congestion(&lost, Some(0), rtt.pto(0).saturating_mul(3));
+        if persistent {
+            cc.on_persistent();
+        }
+        if !acked.is_empty() {
+            cc.on_ack(now, &rtt);
+            acks += 1;
+        }
+        let mut probe = now - heard > rtt.pto(0);
+        loop {
+            let pace = cc.pace(rtt.smoothed);
+            if !probe {
+                if cc.available() < MTU || pacer.credit(now, pace, rtt.smoothed) < MTU {
+                    break;
+                }
+                if data < MTU {
+                    cc.idle();
+                    break;
+                }
+                data -= MTU;
+            } else {
+                heard = now;
+            }
+            probe = false;
+            let pn = sent.next_pn().unwrap_or(0);
+            let stamp = cc.on_sent(MTU, now);
+            pacer.on_sent(MTU, now, cc.pace(rtt.smoothed), rtt.smoothed);
+            sent.record(Sent { pn, time: now, bytes: MTU, eliciting: true, stamp, payload: pn });
+            let start = free_at.max(now);
+            // Nothing arrives for a while.
+            let silent = now > 8_000_000 && now < 11_000_000;
+            let drops = silent || (loses > 0 && pn * 7_919 % 10_007 % loses == 0);
+            if (start - now) * rate / 1_000_000 + MTU <= buffer && !drops {
+                free_at = start + MTU * 1_000_000 / rate;
+                arriving.push_back((free_at + delay, pn));
+            }
+        }
+        // The state itself, whether it recovers, and the gain.
+        let (name, numbers) = cc.numbers();
+        let state = (name, numbers[0], numbers[1]);
+        if state == last && !persistent && (acked.is_empty() || acks % 64 != 0) {
+            continue;
+        }
+        last = state;
+        out.push_str("recovery bottleneck scene=");
+        put_u64(out, scene);
+        out.push_str(" now=");
+        put_u64(out, now);
+        out.push_str(" lost=");
+        put_u64(out, lost.len() as u64);
+        out.push_str(if persistent { " persistent" } else { "" });
+        out.push_str(" cc=");
+        put_u64(out, cc.window);
+        out.push(',');
+        put_u64(out, cc.in_flight);
+        out.push(',');
+        put_u64(out, cc.events);
+        out.push(',');
+        put_u64(out, cc.delivery_rate);
+        out.push(',');
+        put_u64(out, cc.pace(rtt.smoothed));
+        put_control(out, &cc);
+        out.push('\n');
+    }
+}
+
+pub fn trace_bottleneck(out: &mut String) {
+    for algorithm in Algorithm::ALL.iter() {
+        // Those without states have nothing to reach.
+        if Congestion::new(*algorithm, MTU).numbers().0 == "" {
+            continue;
+        }
+        // Random numbers of its own, so that the traces after it stay as they are.
+        let mut lcg = Lcg { seed: 1 };
+        for scene in 0..4 {
+            trace_link(out, &mut lcg, *algorithm, scene);
+        }
+    }
+}

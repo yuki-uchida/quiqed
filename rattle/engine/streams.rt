@@ -96,6 +96,10 @@ struct SendSide {
     // A write found the send window full, or the limit of the peer reached.
     blocked: bool,
     limited: bool,
+    // The last write was not taken whole: until the next one, the application has more to send.
+    more: bool,
+    // Counted in `flowing`.
+    flows: bool,
     place: Place,
     // Whether `parked` names this stream. It may be ready again before that list is emptied.
     parked: bool,
@@ -118,6 +122,13 @@ struct Stream {
 }
 
 impl SendSide {
+    // The number of streams that flow, after any change to what this one has under way or to `more`.
+    fn recount(&mut self, flowing: u64) -> u64 {
+        let flows = self.more && self.buffer.buffered() as u64 > self.buffer.unsent();
+        let before = std::mem::replace(&mut self.flows, flows);
+        flowing + flows as u64 - before as u64
+    }
+
     fn new(limit: u64) -> Self {
         Self {
             buffer: SendBuffer::new(),
@@ -128,6 +139,8 @@ impl SendSide {
             stopped: None,
             blocked: false,
             limited: false,
+            more: false,
+            flows: false,
             place: Place::Idle,
             parked: false,
         }
@@ -176,6 +189,8 @@ pub struct Streams {
     buffered: u64,
     // Bytes that wait to be sent, for the first time or again, kept as a count.
     waiting: u64,
+    // Streams for which the application has more while some of their data is on its way.
+    flowing: u64,
     // Whether the last write was taken only in part: there is more than is held here.
     pub blocked_connection: u64,
     pub blocked_stream: u64,
@@ -246,6 +261,7 @@ impl Streams {
             data_blocked_at: None,
             buffered: 0,
             waiting: 0,
+            flowing: 0,
             blocked_connection: 0,
             blocked_stream: 0,
             streams: BTreeMap::new(),
@@ -633,6 +649,7 @@ impl Streams {
     // the connection is shared out when packets are filled, so that it goes by priority.
     pub fn write(&mut self, id: u64, data: &[u8]) -> Result<usize, WriteError> {
         let window = self.send_window.saturating_sub(self.buffered);
+        let flowing = self.flowing;
         let Some(send) = self.send_mut(id) else {
             return Err(self.missing_send(id));
         };
@@ -647,6 +664,8 @@ impl Streams {
         }
         let room = send.limit.saturating_sub(send.buffer.end());
         let accepted = (data.len() as u64).min(window).min(room) as usize;
+        send.more = accepted < data.len();
+        let flowing = send.recount(flowing);
         if accepted > 0 {
             send.buffer.write(&data[..accepted]);
             self.buffered = self.buffered.saturating_add(accepted as u64);
@@ -660,10 +679,12 @@ impl Streams {
             self.blocked_stream += 1;
             self.control.insert(Control::StreamDataBlocked(id));
         }
+        self.flowing = flowing;
         Ok(accepted)
     }
 
     pub fn finish(&mut self, id: u64) -> Result<(), WriteError> {
+        let flowing = self.flowing;
         {
             let Some(send) = self.send_mut(id) else {
                 return Err(self.missing_send(id));
@@ -674,6 +695,8 @@ impl Streams {
             }
             send.buffer.finish();
             send.finished = true;
+            send.more = false;
+            self.flowing = send.recount(flowing);
         }
         self.make_ready(id);
         Ok(())
@@ -692,6 +715,7 @@ impl Streams {
     // Drops what is buffered and queues RESET_STREAM. False when everything was
     // already acknowledged or the stream was reset before.
     fn reset_send(&mut self, id: u64, code: u64) -> bool {
+        let flowing = self.flowing;
         let Some(send) = self.send_mut(id) else {
             return false;
         };
@@ -707,6 +731,7 @@ impl Streams {
             final_size: buffer.sent(),
             acked: false,
         });
+        self.flowing = send.recount(flowing);
         if place == Place::Ready {
             self.ready_remove(id, priority);
         }
@@ -976,6 +1001,13 @@ impl Streams {
         }
     }
 
+    // Whether the peer's flow control or the send window holds data back while some is on its way. Sending then goes
+    // on at the speed of that window, like at that of a path. Without anything under way it stands still.
+    // Data that could go at once counts as held back too: see `pending`.
+    pub fn flowing(&self) -> bool {
+        self.flowing > 0 || self.waiting() > 0 && self.buffered > self.waiting
+    }
+
     pub fn emit_controls(&mut self, out: &mut Vec<u8>, limit: usize, sent: &mut Vec<StreamRecord>) {
         loop {
             let Some(next) = self.control.iter().next().copied() else {
@@ -1117,6 +1149,7 @@ impl Streams {
                 return;
             };
             let credit = self.peer_max_data - self.conn_sent;
+            let flowing = self.flowing;
             let Some(send) = self.send_mut(id) else {
                 continue;
             };
@@ -1157,6 +1190,7 @@ impl Streams {
             out.resize(start + chunk.len, 0);
             send.buffer.copy(chunk.offset, &mut out[start..]);
             send.place = Place::Idle;
+            self.flowing = send.recount(flowing);
             self.conn_sent += growth;
             self.waiting -= chunk.len as u64;
             sent.push(StreamRecord::Stream { id, chunk });
@@ -1173,6 +1207,7 @@ impl Streams {
                 let mut removed = false;
                 let mut priority = 0i32;
                 let mut settled = 0u64;
+                let mut flowing = self.flowing;
                 if let Some(send) = self.send_mut(id) {
                     if send.reset.is_none() {
                         live = true;
@@ -1182,6 +1217,7 @@ impl Streams {
                         let waited = send.buffer.unsent();
                         send.buffer.acked(&chunk);
                         settled = waited - send.buffer.unsent();
+                        flowing = send.recount(flowing);
                         freed = before.saturating_sub(send.buffer.buffered()) as u64;
                         finished_now = !was_done && send.buffer.done();
                         if send.place == Place::Ready && !send.buffer.pending(send.limit) {
@@ -1194,6 +1230,7 @@ impl Streams {
                 if live {
                     self.buffered = self.buffered.saturating_sub(freed);
                     self.waiting -= settled;
+                    self.flowing = flowing;
                     if removed {
                         self.ready_remove(id, priority);
                     }
@@ -1278,10 +1315,12 @@ impl Streams {
         }
         let control = match *record {
             StreamRecord::Stream { id, chunk } => {
+                let flowing = self.flowing;
                 if let Some(send) = self.send_mut(id) {
                     let waited = send.buffer.unsent();
                     send.buffer.lost(&chunk);
                     let again = send.buffer.unsent() - waited;
+                    self.flowing = send.recount(flowing);
                     self.waiting = self.waiting.saturating_add(again);
                     self.make_ready(id);
                 }

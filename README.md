@@ -33,7 +33,7 @@ The connection engine in Blood is a port of the one in Rattle, so the two can sh
 
 | | Rattle | Blood |
 |---|---|---|
-| Connections: multiple paths, streams, datagrams, loss recovery, congestion control (NewReno, CUBIC, SCReAM), MTU discovery | yes | yes |
+| Connections: multiple paths, streams, datagrams, loss recovery, congestion control (NewReno, CUBIC, SCReAM, BBRv1), MTU discovery | yes | yes |
 | TLS 1.3 with session resumption and 0-RTT | yes | yes |
 | Cryptography: AES-GCM, ChaCha20-Poly1305, X25519, P-256, P-384, X25519MLKEM768, Ed25519, ECDSA, RSA | yes | yes |
 | Endpoint with Retry, UDP driver | yes | yes |
@@ -56,7 +56,7 @@ At least one other QUIC library has each of these features, but quiqed does not.
 | Feature | Specification | For example in |
 |---|---|---|
 | ECN: marking, reporting, validation and the reaction to congestion | RFC 9000 13.4 | Quinn, msquic, quic-go |
-| BBR | draft-ietf-ccwg-bbr | noq, quiche, picoquic |
+| BBR version 3 | draft-ietf-ccwg-bbr | noq, quiche, picoquic |
 | Receive windows that grow by themselves. Ours keep the size they start with, 1 MiB by default | RFC 9000 4.2 | quiche, quic-go, msquic |
 | Moving a connection to another local address without multiple paths. A server does follow a client whose address changes | RFC 9000 9 | Quinn, quiche, quic-go |
 | `NEW_TOKEN`: sending it, keeping it and using it for the next connection | RFC 9000 8.1.3 | Quinn, quic-go, neqo |

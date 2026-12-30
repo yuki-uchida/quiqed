@@ -1,0 +1,155 @@
+namespace quiqed.trace
+
+// Congestion control over a simulated bottleneck for half a minute, long enough to reach what random calls do not.
+const LINK_MTU: u64 = 1_200
+const LINK_TICK: u64 = 250
+
+pub fn Trace.put_control(mut t: Trace, cc: quiqed.engine.congestion.Congestion) {
+    let (state, numbers) = cc.numbers()
+    if state == "" {
+        return
+    }
+    t.text(" control=")
+    t.text(state)
+    for number in numbers {
+        t.ch(',')
+        t.num(number)
+    }
+}
+
+// The link sends `rate` bytes per second, keeps `buffer` bytes waiting and loses one packet in `loses`.
+priv fn Trace.trace_link(mut t: Trace, algorithm: quiqed.engine.congestion.Algorithm, scene: u64) {
+    let rate = 200_000 + t.lcg.next(1_500_000)
+    let delay = 10_000 + t.lcg.next(60_000)
+    let buffer = 10_000 + t.lcg.next(150_000)
+    let loses = [0u64, 40, 400, 0][scene % 4]
+    // What the application has, and gets each second. Little of it leaves the path idle.
+    let more = [std.u64.MAX, std.u64.MAX, 60_000, 700_000][scene % 4]
+    let data = more
+    let cc = quiqed.engine.congestion.Congestion.new(algorithm, LINK_MTU)
+    let pacer = quiqed.engine.recovery.Pacer.new(LINK_MTU)
+    let rtt = quiqed.engine.recovery.Rtt.new(333_000)
+    let sent: quiqed.engine.recovery.SentPackets<u64> = quiqed.engine.recovery.SentPackets.new(3)
+    let arriving: std.VecDeque<(u64, u64)> = std.VecDeque.new()
+    let free_at: u64 = 0
+    let heard: u64 = 0
+    let acks: u64 = 0
+    let last = ("", 0u64, 0u64)
+    let now: u64 = 0
+    while now < 28_000_000 {
+        now += LINK_TICK
+        if now % 1_000_000 == 0 {
+            data = data.saturating_add(more)
+        }
+        if now == 13_000_000 {
+            rate /= 2
+            delay += 20_000
+        }
+        let ranges = quiqed.engine.ranges.RangeSet.new()
+        while arriving.front() is .Some(next) {
+            let pn = next.1
+            if next.0 > now {
+                break
+            }
+            let _ = arriving.pop_front()
+            let _ = ranges.insert(pn, pn + 1)
+        }
+        let acked = sent.ack(ranges) catch { _ => [] }
+        if acked.len() > 0 {
+            heard = now
+            rtt.update(now - acked[acked.len() - 1].time, 0)
+        }
+        for i in 0..acked.len() {
+            cc.on_acked(acked[i], true)
+        }
+        let lost: Vec<(u64, u64, bool)> = []
+        let missing = sent.detect_lost(now, rtt)
+        for i in 0..missing.len() {
+            lost.push((missing[i].pn, missing[i].time, true))
+            cc.on_lost(missing[i])
+            cc.on_congestion(missing[i].time, now)
+        }
+        let persistent = quiqed.engine.recovery.persistent_congestion(
+            lost.view_of(), .Some(0), rtt.pto(0).saturating_mul(3))
+        if persistent {
+            cc.on_persistent()
+        }
+        if acked.len() > 0 {
+            cc.on_ack(now, rtt)
+            acks += 1
+        }
+        let probe = now - heard > rtt.pto(0)
+        while true {
+            let pace = cc.pace(rtt.smoothed)
+            if !probe {
+                if cc.available() < LINK_MTU || pacer.credit(now, pace, rtt.smoothed) < LINK_MTU {
+                    break
+                }
+                if data < LINK_MTU {
+                    cc.idle()
+                    break
+                }
+                data -= LINK_MTU
+            } else {
+                heard = now
+            }
+            probe = false
+            let pn = sent.next_pn() ?? 0
+            let stamp = cc.on_sent(LINK_MTU, now)
+            pacer.on_sent(LINK_MTU, now, cc.pace(rtt.smoothed), rtt.smoothed)
+            sent.record(quiqed.engine.recovery.Sent {
+                pn, time: now, bytes: LINK_MTU, eliciting: true, stamp, payload: pn,
+            })
+            let start = std.num.max(free_at, now)
+            // Nothing arrives for a while.
+            let silent = now > 8_000_000 && now < 11_000_000
+            let drops = silent || (loses > 0 && pn * 7_919 % 10_007 % loses == 0)
+            if (start - now) * rate / 1_000_000 + LINK_MTU <= buffer && !drops {
+                free_at = start + LINK_MTU * 1_000_000 / rate
+                arriving.push_back((free_at + delay, pn))
+            }
+        }
+        // The state itself, whether it recovers, and the gain.
+        let (name, numbers) = cc.numbers()
+        let state = (name, numbers[0], numbers[1])
+        if state == last && !persistent && (acked.len() == 0 || acks % 64 != 0) {
+            continue
+        }
+        last = state
+        t.text("recovery bottleneck scene=")
+        t.num(scene)
+        t.text(" now=")
+        t.num(now)
+        t.text(" lost=")
+        t.num(lost.len())
+        t.text(if persistent { " persistent" } else { "" })
+        t.text(" cc=")
+        t.num(cc.window)
+        t.ch(',')
+        t.num(cc.in_flight)
+        t.ch(',')
+        t.num(cc.events)
+        t.ch(',')
+        t.num(cc.delivery_rate)
+        t.ch(',')
+        t.num(cc.pace(rtt.smoothed))
+        t.put_control(cc)
+        t.nl()
+    }
+}
+
+pub fn Trace.trace_bottleneck(mut t: Trace) {
+    for algorithm in quiqed.engine.congestion.ALGORITHMS {
+        // Those without states have nothing to reach.
+        let (state, _) = quiqed.engine.congestion.Congestion.new(algorithm, LINK_MTU).numbers()
+        if state != "" {
+            // Random numbers of its own, so that the traces after it stay as they are.
+            let before = t.lcg.seed
+            t.lcg.seed = 1
+            for scene in 0..4 {
+                t.trace_link(algorithm, scene)
+            }
+            t.lcg.seed = before
+        }
+    }
+}
