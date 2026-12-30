@@ -288,6 +288,8 @@ These are the rules where RFC 9001 and 9002 leave the choice to the implementati
 
 The pacer sends 5/4 of the window per round trip. An algorithm with a rate of its own gives it another window, `Congestion::pace`, with which that rate comes out.
 
+NewReno and CUBIC widen the window only while it is in use. An ACK does so when what is in flight, plus 3 datagrams, reaches the window, or half of it in slow start. While the pacer holds a path back, what waits for it counts as in flight (RFC 9002 7.8): the stream data that the peer's flow control allows, and datagrams. So behind a receive window that is smaller than the path, the congestion window grows to about that size, and in slow start to twice that.
+
 An ACK that only repeats what is known changes nothing.
 
 The stamps give the delivery rate of each path (draft-ietf-ccwg-bbr-07 section 4.1), which `PathStats::delivery_rate` shows: the bytes that arrived, over the time that sending or acknowledging them took, whichever is longer. A measurement shorter than the lowest RTT is dropped.
