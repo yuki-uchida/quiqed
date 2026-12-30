@@ -12,22 +12,29 @@ import report
 
 MADE = {"when": "2027-01-01 00:00 UTC", "commit": "0" * 40, "changed": False, "run": "1"}
 SPEEDS = {"quinn": 1, "noq": 0.95, "s2n-quic": 0.8, "rattle": 1.45, "blood": 1.2}
-SCENARIOS = [("steady", "One flow, deep buffer", "1本、深いバッファ", 10, 40, 100, 0, 1), ("shallow", "One flow, shallow buffer", "1本、浅いバッファ", 100, 40, 10, 0, 1),
-             ("lossy", "Random loss of 1%", "無作為な損失1%", 50, 100, 100, 10, 1), ("two", "Two flows of the same kind", "同じ種類の2本", 20, 40, 100, 0, 2)]
-METRICS = {"goodput": ("Goodput", "届いた速さ", "Mbit/s", "more"), "queue_p50": ("Queue, median", "待ち行列の中央値", "ms", "less"),
-           "queue_p95": ("Queue, 95 of 100", "待ち行列の95%点", "ms", "less"), "lost": ("Lost packets", "失われたパケット", "%", "less"),
-           "fairness": ("Fairness (Jain)", "公平さ（Jain）", "", "more"), "share": ("Share beside NewReno", "NewRenoと並ぶときの取り分", "%", "more")}
+# What bench/congestion.py writes, with fewer scenarios and with the metrics that each of them has.
+SCENARIOS = [("steady", "One flow, deep buffer", "1本、深いバッファー", 1_250_000, 40, 100, 0, 1), ("lossy", "Random loss of 1%", "無作為な損失1%", 6_250_000, 100, 100, 10, 1),
+             ("two_flows", "Two of the same", "同じ方式の2本", 2_500_000, 40, 100, 0, 2), ("beside_newreno", "Beside NewReno", "NewRenoと並べる", 2_500_000, 40, 100, 0, 2),
+             ("real_time", "Real-time frames", "リアルタイムのフレーム", 625_000, 40, 100, 0, 1)]
+METRICS = {"goodput": ("Data received", "届いたデータ", "%", "more"), "queue_p50": ("Queue delay, median", "待ち行列での遅れ、中央値", "ms", "less"),
+           "queue_p95": ("Queue delay, 95th percentile", "待ち行列での遅れ、95パーセンタイル", "ms", "less"), "lost": ("Packets lost", "失われたパケット", "%", "less"),
+           "fairness": ("Fairness (Jain)", "公平さ（Jain）", "%", "more"), "fair_after": ("Time until both share fairly", "公平に分け合うまでの時間", "s", "less"),
+           "share": ("Share beside NewReno", "NewRenoと並べたときの取り分", "%", "half"), "frame_p95": ("Time for a frame to arrive", "フレームが届くまでの時間", "ms", "less")}
+OWN_METRICS = {"two_flows": ("fairness", "fair_after"), "beside_newreno": ("share",), "real_time": ("frame_p95",)}
 
 
 def simulated(number, algorithms):
     """Made-up numbers in the form that bench/congestion.py promises. They change with every fifth commit."""
     results = {}
     for at, algorithm in enumerate(algorithms):
-        for scenario, *_, rate, _, buffer, loss, flows in SCENARIOS:
+        for scenario, *_, buffer, loss, _ in SCENARIOS:
             of = random.Random(f"{algorithm} {scenario} {number // 5}")
-            found = {"goodput": rate * of.uniform(0.7, 0.98), "queue_p50": buffer * of.uniform(0.05, 0.6), "queue_p95": buffer * of.uniform(0.6, 1), "lost": loss / 10 + of.random()}
+            found = {"goodput": of.uniform(70, 97), "queue_p50": buffer * of.uniform(0.05, 0.6), "queue_p95": buffer * of.uniform(0.6, 1), "lost": loss / 10 + of.random(),
+                     "fairness": of.uniform(80, 100), "fair_after": of.uniform(5, 60), "share": of.uniform(30, 70), "frame_p95": of.uniform(35, 120)}
             # A metric that does not apply is left out.
-            results.setdefault(algorithm, {})[scenario] = {**found, **({"fairness": of.uniform(0.8, 1), "share": of.uniform(30, 70)} if flows > 1 else {})}
+            own = {name for names in OWN_METRICS.values() for name in names} - set(OWN_METRICS.get(scenario, ()))
+            own |= {"goodput"} if scenario == "real_time" else set()
+            results.setdefault(algorithm, {})[scenario] = {name: round(value, 2) for name, value in found.items() if name not in own}
     return {"revision": f"{number:07x}", "changed": False, "algorithms": algorithms, "results": results,
             "scenarios": [dict(zip(("id", "name", "name_ja", "rate", "rtt_ms", "buffer_ms", "loss_permille", "flows"), one), about=f"Made up: {one[1]}",
                                about_ja=f"作りもの：{one[2]}") for one in SCENARIOS],
@@ -50,7 +57,7 @@ def many(count=100):
     """BBRv3 comes later, and SCReAMv2 later still."""
     entries = []
     for number in range(1, count + 1):
-        algorithms = ["newreno", "cubic", "bbrv1", "bbrv2", *["bbrv3"] * (number > count * 0.8), *["scream"] * (number > count * 0.9)]
+        algorithms = ["newreno", "cubic", "bbr1", "bbr2", *["bbr3"] * (number > count * 0.8), *["scream"] * (number > count * 0.9)]
         of = random.Random(number)
         changes = {(panel, name): of.uniform(-0.01, 0.01) * noise for panel, noise in report.NOISE.items() for name in report.OWN}
         changes.update({("requests", "rattle"): 0.3} if number == count - 5 else {("bulk", "blood"): -0.08} if number == count - 12 else {})
@@ -112,16 +119,36 @@ def check_pages(folder):
 
     # Another rate is another question, so the numbers from before are not compared with those from now.
     other = copy.deepcopy(history[-2:])
-    other[1]["congestion"]["results"]["newreno"]["steady"]["goodput"] = 2 * other[0]["congestion"]["results"]["newreno"]["steady"]["goodput"]
-    assert "(+100.0%)" in check_page("same-scenario", other, folder)
-    other[1]["congestion"]["scenarios"][0]["rate"] = 1000
-    assert "(+100.0%)" not in check_page("other-scenario", other, folder)
+    other[0]["congestion"]["results"]["newreno"]["steady"]["goodput"] = 12345
+    assert "(was 12,345)" in check_page("same-scenario", other, folder)
+    other[1]["congestion"]["scenarios"][0]["rate"] *= 2
+    assert "(was 12,345)" not in check_page("other-scenario", other, folder)
+
+    check_definitions(copy.deepcopy(history[-2:]), folder)
 
     hostile = copy.deepcopy(history[-1:])
     hostile[0]["bench"]["machine"] = hostile[0]["bench"]["revision"] = '"><script>'
     hostile[0]["congestion"]["algorithms"].append("<script>")
     hostile[0]["congestion"]["results"]["<script>"] = hostile[0]["congestion"]["results"]["cubic"]
     check_page("hostile", hostile, folder)
+
+
+def check_definitions(entries, folder):
+    """The scenarios and metrics that bench/congestion.py really has, with made-up numbers."""
+    try:
+        import congestion
+    except ModuleNotFoundError as error:
+        # Until it is there, the page leaves the section out.
+        assert error.name == "congestion", error
+        return
+    for at, entry in enumerate(entries):
+        found = entry["congestion"]
+        found.update(scenarios=congestion.SCENARIOS, metrics=congestion.METRICS, results={
+            algorithm: {one["id"]: {metric: 10.0 + at for metric in congestion.METRICS} for one in congestion.SCENARIOS} for algorithm in found["algorithms"]})
+    unknown = {about["better"] for about in congestion.METRICS.values()} - set(report.TEXT[""]["better"])
+    assert not unknown, f"the report has no words for {unknown}"
+    page = check_page("real-definitions", entries, folder)
+    assert all(report.html(about["name"]) in page for about in [*congestion.SCENARIOS, *congestion.METRICS.values()])
 
 
 def check_marks():

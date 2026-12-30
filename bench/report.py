@@ -32,7 +32,7 @@ CLEARLY = 2
 # How many runs the charts and the table show, and how many commits the charts of the congestion control.
 RUNS, LISTED, COMMITS = 60, 20, 30
 # The order decides the colour, so a new algorithm goes to the end.
-ALGORITHMS = {"newreno": "NewReno", "cubic": "CUBIC", "bbrv1": "BBRv1", "bbrv2": "BBRv2", "bbrv3": "BBRv3", "scream": "SCReAMv2"}
+ALGORITHMS = {"newreno": "NewReno", "cubic": "CUBIC", "bbr1": "BBRv1", "bbr2": "BBRv2", "bbr3": "BBRv3", "scream": "SCReAMv2"}
 # For light and dark. Neighbours stay apart for the colour-blind too, and none is the one of Rattle or Blood.
 COLOURS = [("#00b894", "#00a888"), ("#f2a600", "#d28e05"), ("#ee7fac", "#e24d8b"), ("#008a17", "#0aac23"), ("#6a4ce2", "#9887ef"), ("#ec4647", "#eb6263")]
 
@@ -132,10 +132,10 @@ TEXT = {"": {
     "runs": "The runs, the newest first", "runs_head": ["Run", "Version", "Computer"], "against": "beside {}", "load": "others used {:.0%}",
     "busy": "too busy, do not trust it", "runs_text": "Beside Quinn, and in brackets beside the version before.",
     "congestion_text": "A deterministic simulation: the same commit gives the same numbers on every computer. So these are exact, and every difference comes "
-                       "from a change of the code. They say how the algorithms behave in these scenarios, not on every network. "
-                       "Newest result: commit {commit}. In brackets is the difference from the commit measured before it.",
-    "scenario": "Scenario", "scenarios": "The scenarios", "scenarios_head": ["Scenario", "What happens", "RTT (ms)", "Buffer (ms)", "Loss (‰)", "Flows"],
-    "more": "more is better", "less": "less is better", "trend": "{} over the commits",
+                       "from a change of the code or of the simulation. They say how the algorithms behave in these scenarios, not on every network. "
+                       "Newest result: commit {commit}. Where a number changed, the one of the commit measured before it is in brackets.",
+    "scenario": "Scenario", "scenarios": "The scenarios", "scenarios_head": ["Scenario", "What happens", "Rate (Mbit/s)", "RTT (ms)", "Buffer (ms)", "Loss (%)", "Flows"],
+    "better": {"more": "more is better", "less": "less is better", "half": "closest to 50% is best"}, "was": " (was {})", "trend": "{} over the commits",
     "about_text": "The page is made from the newest main and the history of CI after every measurement: when code or the way of measuring reaches main, "
                   "once a week, and by hand. The measurements on the development computers are added by hand together with the change that they are about.",
     "links": [("The runs", "actions/workflows/bench.yml"), ("The history of CI, one line for each run", f"tree/{BRANCH}"),
@@ -166,11 +166,11 @@ TEXT = {"": {
     "marked": "ここに示す実行で印が付いたもの：", "unmarked": "ここに示す実行で、印が付いた変更はない。",
     "runs": "実行（新しい順）", "runs_head": ["実行", "版", "PC"], "against": "比べた版 {}", "load": "ほかの使用 {:.0%}",
     "busy": "混みすぎ。信じないこと", "runs_text": "Quinnとの比。かっこの中は変更前の版との差。",
-    "congestion_text": "決定的なシミュレーションで、同じコミットなら、どのPCでも同じ数値になる。そのため値は正確で、差はすべてコードの変更から来る。"
+    "congestion_text": "決定的なシミュレーションで、同じコミットなら、どのPCでも同じ数値になる。そのため値は正確で、差はすべて、コードかシミュレーションの変更から来る。"
                        "分かるのはこれらの場面での動きで、あらゆるネットワークでの動きではない。"
-                       "いちばん新しい結果はコミット{commit}。かっこの中は、その前に測ったコミットとの差。",
-    "scenario": "場面", "scenarios": "場面の説明", "scenarios_head": ["場面", "内容", "RTT（ミリ秒）", "バッファ（ミリ秒）", "損失（‰）", "フロー"],
-    "more": "大きいほどよい", "less": "小さいほどよい", "trend": "{}の、コミットごとの移り変わり",
+                       "いちばん新しい結果はコミット{commit}。変わった値には、その前に測ったコミットの値をかっこの中に書く。",
+    "scenario": "場面", "scenarios": "場面の説明", "scenarios_head": ["場面", "内容", "速さ（Mbit/秒）", "RTT（ミリ秒）", "バッファー（ミリ秒）", "損失（%）", "フロー"],
+    "better": {"more": "大きいほどよい", "less": "小さいほどよい", "half": "50%に近いほどよい"}, "was": "（前は{}）", "trend": "{}の、コミットごとの移り変わり",
     "about_text": "このページは、測定のたびに、最新のmainとCIの履歴から作る。測るのは、コードか測り方の変更がmainに入ったとき、週に1度、そして手で始めたとき。"
                   "開発用のPCでの測定は、対象の変更と一緒に手で加える。",
     "links": [("実行の一覧", "actions/workflows/bench.yml"), ("CIの履歴（1回の実行が1行）", f"tree/{BRANCH}"),
@@ -193,7 +193,7 @@ h3 { font-size: 17px; margin: 28px 0 4px } h4 { font-size: 15px; margin: 20px 0 
 figure { margin: 0 } figcaption { font-size: 14px } svg { display: block; width: 100%%; max-width: 460px; height: auto }
 .scroll { overflow-x: auto; margin: 8px 0 } table { border-collapse: collapse; font-size: 14px; line-height: 1.45 }
 th, td { padding: 6px 8px; border-bottom: 1px solid var(--rule); text-align: left; vertical-align: top } th { font-weight: 600 } .number { text-align: right } td.number, .short { white-space: nowrap } td.number { font-variant-numeric: tabular-nums }
-.wide td, .runs td { min-width: 100px } .changes td:nth-child(5), .scenarios td:nth-child(2) { min-width: 200px } .scenarios td:first-child { min-width: 120px } summary { cursor: pointer; margin: 8px 0; color: var(--link) }
+.wide td, .runs td { min-width: 100px } .changes td:nth-child(5), .scenarios td:nth-child(2) { min-width: 200px } .scenarios td:first-child { min-width: 120px } .scenarios th.number { min-width: 84px } summary { cursor: pointer; margin: 8px 0; color: var(--link) }
 .legend { display: flex; flex-wrap: wrap; gap: 2px 16px; font-size: 14px; margin: 8px 0 } .dot { display: inline-block; width: 10px; height: 10px; border-radius: 5px; margin-right: 6px; background: var(--c) }
 .dot.rattle { --c: #257de0 } .dot.blood { --c: #f47230 } .dot.open { border: 2px solid var(--soft); background: none }
 .meter { display: block; height: 3px; min-width: 1px; margin: 3px 0 0 auto; border-radius: 2px; background: var(--c) }
@@ -383,22 +383,27 @@ def congestion(entries, words, text):
     colours = legend(*((styles[name], shown[name]) for name in order))
     out = [f"<p>{text['congestion_text'].format(commit=commit(newest['revision'], newest['changed'], words))}</p>",
            details(text["scenarios"], table(text["scenarios_head"], [
-               [one[f"name{local}"], one[f"about{local}"], *(str(one.get(key, "")) for key in ("rtt_ms", "buffer_ms", "loss_permille", "flows"))]
-               for one in newest["scenarios"]], range(2, 6), "scenarios"))]
+               # The rate is in bytes per second.
+               [one[f"name{local}"], one[f"about{local}"], f"{one['rate'] * 8 / 1e6:g}", str(one["rtt_ms"]), str(one["buffer_ms"]),
+                f"{one['loss_permille'] / 10:g}", str(one["flows"])] for one in newest["scenarios"]], range(2, 7), "scenarios"))]
     for metric, about in newest["metrics"].items():
-        rows, trends = [], []
+        rows, trends, half = [], [], about["better"] == "half"
         for scenario in newest["scenarios"]:
             now = {name: value(newest, name, scenario, metric) for name in order}
             most = max((abs(one) for one in now.values() if one is not None), default=None)
             if most is None:
                 continue
-            cells = []
+            # The bars of what should be half end at 100%, so that a long one does not look like a good one.
+            most, cells = 100 if half else most or 1, []
             for name, one in now.items():
                 old = value(results[-2], name, scenario, metric) if len(results) > 1 else None
-                change = f"{one / old - 1:+.1%}" if one is not None and old and one != old else ""
-                change = f" ({change})" if change.strip("+-0.%") else ""
-                cells.append("" if one is None else Html(
-                    f'{number(one)}{change}<span class="meter {styles[name]}" style="width: {abs(one) / (most or 1):.0%}"></span>'))
+                if one is None:
+                    cells.append("")
+                    continue
+                was = html(text["was"].format(number(old))) if old is not None and number(old) != number(one) else ""
+                # A bar compares the algorithms, so one alone needs none.
+                bar = f'<span class="meter {styles[name]}" style="width: {abs(one) / most:.0%}"></span>' if len(order) > 1 else ""
+                cells.append(Html(f"{number(one)}{was}{bar}"))
             rows.append([scenario[f"name{local}"], *cells])
             series = {}
             for name in order:
@@ -410,10 +415,11 @@ def congestion(entries, words, text):
                           if at in (0, len(values) - 1) or one != values[at - 1][1] else "") for at, (i, one) in enumerate(values)]
             title = scenario[f"name{local}"]
             trends.append(f"<figcaption>{html(title)}</figcaption>" + picture(title, 190, chart.lines_panel(
-                50, 24, "", [result["revision"][:7] for result in results], series, unit="", ends=False)))
+                50, 24, "", [result["revision"][:7] for result in results], series, unit="",
+                reference=(50, "50%") if half else None, ends=False)))
         if rows:
             name = about[f"name{local}"]
-            unit = words.about.format(words.between.join(filter(None, [about["unit"], text[about["better"]]])))
+            unit = words.about.format(words.between.join(filter(None, [about["unit"], text["better"].get(about["better"])])))
             out += [f"<h3>{html(name)}<span class=note>{html(unit)}</span></h3>",
                     table([text["scenario"], *(Html(f'<span class="dot {styles[one]}"></span>{html(shown[one])}') for one in order)],
                           rows, range(1, 1 + len(order)), "wide")]
