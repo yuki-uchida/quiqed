@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 # Legal text, and files that only point to another one.
 ONCE = {"THIRD-PARTY-NOTICES.md", "CLAUDE.md", ".claude/skills/tune-performance/SKILL.md", ".claude/skills/record-usage/SKILL.md",
-        ".claude/skills/coderabbit-review/SKILL.md"}
+        ".claude/skills/coderabbit-review/SKILL.md", ".claude/skills/performance-report/SKILL.md"}
 
 
 def shape(text):

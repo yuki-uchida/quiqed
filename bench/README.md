@@ -1,6 +1,6 @@
 # The record of speed
 
-[日本語](README.ja.md)
+[日本語](README.ja.md) · [Performance report](https://yuki-uchida.github.io/quiqed/)
 
 `bench.py` measures the Rattle and Blood versions beside Quinn, noq and s2n-quic. The results, and what was changed at that time, go into `log.jsonl` as one line each, and the charts and tables are made from it. Lines are never rewritten. On a Mac the same commands, with `.tools/python/bin/python`, use `mac.jsonl` and `mac-releases.jsonl` instead, because only what one computer measured can be compared over time.
 
@@ -146,3 +146,17 @@ The percentages are the values of Rattle / Blood, with Quinn in the same rounds 
 <!-- /bench -->
 
 ![The speed of Rattle and Blood beside Quinn over time on a Mac, with a list of the changes](mac-history.svg)
+
+## The history of CI
+
+What GitHub's computers measure does not go into the logs above. It goes into the branch [`performance-data`](https://github.com/yuki-uchida/quiqed/tree/performance-data), because `main` takes changes only by PR. The [performance report](https://yuki-uchida.github.io/quiqed/) is made from it and from the logs. [The skill performance-report](../.agents/skills/performance-report/SKILL.md) says how, and what may be concluded.
+
+Each run of `.github/workflows/bench.yml` on `main` adds one line of JSON to the file of its year, such as `2027.jsonl`. Lines are never changed. If two runs end at the same time, the second one adds its line to what the first one left. The order is that of `number`, not that of the lines, and of several lines with the same `run` the last one counts.
+
+| Key | Content |
+|---|---|
+| `run`, `number` | The ID of the run, which its address ends with, and its number |
+| `bench` | As in `log.jsonl`: `measured`, `machine`, `others_load`, `rounds_given_up`, `revision`, `before`, `versions`. In place of the samples `medians`: for each kind of work and program the median of the 20 rounds. Do not compare these speeds between runs. Missing if the measurement failed |
+| `congestion` | What `congestion.py --json` wrote, unchanged. Missing if that script is not there or failed |
+
+The single samples stay with the run for 90 days, as the artifact `measured`. In the branch they would make every clone larger.

@@ -1,6 +1,6 @@
 # 速さの記録
 
-[English](README.md)
+[English](README.md) · [性能レポート](https://yuki-uchida.github.io/quiqed/index.ja.html)
 
 `bench.py`が、RattleとBloodの版を、Quinn、noq、s2n-quicと並べて測る。結果と、そのとき何を変えたかを`log.jsonl`に1行ずつ足し、そこからグラフと表を作る。行は書き換えない。Macでは、同じコマンドを`.tools/python/bin/python`で動かすと、代わりに`mac.jsonl`と`mac-releases.jsonl`を使う。時間を追って比べられるのは、同じPCで測ったものだけなので。
 
@@ -146,3 +146,17 @@ python bench/bench.py check                    # グラフと表が記録と合�
 <!-- /bench -->
 
 ![Macでの、Quinnにくらべた速さの移り変わりと、行った変更の一覧](mac-history.ja.svg)
+
+## CIの履歴
+
+GitHubのPCで測った結果は、上の記録には入れない。`main`の変更はPRからだけなので、ブランチ[`performance-data`](https://github.com/yuki-uchida/quiqed/tree/performance-data)に入れる。[性能レポート](https://yuki-uchida.github.io/quiqed/index.ja.html)は、これと上の記録から作る。作り方と、言ってよいことは、[スキルperformance-report](../.agents/skills/performance-report/SKILL.ja.md)にある。
+
+`main`で`.github/workflows/bench.yml`が動くたびに、その年のファイル（`2027.jsonl`など）にJSONを1行足す。行は書き換えない。2つの実行が同時に終わったら、2つ目は、1つ目が残したものに足す。順番は行の順ではなく`number`の順で、同じ`run`の行がいくつかあれば、最後のものを使う。
+
+| キー | 内容 |
+|---|---|
+| `run`、`number` | 実行のID（ページのアドレスの最後）と、その番号 |
+| `bench` | `log.jsonl`と同じ`measured`、`machine`、`others_load`、`rounds_given_up`、`revision`、`before`、`versions`。測った値の代わりに`medians`があり、仕事の種類とプログラムごとの、20周の中央値を持つ。この速さを実行どうしで比べない。測定が失敗したときはない |
+| `congestion` | `congestion.py --json`が書いたものをそのまま。そのスクリプトがないときと、失敗したときはない |
+
+1回ごとの値は、実行の成果物`measured`に90日間残る。ブランチに入れると、cloneがその分大きくなる。

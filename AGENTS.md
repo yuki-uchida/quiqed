@@ -28,6 +28,10 @@ Every change goes in through a PR. Never push to main directly. Push the working
 
    `bench/log.jsonl` records commit numbers, so do not squash or rebase when merging.
 
+## The performance report
+
+Keep https://yuki-uchida.github.io/quiqed/ going. A new kind of measurement, library or algorithm has to show up in it. If its workflow or the page breaks, repair that first. [The skill performance-report](.agents/skills/performance-report/SKILL.md) says how.
+
 ## Documents in two languages
 
 Every document exists in English (`X.md`) and in Japanese (`X.ja.md`). Change both in the same commit. `python docs/check.py` checks that they have the same shape and that the links work. The log of decisions, `decisions.tsv` and `decisions.ja.tsv`, gets the same row in both. Only the license texts, the notices and the files that point to another file exist once.

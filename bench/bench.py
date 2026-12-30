@@ -31,6 +31,7 @@ from statistics import median, quantiles
 BENCH = Path(__file__).resolve().parent
 sys.path[:0] = [str(BENCH.parent), str(BENCH.parent / "interop")]
 import chart
+from chart import BUSY
 from run import Server, certificates
 from toolchain import EXE, MACOS, RATTLE_BUILD, ROOT, WORK, build_blood
 
@@ -51,9 +52,8 @@ KINDS = {"bulk": 16 << 20, "requests": 1000, "connections": 20}
 TRIES = 4 if MACOS else 1
 SMALL = 1000
 TIMEOUT = 60
-# The most of the computer that others may use during a sample. A round with more is measured again, until the rounds
-# given up have taken PATIENCE seconds. If it was still more in a quarter of the samples, the result is not kept.
-BUSY = 0.3
+# A round in which others used more than BUSY is measured again, until the rounds given up have taken PATIENCE seconds.
+# If it was still more in a quarter of the samples, the result is not kept.
 PATIENCE = 300
 
 
@@ -158,7 +158,8 @@ def sample(program, kind, amount, folder):
             raise RuntimeError(f"{out} {errors}".strip())
         used = process_time(server.process) - before, ended_time(client) - ended
         busy, total = (after - at for after, at in zip(system_time(), (busy, total)))
-        return int(out.split()[2]) / 1000, *used, max(0.0, busy - sum(used)) / total
+        # The clock of Windows goes in steps of 16 ms. In a shorter sample it may stand still, and says nothing about others.
+        return int(out.split()[2]) / 1000, *used, max(0.0, busy - sum(used)) / total if total else 0.0
     finally:
         server.close()
 

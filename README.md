@@ -2,7 +2,7 @@
 
 **QUIC, written once in Rattle and once in Blood, so that each implementation checks the other.**
 
-[日本語](README.ja.md)
+[日本語](README.ja.md) · [Performance report](https://yuki-uchida.github.io/quiqed/)
 
 quiqed (QUIC + Q.E.D.) is a pair of QUIC libraries with the same features, one in pure [Rattle](https://github.com/rattle-foundation/rattle) and one in pure [Blood](https://github.com/anomalyco/blood). Both come with Multipath QUIC and with TLS 1.3 and cryptography of their own.
 
@@ -86,6 +86,8 @@ Smaller ones, by area:
 
 Changes made for speed are measured in the same rounds as Quinn, noq and s2n-quic, and the results are kept in a [log](bench/log.jsonl).
 
+Publishing how the libraries perform, all the time, is part of what this project is for. The **[performance report](https://yuki-uchida.github.io/quiqed/)** has the newest numbers, how they developed, the releases of the other libraries, and what CI measures at every change and every week. CI makes the page again by itself.
+
 ![Bar charts of the speed of five libraries, with the values of the table below](bench/log-latest.svg)
 
 <!-- bench: python bench/bench.py draw -->
@@ -155,7 +157,7 @@ blood/     the Blood library: the same folders, plus model/ model checking and s
 spec/      questions made from the specifications, asked of both
 proof/     proofs in AnTT, and their comparison with the running code
 interop/   the libraries against each other, Quinn and noq, and the two engines line by line
-bench/     speed beside other QUIC libraries, with its log and charts
+bench/     speed beside other QUIC libraries, with its log, its charts and the performance report
 usage/     tokens that the AI models used for each PR
 docs/      plan and design
 ```
