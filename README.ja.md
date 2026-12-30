@@ -31,7 +31,7 @@ Bloodの接続の処理はRattle版を移植したものなので、そこでは
 
 | | Rattle | Blood |
 |---|---|---|
-| 接続の処理（複数経路、ストリーム、データグラム、損失からの回復、輻輳制御（NewReno）、MTU探索） | ある | ある |
+| 接続の処理（複数経路、ストリーム、データグラム、損失からの回復、輻輳制御（NewReno、SCReAM）、MTU探索） | ある | ある |
 | TLS 1.3（セッションの再開と0-RTTを含む） | ある | ある |
 | 暗号（AES-GCM、ChaCha20-Poly1305、X25519、P-256、P-384、X25519MLKEM768、Ed25519、ECDSA、RSA） | ある | ある |
 | エンドポイント（Retryを含む）とUDPドライバー | ある | ある |
@@ -56,7 +56,6 @@ Bloodの接続の処理はRattle版を移植したものなので、そこでは
 | ECN（印を付ける、報告する、確かめる、輻輳に反応する） | RFC 9000 13.4 | Quinn、msquic、quic-go |
 | CUBIC | RFC 9438 | Quinn、s2n-quic、msquic |
 | BBR | draft-ietf-ccwg-bbr | noq、quiche、picoquic |
-| 輻輳制御を選ぶこと | RFC 9002 7 | Quinn、msquic、neqo |
 | 自動で広がる受信ウィンドウ。quiqedでは最初の大きさ（既定は1 MiB）のまま変わらない | RFC 9000 4.2 | quiche、quic-go、msquic |
 | 複数経路を使わずに、接続を手元の別のアドレスへ移すこと。クライアントのアドレスが変わったとき、サーバーは付いていく | RFC 9000 9 | Quinn、quiche、quic-go |
 | `NEW_TOKEN`を送ること、取っておくこと、次の接続で使うこと | RFC 9000 8.1.3 | Quinn、quic-go、neqo |
