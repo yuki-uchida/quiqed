@@ -10,12 +10,15 @@ pub const CRYPTO_BUFFER_EXCEEDED: u64 = 0xd
 pub const FRAME_ENCODING_ERROR: u64 = 0x7
 pub const TRANSPORT_PARAMETER_ERROR: u64 = 0x8
 pub const PROTOCOL_VIOLATION: u64 = 0xa
+pub const KEY_UPDATE_ERROR: u64 = 0xe
 pub const AEAD_LIMIT_REACHED: u64 = 0xf
 pub const PATH_UNSTABLE_OR_POOR: u64 = 0x3e76
 
 // Handshake bytes buffered ahead of the read offset. RFC 9000 section 7.5 asks for at least 4096.
 pub const CRYPTO_LIMIT: u64 = 1 << 16
 pub const MAX_CID_LEN: u64 = 20
+// PATH_CHALLENGE frames of one validation whose answers still count.
+pub const MAX_CHALLENGES: u64 = 8
 // An RTT measured longer ago is no base for choosing between paths, in microseconds.
 pub const RTT_AGE: u64 = 1_000_000
 // RFC 9001 section 6.6: how many forged packets the weakest cipher of TLS 1.3 stands.
@@ -267,6 +270,67 @@ pub struct Response {
     pub budget: u64
 }
 
+// Asks whether an address is reachable (RFC 9000 section 8.2).
+@derive(Copy)
+pub struct Challenge {
+    // What the last ones carried and whether their datagrams had full size. Each carries other bytes
+    // (section 13.3), and an answer to any of them counts, as it may take longer than a period.
+    sent: [Option<([u8; 8], bool)>; 8]
+    count: u64
+    pub due: bool
+    // When it is sent again, or given up if none are left.
+    pub at: u64
+    pub left: u32
+    pub period: u64
+}
+
+// Sent until it is answered (RFC 9000 section 13.3), for three periods.
+pub fn Challenge.new(now: u64, period: u64) -> Challenge {
+    Challenge {
+        sent: [.None; 8],
+        count: 0,
+        due: true,
+        at: now.saturating_add(period),
+        left: 2,
+        period,
+    }
+}
+
+pub fn Challenge.again(mut c: Challenge, now: u64) {
+    c.left = c.left.saturating_sub(1)
+    c.due = true
+    c.at = now.saturating_add(c.period)
+}
+
+pub fn Challenge.sends(mut c: Challenge, token: [u8; 8]) {
+    c.due = false
+    c.sent[c.count % MAX_CHALLENGES] = .Some((token, false))
+    c.count += 1
+}
+
+// The datagram of the last one turned out to have full size.
+pub fn Challenge.last_was_full(mut c: Challenge) {
+    let last = (c.count - 1) % MAX_CHALLENGES
+    if c.sent[last] is .Some(sent) { c.sent[last] = .Some((sent.0, true)) }
+}
+
+// Whether the bytes answer one that was sent, and whether that one had full size.
+pub fn Challenge.answered(c: Challenge, token: [u8]) -> Option<bool> {
+    for entry in c.sent {
+        if entry is .Some(sent) {
+            if std.slice.eq(sent.0[..], token) { return .Some(sent.1) }
+        }
+    }
+    .None
+}
+
+// After a migration, asks the route before it as well (RFC 9000 section 9.3.3).
+@derive(Copy)
+pub struct Probe {
+    pub route: u32
+    pub challenge: Challenge
+}
+
 pub struct PacketSpace {
     pub sent: quiqed.engine.recovery.SentPackets<Payload>
     pub received: quiqed.engine.acks.Received
@@ -277,7 +341,6 @@ pub struct PacketSpace {
     pub non_eliciting: u32
     // Time the PTO counts from when nothing is in flight.
     pub base: u64
-    pub pto_count: u32
 }
 
 pub fn PacketSpace.new(at_once: bool, now: u64, config: Config) -> PacketSpace {
@@ -288,7 +351,6 @@ pub fn PacketSpace.new(at_once: bool, now: u64, config: Config) -> PacketSpace {
         tracked: 0,
         non_eliciting: 0,
         base: now,
-        pto_count: 0,
     }
 }
 
@@ -308,6 +370,9 @@ pub struct Path {
     pub bytes_received: u64
     pub bytes_sent: u64
     pub space: PacketSpace
+    // PTOs in a row without an answer. Path 0 counts those of the handshake spaces too (RFC 9002
+    // section 6.2.1).
+    pub pto_count: u32
     pub rtt: quiqed.engine.recovery.Rtt
     pub congestion: quiqed.engine.recovery.NewReno
     pub pacer: quiqed.engine.recovery.Pacer
@@ -316,12 +381,8 @@ pub struct Path {
     pub paced_until: Option<u64>
     pub first_rtt_sample: Option<u64>
     pub last_rtt_sample: u64
-    pub challenge: Option<[u8; 8]>
-    pub challenge_due: bool
-    // When it is sent again, or given up if none are left.
-    pub challenge_at: Option<u64>
-    pub challenge_left: u32
-    pub challenge_period: u64
+    pub challenge: Option<Challenge>
+    pub probe: Option<Probe>
     pub response: Option<Response>
     // Silent for a PTO while another path works: only PING and ACK until one is answered.
     pub suspect: bool
@@ -365,6 +426,7 @@ pub fn Path.new(
         bytes_received: 0,
         bytes_sent: 0,
         space: PacketSpace.new(false, now, config),
+        pto_count: 0,
         rtt: quiqed.engine.recovery.Rtt.new(config.initial_rtt),
         congestion: quiqed.engine.recovery.NewReno.new(config.mtu),
         pacer: quiqed.engine.recovery.Pacer.new(config.mtu),
@@ -373,10 +435,7 @@ pub fn Path.new(
         first_rtt_sample: .None,
         last_rtt_sample: now,
         challenge: .None,
-        challenge_due: false,
-        challenge_at: .None,
-        challenge_left: 0,
-        challenge_period: 0,
+        probe: .None,
         response: .None,
         suspect: false,
         suspect_since: 0,
@@ -401,13 +460,9 @@ pub fn Path.new(
     }
 }
 
-// Sent until it is answered (RFC 9000 section 13.3), for three periods.
-pub fn Path.challenge(mut p: Path, now: u64, token: [u8; 8], period: u64) {
-    p.challenge = .Some(token)
-    p.challenge_due = true
-    p.challenge_period = period
-    p.challenge_at = .Some(now.saturating_add(p.challenge_period))
-    p.challenge_left = 2
+pub fn Path.end_probe(mut p: Path) {
+    p.probe = .None
+    p.remote_ids.release()
 }
 
 // Whether the connection can go on with this path alone.
@@ -987,11 +1042,8 @@ pub fn Connection.discard<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, 
         }
     }
     // RFC 9002 section 6.2.2: the handshake goes on, and no space waits out its backoff.
-    if c.has_handshake {
-        c.handshake.pto_count = 0
-    }
     for i in 0..c.paths.len() {
-        c.paths[i].space.pto_count = 0
+        c.paths[i].pto_count = 0
     }
     c.tls.discard(level)
     let idx = level_index(level)

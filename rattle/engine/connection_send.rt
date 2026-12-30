@@ -53,7 +53,7 @@ impl<C: Crypto> Connection<C> {
         for p in self.paths.values_mut() {
             p.paced_until = None;
         }
-        if let Some(route) = self.transmit_response(now, out) {
+        if let Some(route) = self.transmit_off_route(now, out) {
             return Some(route);
         }
         if let Some(route) = self.transmit_question(now, out) {
@@ -105,24 +105,43 @@ impl<C: Crypto> Connection<C> {
         route
     }
 
-    // RFC 9000 section 8.2.2: the answer goes where the PATH_CHALLENGE came from, even
-    // when the path uses another route.
-    fn transmit_response(&mut self, now: u64, out: &mut Vec<u8>) -> Option<u32> {
-        let (path, response) = self.paths.values().find_map(|p| match p.response {
+    // Path validation on a route that the path does not use: an answer goes where the PATH_CHALLENGE
+    // came from (RFC 9000 section 8.2.2), and the route before a migration is asked too.
+    fn transmit_off_route(&mut self, now: u64, out: &mut Vec<u8>) -> Option<u32> {
+        let mut token = [0u8; 8];
+        let answer = self.paths.values().find_map(|p| match p.response {
             Some(r) if r.route != p.route => Some((p.id, r)),
             _ => None,
-        })?;
-        if let Some(p) = self.paths.get_mut(&path) {
-            p.response = None;
-        }
+        });
+        let (path, route, budget) = if let Some((path, response)) = answer {
+            if let Some(p) = self.paths.get_mut(&path) {
+                p.response = None;
+            }
+            token = response.token;
+            (path, response.route, response.budget)
+        } else {
+            let (path, probe) = self.paths.iter_mut().find_map(|(id, p)| match &mut p.probe {
+                Some(probe) if probe.1.due => Some((*id, probe)),
+                _ => None,
+            })?;
+            self.tls.random(&mut token);
+            probe.1.sends(token);
+            // It was validated before.
+            (path, probe.0, usize::MAX)
+        };
         let id = SpaceId::Path(path);
-        let room = self.config.mtu.min(FULL).min(response.budget);
+        let room = self.config.mtu.min(FULL).min(budget);
         if room < self.least_room(id) || !self.handshake_complete {
             return None;
         }
-        let pkt = self.start_packet(id, out, true)?;
+        let before = self.paths[&path].probe.as_ref().map_or(false, |probe| probe.0 == route);
+        let pkt = self.start_packet(id, out, true, before)?;
         let limit = room - 16;
-        if !encode::path_response(out, limit, &response.token) {
+        let written = match answer {
+            Some(_) => encode::path_response(out, limit, &token),
+            None => encode::path_challenge(out, limit, &token),
+        };
+        if !written {
             out.clear();
             return None;
         }
@@ -136,14 +155,15 @@ impl<C: Crypto> Connection<C> {
         let built = Built {
             pn: pkt.pn,
             len: out.len(),
-            // It is sent only once (RFC 9000 section 13.3): nothing to keep until an ACK comes.
+            // An answer is sent only once (RFC 9000 section 13.3), a question again by its own timer:
+            // nothing to keep until an ACK comes.
             eliciting: false,
             off_route: true,
             asks: false,
             records: Vec::new(),
         };
         self.record_sent(id, now, built);
-        Some(response.route)
+        Some(route)
     }
 
     // Asks a path whether it carries larger datagrams, see mtu.rt, once there is data to fill them. A path that
@@ -155,14 +175,14 @@ impl<C: Crypto> Connection<C> {
         let delay = self.peer_max_ack_delay();
         let (path, size) = self.paths.iter_mut().find_map(|(id, p)| {
             // What is lost while nothing arrives says nothing about its size.
-            if !p.usable() || p.space.pto_count > 0 {
+            if !p.usable() || p.pto_count > 0 {
                 return None;
             }
             let patience = p.rtt.pto(delay).saturating_mul(3);
             p.mtu.question(now, patience).map(|size| (*id, size))
         })?;
         let id = SpaceId::Path(path);
-        let pkt = self.start_packet(id, out, true)?;
+        let pkt = self.start_packet(id, out, true, false)?;
         let limit = size as usize - 16;
         let crypto_path = if self.multipath { Some(path) } else { None };
         let written = encode::numbers(out, limit, &[0x01]);
@@ -354,7 +374,7 @@ impl<C: Crypto> Connection<C> {
         for (id, p) in &self.paths {
             let ahead = p.rtt.smoothed;
             // Nor is one to wait for that has not answered since its probe timeout ran out.
-            let answers = p.usable() && p.space.pto_count == 0;
+            let answers = p.usable() && p.pto_count == 0;
             // The first datagram may be too large for it.
             let cid = p.remote_ids.current().map_or(0, |id| id.len());
             let holds = first + cid <= p.mtu.size as usize;
@@ -380,7 +400,7 @@ impl<C: Crypto> Connection<C> {
         // are as fast, the one that can send first; one with a full window waits for an ACK.
         let mut best: Option<(u64, u64, u32)> = None;
         for (id, p) in &self.paths {
-            if !p.usable() || p.space.pto_count > 0 || !self.carries_data(*id) {
+            if !p.usable() || p.pto_count > 0 || !self.carries_data(*id) {
                 continue;
             }
             let start = if Self::held_by_pacer(p, now) {
@@ -459,7 +479,7 @@ impl<C: Crypto> Connection<C> {
         match self.paths.get(&path) {
             Some(p) if p.abandon_code.is_none() && !p.suspect => {
                 if p.response.is_some()
-                    || p.challenge_due
+                    || p.challenge.as_ref().map_or(false, |c| c.due)
                     || p.local_ids.unsent()
                     || p.remote_ids.retiring()
                 {
@@ -583,12 +603,15 @@ impl<C: Crypto> Connection<C> {
         }
     }
 
-    // Appends a packet header at the current end of `out` and prepares to write frames.
+    // Appends a packet header at the current end of `out` and prepares to write frames. `before` says
+    // that it goes to the route before a migration, whose connection ID no other route may show
+    // (RFC 9000 section 9.5).
     fn start_packet(
         &mut self,
         id: SpaceId,
         out: &mut Vec<u8>,
         allow_update: bool,
+        before: bool,
     ) -> Option<PacketStart> {
         let start = out.len();
         let level = self.packet_level(id);
@@ -628,10 +651,8 @@ impl<C: Crypto> Connection<C> {
                     None => self.ids.retry.as_ref().unwrap_or(&self.ids.original).as_slice(),
                 }
             } else {
-                match self.path_of(id).and_then(|p| p.remote_ids.current()) {
-                    Some(cid) => cid,
-                    None => return None,
-                }
+                let ids = &self.path_of(id)?.remote_ids;
+                if before { ids.before()? } else { ids.current()? }
             };
             cut_header(
                 out,
@@ -708,7 +729,7 @@ impl<C: Crypto> Connection<C> {
         window_open: bool,
         out: &mut Vec<u8>,
     ) -> Option<Built> {
-        let pkt = self.start_packet(id, out, true)?;
+        let pkt = self.start_packet(id, out, true, false)?;
         let level = self.packet_level(id);
         let start = pkt.start;
         let limit = start + room - 16;
@@ -859,6 +880,12 @@ impl<C: Crypto> Connection<C> {
             out.truncate(start);
             return None;
         }
+        if out.len() >= FULL && records.iter().any(|r| matches!(r, Record::PathChallenge { .. })) {
+            let challenge = self.path_of_mut(id).and_then(|p| p.challenge.as_mut());
+            if let Some(challenge) = challenge {
+                challenge.last_was_full();
+            }
+        }
         Some(Built {
             pn: pkt.pn,
             len: out.len() - start,
@@ -890,9 +917,11 @@ impl<C: Crypto> Connection<C> {
                 validation = true;
             }
         }
-        if let (Some(token), true) = (p.challenge, p.challenge_due) {
+        if let Some(challenge) = p.challenge.as_mut().filter(|c| c.due) {
+            let mut token = [0u8; 8];
+            self.tls.random(&mut token);
             if encode::path_challenge(out, limit, &token) {
-                p.challenge_due = false;
+                challenge.sends(token);
                 records.push(Record::PathChallenge { path });
                 validation = true;
             }
@@ -1009,7 +1038,7 @@ impl<C: Crypto> Connection<C> {
         }
         let path = self.path_of(id)?;
         let space = self.space(id)?;
-        if path.abandon_code.is_some() && space.pto_count > 0 {
+        if path.abandon_code.is_some() && path.pto_count > 0 {
             // Everything was handed over already.
             return None;
         }
@@ -1019,7 +1048,7 @@ impl<C: Crypto> Connection<C> {
             0
         };
         let pto = path.rtt.pto(extra);
-        let mut full = pto.saturating_mul(1u64 << space.pto_count.min(16));
+        let mut full = pto.saturating_mul(1u64 << path.pto_count.min(16));
         if self.paths.len() > 1 {
             // Look often which of them is back.
             full = full.min(pto.max(PATH_PROBE));
@@ -1119,7 +1148,8 @@ impl<C: Crypto> Connection<C> {
             let open = p.abandon_code.is_none() && p.remote_ids.current().is_some();
             if open || (p.abandon_code.is_some() && carried) {
                 best = include_min(best, self.space_deadline(SpaceId::Path(*path)));
-                best = include_min(best, p.challenge_at);
+                best = include_min(best, p.challenge.as_ref().map(|c| c.at));
+                best = include_min(best, p.probe.as_ref().map(|(_, c)| c.at));
             }
             best = include_min(best, p.abandon_deadline);
         }
@@ -1169,13 +1199,25 @@ impl<C: Crypto> Connection<C> {
             _ => (false, false),
         };
         self.requeue_unanswered(id, if closed || suspect { usize::MAX } else { 2 });
+        if let Some(p) = self.path_of_mut(id) {
+            p.pto_count = p.pto_count.saturating_add(1);
+        }
+        // RFC 9002 section 6.2.4: the other handshake space has the same timer, which starts again now.
+        for other in [SpaceId::Initial, SpaceId::Handshake] {
+            let waits = self.space(other).map_or(false, |s| s.sent.last_eliciting().is_some());
+            if id.level() != Level::OneRtt && other != id && waits {
+                self.requeue_unanswered(other, 2);
+                if let Some(s) = self.space_mut(other) {
+                    s.probes = 2;
+                }
+            }
+        }
         if let Some(s) = self.space_mut(id) {
-            s.pto_count = s.pto_count.saturating_add(1);
             s.probes = 2;
         }
         if let SpaceId::Path(path) = id {
             if let Some(p) = self.paths.get_mut(&path) {
-                if p.space.pto_count >= 2 {
+                if p.pto_count >= 2 {
                     p.mtu.start_over();
                     p.resized();
                 }
@@ -1212,7 +1254,7 @@ impl<C: Crypto> Connection<C> {
         let silent: Vec<u32> = self
             .paths
             .iter()
-            .filter(|(id, p)| **id != path && p.usable() && p.space.pto_count > 0)
+            .filter(|(id, p)| **id != path && p.usable() && p.pto_count > 0)
             .map(|(id, _)| *id)
             .collect();
         for id in silent {
@@ -1258,11 +1300,18 @@ impl<C: Crypto> Connection<C> {
         let unanswered: Vec<u32> = self
             .paths
             .iter()
-            .filter(|(_, p)| p.challenge_at.map_or(false, |d| now >= d))
+            .filter(|(_, p)| p.challenge.as_ref().map_or(false, |c| now >= c.at))
             .map(|(id, _)| *id)
             .collect();
         for path in unanswered {
             self.challenge_again(path, now);
+        }
+        for p in self.paths.values_mut() {
+            match &mut p.probe {
+                Some((_, c)) if now >= c.at && c.left > 0 => c.again(now),
+                Some((_, c)) if now >= c.at => p.end_probe(),
+                _ => {}
+            }
         }
         // Only the client gives paths up. If both did, each could give up the one that the other
         // still uses, and nothing would be left.
@@ -1301,21 +1350,25 @@ impl<C: Crypto> Connection<C> {
 
     pub fn migrate(&mut self, now: u64, path: u32, route: u32, received: u64) {
         let period = self.validation_period();
-        let mut token = [0u8; 8];
-        self.tls.random(&mut token);
         if let Some(p) = self.paths.get_mut(&path) {
             if p.route == route || p.abandon_code.is_some() {
                 return;
             }
             if p.validated {
+                // RFC 9000 section 9.3.3: if somebody only copied a packet to another address, the
+                // peer answers on the route that it still uses, and the path returns there.
+                p.end_probe();
                 p.prev_route = Some(p.route);
+                p.probe = Some((p.route, Challenge::new(now, period)));
+            } else if p.probe.as_ref().map_or(false, |probe| probe.0 == route) {
+                p.end_probe();
             }
+            p.remote_ids.switch(p.validated);
             reset_route(p, route, &self.config);
             p.validated = false;
             p.suspect = false;
             p.bytes_received = received;
-            p.challenge(now, token, period);
-            p.remote_ids.switch();
+            p.challenge = Some(Challenge::new(now, period));
         }
     }
 
@@ -1324,15 +1377,12 @@ impl<C: Crypto> Connection<C> {
         // While no other path answers either, this one may be the first to work again, and there
         // may be no path ID left for another. The idle timeout ends it if none does. The server
         // leaves it to the client to give up, see on_timeout.
-        let answers = |p: &Path| p.usable() && p.space.pto_count == 0;
+        let answers = |p: &Path| p.usable() && p.pto_count == 0;
         let needed = self.side == Side::Server || !self.paths.iter().any(|(id, p)| *id != path && answers(p));
         if let Some(p) = self.paths.get_mut(&path) {
-            if p.challenge_left > 0 || (needed && p.prev_route.is_none()) {
-                p.challenge_left = p.challenge_left.saturating_sub(1);
-                p.challenge_due = true;
-                p.challenge_at = Some(now.saturating_add(p.challenge_period));
-            } else {
-                self.path_validation_failed(path, now);
+            match &mut p.challenge {
+                Some(c) if c.left > 0 || (needed && p.prev_route.is_none()) => c.again(now),
+                _ => self.path_validation_failed(path, now),
             }
         }
     }
@@ -1343,9 +1393,9 @@ impl<C: Crypto> Connection<C> {
             None => return,
         };
         p.challenge = None;
-        p.challenge_due = false;
-        p.challenge_at = None;
         if let Some(prev) = p.prev_route {
+            p.end_probe();
+            p.remote_ids.switch(false);
             reset_route(p, prev, &self.config);
             p.validated = true;
             p.prev_route = None;
@@ -1421,7 +1471,7 @@ impl<C: Crypto> Connection<C> {
         if room < self.least_room(id) {
             return;
         }
-        let pkt = match self.start_packet(id, out, false) {
+        let pkt = match self.start_packet(id, out, false, false) {
             Some(p) => p,
             None => return,
         };
@@ -1667,10 +1717,8 @@ impl<C: Crypto> Connection<C> {
             Some(unused) => unused,
             None => return false,
         };
-        let mut token = [0u8; 8];
-        self.tls.random(&mut token);
         let mut p = Path::new(path, route, unused, now, &self.config);
-        p.challenge(now, token, self.validation_period());
+        p.challenge = Some(Challenge::new(now, self.validation_period()));
         self.paths.insert(path, p);
         true
     }
@@ -1756,14 +1804,13 @@ impl<C: Crypto> Connection<C> {
                 p.space.probes = 0;
                 p.response = None;
                 p.challenge = None;
-                p.challenge_due = false;
-                p.challenge_at = None;
+                p.probe = None;
                 p.status_due = false;
             }
         }
         // Silent paths may have to carry the data now, and do not wait out their backoff.
         for p in self.paths.values_mut() {
-            p.space.pto_count = 0;
+            p.pto_count = 0;
         }
         // An application that open_path refused for the number of paths can try again now.
         if full && self.live_paths() < self.path_limit() && self.pending.values().any(|u| u.notified) {
@@ -1830,6 +1877,7 @@ impl<C: Crypto> Connection<C> {
         self.paths.values().any(|p| {
             p.route == route
                 || p.prev_route == Some(route)
+                || p.probe.as_ref().map_or(false, |probe| probe.0 == route)
                 || p.response.map_or(false, |r| r.route == route)
         })
     }
@@ -1887,7 +1935,7 @@ pub fn reset_route(p: &mut Path, route: u32, config: &Config) {
     p.congestion = NewReno::new(config.mtu as u64);
     p.pacer = Pacer::new(config.mtu as u64);
     p.mtu = Mtu::new(config.mtu as u64, config.max_mtu as u64);
-    p.space.pto_count = 0;
+    p.pto_count = 0;
     p.space.probes = 0;
     for packet in p.space.sent.in_flight() {
         packet.bytes = 0;

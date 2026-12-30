@@ -913,10 +913,10 @@ def instrument_sources(files: dict[str, str]) -> None:
     if cs.count(old) != 1:
         raise SetupError("instrumentation target (record_sent skip) not found once")
     cs = cs.replace(old, new)
-    old2 = "        self.record_sent(id, now, built);\n        Some(response.route)\n"
-    new2 = "        self.record_sent(id, now, built);\n        println!(\"P {}\", path);\n        Some(response.route)\n"
+    old2 = "        self.record_sent(id, now, built);\n        Some(route)\n"
+    new2 = "        self.record_sent(id, now, built);\n        if answer.is_some() {\n            println!(\"P {}\", path);\n        }\n        Some(route)\n"
     if cs.count(old2) != 1:
-        raise SetupError("instrumentation target (transmit_response) not found once")
+        raise SetupError("instrumentation target (transmit_off_route) not found once")
     cs = cs.replace(old2, new2)
     files["connection_send.rt"] = cs
 

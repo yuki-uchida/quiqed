@@ -49,7 +49,7 @@ What the proofs cover, and what they do not:
 
 ### Missing features
 
-At least one other QUIC library has each of these features, but quiqed does not. Most of them come from a specification. Some, such as detailed statistics, are only about what a library offers its users. Rattle and Blood lack the same ones. The list comes from reading 24 RFCs, 12 drafts and the sources of 11 libraries (Quinn, noq, s2n-quic, quiche, msquic, ngtcp2, quic-go, picoquic, neqo, aioquic and lsquic) as of 2026-12-30. Most of what the specifications describe here is optional. The last row of the second table is not. No library was checked for all of the features.
+At least one other QUIC library has each of these features, but quiqed does not. Most of them come from a specification. Some, such as detailed statistics, are only about what a library offers its users. Rattle and Blood lack the same ones. The list comes from reading 24 RFCs, 12 drafts and the sources of 11 libraries (Quinn, noq, s2n-quic, quiche, msquic, ngtcp2, quic-go, picoquic, neqo, aioquic and lsquic) as of 2026-12-30. The specifications require none of it. No library was checked for all of the features.
 
 | Feature | Specification | For example in |
 |---|---|---|
@@ -81,7 +81,6 @@ Smaller ones, by area:
 | TLS | OCSP stapling, verifying certificates in the application, reading the certificates of the peer (a client finds them only in the session it gets for resumption), certificate compression (RFC 8879), Encrypted Client Hello (RFC 9849), several ticket keys at once, a key update on request |
 | Protection and operation | skipping packet numbers, padding that hides sizes, a PING on request, DSCP, an event when the address of the peer changes, detailed statistics |
 | Of little use to most | the spin bit, greasing (RFC 9287, reserved transport parameters), P-521, Ed448, AES-CCM, timestamps (draft) |
-| Rules that the specifications require | obeying `disable_active_migration` of the peer, validating the old path after the address of the peer changed, validating a path again with 1200 bytes if the first try was smaller (all RFC 9000), closing with `KEY_UPDATE_ERROR` (RFC 9001) |
 
 ## Performance
 

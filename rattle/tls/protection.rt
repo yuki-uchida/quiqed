@@ -193,7 +193,7 @@ impl Keys {
         if !self.packet.open(path, pn, start, packet) {
             return None;
         }
-        Some(Opened { pn, first, start, end: packet.len() - TAG_LEN })
+        Some(Opened { pn, first, start, end: packet.len() - TAG_LEN, stale: false })
     }
 }
 
@@ -423,42 +423,51 @@ impl Protection {
         let keys = self.levels[slot(level)].as_ref()?;
         let update = self.update.as_mut()?;
         let (first, pn, start) = unprotect(&keys.receive.header, largest, pn_offset, packet)?;
-        let opened = Some(Opened { pn, first, start, end: packet.len() - TAG_LEN });
+        let opened = Opened { pn, first, start, end: packet.len() - TAG_LEN, stale: false };
+        // A packet that no key opens is tried with as many keys whatever its key phase bit is, so that
+        // the time does not tell what that hidden bit was (RFC 9001, section 9.5).
         if (first & 0x04 != 0) == self.phase {
-            if !keys.receive.packet.open(path, pn, start, packet) {
-                return None;
+            if keys.receive.packet.open(path, pn, start, packet) {
+                update.opened(path, pn);
+                return Some(opened);
             }
-            update.opened(path, pn);
-            return opened;
+            if let Some(previous) = &update.previous {
+                previous.open(path, pn, start, packet);
+            }
+            return None;
         }
         // The other bit is either a late packet of the generation before or the peer's update.
-        // Packet numbers tell them apart, except on a path that has seen nothing of the current
-        // generation, where both are tried.
+        // Packet numbers tell which is likely. The other one is tried all the same: a peer that went
+        // back to old keys must not go unnoticed.
         let late = update.previous.is_some() && update.lowest(path).map_or(true, |lowest| pn < lowest);
         // The peer may not update again before it has sent with the current generation.
         let newer = (update.previous.is_none() || !update.lowest.is_empty()) && largest.map_or(true, |l| pn > l);
-        if late {
-            if newer {
-                self.copy.clear();
-                self.copy.extend_from_slice(packet);
-            }
-            if let Some(previous) = &update.previous {
-                if previous.open(path, pn, start, packet) {
-                    return opened;
-                }
-            }
-            if !newer {
+        let next = &update.receive.key;
+        let (likely, other) = match &update.previous {
+            Some(previous) if late => (previous, Some(next)),
+            previous => (next, previous.as_ref()),
+        };
+        if other.is_some() {
+            self.copy.clear();
+            self.copy.extend_from_slice(packet);
+        }
+        let mut old = late;
+        if !likely.open(path, pn, start, packet) {
+            let other = other?;
+            packet.copy_from_slice(&self.copy);
+            if !other.open(path, pn, start, packet) {
                 return None;
             }
-            packet.copy_from_slice(&self.copy);
+            old = !late;
         }
-        // A packet that no key may take is decrypted all the same, so that the time does not
-        // tell what the hidden key phase bit was.
-        if !update.receive.key.open(path, pn, start, packet) || !newer {
+        if old {
+            return Some(Opened { stale: !late, ..opened });
+        }
+        if !newer {
             return None;
         }
         self.update_keys();
         self.update.as_mut()?.opened(path, pn);
-        opened
+        Some(opened)
     }
 }
