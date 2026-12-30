@@ -73,6 +73,26 @@ pub fn decompress(y: u16, bits: u32) -> u16 {
     ((y.to_u32() * Q + (1u32 << (bits - 1))) >> bits).to_u16()
 }
 
+/// `ZETAS` in steps of 1 / 2^16 of Q, rounded down.
+priv const STEPS: [u32; 128] = steps()
+
+priv fn steps() -> [u32; 128] {
+    let out: [u32; 128] = [0; 128]
+    for i in 0u64..128 {
+        out[i] = (ZETAS[i].to_u32() << 16) / Q
+    }
+    out
+}
+
+/// `zeta * x mod Q` for `x` below 2^16, where `step` belongs to `zeta`. In 32 bits and without checks for overflow, which
+/// cannot happen, so that the compiler can compute several at once.
+@inline(always)
+priv fn times_zeta(zeta: u32, step: u32, x: u32) -> u32 {
+    // The step is less than 1 too small, so the guess is less than 2 below the quotient, and right or one too small.
+    let guess = x.wrapping_mul(step) >> 16
+    once(x.wrapping_mul(zeta).wrapping_sub(guess.wrapping_mul(Q)))
+}
+
 priv fn ntt(move p: [u16; 256]) -> [u16; 256] {
     let block: u64 = 1
     let len: u64 = 128
@@ -80,11 +100,12 @@ priv fn ntt(move p: [u16; 256]) -> [u16; 256] {
         let start: u64 = 0
         while start < 256 {
             let zeta = ZETAS[block].to_u32()
+            let step = STEPS[block]
             for i in start..start + len {
                 let a = p[i].to_u32()
-                let b = times(zeta, p[i + len].to_u32())
-                p[i] = once(a + b).to_u16()
-                p[i + len] = once(a + Q - b).to_u16()
+                let b = times_zeta(zeta, step, p[i + len].to_u32())
+                p[i] = once(a.wrapping_add(b)).to_u16()
+                p[i + len] = once((a + Q).wrapping_sub(b)).to_u16()
             }
             block += 1
             start += 2 * len
@@ -102,11 +123,12 @@ priv fn inverse_ntt(move p: [u16; 256]) -> [u16; 256] {
         while start < 256 {
             block -= 1
             let zeta = ZETAS[block].to_u32()
+            let step = STEPS[block]
             for i in start..start + len {
                 let a = p[i].to_u32()
                 let b = p[i + len].to_u32()
-                p[i] = once(a + b).to_u16()
-                p[i + len] = times(zeta, b + Q - a).to_u16()
+                p[i] = once(a.wrapping_add(b)).to_u16()
+                p[i + len] = times_zeta(zeta, step, (b + Q).wrapping_sub(a)).to_u16()
             }
             start += 2 * len
         }
@@ -120,25 +142,34 @@ priv fn inverse_ntt(move p: [u16; 256]) -> [u16; 256] {
 
 /// The sum of `a[step * i] * b[i]`. All of them are the results of `ntt`.
 priv fn dot(a: [[u16; 256]], step: u64, b: [[u16; 256]]) -> [u16; 256] {
-    let sums: [u32; 256] = [0; 256]
+    // For each pair the sums of a0 b0, of a0 b1 + a1 b0 and of a1 b1. At most two products below Q^2 each time, so four
+    // times stay below 2^27. Without checks for overflow the compiler can compute several at once.
+    let low: [u32; 128] = [0; 128]
+    let middle: [u32; 128] = [0; 128]
+    let high: [u32; 128] = [0; 128]
     for n in 0..b.len() {
+        let left: view [u16; 256] = a[step * n]
+        let right: view [u16; 256] = b[n]
         for i in 0u64..128 {
-            let zeta = ZETAS[64 + i / 2].to_u32()
-            let gamma = if i % 2 == 0 { zeta } else { Q - zeta }
-            let a0 = a[step * n][2 * i].to_u32()
-            let a1 = a[step * n][2 * i + 1].to_u32()
-            let b0 = b[n][2 * i].to_u32()
-            let b1 = b[n][2 * i + 1].to_u32()
-            // Two products below Q^2 each time, so four times stay below 2^27.
-            sums[2 * i] += a0 * b0 + times(a1, b1) * gamma
-            sums[2 * i + 1] += a0 * b1 + a1 * b0
+            let a0 = left[2 * i].to_u32()
+            let a1 = left[2 * i + 1].to_u32()
+            let b0 = right[2 * i].to_u32()
+            let b1 = right[2 * i + 1].to_u32()
+            low[i] = low[i].wrapping_add(a0 * b0)
+            middle[i] = middle[i].wrapping_add(a0 * b1).wrapping_add(a1 * b0)
+            high[i] = high[i].wrapping_add(a1 * b1)
         }
     }
     let out: [u16; 256] = [0; 256]
-    for i in 0u64..256 {
-        out[i] = divide(sums[i]).1.to_u16()
+    for i in 0u64..128 {
+        let zeta = ZETAS[64 + i / 2].to_u32()
+        let gamma = if i % 2 == 0 { zeta } else { Q - zeta }
+        out[2 * i] = divide(low[i] + divide(high[i]).1 * gamma).1.to_u16()
+        out[2 * i + 1] = divide(middle[i]).1.to_u16()
     }
-    std.mem.volatile_zero_slice(mut sums)
+    std.mem.volatile_zero_slice(mut low)
+    std.mem.volatile_zero_slice(mut middle)
+    std.mem.volatile_zero_slice(mut high)
     out
 }
 
@@ -208,17 +239,20 @@ priv fn uniform(rho: [u8], row: u64, column: u64) -> [u16; 256] {
     let shake = quiqed.crypto.keccak.Shake.new128([rho, position[0..]])
     let p: [u16; 256] = [0; 256]
     let len: u64 = 0
+    // What one permutation gives.
+    let bytes: [u8; 168] = [0; 168]
     while len < 256 {
-        let bytes: [u8; 3] = [0; 3]
         shake.squeeze(mut bytes)
-        let a = bytes[0].to_u16()
-        let b = bytes[1].to_u16()
-        let c = bytes[2].to_u16()
-        let pair: [u16; 2] = [a | (b & 15) << 8, b >> 4 | c << 4]
-        for x in pair {
-            if x.to_u32() < Q && len < 256 {
-                p[len] = x
-                len += 1
+        for i in 0u64..56 {
+            let a = bytes[3 * i].to_u16()
+            let b = bytes[3 * i + 1].to_u16()
+            let c = bytes[3 * i + 2].to_u16()
+            let pair: [u16; 2] = [a | (b & 15) << 8, b >> 4 | c << 4]
+            for x in pair {
+                if x.to_u32() < Q && len < 256 {
+                    p[len] = x
+                    len += 1
+                }
             }
         }
     }

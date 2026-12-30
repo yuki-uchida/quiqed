@@ -62,21 +62,39 @@ pub fn decompress(y: u16, bits: u32) -> u16 {
     ((y as u32 * Q + (1 << (bits - 1))) >> bits) as u16
 }
 
+/// `ZETAS` in steps of 1 / 2^16 of Q, rounded down.
+const STEPS: [u16; 128] = {
+    let mut out = [0; 128];
+    let mut i = 0;
+    while i < 128 {
+        out[i] = (((ZETAS[i] as u32) << 16) / Q) as u16;
+        i += 1;
+    }
+    out
+};
+
+/// `ZETAS[block] * x mod Q` for `x` below 2^16. In 32 bits and without checks for overflow, which cannot happen, so that
+/// the compiler can compute several at once.
+#[inline(always)]
+pub fn times_zeta(block: usize, x: u32) -> u32 {
+    // STEPS is less than 1 too small, so the guess is less than 2 below the quotient, and right or one too small.
+    let guess = x.wrapping_mul(STEPS[block] as u32) >> 16;
+    once(x.wrapping_mul(ZETAS[block] as u32).wrapping_sub(guess.wrapping_mul(Q)))
+}
+
 fn ntt(mut p: Poly) -> Poly {
     let mut block = 1;
     let mut len = 128;
     while len >= 2 {
-        let mut start = 0;
-        while start < 256 {
-            let zeta = ZETAS[block] as u32;
-            for i in start..start + len {
-                let a = p[i] as u32;
-                let b = times(zeta, p[i + len] as u32);
-                p[i] = once(a + b) as u16;
-                p[i + len] = once(a + Q - b) as u16;
+        for both in p.chunks_exact_mut(2 * len) {
+            let (low, high) = both.split_at_mut(len);
+            for (x, y) in low.iter_mut().zip(high) {
+                let a = *x as u32;
+                let b = times_zeta(block, *y as u32);
+                *x = once(a.wrapping_add(b)) as u16;
+                *y = once((a + Q).wrapping_sub(b)) as u16;
             }
             block += 1;
-            start += 2 * len;
         }
         len /= 2;
     }
@@ -87,61 +105,64 @@ fn inverse_ntt(mut p: Poly) -> Poly {
     let mut block = 128;
     let mut len = 2;
     while len <= 128 {
-        let mut start = 0;
-        while start < 256 {
+        for both in p.chunks_exact_mut(2 * len) {
             block -= 1;
-            let zeta = ZETAS[block] as u32;
-            for i in start..start + len {
-                let a = p[i] as u32;
-                let b = p[i + len] as u32;
-                p[i] = once(a + b) as u16;
-                p[i + len] = times(zeta, b + Q - a) as u16;
+            let (low, high) = both.split_at_mut(len);
+            for (x, y) in low.iter_mut().zip(high) {
+                let a = *x as u32;
+                let b = *y as u32;
+                *x = once(a + b) as u16;
+                *y = times_zeta(block, (b + Q).wrapping_sub(a)) as u16;
             }
-            start += 2 * len;
         }
         len *= 2;
     }
-    for i in 0..256 {
-        p[i] = times(p[i] as u32, HALVES) as u16;
+    for x in p.iter_mut() {
+        *x = times(*x as u32, HALVES) as u16;
     }
     p
 }
 
 /// The sum of `a[step * i] * b[i]`. All of them are the results of `ntt`.
 fn dot(a: &[Poly], step: usize, b: &[Poly]) -> Poly {
-    let mut sums = [0u32; 256];
+    let mut sums = [[0u32; 3]; 128];
     for n in 0..b.len() {
-        let a = &a[step * n];
-        let b = &b[n];
-        for i in 0..128 {
-            let zeta = ZETAS[64 + i / 2] as u32;
-            let gamma = if i % 2 == 0 { zeta } else { Q - zeta };
-            let (a0, a1) = (a[2 * i] as u32, a[2 * i + 1] as u32);
-            let (b0, b1) = (b[2 * i] as u32, b[2 * i + 1] as u32);
-            // Two products below Q^2 each time, so four times stay below 2^27.
-            sums[2 * i] += a0 * b0 + times(a1, b1) * gamma;
-            sums[2 * i + 1] += a0 * b1 + a1 * b0;
+        let pairs = a[step * n].chunks_exact(2).zip(b[n].chunks_exact(2));
+        for (sum, (a, b)) in sums.iter_mut().zip(pairs) {
+            let (a0, a1) = (a[0] as u32, a[1] as u32);
+            let (b0, b1) = (b[0] as u32, b[1] as u32);
+            // At most two products below Q^2 each time, so four times stay below 2^27. Without checks for overflow the
+            // compiler can compute several at once.
+            sum[0] = sum[0].wrapping_add(a0 * b0);
+            sum[1] = sum[1].wrapping_add(a0 * b1).wrapping_add(a1 * b0);
+            sum[2] = sum[2].wrapping_add(a1 * b1);
         }
     }
     let mut out = [0; 256];
-    for i in 0..256 {
-        out[i] = divide(sums[i]).1 as u16;
+    for i in 0..128 {
+        let zeta = ZETAS[64 + i / 2] as u32;
+        let gamma = if i % 2 == 0 { zeta } else { Q - zeta };
+        out[2 * i] = divide(sums[i][0] + divide(sums[i][2]).1 * gamma).1 as u16;
+        out[2 * i + 1] = divide(sums[i][1]).1 as u16;
     }
-    wipe(&mut sums);
+    for sum in sums.iter_mut() {
+        wipe(sum);
+    }
     out
 }
 
 /// Appends the coefficients with `bits` bits each.
 fn encode(p: &Poly, bits: u32, out: &mut Vec<u8>) {
-    let mut buffer = 0u32;
+    let mut buffer = 0u64;
     let mut held = 0;
+    // 256 coefficients fill 8 `bits` times 32 bits, so nothing is left in the end.
     for x in p {
-        buffer |= (*x as u32) << held;
+        buffer |= (*x as u64) << held;
         held += bits;
-        while held >= 8 {
-            out.push(buffer as u8);
-            buffer >>= 8;
-            held -= 8;
+        if held >= 32 {
+            out.extend_from_slice(&(buffer as u32).to_le_bytes());
+            buffer >>= 32;
+            held -= 32;
         }
     }
 }
@@ -178,11 +199,12 @@ fn noise(seed: &[u8], nonce: usize) -> Poly {
     let mut bytes = [0; 128];
     Shake::new256(&[seed, &[nonce as u8]]).squeeze(&mut bytes);
     let mut p = [0; 256];
-    for i in 0..256 {
-        let bits = (bytes[i / 2] >> (4 * (i % 2))) as u32;
-        let plus = (bits & 1) + (bits >> 1 & 1);
-        let minus = (bits >> 2 & 1) + (bits >> 3 & 1);
-        p[i] = once(Q + plus - minus) as u16;
+    for (pair, byte) in p.chunks_exact_mut(2).zip(&bytes) {
+        for (x, bits) in pair.iter_mut().zip([byte & 15, byte >> 4]) {
+            let plus = (bits & 1) + (bits >> 1 & 1);
+            let minus = (bits >> 2 & 1) + (bits >> 3 & 1);
+            *x = once(Q + plus as u32 - minus as u32) as u16;
+        }
     }
     wipe(&mut bytes);
     p
@@ -193,14 +215,17 @@ fn uniform(rho: &[u8], row: usize, column: usize) -> Poly {
     let mut shake = Shake::new128(&[rho, &[column as u8, row as u8]]);
     let mut p = [0; 256];
     let mut len = 0;
+    // What one permutation gives.
+    let mut bytes = [0; 168];
     while len < 256 {
-        let mut bytes = [0; 3];
         shake.squeeze(&mut bytes);
-        let [a, b, c] = bytes.map(|byte| byte as u32);
-        for x in [a | (b & 15) << 8, b >> 4 | c << 4] {
-            if x < Q && len < 256 {
-                p[len] = x as u16;
-                len += 1;
+        for part in bytes.chunks_exact(3) {
+            let (a, b, c) = (part[0] as u32, part[1] as u32, part[2] as u32);
+            for x in [a | (b & 15) << 8, b >> 4 | c << 4] {
+                if x < Q && len < 256 {
+                    p[len] = x as u16;
+                    len += 1;
+                }
             }
         }
     }
