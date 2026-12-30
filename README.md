@@ -91,17 +91,17 @@ Changes made for speed are measured in the same rounds as Quinn, noq and s2n-qui
 <!-- bench: python bench/bench.py draw -->
 | Median and range | Rattle | Blood | Quinn | noq | s2n-quic |
 |---|---:|---:|---:|---:|---:|
-| Large transfer (MiB/s) | 211<br>202–214 | 181<br>173–197 | 142<br>134–148 | 121<br>116–135 | 106<br>95.1–111 |
-| Large transfer, efficiency (MiB per CPU second) | 121<br>114–134 | 101<br>98.2–106 | 71.1<br>65.3–72.7 | 58.9<br>56.6–74.0 | 43.8<br>39.6–48.3 |
-| Small requests (per second, 1,000 bytes each) | 127,960<br>110,743–133,334 | 82,862<br>79,166–91,213 | 19,799<br>18,307–21,630 | 20,813<br>17,459–21,556 | 38,748<br>30,810–40,229 |
-| New connections (per second, one after another) | 731<br>604–774 | 502<br>470–587 | 309<br>283–351 | 335<br>292–360 | 394<br>343–411 |
+| Large transfer (MiB/s) | 284<br>257–286 | 241<br>234–252 | 195<br>182–202 | 172<br>171–181 | 145<br>140–148 |
+| Large transfer, efficiency (MiB per CPU second) | 168<br>155–185 | 142<br>133–149 | 91.6<br>87.5–101 | 86.9<br>68.4–97.5 | 66.2<br>54.1–70.0 |
+| Small requests (per second, 1,000 bytes each) | 159,236<br>153,374–166,667 | 104,895<br>103,270–109,489 | 19,551<br>18,623–20,451 | 19,740<br>18,063–21,616 | 44,620<br>39,823–44,891 |
+| New connections (per second, one after another) | 954<br>936–961 | 873<br>865–888 | 410<br>370–423 | 421<br>412–423 | 460<br>455–463 |
 
-Measured on 2026-12-30, Intel Core i7-10700F. In three quarters of the samples other programs used 17% of the CPU or less.
+Measured on 2026-12-30, Intel Core i7-10700F. In three quarters of the samples other programs used 12% of the CPU or less.
 <!-- /bench -->
 
-These numbers come from one Windows computer talking to itself, not from a real network. The libraries also choose different ciphers: Rattle and Blood use ChaCha20-Poly1305, the others AES-GCM with instructions of the CPU. In "Small requests" all streams are on one connection. Rattle and Blood handle them in one thread, while the programs for the other three start a Tokio task for each stream, as is usual there. The numbers contain this difference in use too. In this measurement the computer was busier than usual. The large transfer was at least a quarter slower with every library than in the calmer last measurement of 2026-12-29, and Quinn made only 309 new connections per second instead of about 400. So the lead of Rattle there looks larger than it is ([more](bench/README.md#windows-and-macos)).
+These numbers come from one Windows computer talking to itself, not from a real network. The libraries also choose different ciphers: Rattle and Blood use ChaCha20-Poly1305, the others AES-GCM with instructions of the CPU. In "Small requests" all streams are on one connection. Rattle and Blood handle them in one thread, while the programs for the other three start a Tokio task for each stream, as is usual there. The numbers contain this difference in use too.
 
-**On a Mac the picture is different.** Rattle and Blood are also more than five times as fast as Quinn in small requests. But in the large transfer they are about a tenth slower than Quinn, and in new connections Rattle reaches about 60% of its speed and Blood about half. [bench/README.md](bench/README.md#windows-and-macos) has both systems side by side, and what the differences come from.
+**On a Mac the picture is different.** Rattle and Blood are also more than five times as fast as Quinn in small requests. But in the large transfer they are about a tenth slower than Quinn, and in new connections Rattle reaches about three quarters of its speed and Blood about 70%. [bench/README.md](bench/README.md#windows-and-macos) has both systems side by side, and what the differences come from.
 
 ![The speed of Rattle and Blood beside Quinn over time, with a list of the changes](bench/log-history.svg)
 

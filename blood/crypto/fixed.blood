@@ -1,0 +1,227 @@
+// Arithmetic modulo the primes and the orders of the curves P-256 and P-384. `Modulus` of `montgomery` does the same for
+// any length, but here the compiler knows the number of limbs, makes code without loops and keeps numbers in registers.
+//
+// The modulus is public. No time depends on any other number.
+namespace quiqed.crypto.fixed
+
+/// The prime of P-256.
+const P256: [u64; 4] = [0xffffffffffffffff, 0x00000000ffffffff, 0, 0xffffffff00000001]
+
+/// `a b / 2^256` modulo P-256's prime p, below it, for one factor below p and the other below 2^256.
+priv fn multiply_p256(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let t: [u64; 8] = [0; 8]
+    for i in 0..4 {
+        // First the low halves of the products, then the high halves, each in one chain of carries.
+        let upper: [u64; 4] = [0; 4]
+        let carry: u64 = 0
+        for j in 0..4 {
+            let product = a[i].mul_wide(b[j])
+            let (sum, next) = std.u64.add_carry(t[i + j], product.lo, carry)
+            t[i + j] = sum
+            upper[j] = product.hi
+            carry = next
+        }
+        t[i + 4] = carry
+        carry = 0
+        for j in 0..4 {
+            let (sum, next) = std.u64.add_carry(t[i + j + 1], upper[j], carry)
+            t[i + j + 1] = sum
+            carry = next
+        }
+    }
+    // -1 / p is 1 modulo 2^64, so each step adds t[i] p, which makes that limb 0. And p is 2^256 - 2^224 + 2^192 +
+    // 2^96 - 1: only its highest limb takes a multiplication.
+    let high: u64 = 0
+    for i in 0..4 {
+        let times = t[i]
+        let product = times.mul_wide(P256[3])
+        let (first, carry) = std.u64.add_carry(t[i + 1], times << 32, 0)
+        let (second, carry) = std.u64.add_carry(t[i + 2], times >> 32, carry)
+        let (third, carry) = std.u64.add_carry(t[i + 3], product.lo, carry)
+        // The upper half of a product is below 2^64 - 1.
+        let (fourth, carry) = std.u64.add_carry(t[i + 4], product.hi + carry, high)
+        t[i + 1] = first
+        t[i + 2] = second
+        t[i + 3] = third
+        t[i + 4] = fourth
+        high = carry
+    }
+    let out: [u64; 4] = [t[4], t[5], t[6], t[7]]
+    quiqed.crypto.montgomery.once(high, P256, mut out)
+    out
+}
+
+/// A number of 4 or 6 limbs of 64 bits, lowest first.
+pub trait Number {
+    fn limbs(x: Self) -> [u64]
+    /// From as many limbs as it has, which may be followed by others.
+    fn new(limbs: [u64]) -> Self
+    /// `a b / R` below m, for one factor below m and the other below R.
+    fn mul(m: Modulus<Self>, a: Self, b: Self) -> Self
+}
+
+@derive(Copy)
+pub struct Limbs4 {
+    limbs: [u64; 4]
+}
+
+impl Number for Limbs4 {
+    @inline(always)
+    fn limbs(x: Limbs4) -> [u64] {
+        x.limbs[..]
+    }
+
+    @inline(always)
+    fn new(limbs: [u64]) -> Limbs4 {
+        .{ limbs: [limbs[0], limbs[1], limbs[2], limbs[3]] }
+    }
+
+    fn mul(m: Modulus<Limbs4>, a: Limbs4, b: Limbs4) -> Limbs4 {
+        if m.p256 {
+            return .{ limbs: multiply_p256(a.limbs, b.limbs) }
+        }
+        let out: [u64; 4] = [0; 4]
+        quiqed.crypto.montgomery.multiply(a.limbs, b.limbs, m.m.limbs, m.inverse, mut out)
+        .{ limbs: out }
+    }
+}
+
+@derive(Copy)
+pub struct Limbs6 {
+    limbs: [u64; 6]
+}
+
+impl Number for Limbs6 {
+    @inline(always)
+    fn limbs(x: Limbs6) -> [u64] {
+        x.limbs[..]
+    }
+
+    @inline(always)
+    fn new(limbs: [u64]) -> Limbs6 {
+        .{ limbs: [limbs[0], limbs[1], limbs[2], limbs[3], limbs[4], limbs[5]] }
+    }
+
+    fn mul(m: Modulus<Limbs6>, a: Limbs6, b: Limbs6) -> Limbs6 {
+        let out: [u64; 6] = [0; 6]
+        quiqed.crypto.montgomery.multiply(a.limbs, b.limbs, m.m.limbs, m.inverse, mut out)
+        .{ limbs: out }
+    }
+}
+
+/// `a` for a mask with all bits set, `b` for one with none.
+@inline(always)
+pub fn select<N: Number + std.Copy>(mask: u64, a: N, b: N) -> N {
+    let out: [u64; 6] = [0; 6]
+    for i in 0..a.limbs().len() {
+        out[i] = quiqed.crypto.constant_time.select(mask, a.limbs()[i], b.limbs()[i])
+    }
+    Number.new(out)
+}
+
+@derive(Copy)
+pub struct Modulus<N> {
+    pub m: N
+    /// -1 / m modulo 2^64.
+    inverse: u64
+    /// R = 2^(64 limbs), which stands for 1: `mul` divides by R, so factors are kept times R.
+    pub one: N
+    /// R^2.
+    square: N
+    /// Whether m is the prime of P-256, by which `mul` divides faster.
+    p256: bool
+}
+
+/// For an `m` with the limbs of an `N`. `.None` when it is even or 1.
+pub fn Modulus.new<N: Number + std.Copy>(m: [u64]) -> Option<Modulus<N>> {
+    let any = quiqed.crypto.montgomery.Modulus.new(m)?
+    .Some(.{
+        m: Number.new(m),
+        inverse: any.inverse,
+        one: Number.new(any.one),
+        square: Number.new(any.square),
+        p256: m == P256[..],
+    })
+}
+
+/// `a + b` below m, when it is below 2 m.
+@inline(always)
+pub fn Modulus.add<N: Number + std.Copy>(m: Modulus<N>, a: N, b: N) -> N {
+    let out: [u64; 6] = [0; 6]
+    quiqed.crypto.montgomery.sum(a.limbs(), b.limbs(), m.m.limbs(), mut out[..m.m.limbs().len()])
+    Number.new(out)
+}
+
+@inline(always)
+pub fn Modulus.sub<N: Number + std.Copy>(m: Modulus<N>, a: N, b: N) -> N {
+    let out: [u64; 6] = [0; 6]
+    quiqed.crypto.montgomery.difference(a.limbs(), b.limbs(), m.m.limbs(), mut out[..m.m.limbs().len()])
+    Number.new(out)
+}
+
+/// `a / 2` modulo m, below it.
+@inline(always)
+pub fn Modulus.half<N: Number + std.Copy>(m: Modulus<N>, a: N) -> N {
+    let out: [u64; 6] = [0; 6]
+    let n = m.m.limbs().len()
+    // An odd number gets even with m, which is odd.
+    let odd = quiqed.crypto.constant_time.mask(a.limbs()[0] & 1)
+    let carry: u64 = 0
+    for i in 0..n {
+        let (sum, next) = std.u64.add_carry(a.limbs()[i], m.m.limbs()[i] & odd, carry)
+        out[i] = sum
+        carry = next
+    }
+    for i in 0..n {
+        let above = if i + 1 < n { out[i + 1] } else { carry }
+        out[i] = out[i] >> 1 | above << 63
+    }
+    Number.new(out)
+}
+
+/// `a b / R` below m, for one factor below m and the other below R.
+@inline(always)
+pub fn Modulus.mul<N: Number + std.Copy>(m: Modulus<N>, a: N, b: N) -> N {
+    Number.mul(m, a, b)
+}
+
+/// `a R`, the form that `mul` keeps.
+pub fn Modulus.enter<N: Number + std.Copy>(m: Modulus<N>, a: N) -> N {
+    m.mul(a, m.square)
+}
+
+/// `a / R`.
+pub fn Modulus.leave<N: Number + std.Copy>(m: Modulus<N>, a: N) -> N {
+    let one: [u64; 6] = [1, 0, 0, 0, 0, 0]
+    m.mul(a, Number.new(one))
+}
+
+/// 1 / a modulo a prime, both times R. Zero for zero.
+pub fn Modulus.invert<N: Number + std.Copy>(m: Modulus<N>, a: N) -> N {
+    // a to the power of m - 2, which is public.
+    let limbs = m.m.limbs().len()
+    let two: [u64; 6] = [2, 0, 0, 0, 0, 0]
+    let exponent: [u64; 6] = [0; 6]
+    let _ = quiqed.crypto.montgomery.minus(m.m.limbs(), two, mut exponent[..limbs])
+    // The first 16 powers of `a`, which may be secret.
+    let table: [u64; 96] = [0; 96]
+    defer std.mem.volatile_zero_slice(mut table)
+    let power = m.one.clone()
+    for i in 0u64..16 {
+        for j in 0..limbs {
+            table[limbs * i + j] = power.limbs()[j]
+        }
+        power = m.mul(power, a)
+    }
+    let out = m.one.clone()
+    for k in 0..16 * limbs {
+        for _ in 0u64..4 {
+            out = m.mul(out, out)
+        }
+        let i = 16 * limbs - 1 - k
+        // The place that is read depends on the exponent only.
+        let digit = exponent[i / 16] >> (4 * (i % 16)) & 15
+        out = m.mul(out, Number.new(table[limbs * digit..]))
+    }
+    out
+}

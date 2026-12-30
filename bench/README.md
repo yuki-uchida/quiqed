@@ -42,35 +42,36 @@ The two systems do not give the same picture. Below is the newest measurement of
 <!-- systems: python bench/bench.py draw -->
 | Median, and beside Quinn | System | Rattle | Blood | Quinn | noq | s2n-quic |
 |---|---|---:|---:|---:|---:|---:|
-| Large transfer (MiB/s) | Windows | 211<br>149% | 181<br>128% | 142<br>100% | 121<br>85% | 106<br>75% |
-|  | macOS | 348<br>87% | 355<br>89% | 400<br>100% | 385<br>96% | 345<br>86% |
-| Large transfer, efficiency (MiB per CPU second) | Windows | 121<br>170% | 101<br>142% | 71.1<br>100% | 58.9<br>83% | 43.8<br>62% |
-|  | macOS | 200<br>143% | 202<br>144% | 140<br>100% | 139<br>99% | 175<br>125% |
-| Small requests (per second, 1,000 bytes each) | Windows | 127,960<br>646% | 82,862<br>419% | 19,799<br>100% | 20,813<br>105% | 38,748<br>196% |
-|  | macOS | 195,770<br>594% | 183,956<br>559% | 32,936<br>100% | 29,313<br>89% | 83,919<br>255% |
-| New connections (per second, one after another) | Windows | 731<br>236% | 502<br>162% | 309<br>100% | 335<br>108% | 394<br>127% |
-|  | macOS | 1,667<br>62% | 1,305<br>49% | 2,689<br>100% | 2,598<br>97% | 3,299<br>123% |
+| Large transfer (MiB/s) | Windows | 284<br>145% | 241<br>123% | 195<br>100% | 172<br>88% | 145<br>74% |
+|  | macOS | 350<br>89% | 350<br>89% | 394<br>100% | 380<br>96% | 343<br>87% |
+| Large transfer, efficiency (MiB per CPU second) | Windows | 168<br>184% | 142<br>155% | 91.6<br>100% | 86.9<br>95% | 66.2<br>72% |
+|  | macOS | 200<br>143% | 200<br>144% | 139<br>100% | 138<br>99% | 173<br>124% |
+| Small requests (per second, 1,000 bytes each) | Windows | 159,236<br>814% | 104,895<br>537% | 19,551<br>100% | 19,740<br>101% | 44,620<br>228% |
+|  | macOS | 199,740<br>656% | 185,353<br>609% | 30,456<br>100% | 35,406<br>116% | 84,269<br>277% |
+| New connections (per second, one after another) | Windows | 954<br>233% | 873<br>213% | 410<br>100% | 421<br>103% | 460<br>112% |
+|  | macOS | 2,103<br>77% | 1,986<br>72% | 2,740<br>100% | 2,615<br>95% | 3,345<br>122% |
 
-Measured on 2026-12-30, Intel Core i7-10700F. In three quarters of the samples other programs used 17% of the CPU or less.
+Measured on 2026-12-30, Intel Core i7-10700F. In three quarters of the samples other programs used 12% of the CPU or less.
 
 Measured on 2026-12-30, Apple M6. In three quarters of the samples other programs used 5% of the CPU or less.
 <!-- /systems -->
 
 What is the same:
 
-- **Small requests.** Rattle and Blood handle four to six and a half times as many as Quinn, and s2n-quic two to two and a half times as many.
+- **Small requests.** Rattle and Blood handle five to eight times as many as Quinn, and s2n-quic two to almost three times as many.
 - **Efficiency.** Rattle and Blood need the least processor time for a large transfer.
 
 What is not:
 
 - **Large transfer: the lead of Rattle and Blood is gone.** Windows takes a run of datagrams with one call, which made Rattle 171% and Blood 76% faster (number 4 in the log). macOS has no public call for that, so every library sends its datagrams one by one. There, system calls take 75% of the processor time of Quinn, 81% of that of s2n-quic, and half of that of Rattle and Blood. A build of Quinn that uses a private call of Apple for several datagrams (`fast-apple-datapath`, off by default) went from 394 to 520 MiB/s.
-- **New connections: Rattle and Blood fall behind.** In the first measurement on the Mac they reached 43% and 30% of Quinn. From the Windows computer to the Mac, the processor time for one connection had fallen to about a half with them, but to between a sixth and an eighth with the other three. Much of that time went into P-256 and X25519, and in Blood also into 64 system calls for random bytes, because macOS gives at most 256 bytes per call. Four changes on 2026-12-30 made both cheaper (see the chart of the changes on the Mac). A gap remains. Part of it is the amount: a run on the Mac makes many more connections, and a program there is slow at first (see below). The other three also use aws-lc, whose source turns on its fast assembly for X25519 and ML-KEM only on systems such as Linux and macOS, not on Windows. We did not test how much that explains.
+- **New connections: Rattle and Blood fall behind.** In the first measurement on the Mac they reached 43% and 30% of Quinn. From the Windows computer to the Mac, the processor time for one connection had fallen to about a half with them, but to between a sixth and an eighth with the other three. Much of that time went into P-256 and X25519, and in Blood also into 64 system calls for random bytes, because macOS gives at most 256 bytes per call. Several changes on 2026-12-30 made these cheaper, and SHA-2 and ML-KEM too (see the chart of the changes on the Mac). A gap remains. In processor time for one connection Rattle is now about a twentieth behind Quinn, and Blood about an eighth. The rest is that Quinn does more of the work of client and server at the same time: with it both together use more than one processor. The amount matters as well: a run on the Mac makes many more connections, and a program there is slow at first (see below). The other three also use aws-lc, whose source turns on its fast assembly for X25519 and ML-KEM only on systems such as Linux and macOS, not on Windows. We did not test how much that explains.
 
 What to keep in mind:
 
 - On the Mac, rustc builds the Rattle version, without the vectors that stable Rust does not have. With them the large transfer went from 345 to 376 MiB/s, still behind Quinn. New connections stayed the same.
-- The Mac did more work in each run, because the amount follows the time. Before the four changes, with exactly the amounts of the Windows run, Rattle / Blood came to 106% / 108% in the large transfer, 543% / 514% in small requests and 82% / 57% in new connections. The numbers move, but the picture is the same: near Quinn, far ahead, behind.
-- Windows was busier than usual in the measurements of 2026-12-30 (numbers 11 to 14 in the log). In the newest one Quinn made only 309 new connections per second, but 389 to 412 in the three before it. So the 236% of Rattle is too high. Beside the version before the four changes, the first three together made new connections 29% faster with Rattle and 55% faster with Blood on the same computer, to 204% and 160% of Quinn. On GitHub's windows-2022 all four gave +25% and +43%. Measured one by one, only the first is clearly outside the noise (Blood +18%). The measurements of several changes together are not in the log.
+- The Mac did more work in each run, because the amount follows the time. Before the changes to new connections, with exactly the amounts of the Windows run, Rattle / Blood came to 106% / 108% in the large transfer, 543% / 514% in small requests and 82% / 57% in new connections. The numbers move, but the picture is the same: near Quinn, far ahead, behind.
+- Windows was busier than usual in numbers 11 to 15 of the log. In number 14 Quinn made only 309 new connections per second, but 426 to 435 on the calm computer of numbers 16 to 19. So the 236% of Rattle in number 14 is too high. Beside the version before the changes of numbers 11 to 14, the first three together made new connections 29% faster with Rattle and 55% faster with Blood on the same computer. On GitHub's windows-2022 all four gave +25% and +43%. The measurements of several changes together are not in the log.
+- Of the changes of numbers 15 to 18, the one to ECDSA helped new connections most on Windows (Rattle +12%, Blood +34%). Taking back the reuse of the key of HMAC (number 19), which was within the noise on the Mac, cost 2% and 1% on Windows, just outside the ranges. Putting it in again (number 20) made no measurable difference there: Rattle was 2% faster, but the ranges overlap, and Blood stayed the same. So this effect is about as small as the noise on Windows too. The higher shares in number 20 come from Quinn, which was slower in that run (410 connections per second instead of 434).
 - The two computers differ in more than the system. The ratios contain the processors too.
 
 So a change for speed has to be measured on both systems. The trials with other builds and amounts are not in the log.
@@ -136,6 +137,12 @@ The percentages are the values of Rattle / Blood, with Quinn in the same rounds 
 | 12 | 2026-12-30 | ccf2ef0 | both | Know multiples of the base points of P-256 and the like in advance, and double with 8 multiplications, not 14 | No measurable difference | 147% / 129% | 176% / 139% | 629% / 397% | 163% / 114% |
 | 13 | 2026-12-30 | df5ab4b | both | Compute public keys of X25519 from multiples of the base point known in advance | No measurable difference | 150% / 130% | 196% / 169% | 709% / 494% | 157% / 153% |
 | 14 | 2026-12-30 | 5b8c84e | Blood | Compute the random bytes of peer from one key of the system, not from 16 KiB drawn for each connection | No measurable difference | 149% / 128% | 170% / 142% | 646% / 419% | 236% / 162% |
+| 15 | 2026-12-30 | 1e1449d | both | Make each message word of SHA-256 and SHA-512 in the round that needs it | No measurable difference | 147% / 126% | 186% / 154% | 769% / 536% | 204% / 155% |
+| 16 | 2026-12-30 | 848f671 | both | Compute the multiplications of X25519 without calls | New connections Blood +4% | 140% / 123% | 168% / 142% | 806% / 555% | 196% / 154% |
+| 17 | 2026-12-30 | 2a2aed0 | both | Compute ML-KEM in 32 bits, several at a time; move 8 bytes at a time through Keccak | New connections Rattle +3% | 140% / 122% | 170% / 137% | 813% / 525% | 201% / 157% |
+| 18 | 2026-12-30 | 61785b3 | both | Verify ECDSA with both multiplications in one; numbers of a fixed length for the curves in Blood | New connections Rattle +12% Blood +34% | 141% / 123% | 171% / 145% | 794% / 526% | 228% / 215% |
+| 19 | 2026-12-30 | 6203b6d | both | Take back hashing the key of HMAC once, whose effect is within the noise | New connections Rattle -2% Blood -1% | 142% / 123% | 171% / 139% | 804% / 515% | 220% / 209% |
+| 20 | 2026-12-30 | 3c2ddc7 | both | Hash the key of HMAC once again, because it is faster on Windows | No measurable difference | 145% / 123% | 184% / 155% | 814% / 537% | 233% / 213% |
 <!-- /bench -->
 
 ![The speed of Rattle and Blood beside Quinn over time on a Mac, with a list of the changes](mac-history.svg)

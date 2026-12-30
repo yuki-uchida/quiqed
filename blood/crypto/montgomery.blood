@@ -3,6 +3,8 @@
 //
 // The number of limbs and the length of the modulus in bits are public. No time depends on any
 // other number.
+//
+// The functions with `@inline(always)` make code without loops where the compiler knows the lengths, as in `fixed`.
 namespace quiqed.crypto.montgomery
 
 /// `a b + c + d`, which always fits.
@@ -28,24 +30,50 @@ pub fn minus(a: [u64], b: [u64], mut out: [u64]) -> u64 {
 
 /// Takes m from `carry R + a` unless that would make it negative.
 @inline(always)
-priv fn once(carry: u64, m: [u64], mut a: [u64]) {
+pub fn once(carry: u64, m: [u64], mut a: [u64]) {
     let borrow: u64 = 0
     for i in 0..a.len() {
-        let (_, next) = std.u64.sub_borrow(a[i], m[i], borrow)
-        borrow = next
-    }
-    let take = quiqed.crypto.constant_time.mask(borrow & (carry ^ 1)) ^ std.u64.MAX
-    borrow = 0
-    for i in 0..a.len() {
-        let (difference, next) = std.u64.sub_borrow(a[i], m[i] & take, borrow)
+        let (difference, next) = std.u64.sub_borrow(a[i], m[i], borrow)
         a[i] = difference
         borrow = next
+    }
+    // Adds it back if that was negative.
+    let back = quiqed.crypto.constant_time.mask(borrow & (carry ^ 1))
+    let carry: u64 = 0
+    for i in 0..a.len() {
+        let (sum, next) = std.u64.add_carry(a[i], m[i] & back, carry)
+        a[i] = sum
+        carry = next
+    }
+}
+
+/// `a + b` below m in `out`, when it is below 2 m.
+@inline(always)
+pub fn sum(a: [u64], b: [u64], m: [u64], mut out: [u64]) {
+    let carry: u64 = 0
+    for i in 0..m.len() {
+        let (sum, next) = std.u64.add_carry(a[i], b[i], carry)
+        out[i] = sum
+        carry = next
+    }
+    once(carry, m, mut out)
+}
+
+/// `a - b` below m in `out`.
+@inline(always)
+pub fn difference(a: [u64], b: [u64], m: [u64], mut out: [u64]) {
+    let negative = quiqed.crypto.constant_time.mask(minus(a, b, mut out))
+    let carry: u64 = 0
+    for i in 0..m.len() {
+        let (sum, next) = std.u64.add_carry(out[i], m[i] & negative, carry)
+        out[i] = sum
+        carry = next
     }
 }
 
 /// `a b / R` below m, with R = 2^(64 limbs), for one factor below m and the other below R.
 @inline(always)
-priv fn multiply(a: [u64], b: [u64], m: [u64], inverse: u64, mut out: [u64]) {
+pub fn multiply(a: [u64], b: [u64], m: [u64], inverse: u64, mut out: [u64]) {
     // Each step adds a[i] b and the multiple of m that makes the lowest limb 0, then drops that
     // limb. The sum stays below 2 m if b is below m, below m + b otherwise.
     let n = m.len()
@@ -72,53 +100,6 @@ priv fn multiply(a: [u64], b: [u64], m: [u64], inverse: u64, mut out: [u64]) {
         high = first + second
     }
     once(high, m, mut out)
-}
-
-/// The prime of P-256.
-const P256: [u64; 4] = [0xffffffffffffffff, 0x00000000ffffffff, 0, 0xffffffff00000001]
-
-/// `a b / 2^256` modulo P-256's prime p, below it, for one factor below p and the other below 2^256.
-priv fn multiply_p256(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
-    let t: [u64; 8] = [0; 8]
-    for i in 0..4 {
-        // First the low halves of the products, then the high halves, each in one chain of carries.
-        let upper: [u64; 4] = [0; 4]
-        let carry: u64 = 0
-        for j in 0..4 {
-            let product = a[i].mul_wide(b[j])
-            let (sum, next) = std.u64.add_carry(t[i + j], product.lo, carry)
-            t[i + j] = sum
-            upper[j] = product.hi
-            carry = next
-        }
-        t[i + 4] = carry
-        carry = 0
-        for j in 0..4 {
-            let (sum, next) = std.u64.add_carry(t[i + j + 1], upper[j], carry)
-            t[i + j + 1] = sum
-            carry = next
-        }
-    }
-    // -1 / p is 1 modulo 2^64, so each step adds t[i] p, which makes that limb 0. And p is 2^256 - 2^224 + 2^192 +
-    // 2^96 - 1: only its highest limb takes a multiplication.
-    let high: u64 = 0
-    for i in 0..4 {
-        let times = t[i]
-        let product = times.mul_wide(P256[3])
-        let (first, carry) = std.u64.add_carry(t[i + 1], times << 32, 0)
-        let (second, carry) = std.u64.add_carry(t[i + 2], times >> 32, carry)
-        let (third, carry) = std.u64.add_carry(t[i + 3], product.lo, carry)
-        // The upper half of a product is below 2^64 - 1.
-        let (fourth, carry) = std.u64.add_carry(t[i + 4], product.hi + carry, high)
-        t[i + 1] = first
-        t[i + 2] = second
-        t[i + 3] = third
-        t[i + 4] = fourth
-        high = carry
-    }
-    let out: [u64; 4] = [t[4], t[5], t[6], t[7]]
-    once(high, P256, mut out)
-    out
 }
 
 /// `a b + c` in `out`, which has twice as many limbs.
@@ -170,13 +151,11 @@ pub struct Modulus {
     pub m: Vec<u64>
     pub bits: u64
     /// -1 / m modulo 2^64.
-    inverse: u64
+    pub inverse: u64
     /// R, which stands for 1: `mul` divides by R, so factors are kept times R.
     pub one: Vec<u64>
     /// R^2.
-    square: Vec<u64>
-    /// Whether m is the prime of P-256, by which `mul` divides faster.
-    p256: bool
+    pub square: Vec<u64>
 }
 
 /// `.None` when `m` is even or 1.
@@ -203,7 +182,6 @@ pub fn Modulus.new(m: [u64]) -> Option<Modulus> {
         inverse: 0u64.wrapping_sub(inverse),
         one: Vec.filled(n, 0u64),
         square: Vec.filled(n, 0u64),
-        p256: m == P256[..],
     }
     // The highest power of 2 below m, doubled up to R.
     let power: Vec<u64> = Vec.filled(n, 0u64)
@@ -244,59 +222,18 @@ pub fn Modulus.wipe(mut n: Modulus) {
     n.inverse = 0
 }
 
-// The three below are told the lengths of the curves P-256 and P-384 as constants, so that the compiler makes code
-// for these lengths, without loops.
-
 /// `a + b` below m in `out`, when it is below 2 m.
 pub fn Modulus.add(n: Modulus, a: [u64], b: [u64], mut out: [u64]) {
-    match n.m.len() {
-        4 => sum(a[..4], b[..4], n.m[..4], mut out[..4]),
-        6 => sum(a[..6], b[..6], n.m[..6], mut out[..6]),
-        _ => sum(a, b, n.m, mut out),
-    }
-}
-
-@inline(always)
-priv fn sum(a: [u64], b: [u64], m: [u64], mut out: [u64]) {
-    let carry: u64 = 0
-    for i in 0..m.len() {
-        let (sum, next) = std.u64.add_carry(a[i], b[i], carry)
-        out[i] = sum
-        carry = next
-    }
-    once(carry, m, mut out)
+    sum(a, b, n.m, mut out)
 }
 
 pub fn Modulus.sub(n: Modulus, a: [u64], b: [u64], mut out: [u64]) {
-    match n.m.len() {
-        4 => difference(a[..4], b[..4], n.m[..4], mut out[..4]),
-        6 => difference(a[..6], b[..6], n.m[..6], mut out[..6]),
-        _ => difference(a, b, n.m, mut out),
-    }
-}
-
-@inline(always)
-priv fn difference(a: [u64], b: [u64], m: [u64], mut out: [u64]) {
-    let negative = quiqed.crypto.constant_time.mask(minus(a, b, mut out))
-    let carry: u64 = 0
-    for i in 0..m.len() {
-        let (sum, next) = std.u64.add_carry(out[i], m[i] & negative, carry)
-        out[i] = sum
-        carry = next
-    }
+    difference(a, b, n.m, mut out)
 }
 
 /// `a b / R` below m, for one factor below m and the other below R.
 pub fn Modulus.mul(n: Modulus, a: [u64], b: [u64], mut out: [u64]) {
-    if n.p256 {
-        copy(multiply_p256([a[0], a[1], a[2], a[3]], [b[0], b[1], b[2], b[3]]), mut out)
-        return
-    }
-    match n.m.len() {
-        4 => multiply(a[..4], b[..4], n.m[..4], n.inverse, mut out[..4]),
-        6 => multiply(a[..6], b[..6], n.m[..6], n.inverse, mut out[..6]),
-        _ => multiply(a, b, n.m, n.inverse, mut out),
-    }
+    multiply(a, b, n.m, n.inverse, mut out)
 }
 
 /// `a R`, the form that `mul` keeps.
@@ -342,21 +279,12 @@ pub fn Modulus.power(n: Modulus, a: [u64], exponent: [u64], mut out: [u64]) {
         }
         for entry in 0..16u64 {
             let this = quiqed.crypto.constant_time.is_zero(digit ^ entry)
+            let power: [u64] = table[entry * len..(entry + 1) * len]
             for j in 0..len {
-                chosen[j] |= this & table[entry * len + j]
+                chosen[j] |= this & power[j]
             }
         }
         n.mul(out, chosen, mut next)
         copy(next, mut out)
     }
-}
-
-/// 1 / a modulo a prime, both times R. Zero for zero.
-pub fn Modulus.invert(n: Modulus, a: [u64], mut out: [u64]) {
-    let len = n.m.len()
-    let two: Vec<u64> = Vec.filled(len, 0u64)
-    two[0] = 2
-    let exponent: Vec<u64> = Vec.filled(len, 0u64)
-    let _ = minus(n.m, two, mut exponent)
-    n.power(a, exponent, mut out)
 }
