@@ -14,10 +14,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import toolchain
-from toolchain import ROOT, WORK
+from toolchain import BLOOD, RATTLE_BUILD, ROOT, WORK
 
-RATTLE = toolchain.RATTLE / "build.cmd"
-BLOOD = toolchain.TOOLS / "bin/blood.exe"
 GROUPS = (
     "ranges ",
     "encode ",
@@ -150,7 +148,7 @@ MISTAKES = [
 
 def build_rattle(exe):
     # Optimized, as the run takes longer than the build. Overflow is still trapped, in Blood, too.
-    built = run([RATTLE, "rattle/engine/trace.rt", exe, "-O3"], cwd=ROOT)
+    built = run([*RATTLE_BUILD, "rattle/engine/trace.rt", exe, "-O3"], cwd=ROOT)
     if built.returncode:
         raise RuntimeError("rattle build failed\n" + built.stdout[-4000:] + built.stderr[-4000:])
 

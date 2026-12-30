@@ -307,9 +307,14 @@ async fn run(mut args: Vec<String>) -> Result<()> {
     }
 }
 
-#[tokio::main]
-async fn main() {
-    if let Err(error) = run(std::env::args().skip(1).collect()).await {
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // On several threads the handshake of a client may be over before its first stream is open, if the computer is
+    // busy, and then there is no early data. On one thread nothing is read before the stream is written.
+    let early = args.first().is_some_and(|arg| arg == "client") && args.iter().any(|arg| arg.starts_with("--early"));
+    let mut runtime = if early { tokio::runtime::Builder::new_current_thread() } else { tokio::runtime::Builder::new_multi_thread() };
+    let runtime = runtime.enable_all().build().expect("a runtime");
+    if let Err(error) = runtime.block_on(run(args)) {
         eprintln!("{error}");
         std::process::exit(1);
     }

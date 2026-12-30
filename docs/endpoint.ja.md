@@ -8,9 +8,9 @@
 |---|---|
 | `endpoint` | 届いたデータグラムを接続IDで接続に振り分け、送るものと次の時刻をまとめる。I/O、時計、乱数を持たない |
 | `udp` | ソケットと時計を`endpoint`につなぐ。1つのスレッドで全部の接続を動かす |
-| `segments` | 同じ大きさのデータグラムの並びを1回の呼び出しで送り、OSに切り分けさせる（Windowsの`UDP_SEND_MSG_SIZE`）。ソケットのバッファーも広げる。ほかのOSでは、Bloodは1つずつ送り、Rattleはこのファイルを差し替える |
-| `wait` | 複数のソケットのどれかに届くまで待つ（`WSAPoll`）。Rattleだけにあり、Windows用。Bloodは標準の`std.sys.Poll`を使う |
-| `random` | OSの乱数を渡す。鍵と接続IDに使う。Rattleだけにあり、いまはWindows用（ProcessPrng）だけ。RattleにはOSごとに分ける書き方がないので、ほかのOSではこのファイルを差し替える。Bloodは標準の`std.sys.Random`を使う |
+| `segments` | 同じ大きさのデータグラムの並びを1回の呼び出しで送り、OSに切り分けさせる（Windowsの`UDP_SEND_MSG_SIZE`）。ソケットのバッファーも広げる。ほかのOSでは1つずつ送る。Bloodは1つのファイルにWindowsとmacOSの設定を持ち、RattleはOSごとにこのファイルを差し替える |
+| `wait` | 複数のソケットのどれかに届くまで待つ（`WSAPoll`、macOSでは`poll`）。Rattleだけにある。Bloodは標準の`std.sys.Poll`を使う |
+| `random` | OSの乱数を渡す。鍵と接続IDに使う。Rattleだけにある（`ProcessPrng`、macOSでは`getentropy`）。RattleにはOSごとに分ける書き方がないので、ほかのOSではこのファイルを差し替える。macOS用は`rattle/for_macos/`にある。Bloodは標準の`std.sys.Random`を使う |
 
 `endpoint`を分けるのは、Bloodのシミュレーションと照合の試験で、両端をまるごと、本物のネットワークなしに動かすため。
 

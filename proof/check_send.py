@@ -32,9 +32,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / ".work"
 sys.path.insert(0, str(ROOT))
-import toolchain  # noqa: E402
+from toolchain import RATTLE_BUILD  # noqa: E402
 
-RATTLE = toolchain.RATTLE / "build.cmd"
 BUFFERS = ROOT / "rattle/engine" / "buffers.rt"
 
 SIZE = 24
@@ -554,8 +553,8 @@ def mutate_acked_resent(text: str) -> str:
 
 
 def run_check(mutate: int = 0) -> Counter:
-    if not RATTLE.is_file():
-        raise SetupError(f"Rattle not found: {RATTLE}")
+    if not Path(RATTLE_BUILD[-1]).is_file():
+        raise SetupError(f"Rattle not found: {RATTLE_BUILD[-1]}")
     if not BUFFERS.is_file():
         raise SetupError(f"buffers.rt not found: {BUFFERS}")
     ops, expected, stats = simulate()
@@ -574,7 +573,7 @@ def run_check(mutate: int = 0) -> Counter:
         (root / "driver.rt").write_text(driver_source(ops), encoding="utf-8")
         try:
             built = subprocess.run(
-                [str(RATTLE), "driver.rt", "out.exe"], cwd=root,
+                [*RATTLE_BUILD, "driver.rt", "out.exe"], cwd=root,
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                 timeout=15)
         except subprocess.TimeoutExpired as exc:

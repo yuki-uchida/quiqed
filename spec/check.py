@@ -25,7 +25,7 @@ import handshake
 import random_x509
 import tls
 import x509
-from toolchain import RATTLE, TOOLS, WORK, build_blood
+from toolchain import RATTLE_BUILD, TOOLS, WORK, build_blood
 
 HASHES = {"SHA-256": "sha256", "SHA-384": "sha384", "SHA-512": "sha512"}
 GROUPS = {"tls": tls.questions, "x509": x509.questions, "handshake": handshake.questions}
@@ -218,7 +218,7 @@ def random_questions(count, seed):
 class Rattle:
     def build(self, folder):
         exe = folder / "rattle.exe"
-        return self.run([RATTLE / "build.cmd", "rattle/answer.rt", exe, "-O3"], ROOT), exe
+        return self.run([*RATTLE_BUILD, "rattle/answer.rt", exe, "-O3"], ROOT), exe
 
     def run(self, command, folder, **env):
         return subprocess.run([str(part) for part in command], cwd=folder, env=dict(os.environ, **env), capture_output=True,

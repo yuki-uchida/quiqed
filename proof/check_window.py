@@ -35,9 +35,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / ".work"
 sys.path.insert(0, str(ROOT))
-import toolchain  # noqa: E402
+from toolchain import RATTLE_BUILD  # noqa: E402
 
-RATTLE = toolchain.RATTLE / "build.cmd"
 ACKS = ROOT / "rattle/engine" / "acks.rt"
 MODULES = ("acks.rt", "core.rt", "encode.rt", "frames.rt", "ranges.rt", "stream.rt")
 
@@ -415,8 +414,8 @@ def compare_output(stdout: str, expected: list[str]) -> None:
 
 
 def run_check(mutate: int = 0) -> Counter:
-    if not RATTLE.is_file():
-        raise SetupError(f"Rattle not found: {RATTLE}")
+    if not Path(RATTLE_BUILD[-1]).is_file():
+        raise SetupError(f"Rattle not found: {RATTLE_BUILD[-1]}")
     if not ACKS.is_file():
         raise SetupError(f"acks.rt not found: {ACKS}")
     ops = operations()
@@ -438,7 +437,7 @@ def run_check(mutate: int = 0) -> Counter:
         (root / "driver.rt").write_text(driver_source(ops), encoding="utf-8")
         try:
             built = subprocess.run(
-                [str(RATTLE), "driver.rt", "out.exe"], cwd=root,
+                [*RATTLE_BUILD, "driver.rt", "out.exe"], cwd=root,
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                 timeout=15)
         except subprocess.TimeoutExpired as exc:

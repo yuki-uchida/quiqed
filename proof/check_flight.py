@@ -65,7 +65,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / ".work"
 sys.path.insert(0, str(ROOT))
-from toolchain import LIBS, RATTLE, TOOLS  # noqa: E402
+from toolchain import LIBS, MACOS, RATTLE, RATTLE_BUILD, TOOLS  # noqa: E402
 
 RECOVERY = ROOT / "rattle/engine" / "recovery.rt"
 RANGES = ROOT / "rattle/engine" / "ranges.rt"
@@ -718,7 +718,7 @@ def compare_output(stdout: str, expected: list[str]) -> None:
 
 
 def run_check(mutate: str | None = None) -> Counter:
-    if not RATTLE_EXE.is_file():
+    if not MACOS and not RATTLE_EXE.is_file():
         raise SetupError(f"Rattle compiler not found: {RATTLE_EXE} (TOOLS={TOOLS})")
     if not RECOVERY.is_file() or not RANGES.is_file():
         raise SetupError(f"Rattle source missing: {RECOVERY}, {RANGES}")
@@ -742,6 +742,8 @@ def run_check(mutate: str | None = None) -> Counter:
             *(f"{lib}={RATTLE / 'std' / lib}.rti" for lib in LIBS.split(",")),
             f"app=main.rt,{LIBS}",
         ]
+        if MACOS:
+            cmd = [*RATTLE_BUILD, "main.rt", str(exe)]
         try:
             built = subprocess.run(
                 cmd, cwd=root, capture_output=True, text=True,

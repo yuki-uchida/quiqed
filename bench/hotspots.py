@@ -25,7 +25,10 @@ BENCH = Path(__file__).resolve().parent
 sys.path[:0] = [str(BENCH.parent), str(BENCH.parent / "interop")]
 from bench import arguments, done
 from run import Server, certificates
-from toolchain import ROOT, TOOLS, WORK, copy_for_rustc
+from toolchain import MACOS, ROOT, TOOLS, WORK, copy_for_rustc
+
+if MACOS:
+    sys.exit("hotspots.py runs on Windows only so far")
 
 # About three milliseconds.
 LATE = 10_000_000

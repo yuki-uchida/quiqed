@@ -10,8 +10,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import toolchain
-from toolchain import ROOT, WORK
+from toolchain import RATTLE_BUILD, ROOT, WORK
 
 
 def main():
@@ -19,7 +18,7 @@ def main():
     WORK.mkdir(exist_ok=True)
     exe = WORK / "path_times.exe"
     built = subprocess.run(
-        [str(toolchain.RATTLE / "build.cmd"), "rattle/engine/path_times.rt", str(exe), "-O3"],
+        [*RATTLE_BUILD, "rattle/engine/path_times.rt", str(exe), "-O3"],
         cwd=ROOT, capture_output=True, text=True, errors="replace")
     if built.returncode:
         sys.exit(built.stdout[-4000:] + built.stderr[-4000:])

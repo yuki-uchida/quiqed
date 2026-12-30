@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from toolchain import RATTLE, ROOT, WORK, build_blood
+from toolchain import EXE, RATTLE_BUILD, ROOT, WORK, build_blood
 
 TIMEOUT = 60
 START = 10
@@ -36,6 +36,8 @@ MULTIPLE = ["rattle", "blood", "noq"]
 RUSTLS = ["quinn", "noq"]
 SUITES = ["AES_128_GCM", "AES_256_GCM", "CHACHA20"]
 GROUPS = ["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"]
+# Where the client's second and third line start.
+OTHER_ADDRESSES = ["127.0.0.2", "127.0.0.3"]
 # Seconds of data that wait in front of a line of limited rate; what comes on top of them is lost.
 QUEUE = 0.05
 
@@ -46,14 +48,14 @@ def build(name, folder):
     if name == "blood":
         done = build_blood("quiqed.peer.main", exe)
     else:
-        command, cwd = {"rattle": ([RATTLE / "build.cmd", ROOT / "rattle/peer.rt", exe, "-O3"], ROOT),
+        command, cwd = {"rattle": ([*RATTLE_BUILD, ROOT / "rattle/peer.rt", exe, "-O3"], ROOT),
                         "quinn": (["cargo", "build", "--locked"], ROOT / "interop/quinn"),
                         "noq": (["cargo", "build", "--locked"], ROOT / "interop/noq")}[name]
         done = subprocess.run([str(c) for c in command], cwd=cwd, capture_output=True, encoding="utf-8", errors="replace")
     if done.returncode:
         sys.exit(f"{name} does not build\n{done.stdout[-3000:]}{done.stderr[-3000:]}")
     if name in ("quinn", "noq"):
-        shutil.copy(ROOT / f"interop/{name}/target/debug/quiqed-peer-{name}.exe", exe)
+        shutil.copy(ROOT / f"interop/{name}/target/debug/quiqed-peer-{name}{EXE}", exe)
     return [str(exe)]
 
 
@@ -336,8 +338,21 @@ def early_and_lossy(**relay):
     return plain(comes_back("--early"), relay=dict(loss=0.03, delay=0.005, jitter=0.005, **relay), server_args=["--retry", "--early"])
 
 
+def has_addresses():
+    """Whether this computer has more of 127.0.0.0/8 than 127.0.0.1. macOS has not, unless someone adds them."""
+    for address in OTHER_ADDRESSES:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as tried:
+            try:
+                tried.bind((address, 0))
+            except OSError:
+                return False
+    return True
+
+
 def three_lines(program, line, folder):
-    remark = works(client(program, line, "--local", "127.0.0.2:0", "--local", "127.0.0.3:0", size=6_000_000, folder=folder))
+    # Without other addresses the port alone tells the lines apart.
+    second, third = (f"{address}:0" for address in (OTHER_ADDRESSES if has_addresses() else ["127.0.0.1"] * 2))
+    remark = works(client(program, line, "--local", second, "--local", third, size=6_000_000, folder=folder))
     if len(line.bytes) < 3 or min(line.bytes.values()) < 50_000:
         raise RuntimeError(f"not all lines were used: {dict(line.bytes)}")
     if line.cut_after and line.cut is None:
@@ -392,7 +407,11 @@ def cases(server, client_):
         option = "--early" if server in RUSTLS else "--early-refused"
         yield "0-RTT refused", plain(comes_back("--early-refused"), server_args=[option])
     if server in MULTIPLE and client_ in MULTIPLE:
-        yield from MULTIPATH.items()
+        # The client of noq has one socket for all lines, so that only the address tells them apart.
+        if client_ != "noq" or has_addresses():
+            yield from MULTIPATH.items()
+        else:
+            print(f"skip  {client_:6} -> {server:6}  {', '.join(MULTIPATH)}: needs the addresses {' and '.join(OTHER_ADDRESSES)}")
     if "quinn" in (server, client_):
         for value in SUITES:
             yield value, forced(server, "--suite", value)

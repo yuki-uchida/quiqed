@@ -17,9 +17,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import toolchain
-from toolchain import WORK
+from toolchain import MACOS, RATTLE_BUILD, WORK
 
-RATTLE = toolchain.RATTLE / "build.cmd"
 SOURCES = {path.relative_to(HERE).as_posix(): path for path in HERE.rglob("*.rt")}
 CHECKS = {Path(name).name.removesuffix("_check.rt"): name for name in sorted(SOURCES) if name.endswith("_check.rt")}
 
@@ -34,7 +33,7 @@ def check(module, compiler, mutation=None):
     with tempfile.TemporaryDirectory(dir=WORK) as td:
         exe = Path(td) / "check.exe"
         if compiler == "rattle":
-            built = run([RATTLE, SOURCES[CHECKS[module]], exe, "-O3"], cwd=HERE)
+            built = run([*RATTLE_BUILD, SOURCES[CHECKS[module]], exe, "-O3"], cwd=HERE)
         else:
             toolchain.copy_for_rustc(HERE, Path(td), mutation)
             built = run(["rustc", "--edition=2021", "-Adead_code", "-Copt-level=1", "-Coverflow-checks=on",
@@ -73,7 +72,7 @@ def main():
         sys.exit(f"unknown module, choose from {list(CHECKS)}")
     # The long ones first, so that none of them runs alone at the end.
     modules = sorted(modules, key=lambda m: -SOURCES[CHECKS[m]].stat().st_size)
-    jobs = [(m, c) for c in ("rattle", "rustc") for m in modules]
+    jobs = [(m, c) for c in (["rustc"] if MACOS else ["rattle", "rustc"]) for m in modules]
     failed = False
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         for (module, compiler), error in zip(jobs, pool.map(lambda job: check(*job), jobs)):

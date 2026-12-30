@@ -22,7 +22,6 @@ import sys
 import tarfile
 import tempfile
 import time
-import winreg
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median, quantiles
@@ -31,7 +30,7 @@ BENCH = Path(__file__).resolve().parent
 sys.path[:0] = [str(BENCH.parent), str(BENCH.parent / "interop")]
 import chart
 from run import Server, certificates
-from toolchain import RATTLE, ROOT, WORK, build_blood
+from toolchain import MACOS, RATTLE_BUILD, ROOT, WORK, build_blood
 
 LAST = WORK / "bench/last.json"
 OWN = ["rattle", "blood"]
@@ -74,7 +73,7 @@ def build_own(folder, names, revision=None):
             if built.returncode:
                 sys.exit(f"blood does not build\n{built.stdout[-3000:]}{built.stderr[-3000:]}")
         else:
-            done([RATTLE / "build.cmd", root / "rattle/peer.rt", exe, "-O3"])
+            done([*RATTLE_BUILD, root / "rattle/peer.rt", exe, "-O3"])
         programs[name] = exe
     return programs
 
@@ -129,6 +128,7 @@ def versions():
 
 
 def processor():
+    import winreg
     with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
         name = winreg.QueryValueEx(key, "ProcessorNameString")[0]
     return name.replace("(R)", "").replace("(TM)", "").split(" CPU")[0].strip()
@@ -216,7 +216,14 @@ def measured(load, given_up):
             "others_load": load, "rounds_given_up": given_up}
 
 
+def refuse_macos():
+    """Processor times and the load of the computer are read from Windows."""
+    if MACOS:
+        sys.exit("bench.py measures on Windows only so far")
+
+
 def measure(options):
+    refuse_macos()
     names = options.only.split(",") if options.only else [*OTHERS, *OWN]
     own = [name for name in names if name in OWN]
     (WORK / "bench").mkdir(parents=True, exist_ok=True)
@@ -244,6 +251,7 @@ def measure(options):
 
 def releases(options):
     """Measures the releases of the other libraries. Their charts show the last run only, whose numbers all belong together."""
+    refuse_macos()
     wanted = json.loads((BENCH / "releases.json").read_text(encoding="utf-8"))
     programs = {f"{name} {version}": build_release(name, version, about.get("with", {}))
                 for name, known in wanted.items() for version, about in known.items()}
@@ -312,7 +320,7 @@ def main():
     one.add_argument("change_en", help="the same in English")
     one.add_argument("--reverted", action="store_true")
     for command in one, other:
-        command.add_argument("--busy", action="store_true", help=f"keep it although others used more than {BUSY:.0%} of the computer")
+        command.add_argument("--busy", action="store_true", help=f"keep it although others used more than {BUSY:.0%}% of the computer")
     commands.add_parser("draw")
     commands.add_parser("check")
     options = parser.parse_args()
