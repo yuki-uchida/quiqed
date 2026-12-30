@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import winreg
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,8 +41,10 @@ SAMPLE = 0.6
 KINDS = {"bulk": 16 << 20, "requests": 1000, "connections": 20}
 SMALL = 1000
 TIMEOUT = 60
-# The most of the computer that others may have used in three quarters of the samples for a result to be kept.
+# The most of the computer that others may use during a sample. A round with more is measured again, until the rounds
+# given up have taken PATIENCE seconds. If it was still more in a quarter of the samples, the result is not kept.
 BUSY = 0.3
+PATIENCE = 300
 
 
 def arguments(kind, amount):
@@ -176,9 +179,9 @@ def sample(program, kind, amount, folder):
 
 
 def compare(programs, folder, rounds):
-    """The samples of every program for each kind of work, and the share of the computer that others used: in a
-    quarter of the samples it was more."""
-    samples, others = {}, []
+    """The samples of every program for each kind of work, the share of the computer that others used (in a quarter
+    of the samples it was more), and how many rounds were given up because others used too much."""
+    samples, others, given_up, lost = {}, [], 0, 0.0
     for kind, least in KINDS.items():
         taken, amounts = samples.setdefault(kind, {}), {}
         for name, program in programs.items():
@@ -195,15 +198,22 @@ def compare(programs, folder, rounds):
         order = list(taken)
         for round_ in range(rounds):
             at = round_ % max(1, len(order))
-            for name in order[at:] + order[:at]:
-                *result, share = sample(programs[name], kind, amounts[name], folder)
+            while True:
+                start = time.monotonic()
+                results = {name: sample(programs[name], kind, amounts[name], folder) for name in order[at:] + order[:at]}
+                # The whole round, so that its samples still belong together, and never because of its speeds.
+                if all(share <= BUSY for *_, share in results.values()) or lost >= PATIENCE:
+                    break
+                given_up, lost = given_up + 1, lost + time.monotonic() - start
+            for name, (*result, share) in results.items():
                 taken[name].append([amounts[name], *(round(value, 4) for value in result)])
                 others.append(share)
-    return samples, round(quantiles(others)[2], 2)
+    return samples, round(quantiles(others)[2], 2), given_up
 
 
-def measured(options):
-    return {"measured": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ"), "machine": options.machine or processor()}
+def measured(load, given_up):
+    return {"measured": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ"), "machine": processor(),
+            "others_load": load, "rounds_given_up": given_up}
 
 
 def measure(options):
@@ -219,10 +229,9 @@ def measure(options):
         if options.before:
             (folder / "before").mkdir()
             programs.update({f"{name} before": exe for name, exe in build_own(folder / "before", own, options.before).items()})
-        samples, load = compare(programs, folder, options.rounds)
+        samples, *noise = compare(programs, folder, options.rounds)
     entry = {
-        **measured(options),
-        "others_load": load,
+        **measured(*noise),
         "revision": done(["git", "rev-parse", "--short=7", options.revision or "HEAD"]),
         "changed": not options.revision and bool(done(["git", "status", "--porcelain", "rattle", "blood"])),
         "before": options.before and done(["git", "rev-parse", "--short=7", options.before]),
@@ -240,15 +249,15 @@ def releases(options):
                 for name, known in wanted.items() for version, about in known.items()}
     with tempfile.TemporaryDirectory(dir=WORK / "bench") as folder:
         certificates(Path(folder))
-        samples, load = compare(programs, Path(folder), options.rounds)
-    entry = {**measured(options), "others_load": load, "samples": samples,
+        samples, *noise = compare(programs, Path(folder), options.rounds)
+    entry = {**measured(*noise), "samples": samples,
              "dates": {f"{name} {version}": about["date"] for name, known in wanted.items() for version, about in known.items()}}
     report(entry)
     if options.keep:
         refuse_busy(entry, options)
         with open(BENCH / "releases.jsonl", "a", encoding="utf-8", newline="\n") as file:
             file.write(json.dumps(entry) + "\n")
-        chart.draw(BENCH / "log.jsonl")
+        chart.draw()
 
 
 def refuse_busy(entry, options):
@@ -258,6 +267,10 @@ def refuse_busy(entry, options):
 
 def report(entry):
     print(f"{entry['machine']}, others used up to {entry['others_load']:.0%} of the computer in three quarters of the samples")
+    if entry["rounds_given_up"]:
+        print(f"{entry['rounds_given_up']} rounds were measured again, because others used more than {BUSY:.0%} during a sample")
+    if entry["others_load"] > BUSY:
+        print("TOO BUSY: do not trust these numbers")
     for kind, taken in entry["samples"].items():
         print(f"\n{kind} ({'MiB' if kind == 'bulk' else kind} per second)")
         for name, runs in taken.items():
@@ -275,11 +288,11 @@ def log(options):
     refuse_busy(entry, options)
     if left_out := {*OTHERS, *OWN} - set(entry["samples"]["bulk"]):
         sys.exit(f"not kept: measured without {', '.join(sorted(left_out))}, and the charts show all of them")
-    with open(options.log, "a", encoding="utf-8", newline="\n") as file:
+    with open(chart.LOG, "a", encoding="utf-8", newline="\n") as file:
         file.write(json.dumps({"change": options.change, "change_en": options.change_en, "library": options.library, "kept": not options.reverted, **entry},
                               ensure_ascii=False) + "\n")
     LAST.unlink()
-    chart.draw(options.log)
+    chart.draw()
 
 
 def main():
@@ -293,7 +306,6 @@ def main():
     other.add_argument("--keep", action="store_true", help="add the result to bench/releases.jsonl and draw it")
     for command in one, other:
         command.add_argument("--rounds", type=int, default=5)
-        command.add_argument("--machine", help="its name in the log")
     one = commands.add_parser("log")
     one.add_argument("library", choices=[*OWN, "both", *OTHERS])
     one.add_argument("change", help="what was changed, in Japanese")
@@ -301,8 +313,8 @@ def main():
     one.add_argument("--reverted", action="store_true")
     for command in one, other:
         command.add_argument("--busy", action="store_true", help=f"keep it although others used more than {BUSY:.0%} of the computer")
-    for command in one, commands.add_parser("draw"), commands.add_parser("check"):
-        command.add_argument("--log", type=Path, default=BENCH / "log.jsonl")
+    commands.add_parser("draw")
+    commands.add_parser("check")
     options = parser.parse_args()
     if options.command == "measure":
         measure(options)
@@ -311,8 +323,8 @@ def main():
     elif options.command == "log":
         log(options)
     elif options.command == "draw":
-        chart.draw(options.log)
-    elif wrong := chart.outdated(options.log):
+        chart.draw()
+    elif wrong := chart.outdated():
         sys.exit("run `python bench/bench.py draw`: outdated " + ", ".join(wrong))
 
 

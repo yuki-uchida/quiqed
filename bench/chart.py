@@ -13,6 +13,7 @@ from statistics import median
 from typing import Callable
 
 BENCH = Path(__file__).resolve().parent
+LOG = BENCH / "log.jsonl"
 NAMES = {"rattle": "Rattle", "blood": "Blood", "quinn": "Quinn", "noq": "noq", "s2n-quic": "s2n-quic"}
 OWN = ["rattle", "blood"]
 # A table stands between two of these, by the log that it is made from.
@@ -389,19 +390,16 @@ def where(entry, words):
     return words.where.format(date=entry["measured"][:10], machine=entry["machine"], load=entry["others_load"])
 
 
-def files(log):
+def files():
     """Every drawn file and what belongs into it."""
-    entries, out, tables = lines(log), {}, {}
+    entries, out, tables = lines(LOG), {}, {}
     kept = [entry for entry in entries if entry["kept"]]
     if kept:
         for words in ENGLISH, JAPANESE:
-            out[log.with_name(f"{log.stem}-latest{words.mark}.svg")] = latest_chart(kept[-1], words)
-            out[log.with_name(f"{log.stem}-history{words.mark}.svg")] = history_chart(entries, words)
+            out[BENCH / f"log-latest{words.mark}.svg"] = latest_chart(kept[-1], words)
+            out[BENCH / f"log-history{words.mark}.svg"] = history_chart(entries, words)
             tables[BENCH.parent / f"README{words.mark}.md", "log"] = f"{latest_table(kept[-1], words)}\n\n{where(kept[-1], words)}"
             tables[BENCH / f"README{words.mark}.md", "log"] = history_table(entries, words)
-    # Only what the computer measured on which the libraries are developed belongs into the text.
-    if log != BENCH / "log.jsonl":
-        return out
     for entry in lines(BENCH / "releases.jsonl")[-1:]:
         for words in ENGLISH, JAPANESE:
             out[BENCH / f"releases{words.mark}.svg"] = releases_chart(entry, words)
@@ -414,10 +412,10 @@ def files(log):
     return out
 
 
-def draw(log):
-    for path, made in files(log).items():
+def draw():
+    for path, made in files().items():
         path.write_text(made, encoding="utf-8")
 
 
-def outdated(log):
-    return [path.name for path, made in files(log).items() if not path.exists() or path.read_text(encoding="utf-8") != made]
+def outdated():
+    return [path.name for path, made in files().items() if not path.exists() or path.read_text(encoding="utf-8") != made]
