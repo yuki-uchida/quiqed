@@ -76,6 +76,94 @@ test "the multiples of P-256 known in advance are right" {
     }
 }
 
+/// Whether the digits stand for the number, are 0 or odd and small enough, and far enough from each other.
+priv fn stands_for(digits: [i64; 385], width: u64, number: [u64; 6]) -> bool {
+    let sum = std.bigint.BigInt.from_u64(0)
+    let want = std.bigint.BigInt.from_u64(0)
+    // Zeros since the last other digit.
+    let zeros = width
+    for k in 0..385u64 {
+        let digit = digits[384 - k]
+        let size = std.bigint.BigInt.from_u64(digit.unsigned_abs())
+        sum = if digit < 0 { sum.shl(1).sub(size) } else { sum.shl(1).add(size) }
+        want = want.shl(1).add(std.bigint.BigInt.from_u64(bit(number, 384 - k)))
+        if digit == 0 {
+            zeros += 1
+            continue
+        }
+        if digit & 1 == 0 || digit.unsigned_abs() >= 1u64 << (width - 1) || zeros < width - 1 {
+            return false
+        }
+        zeros = 0
+    }
+    sum == want
+}
+
+test "signed digits stand for their number" {
+    verify.property(seed: 187, trials: 400) { mut t =>
+        let number: [u64; 6] = [0; 6]
+        for i in 0..6 {
+            let kind = t.pick(4)
+            number[i] = if kind == 0 { 0 } else if kind == 1 { std.u64.MAX } else { t.draw<u64>() }
+        }
+        let width = 2 + t.pick(8)
+        stands_for(signed_digits(number, width), width, number)
+    }
+}
+
+/// Verifying finds the point e / s times the base point plus r / s times the key. With r = s that is the key plus
+/// e / r times the base point.
+priv fn sums(curve: Curve) -> bool {
+    let len = curve.len()
+    let zero: Vec<u8> = [0]
+    let last = order(curve)
+    last[len - 1] -= 1
+    let .Some(opposite) = public(curve, last) else { return false }
+    let .Some(one) = public(curve, [1]) else { return false }
+    let .Some(two) = public(curve, [2]) else { return false }
+    let x = two[1..1 + len].to_vec()
+    // Twice the base point, as a sum of equal points. Opposite points give the identity, which has no x. The key alone.
+    ecdsa_verify(curve, one, x, x, x)
+        && !ecdsa_verify(curve, two, x, x, x)
+        && !ecdsa_verify(curve, opposite, x, x, x)
+        && ecdsa_verify(curve, two, zero, x, x)
+}
+
+test "sums of equal and of opposite points are right" {
+    assert sums(.P256)
+    assert sums(.P384)
+}
+
+/// The key alone again. `above` has x = order + r, and x = `small` + p - order is another number modulo the order.
+priv fn around_the_order(curve: Curve, r: u8, above: str, small: str, key: str) -> bool {
+    let above = quiqed.answer.hex(above)
+    let small = quiqed.answer.hex(small)
+    let key = quiqed.answer.hex(key)
+    let x = key[1..1 + curve.len()].to_vec()
+    let zero: Vec<u8> = [0]
+    ecdsa_verify(curve, above, zero, [r], [r])
+        && !ecdsa_verify(curve, above, zero, [r + 1], [r + 1])
+        && ecdsa_verify(curve, key, zero, x, x)
+        && !ecdsa_verify(curve, key, zero, small, small)
+}
+
+test "x coordinates above the order are taken modulo the order" {
+    assert around_the_order(
+        .P256,
+        3,
+        "04ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632554484f0c0fda434ef0a808458914f328715d7a545e198ac7eee31dffe861b5d23f",
+        "4319055358e8617b0c46353d039cdab3",
+        "040000000000000000000000000000000000000000000000000000000000000005459243b9aa581806fe913bce99817ade11ca503c64d9a3c533415c083248fbcc",
+    )
+    assert around_the_order(
+        .P384,
+        2,
+        "04ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52975674db71d55d1948b3c7d4c562474ad137465f9605bc7c67cb9fab6bf9f3ca2ef87d56a8d920568aa26f7eaf13ee70a45",
+        "389cb27e0bc8d21fa7e5f24cb74f58851313e696333ad68e",
+        "040000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000028cdeadbbd04911a3c1931e26df3fa6439dca9c7eb286fbd46fc319f0e2bb780232baf57825fc0c1912ada2fefe84024c",
+    )
+}
+
 priv fn edges(curve: Curve) -> bool {
     let size = curve.len()
     let zero: Vec<u8> = Vec.filled(size, 0u8)

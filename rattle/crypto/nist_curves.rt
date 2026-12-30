@@ -35,6 +35,8 @@ struct Group<const N: usize> {
     b: [u64; N],
     /// The first 16 multiples of the base point, of 2^32 times it, and so on up to the length of a number.
     base: Vec<[Point<N>; 16]>,
+    /// 1, 3 and so on up to 127 times the base point, for `multiply_public`.
+    odd: Vec<Point<N>>,
     len: usize,
 }
 
@@ -124,12 +126,37 @@ fn any<const N: usize>(x: &[u64; N]) -> u64 {
     out
 }
 
+/// The number as a sum of d[i] 2^i, where each d[i] is 0 or odd and between -2^(width - 1) and 2^(width - 1), and of
+/// `width` in a row at most one is not 0. The time depends on it.
+fn signed_digits<const N: usize>(number: &[u64; N], width: usize) -> Vec<i32> {
+    let bit = |i: usize| if i < 64 * N { (number[i / 64] >> (i % 64) & 1) as i32 } else { 0 };
+    let mut out = vec![0; 64 * N + 1];
+    let mut carry = 0;
+    let mut i = 0;
+    while i < out.len() {
+        if bit(i) == carry {
+            i += 1;
+            continue;
+        }
+        let mut digit = carry;
+        for j in 0..width {
+            digit += bit(i + j) << j;
+        }
+        // The upper half gets negative, and the next digit one larger.
+        carry = digit >> (width - 1) & 1;
+        out[i] = digit - (carry << width);
+        i += width;
+    }
+    out
+}
+
 impl<const N: usize> Group<N> {
     fn new(p: [u64; N], order: [u64; N], b: [u64; N], x: [u64; N], y: [u64; N]) -> Option<Group<N>> {
         let p = Modulus::new(p)?;
         let mut point = [p.enter(&x), p.enter(&y), p.one];
         let len = (p.bits + 7) / 8;
-        let mut out = Group { order: Modulus::new(order)?, b: p.enter(&b), base: Vec::new(), len, p };
+        let mut out = Group { order: Modulus::new(order)?, b: p.enter(&b), base: Vec::new(), odd: Vec::new(), len, p };
+        out.odd = out.odd_multiples(&point, 64);
         for _ in 0..len.div_ceil(4) {
             out.base.push(out.multiples(&point));
             for _ in 0..8 {
@@ -164,31 +191,88 @@ impl<const N: usize> Group<N> {
         ]
     }
 
+    /// Twice the point, for x = X / Z^2 and y = Y / Z^3. Doubling costs less in this form. It is right for all points of
+    /// these curves, since none is its own negative. The identity has Z = 0 and keeps it.
+    #[inline(always)]
+    fn double(&self, [x, y, z]: &Point<N>) -> Point<N> {
+        let p = &self.p;
+        let zz = p.mul(z, z);
+        let y2 = p.add(y, y);
+        let yy4 = p.mul(&y2, &y2);
+        let xyy4 = p.mul(x, &yy4);
+        let slope = self.triple(&p.mul(&p.sub(x, &zz), &p.add(x, &zz)));
+        let x3 = p.sub(&p.mul(&slope, &slope), &p.add(&xyy4, &xyy4));
+        let y3 = p.sub(&p.mul(&slope, &p.sub(&xyy4, &x3)), &p.half(&p.mul(&yy4, &yy4)));
+        [x3, y3, p.mul(&y2, z)]
+    }
+
     /// The point times 16.
     fn sixteenfold(&self, [x, y, z]: &Point<N>) -> Point<N> {
         let p = &self.p;
-        // Doubling costs less while x = X / Z^2 and y = Y / Z^3 (dbl-2001-b of the Explicit-Formulas Database). It is
-        // right for all points of these curves, since none is its own negative. The identity has Z = 0 and keeps it.
-        let (mut x, mut y, mut z) = (p.mul(x, z), p.mul(y, &p.mul(z, z)), *z);
+        let mut out = [p.mul(x, z), p.mul(y, &p.mul(z, z)), *z];
         for _ in 0..4 {
-            let (zz, yy) = (p.mul(&z, &z), p.mul(&y, &y));
-            let xyy = p.mul(&x, &yy);
-            let slope = self.triple(&p.mul(&p.sub(&x, &zz), &p.add(&x, &zz)));
-            let xyy2 = p.add(&xyy, &xyy);
-            let xyy4 = p.add(&xyy2, &xyy2);
-            x = p.sub(&p.mul(&slope, &slope), &p.add(&xyy4, &xyy4));
-            let yz = p.add(&y, &z);
-            z = p.sub(&p.mul(&yz, &yz), &p.add(&yy, &zz));
-            let yy2 = p.add(&yy, &yy);
-            let yyyy4 = p.mul(&yy2, &yy2);
-            y = p.sub(&p.mul(&slope, &p.sub(&xyy4, &x)), &p.add(&yyyy4, &yyyy4));
+            out = self.double(&out);
         }
+        let [x, mut y, z] = out;
         // `plus` needs a Y other than 0 for the identity.
         let identity = is_zero(any(&z));
         for j in 0..N {
             y[j] |= identity & p.one[j];
         }
         [p.mul(&x, &z), y, p.mul(&z, &p.mul(&z, &z))]
+    }
+
+    /// The sum of two points in the form of `double`, the second not the identity. The time depends on them.
+    fn plus_public(&self, a: &Point<N>, b: &Point<N>) -> Point<N> {
+        let p = &self.p;
+        let ([x1, y1, z1], [x2, y2, z2]) = (a, b);
+        if any(z1) == 0 {
+            return *b;
+        }
+        let (zz1, zz2) = (p.mul(z1, z1), p.mul(z2, z2));
+        let (u1, u2) = (p.mul(x1, &zz2), p.mul(x2, &zz1));
+        let (s1, s2) = (p.mul(y1, &p.mul(&zz2, z2)), p.mul(y2, &p.mul(&zz1, z1)));
+        if u1 == u2 {
+            return if s1 == s2 { self.double(a) } else { [[0; N]; 3] };
+        }
+        let (h, r) = (p.sub(&u2, &u1), p.sub(&s2, &s1));
+        let hh = p.mul(&h, &h);
+        let (hhh, v) = (p.mul(&hh, &h), p.mul(&u1, &hh));
+        let x3 = p.sub(&p.sub(&p.mul(&r, &r), &hhh), &p.add(&v, &v));
+        let y3 = p.sub(&p.mul(&r, &p.sub(&v, &x3)), &p.mul(&s1, &hhh));
+        [x3, y3, p.mul(&h, &p.mul(z1, z2))]
+    }
+
+    /// 1, 3, 5 and so on times the point, `len` of them, in the form of `double`. The time depends on it.
+    fn odd_multiples(&self, point: &Point<N>, len: usize) -> Vec<Point<N>> {
+        let twice = self.double(point);
+        let mut out = vec![*point];
+        while out.len() < len {
+            out.push(self.plus_public(&out[out.len() - 1], &twice));
+        }
+        out
+    }
+
+    /// The base point times `u` and the point times `v`, together, in the form of `double`. The time depends on all of
+    /// them, so none may be secret.
+    fn multiply_public(&self, u: &[u64; N], v: &[u64; N], point: &Point<N>) -> Point<N> {
+        let point = self.odd_multiples(point, 8);
+        let terms = [(signed_digits(u, 8), &self.odd), (signed_digits(v, 5), &point)];
+        let mut out = [[0; N]; 3];
+        for i in (0..=64 * N).rev() {
+            out = self.double(&out);
+            for (digits, multiples) in &terms {
+                let digit = digits[i];
+                if digit != 0 {
+                    let [x, mut y, z] = multiples[digit.unsigned_abs() as usize / 2];
+                    if digit < 0 {
+                        y = self.p.sub(&[0; N], &y);
+                    }
+                    out = self.plus_public(&out, &[x, y, z]);
+                }
+            }
+        }
+        out
     }
 
     fn identity(&self) -> Point<N> {
@@ -326,9 +410,16 @@ impl<const N: usize> Group<N> {
         let inverse = n.invert(&n.enter(&self.scalar(s)?));
         let u = n.mul(&inverse, &self.digest(digest));
         let v = n.mul(&inverse, &r);
-        // The identity gives x = 0, which is no valid r.
-        let sum = self.plus(&self.multiply_base(&u), &self.multiply(&v, &public));
-        Some(self.reduce(&self.affine(&sum).0) == r)
+        let [x, _, z] = self.multiply_public(&u, &v, &public);
+        // Whether the x coordinate X / Z^2 is r modulo the order, without dividing. It is below p, so it may also be r
+        // and once the order.
+        let p = &self.p;
+        let zz = p.mul(&z, &z);
+        let is_x = |r: &[u64; N]| p.mul(&p.enter(r), &zz) == x;
+        // More than p may not fit into N limbs.
+        let room = minus(&p.m, &n.m);
+        let second = room.1 == 0 && minus(&r, &room.0).1 == 1 && is_x(&p.add(&r, &n.m));
+        Some(any(&z) != 0 && (is_x(&r) || second))
     }
 }
 
