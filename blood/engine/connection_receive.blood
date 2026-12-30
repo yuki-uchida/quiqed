@@ -667,8 +667,7 @@ priv fn Connection.on_path_frame<C: quiqed.engine.crypto.Crypto>(
     match frame {
         .Ack { path, ack } => {
             if c.path_index(path).is_some() {
-                let ranges = ack_ranges(ack)?
-                return c.on_ack(SpaceId.Path(path), ack, ranges, now)?
+                return c.on_ack(SpaceId.Path(path), ack, now)?
             }
             // RFC 9000 section 13.1: nothing was ever sent on a path that has not been used.
             if c.pending_position(path).is_some() || path > c.prepared {
@@ -854,7 +853,6 @@ priv fn Connection.on_frame<C: quiqed.engine.crypto.Crypto>(
         // The caller, which knows the route, records the challenge.
         .Padding | .Ping | .PathChallenge(_) => {}
         .Ack(ack) => {
-            let ranges = ack_ranges(ack)?
             let target = space
             let mut_target = target
             if one_rtt && c.multipath {
@@ -864,7 +862,7 @@ priv fn Connection.on_frame<C: quiqed.engine.crypto.Crypto>(
                     return
                 }
             }
-            c.on_ack(mut_target, ack, ranges, now)?
+            c.on_ack(mut_target, ack, now)?
         }
         .Crypto { offset, data } => {
             let len = data.len()
@@ -1029,9 +1027,13 @@ priv fn Connection.on_ack<C: quiqed.engine.crypto.Crypto>(
     mut c: Connection<C>,
     space: SpaceId,
     ack: quiqed.engine.frames.Ack,
-    ranges: quiqed.engine.ranges.RangeSet,
     now: u64,
 ) -> () fails { TransportError } {
+    // RFC 9000 section 13.1: a number never sent. Refused before anything is built from the ranges.
+    if c.space_next_pn(space) is .Some(next) && ack.largest >= next {
+        fail TransportError { code: PROTOCOL_VIOLATION }
+    }
+    let ranges = ack_ranges(ack)?
     // RFC 9001 section 4.6.2: what was sent as early data and refused cannot have arrived.
     if space == .Path(0) && ranges.first() is .Some(lowest) && lowest.0 < c.refused_below {
         fail TransportError { code: PROTOCOL_VIOLATION }
@@ -1618,7 +1620,7 @@ priv fn allowed_early(frame: quiqed.engine.frames.Frame) -> bool {
 }
 
 priv fn ack_ranges(ack: quiqed.engine.frames.Ack) -> quiqed.engine.ranges.RangeSet fails { TransportError } {
-    let ranges = quiqed.engine.ranges.RangeSet.new()
+    let found: Vec<quiqed.engine.frames.AckRange> = Vec.new()
     let iter = ack.ranges()
     loop {
         match iter.next() {
@@ -1626,13 +1628,21 @@ priv fn ack_ranges(ack: quiqed.engine.frames.Ack) -> quiqed.engine.ranges.RangeS
                 if r.smallest > r.largest {
                     fail TransportError { code: FRAME_ENCODING_ERROR }
                 }
-                let added = ranges.insert(r.smallest, r.largest + 1)
+                found.push(r)
             }
             .None => break,
         }
     }
     if iter.remaining() != 0 {
         fail TransportError { code: FRAME_ENCODING_ERROR }
+    }
+    // The frame starts with the highest range. From the lowest one on, each goes to the end of the set
+    // and moves no other.
+    let ranges = quiqed.engine.ranges.RangeSet.new()
+    let i = found.len()
+    while i > 0 {
+        i -= 1
+        let _ = ranges.insert(found[i].smallest, found[i].largest + 1)
     }
     ranges
 }
