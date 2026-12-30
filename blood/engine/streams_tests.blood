@@ -21,6 +21,74 @@ priv fn takes(mut s: Streams, frame: quiqed.engine.frames.Frame) -> bool {
     try { s.on_frame(frame)? } catch { _ => false }
 }
 
+priv fn opened(mut s: Streams, count: u64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for _ in 0..count {
+        if s.open(.Bi) is .Some(id) { ids.push(id) }
+    }
+    ids
+}
+
+priv fn wrote(mut s: Streams, id: u64, len: u64) -> u64 {
+    let data: Vec<u8> = Vec.filled(len, 1u8)
+    try { s.write(id, data)? } catch { _ => std.u64.MAX }
+}
+
+priv fn filled(mut s: Streams) -> Vec<StreamRecord> {
+    let out: Vec<u8> = []
+    let sent: Vec<StreamRecord> = []
+    s.fill(mut out, 5000, mut sent)
+    sent
+}
+
+// Streams that wait, for credit or for room, and are then reset or dropped.
+test "a stream that is gone waits for nothing" {
+    let s = server(1000, 50, 100)
+    // The first fills the credit of the connection, and the send window as nothing is acknowledged.
+    let first = opened(mut s, 1)[0]
+    assert wrote(mut s, first, 90) == 90
+    let _ = filled(mut s)
+    assert s.waiting() == 40
+    // Each of these is parked with a byte, and the ones after them find no room.
+    let parked = opened(mut s, 10)
+    for id in parked { assert wrote(mut s, id, 1) == 1 }
+    let _ = filled(mut s)
+    assert s.parked.len() == 11 && s.writers.len() == 0
+    let blocked = opened(mut s, 10)
+    for id in blocked { assert wrote(mut s, id, 1) == 0 }
+    assert s.parked.len() == 11 && s.writers.len() == 10 && s.waiting() == 100
+    // The peer stops one of them, and we reset the others.
+    assert takes(mut s, .StopSending { id: blocked[0], code: 1 })
+    for i in 1..8 {
+        try { s.reset(blocked[i], 1)? } catch { _ => assert false }
+    }
+    assert s.parked.len() == 11 && s.writers.len() == 2
+    // One ends without the byte that found no room.
+    try { s.finish(blocked[8])? } catch { _ => assert false }
+    try { s.stop(blocked[8], 1)? } catch { _ => assert false }
+    for record in filled(mut s) { s.acked(record) }
+    assert takes(mut s, .Stream(quiqed.engine.stream.StreamFrame { id: blocked[8], offset: 0, data: [], fin: true }))
+    assert s.parked.len() == 11 && s.writers.len() == 1 && s.waiting() == 100
+    assert s.active() == 20
+    while s.event().is_some() {}
+    // Room for the one that still waits.
+    try { s.reset(parked[3], 1)? } catch { _ => assert false }
+    assert s.parked.len() == 10 && s.writers.len() == 0
+    assert s.event() == .Some(.Writable(blocked[9])) && s.event().is_none()
+    // The others go on in the order in which they came to wait.
+    assert takes(mut s, .MaxData(1000))
+    assert s.parked.len() == 0
+    let order: Vec<u64> = []
+    for record in filled(mut s) {
+        if record is .Stream { id, .. } { order.push(id) }
+    }
+    let expected: Vec<u64> = [first]
+    for id in parked {
+        if id != parked[3] { expected.push(id) }
+    }
+    assert order == expected
+}
+
 // Looking through all streams for each frame took minutes.
 test "a frame costs the same however many streams there are" {
     let count: u64 = 100000

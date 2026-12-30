@@ -11,6 +11,9 @@ pub struct Chunk {
     pub fin: bool,
 }
 
+// Memory that a send buffer keeps when it empties, so that short messages need no new one each time.
+const KEPT: usize = 16 * 1024;
+
 // Written stream bytes retained until acknowledged from the front, plus the
 // lost ranges and FIN that still need to go back on the wire.
 pub struct SendBuffer {
@@ -21,6 +24,8 @@ pub struct SendBuffer {
     acked: RangeSet,
     acked_fin: bool,
     lost: RangeSet,
+    // Bytes in `lost`, kept as a count.
+    lost_bytes: u64,
     lost_fin: bool,
     fin_sent: bool,
 }
@@ -35,6 +40,7 @@ impl SendBuffer {
             acked: RangeSet::new(),
             acked_fin: false,
             lost: RangeSet::new(),
+            lost_bytes: 0,
             lost_fin: false,
             fin_sent: false,
         }
@@ -60,7 +66,7 @@ impl SendBuffer {
                 return None;
             }
             let len = (end - start).min(max as u64);
-            self.lost.remove(start, start + len);
+            self.lost_bytes -= self.lost.remove(start, start + len);
             let stop = start + len;
             let mut fin = false;
             if self.lost_fin && self.final_size == Some(stop) {
@@ -117,7 +123,7 @@ impl SendBuffer {
         let stop = (chunk.offset + chunk.len as u64).min(total);
         if start < stop {
             self.acked.insert(start, stop);
-            self.lost.remove(start, stop);
+            self.lost_bytes -= self.lost.remove(start, stop);
         }
         if chunk.fin && self.final_size.is_some() {
             self.acked_fin = true;
@@ -136,6 +142,13 @@ impl SendBuffer {
                 _ => break,
             }
         }
+        // A buffer that stays about as full keeps its memory: three quarters have to be unused.
+        if self.data.capacity() > KEPT.max(4 * self.data.len()) {
+            self.data.shrink_to(2 * self.data.len());
+            // Their copies hold no more than what is in them.
+            self.acked = self.acked.clone();
+            self.lost = self.lost.clone();
+        }
     }
 
     pub fn lost(&mut self, chunk: &Chunk) {
@@ -143,15 +156,23 @@ impl SendBuffer {
         let start = chunk.offset.max(self.base).min(total);
         let stop = (chunk.offset + chunk.len as u64).min(total);
         if start < stop {
-            self.lost.insert(start, stop);
+            self.lost_bytes += self.lost.insert(start, stop);
+            // The first acknowledged range that ends after the start of the chunk.
             let mut i = 0;
+            let mut high = self.acked.len();
+            while i < high {
+                let mid = i + (high - i) / 2;
+                if self.acked.get(mid).map_or(false, |(_, b)| b <= start) {
+                    i = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
             while let Some((a, b)) = self.acked.get(i) {
                 if a >= stop {
                     break;
                 }
-                if b > start {
-                    self.lost.remove(a.max(start), b.min(stop));
-                }
+                self.lost_bytes -= self.lost.remove(a.max(start), b.min(stop));
                 i += 1;
             }
         }
@@ -187,13 +208,7 @@ impl SendBuffer {
 
     // Bytes that are still to be sent, for the first time or again.
     pub fn unsent(&self) -> u64 {
-        let mut total = self.end() - self.sent;
-        let mut i = 0;
-        while let Some((start, end)) = self.lost.get(i) {
-            total += end - start;
-            i += 1;
-        }
-        total
+        self.end() - self.sent + self.lost_bytes
     }
 
     pub fn sent(&self) -> u64 {
@@ -202,6 +217,11 @@ impl SendBuffer {
 
     pub fn buffered(&self) -> usize {
         self.data.len()
+    }
+
+    // Bytes of memory behind the buffered ones, for the check that it does not stay behind.
+    pub fn capacity(&self) -> usize {
+        self.data.capacity()
     }
 
     pub fn done(&self) -> bool {

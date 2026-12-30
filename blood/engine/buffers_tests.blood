@@ -377,6 +377,74 @@ test "a receive buffer reads the stream in order and keeps the final size" {
     }
 }
 
+// Every second byte of a whole window lost, the others acknowledged. Walking through all ranges
+// for each lost chunk took minutes.
+test "lost pieces cost a send buffer nothing" {
+    let len: u64 = 1 << 20
+    let s = SendBuffer.new()
+    s.write(Vec.filled(len, 7u8))
+    for at in 0..len {
+        assert s.poll(1, len) == .Some(Chunk { offset: at, len: 1, fin: false })
+    }
+    for i in 0..len / 2 {
+        s.acked(Chunk { offset: 2 * i + 1, len: 1, fin: false })
+        assert s.unsent() == 0
+    }
+    for i in 0..len / 2 {
+        s.lost(Chunk { offset: 2 * i, len: 1, fin: false })
+        s.lost(Chunk { offset: 2 * i, len: 1, fin: false })
+        assert s.unsent() == i + 1
+    }
+    // A chunk over many acknowledged ranges leaves only what lies between them.
+    s.lost(Chunk { offset: len - 1000, len: 1000, fin: false })
+    assert s.unsent() == len / 2
+    assert s.poll(10, len) == .Some(Chunk { offset: 0, len: 1, fin: false })
+    assert s.poll(10, len) == .Some(Chunk { offset: 2, len: 1, fin: false })
+    s.acked(Chunk { offset: 4, len: 1, fin: false })
+    assert s.unsent() == len / 2 - 3
+}
+
+// Sends up to `max` bytes and has them acknowledged.
+priv fn delivered(mut s: SendBuffer, max: u64) {
+    if s.poll(max, std.u64.MAX) is .Some(chunk) {
+        s.acked(chunk)
+    }
+}
+
+test "the memory of a send buffer follows what it holds" {
+    // A window that stays full, and short messages, need no new memory.
+    let len: u64 = 1 << 20
+    let s = SendBuffer.new()
+    let more: Vec<u8> = Vec.filled(1200, 7u8)
+    s.write(Vec.filled(len, 7u8))
+    // What was acknowledged stays until it is half of all, so the memory first grows to that.
+    for _ in 0..2000 {
+        delivered(mut s, 1200)
+        s.write(more)
+    }
+    let held = s.data.cap()
+    for _ in 0..2000 {
+        delivered(mut s, 1200)
+        s.write(more)
+        assert s.data.cap() == held && s.buffered() == len
+    }
+    // Of a window that was acknowledged but for its last bytes, only little stays.
+    while s.buffered() > 100 {
+        delivered(mut s, mn(1200, s.buffered() - 100))
+        assert s.data.cap() <= mx(KEPT, 8 * s.buffered())
+    }
+    let last: Vec<u8> = Vec.filled(100, 0u8)
+    s.copy_to(s.end() - 100, mut last)
+    assert last == Vec.filled(100, 7u8)
+    delivered(mut s, 1200)
+    let small = s.data.cap()
+    for _ in 0..100 {
+        s.write(last)
+        delivered(mut s, 1200)
+        assert s.data.cap() == small && small > 100 && s.buffered() == 0
+    }
+}
+
 // RFC 9000 section 21.7: a peer that leaves a gap after every byte of a whole window, the last byte
 // first. With a list of the pieces this took minutes.
 test "gaps cost a receive buffer nothing" {

@@ -742,6 +742,64 @@ fn random_network() {
     assert!(bare_fin > 0);
 }
 
+// Every second byte of a whole window lost, the others acknowledged. Walking through all ranges
+// for each lost chunk took minutes.
+fn lost_pieces_cost_nothing() {
+    let len = 1u64 << 20;
+    let mut s = SendBuffer::new();
+    s.write(&vec![7; len as usize]);
+    let sent: Vec<Chunk> = (0..len).map(|at| expect(&mut s, 1, len, at, 1, false)).collect();
+    for chunk in sent.iter().skip(1).step_by(2) {
+        s.acked(chunk);
+        assert!(s.unsent() == 0);
+    }
+    for (i, chunk) in sent.iter().step_by(2).enumerate() {
+        s.lost(chunk);
+        s.lost(chunk);
+        assert!(s.unsent() == i as u64 + 1);
+    }
+    // A chunk over many acknowledged ranges leaves only what lies between them.
+    s.lost(&Chunk { offset: len - 1000, len: 1000, fin: false });
+    assert!(s.unsent() == len / 2);
+    expect(&mut s, 10, len, 0, 1, false);
+    expect(&mut s, 10, len, 2, 1, false);
+    s.acked(&sent[4]);
+    assert!(s.unsent() == len / 2 - 3);
+}
+
+fn memory_follows_what_is_buffered() {
+    // A window that stays full, and short messages, need no new memory.
+    let len = 1usize << 20;
+    let mut s = SendBuffer::new();
+    s.write(&vec![7; len]);
+    let held = s.capacity();
+    let mut at = 0u64;
+    for _ in 0..2000 {
+        let chunk = expect(&mut s, 1200, u64::MAX, at, 1200, false);
+        s.acked(&chunk);
+        s.write(&[7; 1200]);
+        assert!(s.capacity() == held);
+        at += 1200;
+    }
+    // Of a window that was acknowledged but for its last bytes, only little stays.
+    while s.buffered() > 100 {
+        let max = (s.buffered() - 100).min(1200);
+        let chunk = s.poll(max, u64::MAX).unwrap();
+        s.acked(&chunk);
+        assert!(s.capacity() <= (4 * s.buffered()).max(1 << 14));
+    }
+    let chunk = s.poll(1200, u64::MAX).unwrap();
+    assert!(send_bytes(&s, &chunk) == [7; 100]);
+    s.acked(&chunk);
+    let held = s.capacity();
+    for _ in 0..100 {
+        s.write(&[7; 100]);
+        let chunk = s.poll(1200, u64::MAX).unwrap();
+        s.acked(&chunk);
+        assert!(s.capacity() == held && held > 100 && s.buffered() == 0);
+    }
+}
+
 // RFC 9000 section 21.7: a peer that leaves a gap after every byte of a whole window, the last byte
 // first. With a list of the pieces this took minutes.
 fn gaps_cost_nothing() {
@@ -787,6 +845,8 @@ fn pieces_against_a_list() {
 }
 
 fn main() {
+    lost_pieces_cost_nothing();
+    memory_follows_what_is_buffered();
     gaps_cost_nothing();
     pieces_against_a_list();
     send_directed();

@@ -195,7 +195,7 @@ pub struct Streams {
     parked: Vec<u64>
     control: Vec<Control>
     events: std.VecDeque<StreamEvent>
-    writers: std.VecDeque<u64>
+    writers: Vec<u64>
 }
 
 priv fn dir_index(dir: Dir) -> u64 {
@@ -265,7 +265,7 @@ pub fn Streams.new(side: quiqed.engine.crypto.Side, local: quiqed.engine.params.
         parked: Vec.new(),
         control: Vec.new(),
         events: std.VecDeque.new(),
-        writers: std.VecDeque.new(),
+        writers: Vec.new(),
     }
 }
 
@@ -586,21 +586,29 @@ priv fn Streams.make_ready(mut s: Streams, id: u64) {
 }
 
 priv fn Streams.wake_writers(mut s: Streams) {
-    if s.buffered >= s.send_window {
+    if s.buffered >= s.send_window || s.writers.is_empty() {
         return
     }
-    while s.writers.pop_front() is .Some(id) {
-        let wake = false
-        let found = s.stream_index(id)
-        if found is .Some(idx) {
-            if s.streams[idx].has_send && s.streams[idx].send.blocked {
-                s.streams[idx].send.blocked = false
-                wake = true
-            }
-        }
-        if wake {
+    let writers = s.writers.clone()
+    s.writers.clear()
+    for id in writers {
+        if s.stream_index(id) is .Some(idx) {
+            s.streams[idx].send.blocked = false
             s.events.push_back(StreamEvent.Writable(id))
         }
+    }
+}
+
+// A stream that is reset or dropped no longer waits for the peer or for room.
+priv fn Streams.stop_waiting(mut s: Streams, idx: u64) {
+    let id = s.streams[idx].id
+    if s.streams[idx].send.parked {
+        s.streams[idx].send.parked = false
+        s.parked.retain(|x| x != id)
+    }
+    if s.streams[idx].send.blocked {
+        s.streams[idx].send.blocked = false
+        s.writers.retain(|x| x != id)
     }
 }
 
@@ -777,7 +785,7 @@ pub fn Streams.write(mut s: Streams, id: u64, data: [u8]) -> u64 fails { WriteEr
     } else if window == 0 {
         if !s.streams[idx].send.blocked {
             s.streams[idx].send.blocked = true
-            s.writers.push_back(id)
+            s.writers.push(id)
         }
     } else if !s.streams[idx].send.limited {
         s.streams[idx].send.limited = true
@@ -848,7 +856,6 @@ priv fn Streams.reset_send(mut s: Streams, id: u64, code: u64) -> bool {
     let priority = s.streams[idx].send.priority
     s.streams[idx].send.buffer = quiqed.engine.buffers.SendBuffer.new()
     s.streams[idx].send.place = Place.Idle
-    s.streams[idx].send.blocked = false
     s.streams[idx].send.limited = false
     s.streams[idx].send.reset = .Some(Reset { code, final_size, acked: false })
     if place == Place.Ready {
@@ -857,6 +864,7 @@ priv fn Streams.reset_send(mut s: Streams, id: u64, code: u64) -> bool {
     s.buffered = std.u64.saturating_sub(s.buffered, freed)
     s.unsent_bytes -= waited
     s.control_insert(Control.Reset(id))
+    s.stop_waiting(idx)
     s.wake_writers()
     true
 }
@@ -1473,6 +1481,7 @@ priv fn Streams.maybe_drop(mut s: Streams, id: u64) {
     if ready {
         s.ready_remove(id, priority)
     }
+    s.stop_waiting(idx)
     let _ = s.places.remove(id)
     let _ = s.streams.swap_remove(idx) catch { _ => return }
     if idx < s.streams.len() {
