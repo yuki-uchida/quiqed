@@ -76,8 +76,8 @@ impl RecvBuffer {
 
 // recovery.rt
 impl Rtt { new(initial), update(latest, ack_delay), restart(latest, ack_delay), pto(max_ack_delay) -> u64 }
-pub enum Algorithm { NewReno, Cubic }  // ALL, name(), from_name(name)
-impl Congestion { new(algorithm, mtu), resize(mtu), on_sent(bytes, now) -> Stamp, on_acked, on_ack(now, rtt), on_lost, on_congestion(sent_at, now), on_persistent, forget, idle, slow_start() -> bool, available() -> u64 }
+pub enum Algorithm { NewReno, Cubic, Scream }  // ALL, name(), from_name(name)
+impl Congestion { new(algorithm, mtu), resize(mtu), on_sent(bytes, now) -> Stamp, on_acked, on_ack(now, rtt), on_lost, on_congestion(sent_at, now), on_persistent, forget, idle, slow_start() -> bool, limit() -> u64, available() -> u64, pace(rtt) -> u64 }
 impl Pacer { new(mtu), resize(mtu), on_sent, credit(now, window, rtt) -> u64, ready_at(window, rtt) -> u64 }
 pub struct Sent<T> { pub pn: u64, pub time: u64, pub bytes: u64, pub eliciting: bool, pub stamp: Stamp, pub payload: T }
 impl SentPackets<T> {
@@ -271,8 +271,9 @@ These are the rules where RFC 9001 and 9002 leave the choice to the implementati
 |---|---|---|
 | `newreno` (default) | RFC 9002 section 7 | Halves the window after a loss, then widens it by one datagram per round trip |
 | `cubic` | RFC 9438 | Reduces the window to 7/10 after a loss, returns along a cubic curve of time to where it was, stays near it and then looks for more. On short paths it is as fast as Reno |
+| `scream` | draft-ietf-ccwg-rfc8298bis-screamv2-03 | Narrows the window by up to half when the queue delay gets above 30 ms, and to 70% after a loss ([SCReAM](#scream)) |
 
-`Congestion` keeps what all algorithms need: the bytes in flight, the recovery period, the smallest window of 2 datagrams and the search for the first threshold (slow start). What an algorithm does with that is in its `Control`. The engine tells it of:
+`Congestion` keeps what all algorithms need: the bytes in flight, the recovery period, the smallest window of 2 datagrams and the search for the first threshold (slow start). What an algorithm does with that is in its `Control`. `available` says how much may go, and `pace` which window the pacer spreads over a round trip. The engine tells it of:
 
 | Call | When |
 |---|---|
@@ -294,6 +295,32 @@ What CUBIC does where RFC 9438 leaves a choice or needs one in integers:
 - Left out: HyStart++ (RFC 9406), which section 4.10 recommends, so slow start ends only with a loss, as with NewReno. It would have to follow the rounds and the lowest RTT of each, and all algorithms could use it. Also left out are restoring the window after a loss that was none (section 4.9, optional) and ECN, which quiqed does not have.
 
 To add an algorithm, extend `Algorithm` and `Control` in both languages. The comparison of the two versions and `--congestion` of the test programs then cover it as well.
+
+### SCReAM
+
+SCReAM is for real-time traffic such as video in datagrams, where the delay counts more than the last bit of the rate. Only the network congestion control of the draft is here. The control of the media rate belongs to the encoder of the application. It can aim for `window * 1_000_000 / rtt * 5 / 6` bytes per second, with `window` and `rtt` from `PathStats`: that is the target of the draft (section 4.4) without the corrections for the queue and the frame sizes of the encoder. The headers of the packets are part of it.
+
+QUIC reports no arrival times, so the queue delay is the RTT less the lowest RTT. Every ACK for something new counts, with the time since its newest packet was sent. The RTT of RFC 9002 5.1 would be missing for many ACKs when data goes both ways, because the newest number that they name had only an ACK in it. That has its price:
+
+- A queue on the way back counts too, and so does the time by which the peer delays its ACKs (25 ms at most by default). The first can slow the sender down although the way there is free. The second alone stays below the 30 ms from which the window shrinks, but adds to a queue.
+- A longer route looks like a queue. The window shrinks, down to the smallest if the route is much more than 30 ms longer, until the lowest RTT is measured anew.
+
+It is measured anew as in section 4.5.1: when the lowest queue delay of each round trip stays above 15 ms on average, half the window goes out for 5 round trips, at least 200 ms, and then the lowest RTT counts from there. A transfer that keeps its own queue all the time comes to this too, every few hundred round trips. On paths with a very short RTT the queue does not empty completely in that time, so the lowest RTT, and with it the delay, can come out about 10 ms too high.
+
+Where the draft leaves a choice or contradicts itself, and where we differ:
+
+| Subject | Here |
+|---|---|
+| First window | That of RFC 9002 (10 datagrams) instead of 3,000 bytes, because the handshake needs it. There is no slow start: the window grows by one datagram and 2% per round trip, so a large transfer on a long path takes long to get up to speed |
+| Smallest window | 3,000 bytes, but at least 2 datagrams. After persistent congestion 2 datagrams (RFC 9002 7.6) |
+| Bytes in flight | Up to 3 times the window, so that a large frame leaves at once. RFC 9002 7 would stop at the window. The draft goes down to 1.5 times only with its optional reaction to jitter (`REDUCE_JITTER`), which is off there by default and left out here |
+| Losses | Found by the rules of RFC 9002 instead of by a window of time for reordering. One flight counts once. If the last reduction is less than a round trip ago, the next one waits |
+| Reductions | At most one per smoothed RTT, as in the code of the draft. Its text also names 25 ms |
+| A falling queue delay | Compared with the average before its last update. Compared with that of the last ACK, as the code says, the rule would hold for a single ACK only |
+| After half the window | The rate comes back, not the window: with the shorter RTT the old window would fill the queue at once |
+| Pacing | 1.25 times the window per round trip, which is the same as 1.5 times the target of the draft, and at least 75 kbit/s. It is not relaxed near the highest rate of the encoder, which the library does not know |
+
+Left out: ECN and L4S, because quiqed has no ECN yet; the target delay that rises beside other flows (section 4.5.4), so that SCReAM gets little of a link whose buffer a loss-based transfer keeps full; ignoring rare losses (4.5.2), so that losses that have nothing to do with congestion slow it down; and the smaller reductions when the target is already low (4.5.3), which would cancel nearly every reduction of a transfer that always has data.
 
 ## Cryptography
 

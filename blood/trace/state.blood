@@ -485,14 +485,106 @@ priv fn Trace.trace_persistent(mut t: Trace) {
 }
 
 priv fn Trace.trace_recovery_group(mut t: Trace) {
-    for algorithm in quiqed.engine.congestion.ALGORITHMS {
-        t.trace_recovery(algorithm)
-        t.trace_path(algorithm)
+    for i in 0..quiqed.engine.congestion.ALGORITHMS.len() {
+        let before = t.lcg.seed
+        t.trace_recovery(quiqed.engine.congestion.ALGORITHMS[i])
+        t.trace_path(quiqed.engine.congestion.ALGORITHMS[i])
+        // An algorithm after the first two leaves the random numbers of all later scenes as they were.
+        if i > 1 {
+            t.lcg.seed = before
+        }
     }
     t.trace_persistent()
     t.trace_first_loss()
     t.trace_restart()
     t.trace_pacer()
+    t.trace_scream()
+}
+
+// Flights over a path whose queue is short, long or in between for many round trips, so that every rule of
+// SCReAM comes up: reductions by delay and by loss, late ones, and a base that is measured anew.
+priv fn Trace.trace_scream(mut t: Trace) {
+    // Random numbers of its own, so that the traces after it stay as they are.
+    let lcg = Lcg { seed: 1 }
+    for round in 0u64..4 {
+        let mtu = 1200 + lcg.next(300)
+        let base = 1000 + lcg.next(60_000)
+        let rtt = quiqed.engine.recovery.Rtt.new(100_000)
+        let cc = quiqed.engine.congestion.Congestion.new(.Scream, mtu)
+        let clock = lcg.next(1_000_000)
+        let queue: u64 = 0
+        for step in 0u64..700 {
+            if lcg.next(150) == 0 {
+                queue = lcg.next(4) * 20_000
+            }
+            let flight: Vec<quiqed.engine.recovery.Sent<u64>> = Vec.new()
+            let most = 1 + lcg.next(40)
+            while cc.available() >= mtu && flight.len() < most {
+                let pn = flight.len()
+                let stamp = cc.on_sent(mtu, clock)
+                flight.push(quiqed.engine.recovery.Sent { pn, time: clock, bytes: mtu, eliciting: true, stamp, payload: pn })
+            }
+            clock += base + queue
+            let lost = lcg.next(30) == 0 && flight.len() > 1
+            let parts = 1 + lcg.next(3)
+            for i in 0..flight.len() {
+                if lost && i > 0 {
+                    cc.on_lost(flight[0])
+                    cc.on_congestion(flight[0].time, clock)
+                    lost = false
+                }
+                if i > 0 || !lost {
+                    cc.on_acked(flight[i], true)
+                }
+                if i % 10 < parts {
+                    clock += lcg.next(3000)
+                    rtt.update(clock - flight[i].time, 0)
+                    cc.on_ack(clock, rtt)
+                }
+            }
+            if lcg.next(300) == 0 {
+                cc.on_persistent()
+            }
+            t.text("recovery scream r=")
+            t.num(round)
+            t.text(" step=")
+            t.num(step)
+            t.text(" clock=")
+            t.num(clock)
+            t.text(" cc=")
+            t.num(cc.window)
+            t.ch(',')
+            t.num(cc.in_flight)
+            t.ch(',')
+            t.num(cc.available())
+            t.ch(',')
+            t.num(cc.pace(rtt.smoothed))
+            t.ch(',')
+            t.num(cc.pace(10_000_000))
+            t.ch(',')
+            t.num(cc.events)
+            if cc.control is .Scream(s) {
+                t.text(" base=")
+                t.opt_u64(s.base)
+                t.text(" delay=")
+                t.num(s.delay)
+                t.ch(',')
+                t.num(s.delay_before)
+                t.text(" standing=")
+                t.num(s.standing)
+                t.text(" peak=")
+                t.num(s.peak)
+                t.text(" lost=")
+                t.boolean(s.lost)
+                t.text(" drain=")
+                t.opt_u64(match s.drain {
+                    .Some(drain) => .Some(drain.0),
+                    .None => .None,
+                })
+            }
+            t.nl()
+        }
+    }
 }
 
 // When the answer to a packet arrives, or shows that it is lost.

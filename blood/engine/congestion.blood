@@ -11,14 +11,17 @@ pub enum Algorithm {
     NewReno
     // RFC 9438.
     Cubic
+    // draft-ietf-ccwg-rfc8298bis-screamv2-03.
+    Scream
 }
 
-pub const ALGORITHMS: [Algorithm; 2] = [Algorithm.NewReno, Algorithm.Cubic]
+pub const ALGORITHMS: [Algorithm; 3] = [Algorithm.NewReno, Algorithm.Cubic, Algorithm.Scream]
 
 pub fn Algorithm.name(a: Algorithm) -> str {
     match a {
         .NewReno => "newreno",
         .Cubic => "cubic",
+        .Scream => "scream",
     }
 }
 
@@ -33,10 +36,11 @@ pub fn Algorithm.from_name(name: str) -> Option<Algorithm> {
 
 // What an algorithm keeps for itself.
 @derive(Copy, Eq, Show)
-priv enum Control {
+pub enum Control {
     // Bytes acknowledged that have not yet widened the window.
     NewReno(u64)
     Cubic(quiqed.engine.cubic.Cubic)
+    Scream(quiqed.engine.scream.Scream)
 }
 
 @derive(Copy, Eq, Show)
@@ -50,7 +54,7 @@ pub struct Congestion {
     pub delivery_rate: u64
     recovery_start: Option<u64>
     rate: quiqed.engine.rate.Rate
-    control: Control
+    pub control: Control
 }
 
 pub fn Congestion.new(algorithm: Algorithm, mtu: u64) -> Congestion {
@@ -66,6 +70,7 @@ pub fn Congestion.new(algorithm: Algorithm, mtu: u64) -> Congestion {
         control: match algorithm {
             .NewReno => Control.NewReno(0),
             .Cubic => Control.Cubic(quiqed.engine.cubic.Cubic.new()),
+            .Scream => Control.Scream(quiqed.engine.scream.Scream.new()),
         },
     }
 }
@@ -86,6 +91,10 @@ pub fn Congestion.on_sent(mut cc: Congestion, bytes: u64, now: u64) -> quiqed.en
 pub fn Congestion.on_acked<T>(mut cc: Congestion, packet: quiqed.engine.recovery.Sent<T>, limited: bool) {
     cc.in_flight = cc.in_flight.saturating_sub(packet.bytes)
     cc.rate.on_acked(packet.bytes, packet.time, packet.stamp)
+    // Looks at all packets of an ACK together.
+    if cc.control is .Scream(_) {
+        return
+    }
     if !limited || cc.recovers(packet.time) {
         return
     }
@@ -108,22 +117,34 @@ pub fn Congestion.on_acked<T>(mut cc: Congestion, packet: quiqed.engine.recovery
             cubic.on_acked(packet.bytes)
             cc.control = .Cubic(cubic)
         }
+        .Scream(_) => {}
     }
 }
 
 // After `on_acked` for all packets of an ACK.
 pub fn Congestion.on_ack(mut cc: Congestion, now: u64, rtt: quiqed.engine.recovery.Rtt) {
     // An ACK that repeats what others said before says nothing about the path or the application.
-    if cc.rate.newest.is_none() {
-        return
-    }
+    let .Some(newest) = cc.rate.newest else { return }
     if cc.rate.sample(now, rtt.min) is .Some(sample) {
         cc.delivery_rate = sample.rate()
     }
-    if cc.control is .Cubic(old) {
-        let cubic = old
-        cc.window = cubic.on_ack(now, rtt.smoothed, cc.window, cc.mtu)
-        cc.control = .Cubic(cubic)
+    match cc.control {
+        .NewReno(_) => {}
+        .Cubic(old) => {
+            let cubic = old
+            cc.window = cubic.on_ack(now, rtt.smoothed, cc.window, cc.mtu)
+            cc.control = .Cubic(cubic)
+        }
+        .Scream(old) => {
+            let scream = old
+            let settled = cc.rate.delivered.saturating_add(cc.rate.lost)
+            let window = scream.on_ack(cc.window, cc.mtu, cc.in_flight, settled, now, now.saturating_sub(newest.1), rtt)
+            cc.control = .Scream(scream)
+            if window < cc.window {
+                cc.threshold = .Some(window)
+            }
+            cc.window = window
+        }
     }
 }
 
@@ -148,6 +169,12 @@ pub fn Congestion.on_congestion(mut cc: Congestion, sent_at: u64, now: u64) {
             cc.control = .Cubic(cubic)
             threshold
         }
+        .Scream(old) => {
+            let scream = old
+            let window = scream.on_loss(cc.window, cc.mtu, now)
+            cc.control = .Scream(scream)
+            window
+        }
     }
     cc.threshold = .Some(reduced)
     cc.window = std.num.max(reduced, least_window(cc.mtu))
@@ -167,6 +194,11 @@ pub fn Congestion.on_persistent(mut cc: Congestion) {
             cubic.on_persistent()
             cc.control = .Cubic(cubic)
         }
+        .Scream(old) => {
+            let scream = old
+            scream.on_persistent(cc.rate.delivered.saturating_add(cc.rate.lost))
+            cc.control = .Scream(scream)
+        }
     }
 }
 
@@ -180,7 +212,23 @@ pub fn Congestion.idle(mut cc: Congestion) {
 }
 
 pub fn Congestion.available(cc: Congestion) -> u64 {
-    cc.window.saturating_sub(cc.in_flight)
+    cc.limit().saturating_sub(cc.in_flight)
+}
+
+// The most bytes that may be in flight.
+pub fn Congestion.limit(cc: Congestion) -> u64 {
+    match cc.control {
+        .Scream(_) => quiqed.engine.scream.limit(cc.window),
+        _ => cc.window,
+    }
+}
+
+// The window that the pacer spreads over a round trip.
+pub fn Congestion.pace(cc: Congestion, rtt: u64) -> u64 {
+    match cc.control {
+        .Scream(_) => quiqed.engine.scream.pace(cc.window, rtt),
+        _ => cc.window,
+    }
 }
 
 pub fn Congestion.slow_start(cc: Congestion) -> bool {

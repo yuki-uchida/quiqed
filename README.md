@@ -33,7 +33,7 @@ The connection engine in Blood is a port of the one in Rattle, so the two can sh
 
 | | Rattle | Blood |
 |---|---|---|
-| Connections: multiple paths, streams, datagrams, loss recovery, congestion control (NewReno, CUBIC), MTU discovery | yes | yes |
+| Connections: multiple paths, streams, datagrams, loss recovery, congestion control (NewReno, CUBIC, SCReAM), MTU discovery | yes | yes |
 | TLS 1.3 with session resumption and 0-RTT | yes | yes |
 | Cryptography: AES-GCM, ChaCha20-Poly1305, X25519, P-256, P-384, X25519MLKEM768, Ed25519, ECDSA, RSA | yes | yes |
 | Endpoint with Retry, UDP driver | yes | yes |
