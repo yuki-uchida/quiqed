@@ -163,6 +163,15 @@ impl Table {
     }
 }
 
+// Takes the keys of a connection out of the index, except those that another one has taken over.
+fn forget_tokens(index: &mut BTreeMap<[u8; 32], u64>, keys: &mut Vec<[u8; 32]>, handle: u64) {
+    for key in keys.drain(..) {
+        if index.get(&key) == Some(&handle) {
+            index.remove(&key);
+        }
+    }
+}
+
 // The connection IDs of a server's connection. `original` is where the client sends now.
 fn server_ids(local: Vec<u8>, original: &[u8], proof: &Proof, peer: &[u8]) -> Ids {
     let (original, retry) = match proof {
@@ -532,8 +541,7 @@ impl<C: Crypto> Endpoint<C> {
     pub fn table_sizes(&self) -> [usize; 10] {
         let lengths: usize = self.table.lengths.iter().sum();
         assert!(lengths == self.table.cids.values().filter(|(_, ours)| *ours).count());
-        let resets: usize = self.connections.values().map(|e| e.resets.len()).sum();
-        assert!(resets == self.resets.len());
+        assert!(self.resets.iter().all(|(key, handle)| self.connections[handle].resets.contains(key)));
         [
             self.connections.len(),
             self.table.cids.len(),
@@ -743,9 +751,7 @@ impl<C: Crypto> Endpoint<C> {
         entry.conn.reset_tokens(&mut self.tokens);
         if self.tokens != entry.tokens {
             std::mem::swap(&mut self.tokens, &mut entry.tokens);
-            for key in entry.resets.drain(..) {
-                self.resets.remove(&key);
-            }
+            forget_tokens(&mut self.resets, &mut entry.resets, handle);
             let secret = self.reset_key.get_or_insert_with(|| {
                 let mut key = [0; 32];
                 entry.conn.tls.random(&mut key);
@@ -753,27 +759,25 @@ impl<C: Crypto> Endpoint<C> {
             });
             for token in &entry.tokens {
                 let key = C::token_mac(secret, token);
-                // No two connection IDs may have the same token (RFC 9000 section 10.3). If they do, the first keeps it.
-                if !self.resets.contains_key(&key) {
-                    self.resets.insert(key, handle);
-                    entry.resets.push(key);
-                }
+                // A server may use an ID, and with it the token, again after a connection has ended. We may still
+                // remember that one, so the newest has the token, which is the one with the highest number.
+                let owner = self.resets.entry(key).or_insert(handle);
+                *owner = handle.max(*owner);
+                entry.resets.push(key);
             }
         }
         true
     }
 
     fn remove(&mut self, handle: u64) {
-        if let Some(entry) = self.connections.remove(&handle) {
+        if let Some(mut entry) = self.connections.remove(&handle) {
             for id in &entry.cids {
                 self.table.remove(id);
             }
             if let Some(deadline) = entry.timer {
                 self.timers.remove(&(deadline, handle));
             }
-            for key in &entry.resets {
-                self.resets.remove(key);
-            }
+            forget_tokens(&mut self.resets, &mut entry.resets, handle);
         }
     }
 

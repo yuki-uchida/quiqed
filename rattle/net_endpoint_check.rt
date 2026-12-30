@@ -1201,7 +1201,7 @@ fn stateless_reset() {
         );
         assert!(endpoint.compared == 1);
         sim.step(now);
-        // The token of the handshake ID is the same for both connections, so one of them ends.
+        // The token of the handshake ID is the same for both connections, so only the newer one ends.
         let reset: Vec<u64> = sim.nodes[client]
             .talks
             .iter()
@@ -1209,11 +1209,36 @@ fn stateless_reset() {
             .map(|(handle, _)| *handle)
             .collect();
         assert!(reset.len() == 1, "reset at socket {}: {}", socket, reset.len());
-        if socket == 1 {
-            assert!(reset[0] == handles[1].0);
-        }
+        assert!(reset[0] == handles[1].0);
         sim.finish();
     }
+}
+
+// Two connections with the same token, that of the server's settings: when the older one ends, a reset still ends
+// the newer one.
+fn reused_token() {
+    let token = [0x5a; 16];
+    let mut sim = Sim::new(15);
+    let mut c = config();
+    c.params.stateless_reset_token = Some(token);
+    sim.nodes[SERVER].endpoint = Endpoint::new(Some(c));
+    let client = sim.add(false, 1, 1000);
+    let (older, newer) = (sim.connect(client), sim.connect(client));
+    assert!(sim.run(10, |s| s.transferred()));
+    assert!(!sim.run(1, |_| false));
+    let now = sim.now;
+    // The tokens of the older one change, which does not give it this one back.
+    assert!(sim.nodes[client].endpoint.open_path(now, older, 1, address(SERVER, 0)).is_ok());
+    assert!(!sim.run(1, |_| false));
+    let now = sim.now;
+    sim.nodes[client].endpoint.connection(older).unwrap().close(now, 7, b"");
+    assert!(sim.run(10, |s| s.nodes[1].endpoint.len() == 1));
+    let now = sim.now;
+    let mut datagram = reset_datagram(0x41, &token, 40);
+    sim.nodes[client].endpoint.receive(now, 0, address(SERVER, 0), &mut datagram);
+    sim.pump(client);
+    assert!(sim.nodes[client].talks[&newer.0].reason == Some(Reason::Reset));
+    sim.finish();
 }
 
 // A client moves twice, so that both the connection ID before the second time and the one after it have
@@ -1811,6 +1836,7 @@ fn main() {
     unauthentic();
     failed_at_once();
     stateless_reset();
+    reused_token();
     reset_after_migration();
     retired_tokens();
     version_mismatch();

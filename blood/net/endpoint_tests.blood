@@ -534,9 +534,7 @@ pub fn empty<C: quiqed.engine.crypto.Crypto>(e: Endpoint<C>) -> bool {
 // Every ID in the table is one that its connection accepts, or the one of the client's first packets.
 pub fn consistent<C: quiqed.engine.crypto.Crypto>(e: Endpoint<C>) -> bool {
     let ids: u64 = 0
-    let resets: u64 = 0
     for i in 0..e.slots.len() {
-        resets += e.slots[i].resets.len()
         ids += e.slots[i].ids.len()
         if e.index.lookup(e.slots[i].handle) != .Some(i) {
             return false
@@ -549,7 +547,13 @@ pub fn consistent<C: quiqed.engine.crypto.Crypto>(e: Endpoint<C>) -> bool {
             }
         }
     }
-    ids == e.cids.len() && resets == e.resets.len()
+    for (key, handle) in e.resets.entries_cloned() {
+        let .Some(at) = e.index.lookup(handle) else { return false }
+        if !e.slots[at].resets.contains(key) {
+            return false
+        }
+    }
+    ids == e.cids.len()
 }
 
 // Runs until every client has its end and every table is empty; false when that takes too long.
@@ -1545,14 +1549,49 @@ priv fn reset_trial(socket: u32, first: u8) -> bool {
         return false
     }
     let .Some((handle, .Closed(.Reset))) = w.ends[1].event() else { return false }
-    // The token of the handshake ID is the same for both connections, so one of them ends.
-    w.ends[1].event().is_none() && (socket == 0 || handle == second)
+    // The token of the handshake ID is the same for both connections, so only the newer one ends.
+    w.ends[1].event().is_none() && handle == second
 }
 
 test "a reset from a server that lost its state ends the connection" {
     assert reset_trial(0, 0x41)
     assert reset_trial(1, 0x41)
     assert reset_trial(0, 0xc3)
+}
+
+// Both connections have the token of the server's settings.
+test "a token that is used again leads to the newer connection when the older one ends" {
+    let token = [0x5au8; 16]
+    let w = World.new(true)
+    let settings = config(true)
+    settings.params.stateless_reset_token = .Some(token)
+    w.ends[0] = Endpoint.new(.Some(settings))
+    w.client(.Accept, false)
+    let older = w.clients[0].peer.handle
+    let client = config(true)
+    let start = Endpoint.prepare(client, fresh_id(mut w.seed), fresh_id(mut w.seed))
+    w.seed += 1
+    let crypto = quiqed.engine.fake_crypto.FakeCrypto.new(.Client, start.params.clone(), start.original.view_of(), w.seed)
+    let newer = w.ends[1].connect(move client, move start, move crypto, 0, address(0, 0), 0)
+    let now: u64 = 0
+    exchange(mut w, mut now)
+    // The tokens of the older one change, which does not give it this one back.
+    try {
+        let _ = w.ends[1].open_path(now, older, 1, address(0, 0))?
+    } catch {
+        _ => assert false
+    }
+    exchange(mut w, mut now)
+    let _ = w.ends[1].connection(older) { (mut c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> bool =>
+        c.close(now, 7, b"")
+        true
+    }
+    exchange(mut w, mut now)
+    while w.ends[1].event() is .Some(_) {}
+    assert w.ends[1].len() == 1 && consistent(w.ends[1])
+    hit(mut w.ends[1], now, 0, address(0, 0), reset_datagram(0x41, token, 40))
+    let .Some((handle, .Closed(.Reset))) = w.ends[1].event() else { assert false }
+    assert handle == newer
 }
 
 // What the client sends reaches the server from the address that a NAT has given it.
