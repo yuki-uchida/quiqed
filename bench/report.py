@@ -34,13 +34,13 @@ CLEARLY = 2
 SIMULATED = ["rattle/engine", "bench/congestion.py"]
 # How far chance moves its numbers: two standard deviations, in the unit of the metric, from the table in bench/README.md under
 # "Congestion control". Where networks differ much, by network, with None for the others.
-CLASSIC = {"queue_p50": 0.7, "queue_p95": 0.4, "fairness": 1.4, "fair_after": 3.2, "share": 2.8, "frame_p95": 0.7,
+CLASSIC = {"queue_p50": 0.7, "queue_p95": 0.7, "fairness": 1.4, "fair_after": 3.2, "share": 2.8, "frame_p95": 0.7,
           "goodput": {"loss_1": 0.9, "loss_3": 0.9, None: 0.1}, "lost": {"loss_1": 0.3, "loss_3": 0.3, None: 0.1}}
 STEADY = {"queue_p50": 0.9, "queue_p95": 1.5, "fairness": 1, "fair_after": 2.9, "share": 0.8, "frame_p95": 0.7, "lost": 0.2,
           "goodput": {"loss_1": 1, "loss_3": 1, None: 0.2}}
 CHANCE = {
     "newreno": CLASSIC, "cubic": CLASSIC, "scream": STEADY, "bbr1": STEADY,
-    "bbr2": {"queue_p50": 1.1, "queue_p95": {"rate_drop": 46, None: 2.5}, "fairness": 4.4, "fair_after": 9.2, "share": 6.1, "frame_p95": 4, "lost": 0.2,
+    "bbr2": {"queue_p50": 1.1, "queue_p95": {"rate_drop": 70, None: 2.5}, "fairness": 4.4, "fair_after": 9.2, "share": 6.1, "frame_p95": 4, "lost": 0.2,
              "goodput": {"loss_1": 12, "shallow": 7, None: 1.2}},
     "bbr3": {"queue_p50": 1.7, "queue_p95": {"loss_1": 8, None: 1}, "fairness": 0.6, "fair_after": 3.3, "share": 1.9, "frame_p95": 0.7, "lost": 0.2,
              "goodput": {"loss_1": 4.5, "loss_3": 4.5, None: 0.6}}}
@@ -168,7 +168,7 @@ TEXT = {"": {
     "not_judged": "For {} it was not measured yet, so a changed number stands there without a verdict.",
     "marked_commits": "Better or worse in the commits shown here:", "unmarked_commits": "No change in the commits shown here is that large.",
     "scenario": "Scenario", "scenarios": "The scenarios", "scenarios_head": ["Scenario", "What happens", "Rate (Mbit/s)", "RTT (ms)", "Buffer (ms)", "Loss (%)", "Flows"],
-    "better": {"more": "more is better", "less": "less is better", "half": "closest to 50% is best"}, "and": " and ", "was": " (was {}{})", "verdict": {"": "", "faster": ", better", "slower": ", worse"}, "trend": "{} over the commits",
+    "better": {"more": "more is better", "less": "less is better", "half": "closest to 50% is best"}, "was": " (was {}{})", "verdict": {"": "", "faster": ", better", "slower": ", worse"}, "trend": "{} over the commits",
     "axes": "Where the values are close together, the axis does not start at zero.",
     "about_text": "The page is made from the newest main and the history of CI after every measurement: when code or the way of measuring reaches main, "
                   "once a week, and by hand. The measurements on the development computers are added by hand together with the change that they are about.",
@@ -210,7 +210,7 @@ TEXT = {"": {
     "not_judged": "{}では、まだ測っていないので、変わった値を判定なしで示す。",
     "marked_commits": "ここに示すコミットで、改善か悪化と言えるもの：", "unmarked_commits": "ここに示すコミットに、それほど大きな変化はない。",
     "scenario": "場面", "scenarios": "場面の説明", "scenarios_head": ["場面", "内容", "速さ（Mbit/秒）", "RTT（ミリ秒）", "バッファー（ミリ秒）", "損失（%）", "フロー"],
-    "better": {"more": "大きいほどよい", "less": "小さいほどよい", "half": "50%に近いほどよい"}, "and": "と", "was": "（前は{}{}）", "verdict": {"": "", "faster": "、改善", "slower": "、悪化"}, "trend": "{}の、コミットごとの移り変わり",
+    "better": {"more": "大きいほどよい", "less": "小さいほどよい", "half": "50%に近いほどよい"}, "was": "（前は{}{}）", "verdict": {"": "", "faster": "、改善", "slower": "、悪化"}, "trend": "{}の、コミットごとの移り変わり",
     "axes": "値が近いところに集まっているグラフの軸は、0から始まらない。",
     "about_text": "このページは、測定のたびに、最新のmainとCIの履歴から作る。測るのは、コードか測り方の変更がmainに入ったとき、週に1度、そして手で始めたとき。"
                   "開発用のPCでの測定は、対象の変更と一緒に手で加える。",

@@ -195,10 +195,12 @@ def check_marks():
     for algorithm, scenario, metric, old, new, expected in [
             ("newreno", "broadband", "goodput", 96, 95.75, ""), ("newreno", "broadband", "goodput", 96, 95.7, "slower"), ("cubic", "broadband", "goodput", 95, 96, "faster"),
             ("newreno", "loss_1", "goodput", 10, 7.5, ""), ("newreno", "loss_1", "goodput", 10, 7.4, "slower"), ("cubic", "bloated", "queue_p50", 200, 250, "slower"),
+            # One datagram more in the queue of the slowest link says nothing.
+            ("newreno", "real_time", "queue_p95", 19.2, 21.12, ""), ("newreno", "real_time", "queue_p95", 19.2, 23.04, "slower"),
             ("cubic", "beside_newreno", "share", 80, 60, "faster"), ("cubic", "beside_newreno", "share", 40, 20, "slower"),
             ("bbr2", "loss_1", "goodput", 60, 30, ""), ("bbr2", "loss_1", "goodput", 60, 20, "slower"), ("bbr3", "broadband", "goodput", 95, 90, "slower"),
             ("scream", "broadband", "queue_p50", 30, 25, "faster"), ("new", "broadband", "goodput", 96, 20, ""), ("newreno", "broadband", "new_metric", 1, 100, "")]:
-        better = {"goodput": "more", "queue_p50": "less", "share": "half"}.get(metric, "more")
+        better = {"goodput": "more", "queue_p50": "less", "queue_p95": "less", "share": "half"}.get(metric, "more")
         assert report.verdict(algorithm, scenario, metric, better, old, new) == expected, (algorithm, scenario, metric, old, new)
 
 

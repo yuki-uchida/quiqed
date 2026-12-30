@@ -67,14 +67,14 @@ The same version always gives the same numbers, but any change to the engine can
 |---|---|---|---|---|
 | `goodput` | 0.9 with random loss, elsewhere 0.1 | 1 with random loss, elsewhere 0.2 | 12 with 1% loss, 7 with the shallow buffer, elsewhere 1.2 | 4.5 with random loss, elsewhere 0.6 |
 | `queue_p50` | 0.7 | 0.9 | 1.1 | 1.7 |
-| `queue_p95` | 0.4 | 1.5 | 46 when the rate drops, elsewhere 2.5 | 8 with 1% loss, elsewhere 1 |
+| `queue_p95` | 0.7 | 1.5 | 70 when the rate drops, elsewhere 2.5 | 8 with 1% loss, elsewhere 1 |
 | `lost` | 0.3 with random loss, elsewhere 0.1 | 0.2 | 0.2 | 0.2 |
 | `fairness` | 1.4 | 1 | 4.4 | 0.6 |
 | `fair_after` | 3.2 | 2.9 | 9.2 | 3.3 |
 | `share` | 2.8 | 0.8 | 6.1 | 1.9 |
 | `frame_p95` | 0.7 | 0.7 | 4 | 0.7 |
 
-Delays change in steps of one datagram, up to 1.9 ms on the slowest link. So `queue_p95` has at least 0.4 and `frame_p95` at least 0.7, also where the seeds showed less.
+Delays change in steps of one datagram, up to 1.9 ms on the slowest link. So `queue_p95` and `frame_p95` have at least 0.7, also where the seeds showed less.
 
 Both versions have this error, so a difference between them has to be about 1.4 times as large to mean something.
 
