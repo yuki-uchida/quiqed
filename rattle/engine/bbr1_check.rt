@@ -287,6 +287,16 @@ fn test_acks() {
         let s = p.run(4_000_000);
         assert!(p.arrived - before > 19_000_000 && close(s.bandwidth, 5_000_000, 5), "{} for {}", s.bandwidth, gather);
     }
+    // One ACK for all that was in flight: that was enough to end the phase that asks for more.
+    let mut p = bbr(5_000_000, 40_000, 1_000_000);
+    p.run_to("probe-bw", 2_000_000);
+    p.run_until(1_000_000, |s| s.gain == 1_250);
+    let stamp = p.cc.on_sent(400_000, p.now);
+    while p.cc.in_flight > 0 {
+        p.cc.on_acked(&packet(p.now, stamp), true);
+    }
+    p.cc.on_ack(p.now + 100_000, &p.rtt);
+    assert!(seen(&p.cc).gain == 750);
     let mut p = bbr(5_000_000, 40_000, 1_000_000);
     for state in ["startup", "drain", "probe-bw", "probe-rtt"] {
         p.run_to(state, 12_000_000);
@@ -391,6 +401,30 @@ fn test_recovery() {
     assert!(cc.window == 5 * MTU);
 }
 
+// One probe arrives long after everything else was lost, first in Startup and then in ProbeBW.
+fn test_persistent() {
+    for (time, state) in [(120_000, "startup"), (2_000_000, "probe-bw")] {
+        let mut p = bbr(5_000_000, 40_000, 1_000_000);
+        assert!(p.run(time).state == state);
+        let (mut cc, rtt, sent, now) = (p.cc, p.rtt, p.now, p.now + 2_000_000);
+        assert!(cc.in_flight > 20 * MTU);
+        let stamp = cc.on_sent(MTU, now - 41_000);
+        cc.on_acked(&packet(now - 41_000, stamp), true);
+        while cc.in_flight > 0 {
+            cc.on_lost(&packet(sent, stamp));
+            cc.on_congestion(sent, now);
+        }
+        cc.on_persistent();
+        cc.on_ack(now, &rtt);
+        assert!(cc.window == 2 * MTU);
+        // The next one opens it.
+        let stamp = cc.on_sent(MTU, now + 1);
+        cc.on_acked(&packet(now + 1, stamp), true);
+        cc.on_ack(now + 41_000, &rtt);
+        assert!(cc.window == 4 * MTU);
+    }
+}
+
 // Section 4.2.1: as if the round trip took a millisecond, and from the first measurement on with that.
 fn test_first_rate() {
     let mut cc = Congestion::new(Algorithm::Bbr1, MTU);
@@ -451,6 +485,7 @@ fn test_extremes() {
 fn main() {
     test_first_rate();
     test_recovery();
+    test_persistent();
     test_bulk();
     test_cycle();
     test_probe_rtt();

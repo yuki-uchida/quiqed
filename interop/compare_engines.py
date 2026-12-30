@@ -89,7 +89,7 @@ MISTAKES = [
      "if c.paths[i].id != path && c.paths[i].validated && c.paths[i].abandon_code.is_none() {",
      "if c.paths[i].id != path && c.paths[i].abandon_code.is_none() {"),
     ("faster path's round trip not taken off", "engine/connection_send.blood",
-     "c.paths[i].congestion.window, rtt - ahead)", "c.paths[i].congestion.window, rtt)"),
+     "saturating_mul(once, rtt - ahead)", "saturating_mul(once, rtt)"),
     ("slower path not held back enough", "engine/connection_send.blood",
      "waiting >= faster\n", "waiting >= faster / 2\n"),
     ("nothing taken over", "engine/connection_send.blood", "        c.take_over(now)\n", ""),

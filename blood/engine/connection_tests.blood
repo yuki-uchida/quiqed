@@ -236,6 +236,25 @@ test "a slower path takes only what the faster one would not bring there sooner"
     assert !takes(79_999, false, 80_000)
     assert takes(80_000, false, 80_001)
 
+    // BBR has a window of about twice what it sends in a round trip, here 27 705 bytes in 10 ms. A smaller window
+    // is what counts, though.
+    for (window, sends) in [(60_000u64, 110_820u64), (20_000, 80_000)] {
+        for less: u64 in [0u64, 1] {
+            let (client, now) = beside_a_full_path(all, false, sends - less)
+            let cc = quiqed.engine.congestion.Congestion.new(.Bbr1, 1_200)
+            let stamp = cc.on_sent(1_200, 0)
+            let packet: quiqed.engine.recovery.Sent<u64> = quiqed.engine.recovery.Sent {
+                pn: 0, time: 0, bytes: 1_200, eliciting: true, stamp, payload: 0,
+            }
+            cc.on_acked(packet, true)
+            cc.on_ack(10_000, client.paths[1].rtt)
+            cc.window = window
+            cc.in_flight = window
+            client.paths[1].congestion = cc
+            assert path_0_takes(mut client, now) == (less == 0)
+        }
+    }
+
     // Datagrams wait as stream data does.
     for written: u64 in [49_999u64, 50_000] {
         let (client, now) = beside_a_full_path(all, false, written)
@@ -450,24 +469,44 @@ fn from_server(mut server: Connection<quiqed.engine.fake_crypto.FakeCrypto>, pay
     packet
 }
 
-// draft-ietf-ccwg-bbr-07 section 4.1.1.3.1: a rate says little about the path when the application had nothing
-// to send, but not when the peer's flow control held data back.
-test "only a lack of data marks the delivery rate" {
-    for limited in [true, false] {
+// A rate says little about the path when the application had nothing to send, or the peer's flow control held it
+// back.
+test "a path that could send more marks the delivery rate" {
+    for (bytes, time, limited) in [(20_000u64, 500_000u64, true), (200_000, 500_000, true), (200_000, 30_000, false)] {
         let small = Config.new()
-        small.params.initial_max_data = 30_000
+        small.params.initial_max_data = if limited { 30_000 } else { 1_000_000 }
         let (client, server) = pair(Config.new(), small, 0)
         let now: u64 = 0
         exchange(mut client, mut server, mut now, 500_000, 5_000, 5_000, 0)
-        let data: Vec<u8> = Vec.new()
-        data.resize_u8(if limited { 20_000 } else { 200_000 }, 1)
-        let .Some(stream) = client.streams.open(.Uni) else { assert false; return }
-        try { let _ = client.streams.write(stream, data.view_of())? } catch { _ => assert false }
-        exchange(mut client, mut server, mut now, 500_000, 5_000, 5_000, 0)
+        write_stream(mut client, bytes)
+        exchange(mut client, mut server, mut now, time, 5_000, 5_000, 0)
         let path = client.paths[0].congestion
-        assert path.in_flight == 0
+        assert (path.in_flight == 0) == limited
         assert path.on_sent(1200, now).limited == limited
     }
+}
+
+// Small datagrams still go while the peer's flow control holds the streams back. They say nothing about the path.
+test "BBR keeps the bandwidth while the peer's flow control blocks" {
+    let config = Config.new()
+    config.congestion = .Bbr1
+    config.params.initial_max_data = 300_000
+    config.params.max_datagram_frame_size = 1_500
+    let (client, server) = pair(config, config, 0)
+    let now: u64 = 0
+    exchange(mut client, mut server, mut now, 500_000, 5_000, 5_000, 0)
+    write_stream(mut client, 400_000)
+    exchange(mut client, mut server, mut now, 1_000_000, 5_000, 5_000, 0)
+    assert client.streams.waiting() == 100_000 && !client.streams.pending()
+    let (_, before) = client.paths[0].congestion.numbers()
+    for _ in 0..15 {
+        let data: Vec<u8> = Vec.new()
+        data.resize_u8(100, 1)
+        try { client.send_datagram(data, false)? } catch { _ => assert false }
+        exchange(mut client, mut server, mut now, 100_000, 5_000, 5_000, 0)
+    }
+    let (_, after) = client.paths[0].congestion.numbers()
+    assert before[3] > 100_000 && after[3] == before[3]
 }
 
 // An ID that was given back is replaced at once, with random bytes and an entry in the table of the

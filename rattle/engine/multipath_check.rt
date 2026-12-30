@@ -30,6 +30,7 @@ use crate::connection::{
 use crate::connection_net::*;
 use crate::crypto::{Crypto, Level};
 use crate::fake_crypto::FakeCrypto;
+use crate::recovery::{Algorithm, Congestion, Sent};
 use crate::streams::{Dir, Read};
 
 fn mp_config(max_paths: u32) -> Config {
@@ -2020,6 +2021,17 @@ fn the_slow_path_takes(
     false
 }
 
+// BBR with a full window, which has seen a round trip of 10 ms.
+fn bbr_on_the_fast_path(client: &mut Connection<FakeCrypto>, window: u64) {
+    let p = client.paths.get_mut(&1).unwrap();
+    p.congestion = Congestion::new(Algorithm::Bbr1, 1_200);
+    let stamp = p.congestion.on_sent(1_200, 0);
+    p.congestion.on_acked(&Sent { pn: 0, time: 0, bytes: 1_200, eliciting: true, stamp, payload: () }, true);
+    p.congestion.on_ack(10_000, &p.rtt);
+    p.congestion.window = window;
+    p.congestion.in_flight = window;
+}
+
 fn the_slow_path_takes_what_the_fast_one_would_not_bring_sooner() {
     let keep: fn(&mut Connection<FakeCrypto>) = |_| {};
     let all = 1 << 20;
@@ -2030,6 +2042,14 @@ fn the_slow_path_takes_what_the_fast_one_would_not_bring_sooner() {
     }
     assert!(!the_slow_path_takes(80_000, 79_999, false, keep));
     assert!(the_slow_path_takes(80_001, 80_000, false, keep));
+    // BBR has a window of about twice what it sends in a round trip, here 27 705 bytes in 10 ms. A smaller window
+    // is what counts, though.
+    let paced: fn(&mut Connection<FakeCrypto>) = |c| bbr_on_the_fast_path(c, 60_000);
+    assert!(!the_slow_path_takes(110_819, all, false, paced));
+    assert!(the_slow_path_takes(110_820, all, false, paced));
+    let narrow: fn(&mut Connection<FakeCrypto>) = |c| bbr_on_the_fast_path(c, 20_000);
+    assert!(!the_slow_path_takes(79_999, all, false, narrow));
+    assert!(the_slow_path_takes(80_000, all, false, narrow));
     // Datagrams wait as stream data does.
     let datagrams: fn(&mut Connection<FakeCrypto>) = |client| {
         for _ in 0..30 {

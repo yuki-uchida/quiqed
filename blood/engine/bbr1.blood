@@ -67,7 +67,6 @@ pub struct Bbr1 {
     acked: u64
     lost: u64
     prior_in_flight: u64
-    newest: Option<(quiqed.engine.rate.Stamp, u64)>
 }
 
 pub fn Bbr1.new(mtu: u64) -> Bbr1 {
@@ -99,7 +98,6 @@ pub fn Bbr1.new(mtu: u64) -> Bbr1 {
         acked: 0,
         lost: 0,
         prior_in_flight: 0,
-        newest: .None,
     }
 }
 
@@ -114,12 +112,11 @@ pub fn Bbr1.on_sent(mut b: Bbr1, bytes: u64, in_flight: u64, limited: bool) {
 }
 
 // `in_flight` is still with the packet.
-pub fn Bbr1.on_acked(mut b: Bbr1, bytes: u64, sent_at: u64, stamp: quiqed.engine.rate.Stamp, in_flight: u64) {
-    if b.newest.is_none() {
+pub fn Bbr1.on_acked(mut b: Bbr1, bytes: u64, in_flight: u64) {
+    if b.acked == 0 {
         b.prior_in_flight = in_flight
     }
     b.acked = b.acked.saturating_add(bytes)
-    b.newest = .Some((stamp, sent_at))
 }
 
 // Section 4.2.3.4, as are the next two. All of them return the new window.
@@ -145,17 +142,19 @@ pub fn Bbr1.on_congestion(mut b: Bbr1, now: u64, window: u64, in_flight: u64, mt
 }
 
 // The window grows again with what arrives. There is no moment at which all is repaired and the one from
-// before could come back at once.
+// before could come back at once. What arrived with the ACK that tells of the loss does not count.
 pub fn Bbr1.on_persistent(mut b: Bbr1) {
     b.recovery = .Over
     b.prior_window = 0
+    b.acked = 0
 }
 
-// Section 3.5.2. Returns the new window.
+// Section 3.5.2. `newest` is the last packet that the ACK is for. Returns the new window.
 pub fn Bbr1.on_ack(
     mut b: Bbr1,
     now: u64,
     rtt: quiqed.engine.recovery.Rtt,
+    newest: (quiqed.engine.rate.Stamp, u64),
     sample: Option<quiqed.engine.rate.Sample>,
     mut rate: quiqed.engine.rate.Rate,
     window: u64,
@@ -166,9 +165,7 @@ pub fn Bbr1.on_ack(
         b.rtt_seen = true
         b.pacing_rate = scaled(per_second(quiqed.engine.congestion.initial_window(mtu), rtt.smoothed), HIGH_GAIN)
     }
-    let .Some(newest) = b.newest else { return window }
     let (stamp, sent_at) = newest
-    b.newest = .None
     let window = window
     if b.recovery != .Over && sent_at > b.recovery_start {
         b.recovery = .Over
@@ -353,7 +350,9 @@ priv fn Bbr1.next_window(b: Bbr1, window: u64, delivered: u64, in_flight: u64, m
         } else if window < target || delivered < quiqed.engine.congestion.initial_window(mtu) {
             window = window.saturating_add(b.acked)
         }
-        window = std.num.max(window, min_pipe(mtu))
+        // Nothing counts as acknowledged after persistent congestion, which leaves the least window.
+        let least = if b.acked > 0 { min_pipe(mtu) } else { quiqed.engine.congestion.least_window(mtu) }
+        window = std.num.max(window, least)
     }
     if b.state == .ProbeRtt {
         window = std.num.min(window, min_pipe(mtu))

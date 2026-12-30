@@ -69,7 +69,6 @@ pub struct Bbr1 {
     acked: u64,
     lost: u64,
     prior_in_flight: u64,
-    newest: Option<(Stamp, u64)>,
 }
 
 impl Bbr1 {
@@ -102,7 +101,6 @@ impl Bbr1 {
             acked: 0,
             lost: 0,
             prior_in_flight: 0,
-            newest: None,
         }
     }
 
@@ -117,12 +115,11 @@ impl Bbr1 {
     }
 
     // `in_flight` is still with the packet.
-    pub fn on_acked(&mut self, bytes: u64, sent_at: u64, stamp: Stamp, in_flight: u64) {
-        if self.newest.is_none() {
+    pub fn on_acked(&mut self, bytes: u64, in_flight: u64) {
+        if self.acked == 0 {
             self.prior_in_flight = in_flight;
         }
         self.acked = self.acked.saturating_add(bytes);
-        self.newest = Some((stamp, sent_at));
     }
 
     // Section 4.2.3.4, as are the next two. All of them return the new window.
@@ -148,17 +145,19 @@ impl Bbr1 {
     }
 
     // The window grows again with what arrives. There is no moment at which all is repaired and the one from
-    // before could come back at once.
+    // before could come back at once. What arrived with the ACK that tells of the loss does not count.
     pub fn on_persistent(&mut self) {
         self.recovery = Recovery::Over;
         self.prior_window = 0;
+        self.acked = 0;
     }
 
-    // Section 3.5.2. Returns the new window.
+    // Section 3.5.2. `newest` is the last packet that the ACK is for. Returns the new window.
     pub fn on_ack(
         &mut self,
         now: u64,
         rtt: &Rtt,
+        newest: (Stamp, u64),
         sample: Option<Sample>,
         rate: &mut Rate,
         window: u64,
@@ -169,7 +168,7 @@ impl Bbr1 {
             self.rtt_seen = true;
             self.pacing_rate = scaled(per_second(initial_window(mtu), rtt.smoothed), HIGH_GAIN);
         }
-        let Some((stamp, sent_at)) = self.newest.take() else { return window };
+        let (stamp, sent_at) = newest;
         let mut window = window;
         if self.recovery != Recovery::Over && sent_at > self.recovery_start {
             self.recovery = Recovery::Over;
@@ -346,7 +345,8 @@ impl Bbr1 {
             } else if window < target || delivered < initial_window(mtu) {
                 window = window.saturating_add(self.acked);
             }
-            window = window.max(min_pipe(mtu));
+            // Nothing counts as acknowledged after persistent congestion, which leaves the least window.
+            window = window.max(if self.acked > 0 { min_pipe(mtu) } else { least_window(mtu) });
         }
         if self.state == State::ProbeRtt {
             window = window.min(min_pipe(mtu));

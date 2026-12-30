@@ -26,6 +26,7 @@ use crate::connection::{Config, Connection, DatagramError, Event};
 use crate::connection_net::*;
 use crate::crypto::Crypto;
 use crate::fake_crypto::FakeCrypto;
+use crate::recovery::Algorithm;
 use std::collections::VecDeque;
 
 // A lossless, zero-delay exchange until neither side has anything left to send.
@@ -2146,23 +2147,49 @@ fn the_window_grows_under_the_pacer() {
     }
 }
 
-// draft-ietf-ccwg-bbr-07 section 4.1.1.3.1: a rate says little about the path when the application had nothing
-// to send, but not when the peer's flow control held data back.
-fn only_a_lack_of_data_marks_the_rate() {
-    for (bytes, limited) in [(20_000, true), (200_000, false)] {
+// A rate says little about the path when the application had nothing to send, or the peer's flow control held it
+// back.
+fn a_path_that_could_send_more_marks_the_rate() {
+    for (bytes, time, limited) in [(20_000, 500_000, true), (200_000, 500_000, true), (200_000, 100_000, false)] {
         let mut small = Config::new();
-        small.params.initial_max_data = 30_000;
+        small.params.initial_max_data = if limited { 30_000 } else { 1_000_000 };
         let mut p = pair_with(Config::new(), small, 561);
         let mut net = Net::new(562);
+        net.delay = 20_000;
         let mut now = 0u64;
         settle(&mut p, &mut net, &mut now, 500_000);
         let id = p.client.streams().open(streams::Dir::Uni).unwrap();
         assert!(p.client.streams().write(id, &vec![1; bytes]) == Ok(bytes));
-        settle(&mut p, &mut net, &mut now, 500_000);
+        settle(&mut p, &mut net, &mut now, time);
         let mut path = p.client.paths[&0].congestion.clone();
-        assert!(path.in_flight == 0);
+        assert!((path.in_flight == 0) == limited);
         assert!(path.on_sent(1_200, now).limited == limited, "{} bytes", bytes);
     }
+}
+
+// Small datagrams still go while the peer's flow control holds the streams back. They say nothing about the path.
+fn bbr_keeps_the_bandwidth_while_flow_control_blocks() {
+    let mut config = Config::new();
+    config.congestion = Algorithm::Bbr1;
+    config.params.initial_max_data = 300_000;
+    config.params.max_datagram_frame_size = 1_500;
+    let mut p = pair_with(config.clone(), config, 563);
+    let mut net = Net::new(564);
+    net.delay = 20_000;
+    net.bandwidth = 5_000_000;
+    let mut now = 0u64;
+    settle(&mut p, &mut net, &mut now, 500_000);
+    let id = p.client.streams().open(streams::Dir::Uni).unwrap();
+    assert!(p.client.streams().write(id, &vec![1; 400_000]) == Ok(400_000));
+    settle(&mut p, &mut net, &mut now, 1_000_000);
+    assert!(p.client.streams().waiting() == 100_000 && !p.client.streams().pending());
+    let bandwidth = |p: &Pair| p.client.paths[&0].congestion.numbers().1[3];
+    let before = bandwidth(&p);
+    for _ in 0..15 {
+        assert!(p.client.send_datagram(vec![1; 100], false).is_ok());
+        settle(&mut p, &mut net, &mut now, 100_000);
+    }
+    assert!(before > 100_000 && bandwidth(&p) == before, "{} after {}", bandwidth(&p), before);
 }
 
 // An acknowledgement of a packet from the old route says nothing about the new one's RTT.
@@ -3078,7 +3105,8 @@ fn main() {
     route_change_ignores_old_rtt();
     a_window_is_spread_over_a_round_trip();
     the_window_grows_under_the_pacer();
-    only_a_lack_of_data_marks_the_rate();
+    a_path_that_could_send_more_marks_the_rate();
+    bbr_keeps_the_bandwidth_while_flow_control_blocks();
     lost_challenge_is_repeated();
     a_copied_packet_does_not_keep_the_path();
     the_route_before_is_asked_three_times();
