@@ -27,9 +27,9 @@ pub struct SendBuffer {
     base: u64
     final_size: Option<u64>
     sent: u64
-    acked: quiqed.engine.ranges.RangeSet
+    acked: Pieces
     acked_fin: bool
-    lost: quiqed.engine.ranges.RangeSet
+    lost: Pieces
     // Bytes in `lost`, kept as a count.
     lost_bytes: u64
     lost_fin: bool
@@ -43,9 +43,9 @@ pub fn SendBuffer.new() -> SendBuffer {
         base: 0,
         final_size: .None,
         sent: 0,
-        acked: quiqed.engine.ranges.RangeSet.new(),
+        acked: Pieces { ends: std.BTreeMap.new() },
         acked_fin: false,
-        lost: quiqed.engine.ranges.RangeSet.new(),
+        lost: Pieces { ends: std.BTreeMap.new() },
         lost_bytes: 0,
         lost_fin: false,
         fin_sent: false,
@@ -67,8 +67,8 @@ pub fn SendBuffer.finish(mut s: SendBuffer) {
 }
 
 pub fn SendBuffer.poll(mut s: SendBuffer, max: u64, limit: u64) -> Option<Chunk> {
-    let first = s.lost.first()
-    if first is .Some(r) {
+    // Mostly nothing is lost, and then the count saves a look into the map.
+    if s.lost_bytes > 0 && s.lost.first() is .Some(r) {
         let start = r.0
         let end = r.1
         if max == 0 {
@@ -100,7 +100,7 @@ pub fn SendBuffer.poll(mut s: SendBuffer, max: u64, limit: u64) -> Option<Chunk>
     if s.final_size.is_some()
         && !s.acked_fin
         && s.sent == end
-        && s.lost.is_empty()
+        && s.lost_bytes == 0
         && (s.lost_fin || !s.fin_sent)
     {
         s.fin_sent = true
@@ -121,32 +121,25 @@ pub fn SendBuffer.acked(mut s: SendBuffer, chunk: Chunk) {
     let start = mn(mx(chunk.offset, s.base), total)
     let stop = mn(chunk.offset + chunk.len, total)
     if start < stop {
-        s.acked.insert(start, stop)
         s.lost_bytes -= s.lost.remove(start, stop)
+        if start > s.base {
+            s.acked.insert(start, stop)
+        } else {
+            // Nothing before `up` is needed any more. Most ACKs end here and change nothing in the map.
+            let up = stop
+            while s.acked.first() is .Some(r) {
+                if r.0 > up {
+                    break
+                }
+                s.acked.remove(r.0, r.1)
+                up = mx(up, r.1)
+            }
+            s.base = up
+        }
     }
     if chunk.fin && s.final_size.is_some() {
         s.acked_fin = true
         s.lost_fin = false
-    }
-    let go = true
-    while go {
-        let first = s.acked.first()
-        match first {
-            .Some(r) => {
-                let start = r.0
-                let stop = r.1
-                if start <= s.base {
-                    let up = mn(stop, s.end())
-                    if up > s.base {
-                        s.base = up
-                    }
-                    s.acked.remove(start, stop)
-                } else {
-                    go = false
-                }
-            }
-            .None => go = false,
-        }
     }
     // Shifting on every acknowledgment would move the whole window once per packet.
     if (s.base - s.start) * 2 >= s.data.len() {
@@ -157,9 +150,8 @@ pub fn SendBuffer.acked(mut s: SendBuffer, chunk: Chunk) {
             let kept: Vec<u8> = Vec.with_capacity(2 * s.data.len())
             kept.push_bytes(s.data.view_of())
             s.data = kept
-            // Their copies hold no more than what is in them.
-            s.acked = s.acked.clone()
-            s.lost = s.lost.clone()
+            s.acked = s.acked.packed()
+            s.lost = s.lost.packed()
         }
     }
 }
@@ -170,16 +162,13 @@ pub fn SendBuffer.lost(mut s: SendBuffer, chunk: Chunk) {
     let stop = mn(chunk.offset + chunk.len, total)
     if start < stop {
         s.lost_bytes += s.lost.insert(start, stop)
-        // From the first acknowledged range that ends at the start of the chunk or after it.
-        let i = s.acked.at_or_after(start)
-        while s.acked.get(i) is .Some(r) {
-            let a = r.0
-            let b = r.1
-            if a >= stop {
+        let from = start
+        while s.acked.reaching(from + 1) is .Some(r) {
+            if r.0 >= stop {
                 break
             }
-            s.lost_bytes -= s.lost.remove(mx(a, start), mn(b, stop))
-            i += 1
+            s.lost_bytes -= s.lost.remove(mx(r.0, start), mn(r.1, stop))
+            from = r.1
         }
     }
     if chunk.fin && !s.acked_fin {
@@ -195,7 +184,7 @@ pub fn SendBuffer.owes(s: SendBuffer, chunk: Chunk) -> bool {
 }
 
 pub fn SendBuffer.pending(s: SendBuffer, limit: u64) -> bool {
-    if !s.lost.is_empty() {
+    if s.lost_bytes > 0 {
         return true
     }
     let end = s.end()
@@ -227,6 +216,86 @@ pub fn SendBuffer.buffered(s: SendBuffer) -> u64 {
 
 pub fn SendBuffer.done(s: SendBuffer) -> bool {
     s.final_size.is_some() && s.acked_fin && s.base == s.end()
+}
+
+// A set of offsets as `RangeSet` is, but its ranges lie in a map from their end to their start. The
+// lost bytes go out from the front and come back there when they are lost again. In a sorted list
+// each of these steps would move all later ranges.
+priv struct Pieces {
+    ends: std.BTreeMap<u64, u64>
+}
+
+// Ends a walk through the map at the first range that it meets.
+priv struct Met {
+    start: u64
+    end: u64
+}
+
+priv fn Pieces.first(p: Pieces) -> Option<(u64, u64)> {
+    p.reaching(0)
+}
+
+// A copy that holds no more memory than its ranges need. The map keeps what it once had.
+priv fn Pieces.packed(p: Pieces) -> Pieces {
+    let ends: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    for r in p.ends.entries_cloned() {
+        ends.insert(r.0, r.1)
+    }
+    Pieces { ends }
+}
+
+// The first range whose end is not below `n`.
+priv fn Pieces.reaching(p: Pieces, n: u64) -> Option<(u64, u64)> {
+    try {
+        p.ends.for_each_range(.Included { value: n }, .Unbounded) { end, start => fail Met { start, end } }
+        .None
+    } catch { Met { start, end } => .Some((start, end)) }
+}
+
+// Whether all from `start` to before `end` is in it.
+priv fn Pieces.covers(p: Pieces, start: u64, end: u64) -> bool {
+    match p.reaching(start) {
+        .Some(r) => r.0 <= start && end <= r.1,
+        .None => false,
+    }
+}
+
+// Adds what lies from `start` to before `end`, which is not empty, and returns how many offsets were new.
+priv fn Pieces.insert(mut p: Pieces, start: u64, end: u64) -> u64 {
+    let low = start
+    let high = end
+    let known: u64 = 0
+    while p.reaching(start) is .Some(r) {
+        if r.0 > end {
+            break
+        }
+        let _ = p.ends.remove(r.1)
+        known += mn(r.1, end) - mx(r.0, start)
+        low = mn(low, r.0)
+        high = mx(high, r.1)
+    }
+    p.ends.insert(high, low)
+    end - start - known
+}
+
+// Removes what lies from `start` to before `end` and returns how many offsets were present.
+priv fn Pieces.remove(mut p: Pieces, start: u64, end: u64) -> u64 {
+    let removed: u64 = 0
+    while p.reaching(start + 1) is .Some(r) {
+        if r.0 >= end {
+            break
+        }
+        removed += mn(r.1, end) - mx(r.0, start)
+        if r.0 < start {
+            p.ends.insert(start, r.0)
+        }
+        if end < r.1 {
+            p.ends.insert(r.1, end)
+            break
+        }
+        let _ = p.ends.remove(r.1)
+    }
+    removed
 }
 
 // Received bytes from the read offset on, in any order and more than once.

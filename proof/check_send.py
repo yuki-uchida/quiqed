@@ -51,7 +51,6 @@ RESET, POLL, ARRIVE, ACK, LOSS, ABANDON = range(6)
 DRIVER_TEMPLATE = """#![dialect(Rust)]
 mod buffers;
 mod core;
-mod ranges;
 mod stream;
 
 use crate::buffers::{Chunk, RecvBuffer, SendBuffer};
@@ -543,10 +542,8 @@ def mutate_lost_not_resent(text: str) -> str:
 
 
 def mutate_acked_resent(text: str) -> str:
-    old = ("            self.acked.insert(start, stop);\n"
-           "            self.lost_bytes -= self.lost.remove(start, stop);\n")
-    new = ("            self.acked.insert(start, stop);\n"
-           "            self.lost_bytes += self.lost.insert(start, stop);\n")
+    old = "            self.lost_bytes -= self.lost.remove(start, stop);\n"
+    new = "            self.lost_bytes += self.lost.insert(start, stop);\n"
     if text.count(old) != 1:
         raise SetupError("mutation target (acked remove lost) not found exactly once in buffers.rt")
     return text.replace(old, new)
@@ -567,7 +564,7 @@ def run_check(mutate: int = 0) -> Counter:
     with tempfile.TemporaryDirectory(prefix="send-check-", dir=WORK) as temp:
         root = Path(temp)
         (root / "buffers.rt").write_text(source, encoding="utf-8")
-        for name in ("core.rt", "ranges.rt", "stream.rt"):
+        for name in ("core.rt", "stream.rt"):
             (root / name).write_text((ROOT / "rattle/engine" / name).read_text(encoding="utf-8"),
                                      encoding="utf-8")
         (root / "driver.rt").write_text(driver_source(ops), encoding="utf-8")

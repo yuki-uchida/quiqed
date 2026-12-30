@@ -21,7 +21,7 @@ The proofs in this table are about models and not about the Rattle code itself. 
 
 ### Contracts on the code
 
-For the following modules, contracts are written on the running code itself and proved by the Rattle compiler. This includes that the code finishes without a panic on any input. The sources with contracts are in [rattle/proved/](../rattle/proved/), and the files in `rattle/engine/`, `rattle/tls/` and `rattle/crypto/` are made from them by removing only the contracts. The parts that walk through the frames of a packet and through the contents of a certificate are not proved.
+For the following modules, contracts are written on the running code itself and proved by the Rattle compiler. This includes that the code finishes without a panic on any input. The sources with contracts are in [rattle/proved/](../rattle/proved/), and the files in `rattle/engine/`, `rattle/tls/` and `rattle/crypto/` are made from them by removing only the contracts. The parts that walk through the frames of a packet and through the contents of a certificate are not proved. The acknowledged and lost ranges of a send buffer are not in one of the range sets proved here but in a map of their own, which only tests and the comparison with the model Send check.
 
 | Module | What is proved |
 |---|---|
