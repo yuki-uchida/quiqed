@@ -1,0 +1,61 @@
+namespace quiqed.engine.streams
+
+priv fn params(streams: u64, data: u64) -> quiqed.engine.params.Params {
+    let p = quiqed.engine.params.Params.new()
+    p.initial_max_data = data
+    p.initial_max_stream_data_bidi_local = 1000
+    p.initial_max_stream_data_bidi_remote = 1000
+    p.initial_max_stream_data_uni = 1000
+    p.initial_max_streams_bidi = streams
+    p.initial_max_streams_uni = streams
+    p
+}
+
+priv fn server(streams: u64, data: u64, send_window: u64) -> Streams {
+    let s = Streams.new(.Server, params(streams, 1000), send_window)
+    s.set_peer(params(streams, data))
+    s
+}
+
+priv fn takes(mut s: Streams, frame: quiqed.engine.frames.Frame) -> bool {
+    try { s.on_frame(frame)? } catch { _ => false }
+}
+
+// Looking through all streams for each frame took minutes.
+test "a frame costs the same however many streams there are" {
+    let count: u64 = 100000
+    let s = server(count, 1000, 100)
+    for _ in 0..1000000 {
+        assert takes(mut s, .StreamDataBlocked { id: 4 * (count - 1), limit: 1 })
+    }
+    assert s.active() == count
+}
+
+test "every stream is found at its place while others come and go" {
+    verify.property(seed: 47, trials: 200) { mut t =>
+        let s = server(1000, 1000, 100)
+        let live: Vec<u64> = []
+        for _ in 0..60 {
+            if live.is_empty() || t.pick(3) > 0 {
+                let id = s.open(if t.bool() { Dir.Bi } else { Dir.Uni }) ?? 0
+                live.push(id)
+            } else {
+                // Reset, stopped and acknowledged, it is dropped.
+                let id = live.swap_remove(t.pick(live.len())) ?? 0
+                try { s.reset(id, 1)? } catch { _ => return false }
+                s.acked(.Reset(id))
+                if dir_of(id) == Dir.Bi {
+                    let _ = try s.stop(id, 1)
+                    if !takes(mut s, .ResetStream { id, code: 1, final_size: 0 }) { return false }
+                }
+                if s.places.contains(id) { return false }
+            }
+            if s.active() != live.len() || s.places.len() != live.len() { return false }
+            for id in live {
+                let .Some(at) = s.places.get_cloned(id) else { return false }
+                if s.streams[at].id != id { return false }
+            }
+        }
+        true
+    }
+}

@@ -188,7 +188,9 @@ pub struct Streams {
     // Whether the last write was taken only in part: there is more than is held here.
     pub blocked_connection: u64
     pub blocked_stream: u64
+    // In no order. `places` says where each ID is.
     streams: Vec<StreamEntry>
+    places: std.BTreeMap<u64, u64>
     ready: Vec<ReadyLevel>
     parked: Vec<u64>
     control: Vec<Control>
@@ -258,6 +260,7 @@ pub fn Streams.new(side: quiqed.engine.crypto.Side, local: quiqed.engine.params.
         blocked_connection: 0,
         blocked_stream: 0,
         streams: Vec.new(),
+        places: std.BTreeMap.new(),
         ready: Vec.new(),
         parked: Vec.new(),
         control: Vec.new(),
@@ -289,8 +292,8 @@ pub fn Streams.set_peer(mut s: Streams, peer: quiqed.engine.params.Params) {
 /// streams were opened by: they grow, those of the open streams too.
 pub fn Streams.raise_peer(mut s: Streams, peer: quiqed.engine.params.Params) {
     // Only we have opened streams until now.
-    for i in 0..s.streams.len() {
-        let limit = match dir_of(s.streams[i].id) {
+    for (id, i) in s.places.entries_cloned() {
+        let limit = match dir_of(id) {
             .Bi => peer.initial_max_stream_data_bidi_remote,
             .Uni => peer.initial_max_stream_data_uni,
         }
@@ -365,7 +368,7 @@ pub fn Streams.open(mut s: Streams, dir: Dir) -> Option<u64> {
     }
     let has_recv = dir == Dir.Bi
     let recv_limit = if has_recv { s.local_bidi_local } else { 0 }
-    s.streams.push(StreamEntry {
+    s.add_stream(StreamEntry {
         id,
         has_send: true,
         send: SendSide.new(send_limit),
@@ -389,19 +392,17 @@ pub fn Streams.event(mut s: Streams) -> Option<StreamEvent> {
     s.events.pop_front()
 }
 
+priv fn Streams.add_stream(mut s: Streams, move entry: StreamEntry) {
+    s.places.insert(entry.id, s.streams.len())
+    s.streams.push(entry)
+}
+
 priv fn Streams.stream_index(s: Streams, id: u64) -> Option<u64> {
-    let i: u64 = 0
-    while i < s.streams.len() {
-        if s.streams[i].id == id {
-            return .Some(i)
-        }
-        i += 1
-    }
-    .None
+    s.places.get_cloned(id)
 }
 
 priv fn Streams.has_stream(s: Streams, id: u64) -> bool {
-    s.stream_index(id).is_some()
+    s.places.contains(id)
 }
 
 priv fn Streams.recv_known(s: Streams, id: u64) -> bool {
@@ -624,7 +625,7 @@ priv fn Streams.resolve(mut s: Streams, id: u64) -> bool fails { FrameError } {
         while at <= seq {
             let new_id = s.peer_id(dir, at)
             if dir == Dir.Bi {
-                s.streams.push(StreamEntry {
+                s.add_stream(StreamEntry {
                     id: new_id,
                     has_send: true,
                     send: SendSide.new(s.peer_bidi_local),
@@ -632,7 +633,7 @@ priv fn Streams.resolve(mut s: Streams, id: u64) -> bool fails { FrameError } {
                     recv: RecvSide.new(s.local_bidi_remote),
                 })
             } else {
-                s.streams.push(StreamEntry {
+                s.add_stream(StreamEntry {
                     id: new_id,
                     has_send: false,
                     send: SendSide.new(0),
@@ -1472,12 +1473,10 @@ priv fn Streams.maybe_drop(mut s: Streams, id: u64) {
     if ready {
         s.ready_remove(id, priority)
     }
-    let _ = s.streams.remove(idx) ?? StreamEntry {
-        id: 0,
-        has_send: false,
-        send: SendSide.new(0),
-        has_recv: false,
-        recv: RecvSide.new(0),
+    let _ = s.places.remove(id)
+    let _ = s.streams.swap_remove(idx) catch { _ => return }
+    if idx < s.streams.len() {
+        s.places.insert(s.streams[idx].id, idx)
     }
     s.control_remove(Control.Reset(id))
     s.control_remove(Control.Stop(id))
