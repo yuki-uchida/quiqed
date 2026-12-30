@@ -64,6 +64,7 @@ CHECKS = {
         sys.executable, "interop/run.py", "--servers", "noq", "--clients", "rattle,blood"),
     "performance charts belong to the log": lambda: run(sys.executable, "bench/bench.py", "check"),
     "performance report from the logs and from made-up histories": lambda: run(sys.executable, "bench/check_report.py"),
+    "simulated networks for congestion control": lambda: run(sys.executable, "bench/congestion.py", "--check"),
     "tokens of a made-up session are counted right": lambda: run(sys.executable, "usage/check.py"),
     "documents in both languages": lambda: run(sys.executable, "docs/check.py"),
 }

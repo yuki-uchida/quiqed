@@ -113,11 +113,11 @@ impl<C: Crypto> Driver<C> {
 言語ごとに同じ使い方のプログラムを1つずつ置く（`rattle/peer.rt`、`blood/peer/`）。Quinnとrustlsを使う同じプログラムは`interop/quinn/`にあり、`--suite`と`--group`で暗号スイートと鍵交換を1つに絞れる。`interop/noq/`は同じソースを、Quinnから分かれて複数経路を足したnoqでビルドする。`python interop/run.py`が、すべての組み合わせを動かして表にする。間に中継を置き、サーバーが実際に送った量も数えるので、成功したと書くだけのプログラムは通らない。中身がQUICかどうかは中継では分からず、実装の違う相手との組み合わせで確かめる。やり取りはQUIC Interop Runnerの`hq-interop`と同じで、ALPNは`hq-interop`。クライアントは双方向ストリームごとに`GET /大きさ`と改行を送って閉じ、サーバーはその大きさのデータを返して閉じる。データの`i`バイト目は、`i`を251で割った余り。
 
 ```text
-peer server 127.0.0.1:0 CERTIFICATE.der[,ISSUER.der...] KEY.der [--paths N] [--retry] [--early | --early-refused]
+peer server 127.0.0.1:0 CERTIFICATE.der[,ISSUER.der...] KEY.der [--paths N] [--congestion NAME] [--retry] [--early | --early-refused]
     最初に`listening 127.0.0.1:PORT`と1行書く。標準入力が閉じたら終わる。再開のためのチケットを配る
-    Nは`Config::max_paths`。なければ1。--retryがあれば、Retryのトークンを持って戻った相手だけを受ける
+    Nは`Config::max_paths`。なければ1。NAMEは[design.ja.md](design.ja.md#輻輳制御)のアルゴリズムで、クライアントも同じ。--retryがあれば、Retryのトークンを持って戻った相手だけを受ける
     --earlyがあれば0-RTTを受ける。--early-refusedなら、0-RTTを許すチケットを配り、届いた0-RTTは断る（`Tickets::early`を先の時刻にする）
-peer client 127.0.0.1:PORT NAME ROOT.der STREAMS SIZE [--local ADDRESS]... [--times N] [--resume | --early | --early-refused]
+peer client 127.0.0.1:PORT NAME ROOT.der STREAMS SIZE [--local ADDRESS]... [--times N] [--congestion NAME] [--resume | --early | --early-refused]
     STREAMS本で、それぞれSIZEバイトを受け取る。中身がすべて正しければ`ok 全バイト数 ミリ秒`と書き、0で終わる
     --localを足すたびに、そのアドレスのソケットからも経路を開く。max_pathsは1 + --localの数
     --timesがあれば、同じやり取りを、新しい接続で続けてN回行う。バイト数とミリ秒は全部の合計

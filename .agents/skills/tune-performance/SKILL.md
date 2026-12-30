@@ -45,7 +45,7 @@ After taking back three changes in a row, stop that kind of idea, go back to 2 a
 - Modules with proofs (`rattle/proved/`) change only in ways that can still be proved. `python rattle/prove.py`.
 - Both versions behave the same. If `python interop/compare_engines.py` differs in one line, one of them is wrong.
 
-The checks are `python verify.py`. After changes to the cryptography also look at `python spec/check.py rattle blood`, after changes to paths or retransmission at `python rattle/path_times.py`.
+The checks are `python verify.py`. After changes to the cryptography also look at `python spec/check.py rattle blood`, after changes to paths or retransmission at `python rattle/path_times.py`, and after changes to congestion control or the pacer at `python bench/congestion.py`.
 
 ## Following the releases of the other libraries
 

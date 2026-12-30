@@ -1,0 +1,183 @@
+namespace quiqed.engine.congestion
+
+// Congestion control of one path: how many bytes may be in flight. What every algorithm needs is here, what it
+// does with that is its own (docs/design.md). Times are microseconds.
+
+const INITIAL_WINDOW_FLOOR: u64 = 14_720
+
+@derive(Copy, Eq, Show)
+pub enum Algorithm {
+    // RFC 9002 section 7.
+    NewReno
+}
+
+pub const ALGORITHMS: [Algorithm; 1] = [Algorithm.NewReno]
+
+pub fn Algorithm.name(a: Algorithm) -> str {
+    match a {
+        .NewReno => "newreno"
+    }
+}
+
+pub fn Algorithm.from_name(name: str) -> Option<Algorithm> {
+    for a in ALGORITHMS {
+        if a.name() == name {
+            return .Some(a)
+        }
+    }
+    .None
+}
+
+// What an algorithm keeps for itself.
+@derive(Copy, Eq, Show)
+priv enum Control {
+    // Bytes acknowledged that have not yet widened the window.
+    NewReno(u64)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Congestion {
+    pub window: u64
+    pub in_flight: u64
+    pub threshold: Option<u64>
+    pub events: u64
+    pub mtu: u64
+    // Bytes per second that the path delivered when it was last measured.
+    pub delivery_rate: u64
+    recovery_start: Option<u64>
+    rate: quiqed.engine.rate.Rate
+    control: Control
+}
+
+pub fn Congestion.new(algorithm: Algorithm, mtu: u64) -> Congestion {
+    Congestion {
+        window: initial_window(mtu),
+        in_flight: 0,
+        threshold: .None,
+        events: 0,
+        mtu,
+        delivery_rate: 0,
+        recovery_start: .None,
+        rate: quiqed.engine.rate.Rate.new(),
+        control: match algorithm {
+            .NewReno => Control.NewReno(0),
+        },
+    }
+}
+
+// Returns what the packet has to keep until it is acknowledged or lost.
+pub fn Congestion.on_sent(mut cc: Congestion, bytes: u64, now: u64) -> quiqed.engine.rate.Stamp {
+    let stamp = cc.rate.on_sent(bytes, now, cc.in_flight)
+    cc.in_flight = cc.in_flight.saturating_add(bytes)
+    stamp
+}
+
+// `limited`: the window, not the application, limits what is sent.
+pub fn Congestion.on_acked<T>(mut cc: Congestion, packet: quiqed.engine.recovery.Sent<T>, limited: bool) {
+    cc.in_flight = cc.in_flight.saturating_sub(packet.bytes)
+    cc.rate.on_acked(packet.bytes, packet.time, packet.stamp)
+    if !limited || cc.recovers(packet.time) {
+        return
+    }
+    if cc.slow_start() {
+        cc.window = cc.window.saturating_add(packet.bytes)
+        return
+    }
+    match cc.control {
+        .NewReno(credit) => {
+            let credit = credit.saturating_add(packet.bytes)
+            if credit >= cc.window {
+                cc.control = .NewReno(credit - cc.window)
+                cc.window = cc.window.saturating_add(cc.mtu)
+            } else {
+                cc.control = .NewReno(credit)
+            }
+        }
+    }
+}
+
+// After `on_acked` for all packets of an ACK.
+pub fn Congestion.on_ack(mut cc: Congestion, now: u64, rtt: quiqed.engine.recovery.Rtt) {
+    if cc.rate.sample(now, rtt.min) is .Some(sample) {
+        cc.delivery_rate = sample.rate()
+    }
+}
+
+pub fn Congestion.on_lost<T>(mut cc: Congestion, packet: quiqed.engine.recovery.Sent<T>) {
+    cc.in_flight = cc.in_flight.saturating_sub(packet.bytes)
+    cc.rate.lost = cc.rate.lost.saturating_add(packet.bytes)
+}
+
+// At most once for all packets that were sent before the last time.
+pub fn Congestion.on_congestion(mut cc: Congestion, sent_at: u64, now: u64) {
+    if cc.recovers(sent_at) {
+        return
+    }
+    let reduced = match cc.control {
+        .NewReno(_) => {
+            cc.control = .NewReno(0)
+            cc.window / 2
+        }
+    }
+    cc.threshold = .Some(reduced)
+    cc.window = std.num.max(reduced, least_window(cc.mtu))
+    cc.recovery_start = .Some(now)
+    cc.events = cc.events.saturating_add(1)
+}
+
+// Keeps the threshold of the preceding congestion event, so slow start
+// ends at half of the window that failed.
+pub fn Congestion.on_persistent(mut cc: Congestion) {
+    cc.window = least_window(cc.mtu)
+    cc.recovery_start = .None
+    match cc.control {
+        .NewReno(_) => { cc.control = .NewReno(0) }
+    }
+}
+
+pub fn Congestion.forget(mut cc: Congestion, bytes: u64) {
+    cc.in_flight = cc.in_flight.saturating_sub(bytes)
+}
+
+// There was nothing to send although the window was open.
+pub fn Congestion.idle(mut cc: Congestion) {
+    cc.rate.idle(cc.in_flight)
+}
+
+pub fn Congestion.available(cc: Congestion) -> u64 {
+    cc.window.saturating_sub(cc.in_flight)
+}
+
+pub fn Congestion.slow_start(cc: Congestion) -> bool {
+    match cc.threshold {
+        .Some(t) => cc.window < t,
+        .None => true,
+    }
+}
+
+// Whether a packet was sent before the start of the current recovery period.
+priv fn Congestion.recovers(cc: Congestion, sent_at: u64) -> bool {
+    match cc.recovery_start {
+        .Some(start) => sent_at <= start,
+        .None => false,
+    }
+}
+
+// Datagrams have another size from now on. The initial window follows it, and so does the smallest one:
+// with less than a datagram nothing would ever be sent again.
+pub fn Congestion.resize(mut cc: Congestion, mtu: u64) {
+    if mtu != cc.mtu {
+        let least = if cc.threshold.is_some() { least_window(mtu) } else { initial_window(mtu) }
+        cc.window = std.num.max(cc.window, least)
+    }
+    cc.mtu = mtu
+}
+
+// RFC 9002 section 7.2.
+priv fn initial_window(mtu: u64) -> u64 {
+    std.num.min(mtu.saturating_mul(10), std.num.max(INITIAL_WINDOW_FLOOR, least_window(mtu)))
+}
+
+priv fn least_window(mtu: u64) -> u64 {
+    mtu.saturating_mul(2)
+}

@@ -1,3 +1,5 @@
+<img src="docs/images/quiqed.png" width="96" height="96" alt="">
+
 # quiqed
 
 **QUICをRattleとBloodで1つずつ書き、互いに確かめ合うプロジェクト。**
@@ -157,7 +159,7 @@ blood/     Blood版。同じフォルダーに加えて、model/ モデル検査
 spec/      仕様書から作った問題。両方に出す
 proof/     AnTTの証明と、動くコードとの照合
 interop/   2つの版とQuinn、noqとの通信試験と、2つの版の動きを1行ずつ比べる試験
-bench/     ほかのQUICライブラリとの速さの比較、その記録、グラフ、性能レポート
+bench/     ほかのQUICライブラリとの速さの比較、計算上の回線での輻輳制御の比較、性能レポート
 usage/     PRごとに、AIモデルが使ったトークン数
 docs/      計画と設計
 ```

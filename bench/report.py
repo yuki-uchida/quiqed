@@ -2,6 +2,7 @@
 
 python bench/report.py build FOLDER [--offline]    writes index.html and index.ja.html
 python bench/report.py record FOLDER    adds bench.json and congestion.json of a run, or the one that is there, to the history
+python bench/report.py due    says whether something that decides the numbers of bench/congestion.py changed since the last ones
 
 The history is a branch of its own, because main takes changes only by PR: one line of JSON for each run, in one file for
 each year, and only ever added to. .github/workflows/bench.yml measures and records, report.yml builds and publishes.
@@ -29,6 +30,14 @@ REPOSITORY = "https://github.com/yuki-uchida/quiqed"
 NOISE = {"bulk": 3, "requests": 12, "connections": 1}
 # A change is marked when it is this many times larger than that.
 CLEARLY = 2
+# What decides the numbers of the simulation of congestion control. It uses nothing else of the library.
+SIMULATED = ["rattle/engine", "bench/congestion.py"]
+# How far chance moves its numbers: two standard deviations, in the unit of the metric, from the table in bench/README.md under
+# "Congestion control". The table rounds the one of the frames to 0. For BBR and SCReAM it is from before they were finished
+# and differs much from network to network, so no change of theirs is marked until it is measured again.
+CHANCE = {"goodput": 0.2, "queue_p50": 0.8, "queue_p95": 0.1, "lost": 0.1, "fairness": 2, "fair_after": 4.3, "share": 5, "frame_p95": 0.05}
+LARGER_CHANCE = {("goodput", "loss_1"): 0.6, ("goodput", "loss_3"): 0.6, ("lost", "loss_3"): 0.4}
+CHANCE_KNOWN = {"newreno", "cubic"}
 # How many runs the charts and the table show, and how many commits the charts of the congestion control.
 RUNS, LISTED, COMMITS = 60, 20, 30
 # The order decides the colour, so a new algorithm goes to the end.
@@ -58,6 +67,16 @@ def history(remote="origin"):
     names = git("ls-tree", "--name-only", tip).decode().split() if tip else []
     entries = [json.loads(line) for name in names if name.endswith(".jsonl") for line in git("show", f"{tip}:{name}").splitlines()]
     return sorted({entry["run"]: entry for entry in entries}.values(), key=lambda entry: entry["number"])
+
+
+def congestion_due(remote="origin"):
+    """Whether the simulation would give other numbers than those in the history. Not whether this push changed something,
+    or what a failed run left out would stay out."""
+    if not (ROOT / SIMULATED[-1]).exists():
+        return False
+    known = [entry["congestion"]["revision"] for entry in history(remote) if "congestion" in entry]
+    # A revision that is not here any more counts as another one.
+    return not known or subprocess.run(["git", "diff", "--quiet", known[-1], "HEAD", "--", *SIMULATED], cwd=ROOT).returncode != 0
 
 
 def entry_of(folder, run, number):
@@ -131,11 +150,15 @@ TEXT = {"": {
     "marked": "Marked in the runs shown here:", "unmarked": "No change is marked in the runs shown here.",
     "runs": "The runs, the newest first", "runs_head": ["Run", "Version", "Computer"], "against": "beside {}", "load": "others used {:.0%}",
     "busy": "too busy, do not trust it", "runs_text": "Beside Quinn, and in brackets beside the version before.",
-    "congestion_text": "A deterministic simulation: the same commit gives the same numbers on every computer. So these are exact, and every difference comes "
-                       "from a change of the code or of the simulation. They say how the algorithms behave in these scenarios, not on every network. "
-                       "Newest result: commit {commit}. Where a number changed, the one of the commit measured before it is in brackets.",
+    "congestion_text": "A deterministic simulation: the same commit gives the same numbers on every computer. The numbers say how the "
+                       "algorithms behave in these scenarios, not on every network. Newest result: commit {commit}. Where a number changed, "
+                       "the one of the commit measured before it is in brackets.",
+    "chance_text": "But any change of the engine also changes what chance does, so a small difference between two commits means nothing. "
+                   "A change is called better or worse only if it is more than {clearly} times what about 95 of 100 comparisons stay within by chance. "
+                   "That is known only for {known}. For the others a changed number stands there without a verdict.",
+    "marked_commits": "Better or worse in the commits shown here:", "unmarked_commits": "No change in the commits shown here is that large.",
     "scenario": "Scenario", "scenarios": "The scenarios", "scenarios_head": ["Scenario", "What happens", "Rate (Mbit/s)", "RTT (ms)", "Buffer (ms)", "Loss (%)", "Flows"],
-    "better": {"more": "more is better", "less": "less is better", "half": "closest to 50% is best"}, "was": " (was {})", "trend": "{} over the commits",
+    "better": {"more": "more is better", "less": "less is better", "half": "closest to 50% is best"}, "and": " and ", "was": " (was {}{})", "verdict": {"": "", "faster": ", better", "slower": ", worse"}, "trend": "{} over the commits",
     "about_text": "The page is made from the newest main and the history of CI after every measurement: when code or the way of measuring reaches main, "
                   "once a week, and by hand. The measurements on the development computers are added by hand together with the change that they are about.",
     "links": [("The runs", "actions/workflows/bench.yml"), ("The history of CI, one line for each run", f"tree/{BRANCH}"),
@@ -166,11 +189,15 @@ TEXT = {"": {
     "marked": "ここに示す実行で印が付いたもの：", "unmarked": "ここに示す実行で、印が付いた変更はない。",
     "runs": "実行（新しい順）", "runs_head": ["実行", "版", "PC"], "against": "比べた版 {}", "load": "ほかの使用 {:.0%}",
     "busy": "混みすぎ。信じないこと", "runs_text": "Quinnとの比。かっこの中は変更前の版との差。",
-    "congestion_text": "決定的なシミュレーションで、同じコミットなら、どのPCでも同じ数値になる。そのため値は正確で、差はすべて、コードかシミュレーションの変更から来る。"
+    "congestion_text": "決定的なシミュレーションで、同じコミットなら、どのPCでも同じ数値になる。"
                        "分かるのはこれらの場面での動きで、あらゆるネットワークでの動きではない。"
                        "いちばん新しい結果はコミット{commit}。変わった値には、その前に測ったコミットの値をかっこの中に書く。",
+    "chance_text": "ただし、エンジンをどう変えても偶然の出方が変わるので、コミットどうしの小さな差に意味はない。"
+                   "偶然だけの比較100回のうち約95回が収まる差の{clearly}倍を超えたときだけ、改善か悪化と書く。"
+                   "その大きさが分かっているのは{known}だけ。ほかは、変わった値を、判定なしで示す。",
+    "marked_commits": "ここに示すコミットで、改善か悪化と言えるもの：", "unmarked_commits": "ここに示すコミットに、それほど大きな変化はない。",
     "scenario": "場面", "scenarios": "場面の説明", "scenarios_head": ["場面", "内容", "速さ（Mbit/秒）", "RTT（ミリ秒）", "バッファー（ミリ秒）", "損失（%）", "フロー"],
-    "better": {"more": "大きいほどよい", "less": "小さいほどよい", "half": "50%に近いほどよい"}, "was": "（前は{}）", "trend": "{}の、コミットごとの移り変わり",
+    "better": {"more": "大きいほどよい", "less": "小さいほどよい", "half": "50%に近いほどよい"}, "and": "と", "was": "（前は{}{}）", "verdict": {"": "", "faster": "、改善", "slower": "、悪化"}, "trend": "{}の、コミットごとの移り変わり",
     "about_text": "このページは、測定のたびに、最新のmainとCIの履歴から作る。測るのは、コードか測り方の変更がmainに入ったとき、週に1度、そして手で始めたとき。"
                   "開発用のPCでの測定は、対象の変更と一緒に手で加える。",
     "links": [("実行の一覧", "actions/workflows/bench.yml"), ("CIの履歴（1回の実行が1行）", f"tree/{BRANCH}"),
@@ -361,6 +388,16 @@ def number(value):
     return f"{value:,.0f}" if abs(value) >= 100 else f"{value:.1f}" if abs(value) >= 10 else f"{value:.3g}"
 
 
+def verdict(algorithm, scenario, metric, better, old, new):
+    """The style of a change that is clearly larger than chance: "faster" for better and "slower" for worse, as in CI."""
+    chance = LARGER_CHANCE.get((metric, scenario), CHANCE.get(metric))
+    # Both numbers have the error, so their difference has 1.4 times as much.
+    if algorithm not in CHANCE_KNOWN or chance is None or abs(new - old) <= CLEARLY * 2**0.5 * chance:
+        return ""
+    gain = {"more": new - old, "less": old - new, "half": abs(old - 50) - abs(new - 50)}.get(better, 0)
+    return "faster" if gain > 0 else "slower" if gain < 0 else ""
+
+
 def congestion(entries, words, text):
     """The newest result of the simulation and its trend, or nothing while there is none."""
     # Of a commit that was measured more than once, one. Its numbers are the same.
@@ -381,7 +418,22 @@ def congestion(entries, words, text):
     styles = {name: f"a{known.index(name) if name in known else len(COLOURS)}" for name in order}
     shown = {name: ALGORITHMS.get(name, name) for name in order}
     colours = legend(*((styles[name], shown[name]) for name in order))
+
+    def changed(at, algorithm, scenario, metric, better):
+        """A number of a result with the one before it if they differ, and the style of the verdict."""
+        new, old = (value(result, algorithm, scenario, metric) for result in (results[at], results[at - 1] if at else {"scenarios": []}))
+        if new is None or old is None or number(old) == number(new):
+            return new, "" if new is None else number(new), ""
+        style = verdict(algorithm, scenario["id"], metric, better, old, new)
+        was = html(text["was"].format(number(old), text["verdict"][style]))
+        return new, Html(number(new) + (f'<span class="{style}">{was}</span>' if style else was)), style
+
+    marks = [f"<li>{commit(results[at]['revision'])} {html(shown[name])}, {html(scenario[f'name{local}'])}, {html(about[f'name{local}'])}: {found}</li>"
+             for at in reversed(range(len(results))) for name in order for scenario in newest["scenarios"] for metric, about in newest["metrics"].items()
+             for _, found, style in [changed(at, name, scenario, metric, about["better"])] if style]
     out = [f"<p>{text['congestion_text'].format(commit=commit(newest['revision'], newest['changed'], words))}</p>",
+           f"<p>{text['chance_text'].format(clearly=CLEARLY, known=text['and'].join(ALGORITHMS[name] for name in ALGORITHMS if name in CHANCE_KNOWN))}</p>",
+           *([] if len(results) < 2 else [f"<p>{text['marked_commits']}</p><ul>", *marks, "</ul>"] if marks else [f"<p>{text['unmarked_commits']}</p>"]),
            details(text["scenarios"], table(text["scenarios_head"], [
                # The rate is in bytes per second.
                [one[f"name{local}"], one[f"about{local}"], f"{one['rate'] * 8 / 1e6:g}", str(one["rtt_ms"]), str(one["buffer_ms"]),
@@ -389,21 +441,16 @@ def congestion(entries, words, text):
     for metric, about in newest["metrics"].items():
         rows, trends, half = [], [], about["better"] == "half"
         for scenario in newest["scenarios"]:
-            now = {name: value(newest, name, scenario, metric) for name in order}
-            most = max((abs(one) for one in now.values() if one is not None), default=None)
+            now = {name: changed(len(results) - 1, name, scenario, metric, about["better"])[:2] for name in order}
+            most = max((abs(one) for one, _ in now.values() if one is not None), default=None)
             if most is None:
                 continue
             # The bars of what should be half end at 100%, so that a long one does not look like a good one.
             most, cells = 100 if half else most or 1, []
-            for name, one in now.items():
-                old = value(results[-2], name, scenario, metric) if len(results) > 1 else None
-                if one is None:
-                    cells.append("")
-                    continue
-                was = html(text["was"].format(number(old))) if old is not None and number(old) != number(one) else ""
-                # A bar compares the algorithms, so one alone needs none.
-                bar = f'<span class="meter {styles[name]}" style="width: {abs(one) / most:.0%}"></span>' if len(order) > 1 else ""
-                cells.append(Html(f"{number(one)}{was}{bar}"))
+            for name, (one, found) in now.items():
+                # A bar compares the algorithms, so one alone needs none. In pixels, because the columns differ in width.
+                bar = f'<span class="meter {styles[name]}" style="width: {80 * abs(one) / most:.0f}px"></span>' if one is not None and len(order) > 1 else ""
+                cells.append(Html(found + bar))
             rows.append([scenario[f"name{local}"], *cells])
             series = {}
             for name in order:
@@ -461,8 +508,11 @@ def main():
     other = commands.add_parser("record")
     for command in one, other:
         command.add_argument("folder", type=Path)
+    commands.add_parser("due")
     options = parser.parse_args()
-    if options.command == "build":
+    if options.command == "due":
+        print("true" if congestion_due() else "false")
+    elif options.command == "build":
         build(options.folder, [] if options.offline else history())
     else:
         record(entry_of(options.folder, int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_NUMBER"])))

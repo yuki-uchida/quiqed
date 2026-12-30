@@ -120,9 +120,9 @@ def check_pages(folder):
     # Another rate is another question, so the numbers from before are not compared with those from now.
     other = copy.deepcopy(history[-2:])
     other[0]["congestion"]["results"]["newreno"]["steady"]["goodput"] = 12345
-    assert "(was 12,345)" in check_page("same-scenario", other, folder)
+    assert "(was 12,345, worse)" in check_page("same-scenario", other, folder)
     other[1]["congestion"]["scenarios"][0]["rate"] *= 2
-    assert "(was 12,345)" not in check_page("other-scenario", other, folder)
+    assert "(was 12,345, worse)" not in check_page("other-scenario", other, folder)
 
     check_definitions(copy.deepcopy(history[-2:]), folder)
 
@@ -158,6 +158,15 @@ def check_marks():
         entry = {"bench": measured(1, {(panel, "rattle"): change}, load)}
         assert report.change_of(entry, panel, "rattle")[2] == expected, (panel, change, load)
 
+    # Two standard deviations of one number are 0.2 for the goodput, so 0.57 between two commits is twice what chance does.
+    for algorithm, scenario, metric, old, new, expected in [
+            ("newreno", "broadband", "goodput", 96, 95.5, ""), ("newreno", "broadband", "goodput", 96, 95.4, "slower"), ("cubic", "broadband", "goodput", 95, 96, "faster"),
+            ("newreno", "loss_1", "goodput", 10, 9, ""), ("newreno", "loss_1", "goodput", 10, 8, "slower"), ("cubic", "bloated", "queue_p50", 200, 250, "slower"),
+            ("cubic", "beside_newreno", "share", 80, 60, "faster"), ("cubic", "beside_newreno", "share", 40, 20, "slower"),
+            ("bbr2", "broadband", "goodput", 96, 20, ""), ("newreno", "broadband", "new_metric", 1, 100, "")]:
+        better = {"goodput": "more", "queue_p50": "less", "share": "half"}.get(metric, "more")
+        assert report.verdict(algorithm, scenario, metric, better, old, new) == expected, (algorithm, scenario, metric, old, new)
+
 
 def check_history(folder):
     """Runs that end at the same time, a run that is repeated, and a new year, with a repository of its own."""
@@ -188,6 +197,28 @@ def check_history(folder):
     assert [entry["number"] for entry in report.history(remote)] == [1, 2, 3, 4]
     lines = [subprocess.run(["git", "-C", remote, "show", f"{report.BRANCH}:{year}.jsonl"], check=True, capture_output=True).stdout.count(b"\n") for year in (2027, 2028)]
     assert lines == [4, 1], "lines are only added"
+
+    # The simulation runs when what it uses is not as it was at the last numbers, whichever run made them.
+    def commit(name):
+        path = report.ROOT / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(path.read_text() + "x" if path.exists() else "x")
+        report.git("add", name)
+        report.git("-c", "user.name=x", "-c", "user.email=x@example.com", "commit", "--quiet", "-m", name)
+        return report.git("rev-parse", "--short=7", "HEAD").decode().strip()
+
+    commit("rattle/engine/core.rt")
+    assert not report.congestion_due(remote), "there is no simulation yet"
+    revision = commit("bench/congestion.py")
+    assert report.congestion_due(remote), "there are no numbers yet"
+    report.record({"run": 5, "number": 5, "congestion": {"revision": revision}}, remote, 2028)
+    commit("blood/engine/core.blood")
+    add(6, year=2028)
+    assert not report.congestion_due(remote)
+    commit("rattle/engine/core.rt")
+    commit("README.md")
+    assert report.congestion_due(remote), "the push before changed the engine, and nobody measured it"
+
     try:
         report.history(remote + "-gone")
     except subprocess.CalledProcessError:

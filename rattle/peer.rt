@@ -1,8 +1,8 @@
 #![dialect(Rust)]
 // The program of docs/endpoint.md that the interoperability runner starts: the whole library over UDP.
 //
-//   peer server 127.0.0.1:0 CERTIFICATE.der[,ISSUER.der...] KEY.der [--paths N] [--retry] [--early | --early-refused]
-//   peer client 127.0.0.1:PORT NAME ROOT.der STREAMS SIZE [--local ADDRESS]... [--times N] [--resume | --early | --early-refused]
+//   peer server 127.0.0.1:0 CERTIFICATE.der[,ISSUER.der...] KEY.der [--paths N] [--congestion NAME] [--retry] [--early | --early-refused]
+//   peer client 127.0.0.1:PORT NAME ROOT.der STREAMS SIZE [--local ADDRESS]... [--times N] [--congestion NAME] [--resume | --early | --early-refused]
 
 mod crypto;
 mod engine;
@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::engine::connection::{Config, Event, PathError, Reason};
 use crate::engine::crypto::{Crypto, Early};
+use crate::engine::recovery::Algorithm;
 use crate::engine::streams::{Dir, Read, StreamEvent};
 use crate::net::endpoint::{Address, Endpoint, Handle};
 use crate::net::random;
@@ -62,6 +63,10 @@ fn socket_address(text: &str) -> Result<SocketAddr, String> {
 
 fn number(text: &str) -> Result<usize, String> {
     text.parse().map_err(|_| format!("{text} is no number"))
+}
+
+fn algorithm(name: &str) -> Result<Algorithm, String> {
+    Algorithm::from_name(name).ok_or_else(|| format!("no congestion control is called {name}"))
 }
 
 fn endpoint_address(address: SocketAddr) -> Address {
@@ -142,7 +147,15 @@ fn since_1970() -> Result<Duration, String> {
     SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "the clock is before 1970".to_string())
 }
 
-fn server(listen: &str, certificates: &str, key: &str, paths: u32, retry: bool, early: Option<Wish>) -> Result<(), String> {
+fn server(
+    listen: &str,
+    certificates: &str,
+    key: &str,
+    paths: u32,
+    congestion: Algorithm,
+    retry: bool,
+    early: Option<Wish>,
+) -> Result<(), String> {
     let chain = certificates
         .split(',')
         .map(read_file)
@@ -162,6 +175,7 @@ fn server(listen: &str, certificates: &str, key: &str, paths: u32, retry: bool, 
     };
     let mut config = Config::new();
     config.max_paths = paths;
+    config.congestion = congestion;
     let mut driver: Driver<Tls<OsRandom>> = Driver::new(Endpoint::new(Some(config)));
     if retry {
         let mut key = [0; 32];
@@ -234,6 +248,7 @@ struct Request<'a> {
     size: usize,
     locals: Vec<&'a str>,
     times: usize,
+    congestion: Algorithm,
     // From the second connection on, the ticket of the one before has to do for the certificate.
     resume: bool,
     // And the requests go out before the server has answered.
@@ -291,6 +306,7 @@ fn client(wanted: &Request<'_>) -> Result<(), String> {
 fn fetch(wanted: &Request<'_>, tls: &ClientConfig, block: &[u8], driver: &mut Driver<Tls<OsRandom>>) -> Result<Option<Session>, String> {
     let mut config = Config::new();
     config.max_paths = 1 + wanted.locals.len() as u32;
+    config.congestion = wanted.congestion;
     let request = format!("GET /{}\r\n", wanted.size);
     let server = endpoint_address(wanted.server);
     let prepared = Endpoint::<Tls<OsRandom>>::prepare(&config, connection_id(), connection_id());
@@ -420,12 +436,16 @@ fn run(args: &[&str]) -> Result<(), String> {
                 [options @ .., "--retry"] => (true, options),
                 _ => (false, options),
             };
-            let paths = match options {
-                [] => 1,
-                ["--paths", n] => number(n)? as u32,
-                _ => return Err(usage()),
-            };
-            server(listen, certificates, key, paths, retry, early)
+            let mut paths = 1;
+            let mut congestion = Config::new().congestion;
+            for option in options.chunks(2) {
+                match option {
+                    ["--paths", n] => paths = number(n)? as u32,
+                    ["--congestion", name] => congestion = algorithm(name)?,
+                    _ => return Err(usage()),
+                }
+            }
+            server(listen, certificates, key, paths, congestion, retry, early)
         }
         ["client", address, name, root, streams, size, options @ ..] => {
             let (resume, early, options) = match options {
@@ -436,10 +456,12 @@ fn run(args: &[&str]) -> Result<(), String> {
             };
             let mut locals = Vec::new();
             let mut times = 1;
+            let mut congestion = Config::new().congestion;
             for option in options.chunks(2) {
                 match option {
                     ["--local", local] => locals.push(*local),
                     ["--times", n] => times = number(n)?,
+                    ["--congestion", name] => congestion = algorithm(name)?,
                     _ => return Err(usage()),
                 }
             }
@@ -451,6 +473,7 @@ fn run(args: &[&str]) -> Result<(), String> {
                 size: number(size)?,
                 locals,
                 times,
+                congestion,
                 resume,
                 early,
             })

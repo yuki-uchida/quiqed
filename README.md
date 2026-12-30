@@ -1,3 +1,5 @@
+<img src="docs/images/quiqed.png" width="96" height="96" alt="">
+
 # quiqed
 
 **QUIC, written once in Rattle and once in Blood, so that each implementation checks the other.**
@@ -157,7 +159,7 @@ blood/     the Blood library: the same folders, plus model/ model checking and s
 spec/      questions made from the specifications, asked of both
 proof/     proofs in AnTT, and their comparison with the running code
 interop/   the libraries against each other, Quinn and noq, and the two engines line by line
-bench/     speed beside other QUIC libraries, with its log, its charts and the performance report
+bench/     speed beside other QUIC libraries, congestion control on simulated networks, and the performance report
 usage/     tokens that the AI models used for each PR
 docs/      plan and design
 ```

@@ -1,0 +1,178 @@
+#![dialect(Rust)]
+// Congestion control of one path: how many bytes may be in flight. What every algorithm needs is here, what it
+// does with that is its own (docs/design.md). Times are microseconds.
+use super::rate::{Rate, Stamp};
+use super::{Rtt, Sent};
+
+const INITIAL_WINDOW_FLOOR: u64 = 14_720;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Algorithm {
+    // RFC 9002 section 7.
+    NewReno,
+}
+
+impl Algorithm {
+    pub const ALL: &'static [Algorithm] = &[Algorithm::NewReno];
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Algorithm::NewReno => "newreno",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|a| a.name() == name)
+    }
+}
+
+// What an algorithm keeps for itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Control {
+    // Bytes acknowledged that have not yet widened the window.
+    NewReno { credit: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Congestion {
+    pub window: u64,
+    pub in_flight: u64,
+    pub threshold: Option<u64>,
+    pub events: u64,
+    pub mtu: u64,
+    // Bytes per second that the path delivered when it was last measured.
+    pub delivery_rate: u64,
+    recovery_start: Option<u64>,
+    rate: Rate,
+    control: Control,
+}
+
+impl Congestion {
+    pub fn new(algorithm: Algorithm, mtu: u64) -> Self {
+        Self {
+            window: initial_window(mtu),
+            in_flight: 0,
+            threshold: None,
+            events: 0,
+            mtu,
+            delivery_rate: 0,
+            recovery_start: None,
+            rate: Rate::new(),
+            control: match algorithm {
+                Algorithm::NewReno => Control::NewReno { credit: 0 },
+            },
+        }
+    }
+
+    // Returns what the packet has to keep until it is acknowledged or lost.
+    pub fn on_sent(&mut self, bytes: u64, now: u64) -> Stamp {
+        let stamp = self.rate.on_sent(bytes, now, self.in_flight);
+        self.in_flight = self.in_flight.saturating_add(bytes);
+        stamp
+    }
+
+    // `limited`: the window, not the application, limits what is sent.
+    pub fn on_acked<T>(&mut self, packet: &Sent<T>, limited: bool) {
+        self.in_flight = self.in_flight.saturating_sub(packet.bytes);
+        self.rate.on_acked(packet.bytes, packet.time, packet.stamp);
+        if !limited || self.recovers(packet.time) {
+            return;
+        }
+        if self.slow_start() {
+            self.window = self.window.saturating_add(packet.bytes);
+            return;
+        }
+        match &mut self.control {
+            Control::NewReno { credit } => {
+                *credit = credit.saturating_add(packet.bytes);
+                if *credit >= self.window {
+                    *credit -= self.window;
+                    self.window = self.window.saturating_add(self.mtu);
+                }
+            }
+        }
+    }
+
+    // After `on_acked` for all packets of an ACK.
+    pub fn on_ack(&mut self, now: u64, rtt: &Rtt) {
+        if let Some(sample) = self.rate.sample(now, rtt.min) {
+            self.delivery_rate = sample.rate();
+        }
+    }
+
+    pub fn on_lost<T>(&mut self, packet: &Sent<T>) {
+        self.in_flight = self.in_flight.saturating_sub(packet.bytes);
+        self.rate.lost = self.rate.lost.saturating_add(packet.bytes);
+    }
+
+    // At most once for all packets that were sent before the last time.
+    pub fn on_congestion(&mut self, sent_at: u64, now: u64) {
+        if self.recovers(sent_at) {
+            return;
+        }
+        let reduced = match &mut self.control {
+            Control::NewReno { credit } => {
+                *credit = 0;
+                self.window / 2
+            }
+        };
+        self.threshold = Some(reduced);
+        self.window = reduced.max(least_window(self.mtu));
+        self.recovery_start = Some(now);
+        self.events = self.events.saturating_add(1);
+    }
+
+    // Keeps the threshold of the preceding congestion event, so slow start
+    // ends at half of the window that failed.
+    pub fn on_persistent(&mut self) {
+        self.window = least_window(self.mtu);
+        self.recovery_start = None;
+        match &mut self.control {
+            Control::NewReno { credit } => *credit = 0,
+        }
+    }
+
+    pub fn forget(&mut self, bytes: u64) {
+        self.in_flight = self.in_flight.saturating_sub(bytes);
+    }
+
+    // There was nothing to send although the window was open.
+    pub fn idle(&mut self) {
+        self.rate.idle(self.in_flight);
+    }
+
+    pub fn available(&self) -> u64 {
+        self.window.saturating_sub(self.in_flight)
+    }
+
+    pub fn slow_start(&self) -> bool {
+        self.threshold.map_or(true, |t| self.window < t)
+    }
+
+    // Whether a packet was sent before the start of the current recovery period.
+    fn recovers(&self, sent_at: u64) -> bool {
+        self.recovery_start.map_or(false, |start| sent_at <= start)
+    }
+
+    // Datagrams have another size from now on. The initial window follows it, and so does the smallest one:
+    // with less than a datagram nothing would ever be sent again.
+    pub fn resize(&mut self, mtu: u64) {
+        if mtu != self.mtu {
+            let least = match self.threshold {
+                Some(_) => least_window(mtu),
+                None => initial_window(mtu),
+            };
+            self.window = self.window.max(least);
+        }
+        self.mtu = mtu;
+    }
+}
+
+// RFC 9002 section 7.2.
+fn initial_window(mtu: u64) -> u64 {
+    mtu.saturating_mul(10).min(INITIAL_WINDOW_FLOOR.max(least_window(mtu)))
+}
+
+fn least_window(mtu: u64) -> u64 {
+    mtu.saturating_mul(2)
+}

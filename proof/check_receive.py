@@ -232,14 +232,14 @@ def run_check(mutate: bool = False) -> int:
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                 timeout=15)
         except subprocess.TimeoutExpired as exc:
-            raise CheckError("Rattle build timed out") from exc
+            raise SetupError("Rattle build timed out") from exc
         if built.returncode:
-            raise CheckError(
+            raise SetupError(
                 f"Rattle build failed ({built.returncode}):\n"
                 f"{built.stdout[-2000:]}{built.stderr[-2000:]}")
         exe = root / "out.exe"
         if not exe.is_file():
-            raise CheckError("Rattle build produced no executable")
+            raise SetupError("Rattle build produced no executable")
         try:
             result = subprocess.run(
                 [str(exe)], cwd=root, capture_output=True, text=True,
