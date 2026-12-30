@@ -528,15 +528,13 @@ pub fn empty<C: quiqed.engine.crypto.Crypto>(e: Endpoint<C>) -> bool {
         && e.ready.len() == 0
         && e.waiting.len() == 0
         && e.replies.len() == 0
-        && e.addresses.len() == 0
+        && e.resets.len() == 0
 }
 
 // Every ID in the table is one that its connection accepts, or the one of the client's first packets.
 pub fn consistent<C: quiqed.engine.crypto.Crypto>(e: Endpoint<C>) -> bool {
     let ids: u64 = 0
-    let routes: u64 = 0
     for i in 0..e.slots.len() {
-        routes += e.slots[i].routes.len()
         ids += e.slots[i].ids.len()
         if e.index.lookup(e.slots[i].handle) != .Some(i) {
             return false
@@ -549,7 +547,13 @@ pub fn consistent<C: quiqed.engine.crypto.Crypto>(e: Endpoint<C>) -> bool {
             }
         }
     }
-    ids == e.cids.len() && routes == e.addresses.len()
+    for (key, handle) in e.resets.entries_cloned() {
+        let .Some(at) = e.index.lookup(handle) else { return false }
+        if !e.slots[at].resets.contains(key) {
+            return false
+        }
+    }
+    ids == e.cids.len()
 }
 
 // Runs until every client has its end and every table is empty; false when that takes too long.
@@ -1535,17 +1539,120 @@ priv fn reset_trial(socket: u32, first: u8) -> bool {
     if before != (state(mut w.ends[1], one), state(mut w.ends[1], second)) {
         return false
     }
+    // However many connections there are, a datagram is compared with the owner of its token and no other.
+    if w.ends[1].compared != 0 {
+        return false
+    }
     while w.ends[1].transmit(now, mut out) is .Some(_) {}
     hit(mut w.ends[1], now, socket, server, reset_datagram(first, good, 21))
+    if w.ends[1].compared != 1 {
+        return false
+    }
     let .Some((handle, .Closed(.Reset))) = w.ends[1].event() else { return false }
-    // The token of the handshake ID is the same for both connections, so one of them ends.
-    w.ends[1].event().is_none() && (socket == 0 || handle == second)
+    // The token of the handshake ID is the same for both connections, so only the newer one ends.
+    w.ends[1].event().is_none() && handle == second
 }
 
 test "a reset from a server that lost its state ends the connection" {
     assert reset_trial(0, 0x41)
     assert reset_trial(1, 0x41)
     assert reset_trial(0, 0xc3)
+}
+
+// Both connections have the token of the server's settings.
+test "a token that is used again leads to the newer connection when the older one ends" {
+    let token = [0x5au8; 16]
+    let w = World.new(true)
+    let settings = config(true)
+    settings.params.stateless_reset_token = .Some(token)
+    w.ends[0] = Endpoint.new(.Some(settings))
+    w.client(.Accept, false)
+    let older = w.clients[0].peer.handle
+    let client = config(true)
+    let start = Endpoint.prepare(client, fresh_id(mut w.seed), fresh_id(mut w.seed))
+    w.seed += 1
+    let crypto = quiqed.engine.fake_crypto.FakeCrypto.new(.Client, start.params.clone(), start.original.view_of(), w.seed)
+    let newer = w.ends[1].connect(move client, move start, move crypto, 0, address(0, 0), 0)
+    let now: u64 = 0
+    exchange(mut w, mut now)
+    // The tokens of the older one change, which does not give it this one back.
+    try {
+        let _ = w.ends[1].open_path(now, older, 1, address(0, 0))?
+    } catch {
+        _ => assert false
+    }
+    exchange(mut w, mut now)
+    let _ = w.ends[1].connection(older) { (mut c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> bool =>
+        c.close(now, 7, b"")
+        true
+    }
+    exchange(mut w, mut now)
+    while w.ends[1].event() is .Some(_) {}
+    assert w.ends[1].len() == 1 && consistent(w.ends[1])
+    hit(mut w.ends[1], now, 0, address(0, 0), reset_datagram(0x41, token, 40))
+    let .Some((handle, .Closed(.Reset))) = w.ends[1].event() else { assert false }
+    assert handle == newer
+}
+
+// What the client sends reaches the server from the address that a NAT has given it.
+priv fn from_outside(mut w: World, now: u64, outside: Address) {
+    let out: Vec<u8> = Vec.new()
+    while w.ends[1].transmit(now, mut out) is .Some(_) {
+        hit(mut w.ends[0], now, 0, outside, out.clone())
+    }
+}
+
+// A client moves twice, so that both the connection ID before the second time and the one after it have
+// tokens, and then loses its state. Whether the server takes token `which` from the client's socket `from`,
+// at once or when it has given the old address up.
+priv fn moved_trial(which: u64, from: u32, over: bool) -> bool {
+    let w = World.new(false)
+    w.client(.Accept, false)
+    let handle = w.clients[0].peer.handle
+    let now: u64 = 0
+    exchange(mut w, mut now)
+    let out: Vec<u8> = Vec.new()
+    let used: Vec<[u8; 16]> = Vec.new()
+    for socket in [5u32, 6] {
+        let outside = address(1, socket)
+        let wrote = w.ends[1].connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> bool =>
+            let .Some(stream) = c.streams.open(.Bi) else { return false }
+            try { c.streams.write(stream, b"moved")? == 5 } catch { _ => false }
+        }
+        assert wrote == .Some(true)
+        from_outside(mut w, now, outside)
+        assert !w.ends[0].slots[0].conn.paths[0].validated
+        w.ends[0].slots[0].conn.reset_tokens(mut used)
+        if socket == 6 && !over {
+            break
+        }
+        for _ in 0..100 {
+            while w.ends[0].transmit(now, mut out) is .Some((_, to)) {
+                if to == outside { hit(mut w.ends[1], now, 0, address(0, 0), out.clone()) }
+            }
+            from_outside(mut w, now, outside)
+            now += 10 * MS
+            for node in 0..2 {
+                if w.ends[node].timeout() is .Some(at) {
+                    if at <= now { w.ends[node].on_timeout(now) }
+                }
+            }
+        }
+    }
+    let issued = tokens(mut w.ends[1].slots[0].conn.paths[0].local_ids, 0)
+    assert used.len() == 2 && issued.contains(used[0]) && (over || issued.contains(used[1]))
+    while w.ends[0].event() is .Some(_) {}
+    hit(mut w.ends[0], now, 0, address(1, from), reset_datagram(0x41, used[which], 40))
+    w.ends[0].event() is .Some((_, .Closed(.Reset)))
+}
+
+test "a reset counts for the connection IDs before and after a migration" {
+    assert moved_trial(0, 6, false)
+    assert moved_trial(1, 5, false)
+    assert moved_trial(0, 6, true)
+    // The ID before is retired by then.
+    assert !moved_trial(1, 5, true)
+    assert !moved_trial(1, 6, true)
 }
 
 test "a path that is closed takes its tokens with it" {
