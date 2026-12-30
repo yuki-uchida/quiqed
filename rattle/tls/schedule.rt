@@ -102,27 +102,21 @@ fn hkdf_label(info: &mut [u8; 514], label: &[u8], context: &[u8], out_len: usize
     Some(at + context.len())
 }
 
-/// The first `len` bytes of HKDF-Expand-Label for the secret in `keyed`, at most one block of HKDF. What follows them
-/// means nothing. The labels and contexts are those of this library, which always fit.
-fn first_block(keyed: &Hmac, label: &[u8], context: &[u8], len: usize) -> Digest {
+/// HKDF-Expand-Label to the length of the hash, which is the first block of HKDF. The labels and
+/// contexts are those of this library, which always fit.
+pub fn derive(alg: Alg, secret: &[u8], label: &[u8], context: &[u8]) -> Digest {
     let mut info = [0u8; 514];
-    let used = hkdf_label(&mut info, label, context, len).unwrap_or(0);
-    let mut mac = keyed.clone();
-    mac.update(&info[..used]);
+    let len = hkdf_label(&mut info, label, context, alg.len()).unwrap_or(0);
+    let mut mac = Hmac::new(alg, secret);
+    mac.update(&info[..len]);
     mac.update(&[1]);
     mac.finish()
 }
 
-/// HKDF-Expand-Label to the length of the hash.
-pub fn derive(alg: Alg, secret: &[u8], label: &[u8], context: &[u8]) -> Digest {
-    first_block(&Hmac::new(alg, secret), label, context, alg.len())
-}
-
 fn pair(alg: Alg, secret: &[u8], client: &[u8], server: &[u8], context: &[u8]) -> Secrets {
-    let keyed = Hmac::new(alg, secret);
     Secrets {
-        client: Secret::new(first_block(&keyed, client, context, alg.len())),
-        server: Secret::new(first_block(&keyed, server, context, alg.len())),
+        client: Secret::new(derive(alg, secret, client, context)),
+        server: Secret::new(derive(alg, secret, server, context)),
     }
 }
 
@@ -161,14 +155,9 @@ impl Drop for Material {
 pub fn material(suite: Suite, alg: Alg, secret: &[u8]) -> Material {
     let mut out = Material { key: [0; 32], iv: [0; 12], hp: [0; 32] };
     let len = suite.key_len();
-    let keyed = Hmac::new(alg, secret);
-    let parts: [(&[u8], &mut [u8]); 3] =
-        [(b"quic key", &mut out.key[..len]), (b"quic iv", &mut out.iv), (b"quic hp", &mut out.hp[..len])];
-    for (label, part) in parts {
-        let mut block = first_block(&keyed, label, &[], part.len());
-        part.copy_from_slice(&block.as_slice()[..part.len()]);
-        block.wipe();
-    }
+    expand_label(alg, secret, b"quic key", &[], &mut out.key[..len]);
+    expand_label(alg, secret, b"quic iv", &[], &mut out.iv);
+    expand_label(alg, secret, b"quic hp", &[], &mut out.hp[..len]);
     out
 }
 

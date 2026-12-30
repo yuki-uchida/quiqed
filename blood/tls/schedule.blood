@@ -60,19 +60,6 @@ pub fn expand_label(
     context: [u8],
     mut out: [u8],
 ) -> bool {
-    let keyed = quiqed.crypto.hmac.Hmac.new(alg, secret)
-    defer keyed.wipe()
-    expand_keyed(alg, keyed, label, context, mut out)
-}
-
-/// `expand_label` with the `Hmac` of the secret, for more than one label.
-priv fn expand_keyed(
-    alg: quiqed.crypto.hash.Alg,
-    keyed: quiqed.crypto.hmac.Hmac,
-    label: [u8],
-    context: [u8],
-    mut out: [u8],
-) -> bool {
     if label.is_empty() || label.len() > 249 || context.len() > 255 || out.len() > 0xffff {
         return false
     }
@@ -96,7 +83,7 @@ priv fn expand_keyed(
         info[at] = byte
         at += 1
     }
-    quiqed.crypto.hkdf.expand_keyed(alg, keyed, info[0..at], mut out)
+    quiqed.crypto.hkdf.expand(alg, secret, info[0..at], mut out)
 }
 
 /// The digest of those bytes, at most 64 of them.
@@ -123,24 +110,6 @@ priv fn expand_digest(
     quiqed.crypto.hash.Digest { bytes: out, len }
 }
 
-/// `expand_digest` for the labels of the client and of the server.
-priv fn pair(
-    alg: quiqed.crypto.hash.Alg,
-    secret: quiqed.crypto.hash.Digest,
-    client: [u8],
-    server: [u8],
-    context: [u8],
-) -> Secrets {
-    let keyed = quiqed.crypto.hmac.Hmac.new(alg, secret.as_slice())
-    defer keyed.wipe()
-    let len = alg.len()
-    let out = Secrets { client: .{ bytes: [0; 64], len }, server: .{ bytes: [0; 64], len } }
-    let done = expand_keyed(alg, keyed, client, context, mut out.client.bytes[0..len])
-        && expand_keyed(alg, keyed, server, context, mut out.server.bytes[0..len])
-    assert done
-    out
-}
-
 /// The secrets of the Initial level, from the first connection ID that the client sent to.
 pub fn initial(dcid: [u8]) -> Secrets {
     let salt: [u8; 20] = [
@@ -148,7 +117,10 @@ pub fn initial(dcid: [u8]) -> Secrets {
         0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
     ]
     let root = quiqed.crypto.hkdf.extract(.Sha256, salt, dcid)
-    pair(.Sha256, root, b"client in", b"server in", b"")
+    Secrets {
+        client: expand_digest(.Sha256, root, b"client in", b""),
+        server: expand_digest(.Sha256, root, b"server in", b""),
+    }
 }
 
 /// The secrets that the handshake goes through, one call for each level.
@@ -217,7 +189,10 @@ pub fn Schedule.wipe(mut s: Schedule) {
 /// to ServerHello. Call once, before `application`.
 pub fn Schedule.handshake(mut s: Schedule, shared: [u8], transcript: quiqed.crypto.hash.Digest) -> Secrets {
     s.advance(shared)
-    pair(s.alg, s.secret, b"c hs traffic", b"s hs traffic", transcript.as_slice())
+    Secrets {
+        client: expand_digest(s.alg, s.secret, b"c hs traffic", transcript.as_slice()),
+        server: expand_digest(s.alg, s.secret, b"s hs traffic", transcript.as_slice()),
+    }
 }
 
 /// The application secrets; `transcript` is the hash up to the server's Finished. The master
@@ -225,7 +200,11 @@ pub fn Schedule.handshake(mut s: Schedule, shared: [u8], transcript: quiqed.cryp
 pub fn Schedule.application(mut s: Schedule, transcript: quiqed.crypto.hash.Digest) -> Secrets {
     let zeros = [0u8; 64]
     s.advance(zeros[0..s.alg.len()])
-    pair(s.alg, s.secret, b"c ap traffic", b"s ap traffic", transcript.as_slice())
+    let secrets = Secrets {
+        client: expand_digest(s.alg, s.secret, b"c ap traffic", transcript.as_slice()),
+        server: expand_digest(s.alg, s.secret, b"s ap traffic", transcript.as_slice()),
+    }
+    secrets
 }
 
 /// The `verify_data` of Finished, from the handshake secret of the side that sends it.
@@ -263,11 +242,9 @@ pub fn keys(suite: Suite, secret: quiqed.crypto.hash.Digest) -> Keys {
     let alg = suite.hash()
     let len = suite.key_len()
     let out = Keys { key: [0; 32], iv: [0; 12], hp: [0; 32] }
-    let keyed = quiqed.crypto.hmac.Hmac.new(alg, secret.as_slice())
-    defer keyed.wipe()
-    let done = expand_keyed(alg, keyed, b"quic key", b"", mut out.key[0..len])
-        && expand_keyed(alg, keyed, b"quic iv", b"", mut out.iv)
-        && expand_keyed(alg, keyed, b"quic hp", b"", mut out.hp[0..len])
+    let done = expand_label(alg, secret.as_slice(), b"quic key", b"", mut out.key[0..len])
+        && expand_label(alg, secret.as_slice(), b"quic iv", b"", mut out.iv)
+        && expand_label(alg, secret.as_slice(), b"quic hp", b"", mut out.hp[0..len])
     assert done
     out
 }
