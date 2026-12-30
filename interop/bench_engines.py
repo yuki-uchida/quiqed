@@ -1,7 +1,6 @@
 """Edit-to-executable times of the ported QUIC modules in Rattle and Blood.
 
-The program is the trace of compare_engines.py: the whole engine, about 16800 lines of
-Rattle in 23 modules.
+The program is the trace of compare_engines.py: the whole engine.
 Every edit changes the behavior of nothing and the text of one function, so each
 build has to compile again and its trace still has to match. The traces are compared after
 the last build, a few at a time, so that they do not disturb the times.
