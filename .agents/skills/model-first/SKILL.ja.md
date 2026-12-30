@@ -20,16 +20,18 @@ description: 正しさが出来事の順番で決まる機能を、quiqedに足�
 1. **設計を書く。** いつも成り立つべきことと、最後には必ず起きるべきことを`docs/`に書く。どちらも、今あるコードではなくRFCから取る。コードを写したモデルは、コードの誤りを繰り返すだけになる。
 2. **Bloodでモデルを書く。** 場所は`blood/model/<name>_tests.blood`。短い例は[early_tests.blood](../../../blood/model/early_tests.blood)。
    - 省いたものと、それが誤りを隠しうるかを、先頭に書く。
-   - 小さく保つ。接続は1つか2つ、パケットは少しだけ。時刻は、実際の値ではなく期限の順番で表す。
+   - 小さく保つ。接続は1つか2つ、パケットは少しだけ。時刻は、実際の値ではなく期限の順番で表す。ただし、この例のように長さそのものが誤りうるときは、値で表す。
    - 悪いことが起きないことだけでなく、先へ進むことも確かめる。タイマーの誤りの多くは、接続を待たせたままにする。
-   - 性質ごとに誤りを1つわざと入れ、探索が見つけることを試験にする。どんな誤りでも破れない性質は、何も示していない。
-3. **探索が何も見つけなくなるまで、設計を直す。** 文書とモデルを一緒に変える。わざと残す穴は、[docs/verification.ja.md](../../../docs/verification.ja.md#モデル検査とシミュレーション)に書く。
+   - 性質ごとに誤りを1つわざと入れ、探索がその性質の名前を挙げることを試験にする。[mtu_tests.blood](../../../blood/model/mtu_tests.blood)の`caught`が例。どんな誤りでも破れない性質は、何も示していない。
+3. **探索が何も見つけなくなるまで、設計を直す。** 文書とモデルを一緒に変える。終わったら、モデル、その範囲、わざと残す穴を[docs/verification.ja.md](../../../docs/verification.ja.md#モデル検査とシミュレーション)に足す。
 4. **両方の版のコードを書く。** 移植してよいものと、仕様書から別々に書くものは、[計画](../../../docs/plan.ja.md#役割)のとおり。
 5. **コードをモデルと比べる。** モデルが正しくても、コードについては何も言えない。
    - Blood: `blood/model/<name>_conform_tests.blood`で、モデルの操作を実際のコードにも通し、1つごとに状態を比べる。[handshake_conform_tests.blood](../../../blood/model/handshake_conform_tests.blood)は`try_conform`で行っている。
-   - Rattle: 接続の処理なら、`interop/compare_engines.py`の接続で新しい手順が起きるようにし、Bloodと比べる。そこの`MISTAKES`に、わざと入れる誤りも足す。
-6. **AnTTでは、必要なものだけを証明する。** 破れるとセキュリティの穴かデータの欠落になり、しかも探索の範囲だけでは足りない性質に限る。1つもないことも多い。モデルを`proof/src/`に置き、`--mutate`もある`proof/check_<name>.py`でRattleのコードと比べ、両方の実行を`verify.py`に足す。
-7. **どこまで確かめたかを書く。** モデル、その範囲、例外を[docs/verification.ja.md](../../../docs/verification.ja.md)に足す。「証明した」と書くのは、手順6で証明したものだけ。
+   - Rattleの接続の処理: `rattle/engine/trace_connection.rt`か`trace_peer.rt`と、`blood/trace/`の同じファイルで、新しい手順が起きるようにする。`interop/compare_engines.py`が2つを比べる。その`MISTAKES`に、Bloodのコードに入れる誤りを足す。
+   - RattleのTLS: 両方の版が答える`spec/handshake.py`に問題を足す。
+   - Rattleのエンドポイント: `rattle/net_endpoint_check.rt`と`blood/net/endpoint_tests.blood`に同じ場面を足す。
+6. **AnTTでは、必要なものだけを証明する。** 破れるとセキュリティの穴かデータの欠落になり、しかも探索の範囲だけでは足りない性質に限る。1つもないことも多い。モデルを`proof/src/`に置き、`proof/src/Lib.antt`にも書く。`proof/check_<name>.py`でRattleのコードと比べ、そのスクリプトを、`--mutate`なしとありの2通りで`verify.py`に足す。
+7. **どこまで確かめたかを書く。** 手順5と6で確かめたことを[docs/verification.ja.md](../../../docs/verification.ja.md)に足す。「証明した」と書くのは、AnTTの証明か`rattle/proved/`の契約だけで、モデル検査で調べたものには使わない。
 
 手順1から3だけで、1つのPRにしてもよい。
 

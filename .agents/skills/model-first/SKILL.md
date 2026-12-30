@@ -20,16 +20,18 @@ A hole in the design is cheapest to fix before there is code in two languages. T
 1. **Write down the design.** Say in `docs/` what must always hold, and what must happen in the end. Take both from the RFC, not from code that is already there: a model of the code only repeats its mistakes.
 2. **Model it in Blood**, in `blood/model/<name>_tests.blood`. [early_tests.blood](../../../blood/model/early_tests.blood) is a short example.
    - Say at the top what is left out, and whether that could hide a mistake.
-   - Keep it small: one or two connections, few packets, and the order of deadlines instead of real times.
-   - Check that it gets on, not only that nothing bad happens. Most mistakes with timers leave a connection waiting forever.
-   - Plant one mistake for each property, and require that the search finds it. A property that no mistake breaks shows nothing.
-3. **Fix the design until the search finds nothing.** Change the document and the model together. If a hole stays on purpose, write it into [docs/verification.md](../../../docs/verification.md#model-checking-and-simulation).
+   - Keep it small: one or two connections, few packets, and the order of deadlines instead of real times, unless the lengths themselves can be wrong, as in the example.
+   - Check that it gets on, not only that nothing bad happens. Many mistakes with timers leave a connection waiting forever.
+   - Plant one mistake for each property, and require that the search reports that property, as `caught` in [mtu_tests.blood](../../../blood/model/mtu_tests.blood) does. A property that no mistake breaks shows nothing.
+3. **Fix the design until the search finds nothing.** Change the document and the model together. Then add the model, its bounds and every hole that stays on purpose to [docs/verification.md](../../../docs/verification.md#model-checking-and-simulation).
 4. **Write the code of both versions.** The [plan](../../../docs/plan.md#roles) says what may be ported and what is written twice from the specifications.
 5. **Compare the code with the model.** A model that is right says nothing about the code.
    - Blood: run the steps of the model through the real code in `blood/model/<name>_conform_tests.blood`, and compare the state after each one. [handshake_conform_tests.blood](../../../blood/model/handshake_conform_tests.blood) does it with `try_conform`.
-   - Rattle: for the connection engine, let the new procedure occur in the connections of `interop/compare_engines.py`, which compares it with Blood. Add a planted mistake to `MISTAKES` there.
-6. **Prove in AnTT only what needs it**: a property whose failure is a security hole or loses data, and for which the bounds of the search are not enough. Often there is none. Put the model into `proof/src/`, compare it with the Rattle code in a `proof/check_<name>.py` that also has `--mutate`, and add both runs to `verify.py`.
-7. **Say how far it goes.** Add the model, its bounds and its exceptions to [docs/verification.md](../../../docs/verification.md), and write "proved" only for what step 6 proved.
+   - Rattle, connection engine: let the new procedure occur in `rattle/engine/trace_connection.rt` or `trace_peer.rt` and in the same file of `blood/trace/`. `interop/compare_engines.py` compares the two. Add a mistake in the Blood code to its `MISTAKES`.
+   - Rattle, TLS: add questions to `spec/handshake.py`, which both versions answer.
+   - Rattle, endpoint: add the same case to `rattle/net_endpoint_check.rt` and `blood/net/endpoint_tests.blood`.
+6. **Prove in AnTT only what needs it**: a property whose failure is a security hole or loses data, and for which the bounds of the search are not enough. Often there is none. Put the model into `proof/src/` and list it in `proof/src/Lib.antt`. Compare it with the Rattle code in a `proof/check_<name>.py`, and add that script to `verify.py`, once without and once with `--mutate`.
+7. **Say how far it goes.** Add what steps 5 and 6 checked to [docs/verification.md](../../../docs/verification.md). Write "proved" only for a proof in AnTT or a contract in `rattle/proved/`, not for what the model checker searched.
 
 Steps 1 to 3 can be a PR of their own.
 
