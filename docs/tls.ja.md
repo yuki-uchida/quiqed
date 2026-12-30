@@ -84,6 +84,7 @@ impl Protection {
     pub fn discard(&mut self, level: Level);
     pub fn key_phase(&self) -> bool;
     pub fn update_keys(&mut self);
+    pub fn forget_path(&mut self, path: u32);
     pub fn seal(&mut self, level: Level, path: Option<u32>, pn: u64, pn_offset: usize, packet: &mut Vec<u8>) -> bool;
     pub fn open(&mut self, level: Level, path: Option<u32>, largest: Option<u64>, pn_offset: usize, packet: &mut [u8]) -> Option<Opened>;
 }
@@ -126,7 +127,7 @@ impl<R: Random> Tls<R> {                                        // Cryptoを実�
 - `HelloRetryRequest`が選んだスイートのハッシュが違えば、2つ目の`ClientHello`から`pre_shared_key`を外す。同じなら残し、時間は変えず、binderだけ計算し直す（4.1.2）。頼まれたcookieは`pre_shared_key`の前に置く。
 - `ServerHello`の`pre_shared_key`は、差し出していなければ`unsupported_extension`、2バイトでなければ`decode_error`、番号が0でないか、スイートのハッシュが`suite`と違えば`illegal_parameter`。`key_share`はこのときも要る。番号が正しくて`key_share`がなければ`illegal_parameter`（4.2.11）。
 - 再開したら、`EncryptedExtensions`の次は`Finished`だけ。`CertificateRequest`も`Certificate`も`unexpected_message`（4.3.2）。
-- チケットが届くたびに`Session`を作る。`chain`はこの接続で確かめたもの、再開した接続なら差し出したものを引き継ぐ。`lifetime`が0か、チケットが16 KiBを超えるなら作らない（長さの欄は16ビットで、`ClientHello`は64 KiBまでのため）。読まれないまま4つを超えたら、古いものから捨てる。
+- 届いたチケットのうち、最初の32個から`Session`を1つずつ作る。`Session`はそれぞれ証明書の写しを持つので、サーバーが何を送っても作業が限りなく増えないようにするため。それより後のチケットは、読んで形を確かめてから捨てる。`chain`はこの接続で確かめたもの、再開した接続なら差し出したものを引き継ぐ。`lifetime`が0か、チケットが16 KiBを超えるなら作らず、数にも入れない（長さの欄は16ビットで、`ClientHello`は64 KiBまでのため）。読まれないまま4つを超えたら、古いものから捨てる。
 - `Session`は、接続が終わる前（`Drained`より前）に取り出す。それより後に残っていることは約束しない。Bloodは`Drained`のときに上書きして捨てる。
 - 同じ`Session`は1度しか使わないほうがよい。見ている人に、同じ相手だと分かるため（C.4）。守るのは利用者。
 
@@ -166,7 +167,7 @@ nonce  = HKDF-Expand-Label(secret, "ticket iv", "", 12)
 - メッセージは64 KiBまで。長さはヘッダーで分かるので、超えるものは貯める前に断る。普通の証明書の列は16 KiBに収まる。
 - `HelloRetryRequest`のcookieは、それを返す2つ目の`ClientHello`が64 KiBに収まるものはすべて返し、収まらないものは`illegal_parameter`で断る。
 - 暗号スイートは、クライアントが並べた順で、サーバーも使えるものを選ぶ。どれが速いかは、AESの命令を持たないかもしれないクライアントのほうが知っている。rustlsとOpenSSLの既定も同じ。こちらのクライアントはChaCha20を先に並べる。CPUのAESの命令を使わないので、1,200バイトのパケットを暗号化する時間が、AES-128-GCMの約4割で済む。
-- サーバーは、相手も使えるなら、鍵が送られてきていなくても`X25519MLKEM768`を選び、`HelloRetryRequest`で頼む。量子コンピューターに備える価値が1往復より大きいため。ほかの鍵交換は、送られてきたものを優先する。接続が状態を持っているので、cookieは付けない。
+- サーバーは、相手も使えるなら、鍵が送られてきていなくても`X25519MLKEM768`を選び、`HelloRetryRequest`で頼む。量子コンピューターに備える価値が1往復より大きいため。ほかの鍵交換は、送られてきたものを優先する。接続が状態を持っているので、cookieは付けない。最初の`ClientHello`については、メッセージそのものではなく、2つ目でも同じでなければならない部分のSHA-256だけを持つ。
 - ハンドシェイクが失敗した後も、すでにあるパケットの鍵は使える。`CONNECTION_CLOSE`を送るため。
 - サーバーの証明書と秘密鍵が対になっているかは、ここでは確かめない。違っていれば、クライアントが`decrypt_error`で断る。
 - TLSの`KeyUpdate`を受け取ったら`unexpected_message`。鍵の更新はQUICの仕組みで行う。

@@ -27,8 +27,8 @@ pub struct Server {
     params: Vec<u8>
     pub state: State
     transcript: quiqed.tls.messages.Transcript
-    /// The first ClientHello and the group asked for, between a HelloRetryRequest and the second.
-    first: Option<quiqed.tls.messages.ClientHello>
+    /// What the first ClientHello said, see `kept`, and the group asked for, after a HelloRetryRequest.
+    first: Option<quiqed.crypto.hash.Digest>
     asked: u16
     /// The verify_data that the client's Finished must hold.
     expected: quiqed.crypto.hash.Digest
@@ -388,9 +388,9 @@ priv fn Server.choose(s: Server, offer: Offer) -> Option<u16> {
     .None
 }
 
-// What has to stay the same between the two ClientHellos (RFC 8446, 4.1.2). We send no cookie,
-// so a second one that has one is changed, too.
-priv fn kept(h: quiqed.tls.messages.ClientHello) -> Vec<u8> {
+// The hash of what has to stay the same between the two ClientHellos (RFC 8446, 4.1.2), so that the
+// first one need not stay in memory. We send no cookie, so a second one that has one is changed, too.
+priv fn kept(h: quiqed.tls.messages.ClientHello) -> quiqed.crypto.hash.Digest {
     let copy = quiqed.tls.messages.ClientHello {
         version: h.version,
         random: h.random,
@@ -405,7 +405,7 @@ priv fn kept(h: quiqed.tls.messages.ClientHello) -> Vec<u8> {
             copy.extensions.push(quiqed.tls.messages.Extension { kind: e.kind, data: e.data.clone() })
         }
     }
-    quiqed.tls.messages.encode_client_hello(copy)
+    quiqed.crypto.hash.digest(.Sha256, quiqed.tls.messages.encode_client_hello(copy))
 }
 
 priv fn Server.client_hello<R: quiqed.tls.signature.Random>(
@@ -422,7 +422,7 @@ priv fn Server.client_hello<R: quiqed.tls.signature.Random>(
     let group: u16 = 0
     if s.first is .Some(first) {
         // Only the share of the group asked for, and no early data any more.
-        if kept(first) != kept(h) || quiqed.tls.messages.find(h.extensions, quiqed.tls.messages.EARLY_DATA).is_some()
+        if first.as_slice() != kept(h).as_slice() || quiqed.tls.messages.find(h.extensions, quiqed.tls.messages.EARLY_DATA).is_some()
             || offer.shares.len() != 1 || offer.shares[0].group != s.asked {
             refuse(quiqed.tls.messages.ILLEGAL_PARAMETER)?
         }
@@ -448,7 +448,7 @@ priv fn Server.client_hello<R: quiqed.tls.signature.Random>(
             .None,
         )
         s.transcript.add(retry)
-        s.first = .Some(move h)
+        s.first = .Some(kept(h))
         s.asked = group
         s.state = .SecondClientHello
         out.push(.Send(.Initial, retry))

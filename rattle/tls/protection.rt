@@ -7,6 +7,7 @@ use crate::crypto::gcm::AesGcm;
 use crate::crypto::hash::Alg;
 use crate::engine::crypto::{Level, Opened, Side};
 use crate::engine::packet::{decode_pn, read_truncated_pn, MAX_PACKET_NUMBER};
+use crate::engine::ranges::RangeSet;
 
 const TAG_LEN: usize = 16;
 const SAMPLE_LEN: usize = 16;
@@ -249,6 +250,8 @@ struct Update {
     previous: Option<PacketKey>,
     /// For each path, the lowest packet number that the current receive key opened.
     lowest: Vec<(u32, u64)>,
+    /// Whether the current receive key opened any, also on a path that is forgotten.
+    heard: bool,
 }
 
 impl Update {
@@ -257,6 +260,7 @@ impl Update {
     }
 
     fn opened(&mut self, path: u32, pn: u64) {
+        self.heard = true;
         match self.lowest.iter_mut().find(|entry| entry.0 == path) {
             Some(entry) => entry.1 = entry.1.min(pn),
             None => self.lowest.push((path, pn)),
@@ -282,6 +286,8 @@ pub struct Protection {
     phase: bool,
     /// For each level and path, the lowest packet number that may still be sealed.
     unused: Vec<(Level, u32, u64)>,
+    /// The IDs of forgotten paths. A gap between two ranges is of paths that are still there, so there are few.
+    closed: RangeSet,
     /// A copy of a packet that two keys may have to try.
     copy: Vec<u8>,
 }
@@ -295,6 +301,7 @@ impl Protection {
             update: None,
             phase: false,
             unused: Vec::new(),
+            closed: RangeSet::new(),
             copy: Vec::new(),
         };
         out.install(Level::Initial, Suite::Aes128GcmSha256, &initial(dcid));
@@ -315,7 +322,7 @@ impl Protection {
                 Some(keys) => {
                     match (NextKey::after(suite, &keys.send_secret), NextKey::after(suite, &keys.receive_secret)) {
                         (Some(send), Some(receive)) => {
-                            Some(Box::new(Update { send, receive, previous: None, lowest: Vec::new() }))
+                            Some(Box::new(Update { send, receive, previous: None, lowest: Vec::new(), heard: false }))
                         }
                         _ => None,
                     }
@@ -363,12 +370,22 @@ impl Protection {
         keys.receive_secret = receive.secret;
         update.previous = Some(std::mem::replace(&mut keys.receive.packet, receive.key));
         update.lowest.clear();
+        update.heard = false;
         keys.sealed = 0;
         self.phase = !self.phase;
     }
 
+    /// See `Crypto::forget_path`.
+    pub fn forget_path(&mut self, path: u32) {
+        self.closed.insert(path as u64, path as u64 + 1);
+        self.unused.retain(|entry| entry.0 != Level::OneRtt || entry.1 != path);
+        if let Some(update) = &mut self.update {
+            update.lowest.retain(|entry| entry.0 != path);
+        }
+    }
+
     /// False, and the packet as it was, without keys, for a packet number that the path used
-    /// already, past the limit of the key, and for a packet too short for the sample.
+    /// already, on a path that is forgotten, past the limit of the key, and for a packet too short for the sample.
     pub fn seal(&mut self, level: Level, path: Option<u32>, pn: u64, pn_offset: usize, packet: &mut Vec<u8>) -> bool {
         // Early data goes one way: both sides have the same key for it.
         if path.is_some() && level != Level::OneRtt || level == Level::ZeroRtt && self.side == Side::Server {
@@ -382,10 +399,12 @@ impl Protection {
             return false;
         }
         let used = self.unused.iter().position(|entry| entry.0 == level && entry.1 == path);
-        if let Some(at) = used {
-            if pn < self.unused[at].2 {
-                return false;
-            }
+        let refused = match used {
+            Some(at) => pn < self.unused[at].2,
+            None => level == Level::OneRtt && self.closed.contains(path as u64),
+        };
+        if refused {
+            return false;
         }
         if !keys.send.seal(path, pn, pn_offset, packet) {
             return false;
@@ -396,6 +415,11 @@ impl Protection {
             None => self.unused.push((level, path, pn + 1)),
         }
         true
+    }
+
+    /// For a test: how many entries there are about paths.
+    pub fn held(&self) -> usize {
+        self.unused.len() + self.closed.len() + self.update.as_ref().map_or(0, |update| update.lowest.len())
     }
 
     /// For a test of the limit, which would take millions of packets to reach.
@@ -441,7 +465,7 @@ impl Protection {
         // back to old keys must not go unnoticed.
         let late = update.previous.is_some() && update.lowest(path).map_or(true, |lowest| pn < lowest);
         // The peer may not update again before it has sent with the current generation.
-        let newer = (update.previous.is_none() || !update.lowest.is_empty()) && largest.map_or(true, |l| pn > l);
+        let newer = (update.previous.is_none() || update.heard) && largest.map_or(true, |l| pn > l);
         let next = &update.receive.key;
         let (likely, other) = match &update.previous {
             Some(previous) if late => (previous, Some(next)),

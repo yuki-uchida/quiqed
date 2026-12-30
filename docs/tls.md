@@ -84,6 +84,7 @@ impl Protection {
     pub fn discard(&mut self, level: Level);
     pub fn key_phase(&self) -> bool;
     pub fn update_keys(&mut self);
+    pub fn forget_path(&mut self, path: u32);
     pub fn seal(&mut self, level: Level, path: Option<u32>, pn: u64, pn_offset: usize, packet: &mut Vec<u8>) -> bool;
     pub fn open(&mut self, level: Level, path: Option<u32>, largest: Option<u64>, pn_offset: usize, packet: &mut [u8]) -> Option<Opened>;
 }
@@ -126,7 +127,7 @@ From the second connection on, both sides can authenticate each other with a key
 - If the suite that a `HelloRetryRequest` chose has another hash, `pre_shared_key` is left out of the second `ClientHello`. If the hash is the same, it stays, the age is not changed, and only the binder is computed again (4.1.2). A cookie that was asked for goes before `pre_shared_key`.
 - For `pre_shared_key` in `ServerHello`: `unsupported_extension` if it was not offered, `decode_error` if it is not 2 bytes, and `illegal_parameter` if the number is not 0 or the hash of the suite differs from that of `suite`. `key_share` is needed here too. If the number is right and `key_share` is missing, it is `illegal_parameter` (4.2.11).
 - After a resumption only `Finished` may follow `EncryptedExtensions`. Both `CertificateRequest` and `Certificate` are `unexpected_message` (4.3.2).
-- It makes a `Session` of every ticket that comes. `chain` is the one verified in this connection or, in a resumed connection, taken over from the session that was offered. None is made if `lifetime` is 0 or the ticket is over 16 KiB (its length field has 16 bits, and a `ClientHello` has at most 64 KiB). When more than 4 wait to be read, the oldest are dropped.
+- It makes a `Session` of each of the first 32 tickets that come. Each `Session` has a copy of the certificates, and the limit keeps that work bounded whatever the server sends. Later tickets are read, checked for their form and dropped. `chain` is the one verified in this connection or, in a resumed connection, taken over from the session that was offered. None is made, and none counted, if `lifetime` is 0 or the ticket is over 16 KiB (its length field has 16 bits, and a `ClientHello` has at most 64 KiB). When more than 4 wait to be read, the oldest are dropped.
 - Take a `Session` out before the connection ends (before `Drained`). It is not promised to be there afterwards. Blood overwrites and drops them at `Drained`.
 - The same `Session` should be used only once, because an observer can otherwise tell that it is the same client (C.4). Keeping to this is up to the application.
 
@@ -166,7 +167,7 @@ content = 1 (version of the form, 1 byte) || number of the suite (2) || time it 
 - A message has at most 64 KiB. The header tells the length, so a longer one is refused before it is collected. An ordinary certificate chain fits in 16 KiB.
 - The cookie of a `HelloRetryRequest` is always returned if the second `ClientHello` that carries it fits in 64 KiB. If it does not fit, it is refused with `illegal_parameter`.
 - The cipher suite is the first in the client's order that the server can use too. Which one is fast is better known to the client, which may be the side without AES instructions. rustls and OpenSSL do the same by default. Our client lists ChaCha20 first. Our AES does not use the AES instructions of the CPU, so encrypting a packet of 1,200 bytes with ChaCha20 takes about 40% of the time of AES-128-GCM.
-- If the peer can use `X25519MLKEM768`, the server chooses it even when no share for it was sent, and asks for one with a `HelloRetryRequest`. Being ready for quantum computers is worth more than one round trip. Among the other key exchanges, one whose share was sent is preferred. The connection keeps the state, so there is no cookie.
+- If the peer can use `X25519MLKEM768`, the server chooses it even when no share for it was sent, and asks for one with a `HelloRetryRequest`. Being ready for quantum computers is worth more than one round trip. Among the other key exchanges, one whose share was sent is preferred. The connection keeps the state, so there is no cookie. Of the first `ClientHello` that is a SHA-256 of what the second one has to repeat, not the message.
 - The packet keys that are already there stay usable after the handshake has failed, so that `CONNECTION_CLOSE` can be sent.
 - Whether the server's certificate and private key belong together is not checked here. If they do not, the client refuses with `decrypt_error`.
 - A TLS `KeyUpdate` is `unexpected_message`. Keys are updated the way QUIC does it.
