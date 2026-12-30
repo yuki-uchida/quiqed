@@ -182,7 +182,7 @@ MISTAKES = [
     ("CUBIC never grows as fast as Reno", "engine/cubic.blood", "{ FRIENDLY } else { RENO }", "{ FRIENDLY } else { FRIENDLY }"),
     ("CUBIC counts silent time", "engine/congestion.blood", "        cubic.wake(now)\n", ""),
     ("CUBIC counts time with little to send", "engine/cubic.blood", "        c.wake(now)\n", ""),
-    ("CUBIC stands still at a repeated ACK", "engine/congestion.blood",
+    ("An ACK without a new sample still counts", "engine/congestion.blood",
      "let .Some(newest) = cc.rate.newest else { return }",
      "let newest: (quiqed.engine.rate.Stamp, u64) = "
      "if cc.rate.newest is .Some(known) { known } else { (quiqed.engine.rate.Stamp.default(), 0) }"),

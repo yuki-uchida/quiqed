@@ -332,7 +332,6 @@ Where the drafts leave a choice, or do not work as written:
 - A search also starts after as many rounds as datagrams are in flight, as NewReno would have grown by then. At least 4 count, or a very short path would do nothing but search.
 - What is in flight counts as having reached the limit when no whole datagram fits below it any more, before the ACK is taken off. Otherwise it never reaches it.
 - The rate never falls below one datagram per round trip, and a search without a measurement does not push out the highest rate. A path could otherwise stop for good.
-- In the drafts, a low rate does not count while the application or the peer's receive window limits what is sent. Here it still counts if more was in flight than the path holds. Otherwise, with a receive window a little larger than that, Startup never ends and keeps the buffer of the path filled.
 - Version 3's draft ends Startup by loss only while fast recovery goes on. Here recovery ends with the same ACK as the round of the losses, so that round alone counts.
 - Version 2's draft never says when the packets of a search have all been answered (`ACKS_PROBE_STOPPING` has no end), and forgets `bw_probe_samples` only after too much loss. Both versions follow version 3: the first round after the search ends it.
 - The draft of version 2 has a limit `bw_hi` that never gets a value, so that `inflight_hi` could never rise. It is left out, as in version 3.
@@ -342,7 +341,7 @@ What follows from the rules of the drafts:
 - Only in Startup and during a search does BBR wait until more than 2% are lost. At other times a single lost packet lowers the rate and the window for a while, to what arrived in that round and by at most 30%. The next search lifts that again.
 - On a path that holds fewer than 50 datagrams, one lost packet is already more than 2%, so random losses slow BBR down more there.
 - On a very short path, version 2 can stay in its search until the next time that it looks for a lower round trip, up to 5 seconds. The search ends only with more than 6 datagrams in flight, the smallest window and 2 more, and the window there is hardly larger.
-- Low rates do not count while the application limits what is sent and no more is in flight than the path held at the highest rate. An application that sends more in DATAGRAM frames than the path carries, but less than the path once carried, can therefore keep losing much of it if the buffer of the path is small: BBR goes on believing the old rate.
+- Low rates do not count while the application limits what is sent. An application that sends more in DATAGRAM frames than the path carries, but less than the path once carried, therefore keeps losing much of it: BBR goes on believing the old rate.
 
 ## Cryptography
 
