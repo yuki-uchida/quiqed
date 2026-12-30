@@ -45,7 +45,7 @@ description: quiqedのRattle版とBlood版の速さを、Quinnなどほかのラ
 - 証明つきのモジュール（`rattle/proved/`）は、証明が通る形でだけ変える。`python rattle/prove.py`。
 - 2つの版の動きをそろえる。`python interop/compare_engines.py`が1行でも違えば、どちらかが誤り。
 
-検査は`python verify.py`。暗号を変えたら`python spec/check.py rattle blood`、経路や再送を変えたら`python rattle/path_times.py`も見る。
+検査は`python verify.py`。暗号を変えたら`python spec/check.py rattle blood`、経路や再送を変えたら`python rattle/path_times.py`、輻輳制御や送る間隔を変えたら`python bench/congestion.py`も見る。
 
 ## ほかのライブラリの版を追う
 
