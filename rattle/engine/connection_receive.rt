@@ -538,8 +538,7 @@ impl<C: Crypto> Connection<C> {
         match frame {
             PathFrame::Ack { path, ack } => {
                 if self.paths.contains_key(path) {
-                    let ranges = ack_ranges(ack)?;
-                    return self.on_ack(SpaceId::Path(*path), ack, &ranges, now);
+                    return self.on_ack(SpaceId::Path(*path), ack, now);
                 }
                 // RFC 9000 section 13.1: nothing was ever sent on a path that has not been used.
                 if self.pending.contains_key(path) || *path > self.prepared {
@@ -683,7 +682,6 @@ impl<C: Crypto> Connection<C> {
             // The caller, which knows the route, records the challenge.
             Frame::Padding | Frame::Ping | Frame::PathChallenge(_) => Ok(()),
             Frame::Ack(ack) => {
-                let ranges = ack_ranges(ack)?;
                 let mut target = space;
                 if one_rtt && self.multipath {
                     // draft-21 section 2.3
@@ -692,7 +690,7 @@ impl<C: Crypto> Connection<C> {
                         return Ok(());
                     }
                 }
-                self.on_ack(target, ack, &ranges, now)
+                self.on_ack(target, ack, now)
             }
             Frame::Crypto { offset, data } => {
                 let len = data.len() as u64;
@@ -860,13 +858,13 @@ impl<C: Crypto> Connection<C> {
             }
         }
     }
-    fn on_ack(
-        &mut self,
-        space: SpaceId,
-        ack: &frames::Ack<'_>,
-        ranges: &RangeSet,
-        now: u64,
-    ) -> Result<(), u64> {
+    fn on_ack(&mut self, space: SpaceId, ack: &frames::Ack<'_>, now: u64) -> Result<(), u64> {
+        // RFC 9000 section 13.1: a number never sent. Refused before anything is built from the ranges.
+        let next = self.space_mut(space).ok_or(PROTOCOL_VIOLATION)?.sent.next_pn();
+        if next.map_or(false, |next| ack.largest >= next) {
+            return Err(PROTOCOL_VIOLATION);
+        }
+        let ranges = ack_ranges(ack)?;
         // RFC 9001 section 4.6.2: the server cannot have read what it refused.
         if space == SpaceId::Path(0) && ranges.get(0).map_or(false, |(first, _)| first < self.refused_before) {
             return Err(PROTOCOL_VIOLATION);
@@ -875,7 +873,7 @@ impl<C: Crypto> Connection<C> {
             .space_mut(space)
             .ok_or(PROTOCOL_VIOLATION)?
             .sent
-            .ack(ranges)
+            .ack(&ranges)
             .map_err(|_| PROTOCOL_VIOLATION)?;
         let any_eliciting = acked.iter().any(|pkt| pkt.eliciting);
         // A path stays suspect after a late answer to what was sent before, and keeps its probes.
@@ -1366,16 +1364,22 @@ fn keeps_limits(old: &Params, new: &Params) -> bool {
 }
 
 fn ack_ranges(ack: &frames::Ack<'_>) -> Result<RangeSet, u64> {
-    let mut ranges = RangeSet::new();
+    let mut found = Vec::new();
     let mut iter = ack.ranges();
     while let Some(r) = iter.next() {
         if r.smallest > r.largest {
             return Err(FRAME_ENCODING_ERROR);
         }
-        ranges.insert(r.smallest, r.largest + 1);
+        found.push(r);
     }
     if iter.remaining() != 0 {
         return Err(FRAME_ENCODING_ERROR);
+    }
+    // The frame starts with the highest range. From the lowest one on, each goes to the end of the set
+    // and moves no other.
+    let mut ranges = RangeSet::new();
+    while let Some(r) = found.pop() {
+        ranges.insert(r.smallest, r.largest + 1);
     }
     Ok(ranges)
 }
