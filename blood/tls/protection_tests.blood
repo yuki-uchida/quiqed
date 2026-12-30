@@ -377,6 +377,42 @@ test "a packet number that the keys of its phase cannot have is refused" {
     assert opened.stale && opened.pn == 7 && b.key_phase()
 }
 
+test "a path that is forgotten leaves nothing behind, and nothing is sealed on it again" {
+    let client = end_of(.Client, .Aes128GcmSha256)
+    let server = end_of(.Server, .Aes128GcmSha256)
+    assert opens(mut server, 0, .None, wire(mut client, 0, 0))
+    for path in 1u32..101 {
+        assert opens(mut server, path, .None, wire(mut client, path, 0))
+        assert opens(mut client, path, .None, wire(mut server, path, 0))
+        client.forget_path(path)
+        server.forget_path(path)
+        assert client.one_rtt_sent.len() == 1 && client.seen.is_empty() && client.closed.len() == 1
+        assert server.one_rtt_sent.is_empty() && server.seen.len() == 1 && server.closed.len() == 1
+        for pn in 0u64..2 {
+            let again = plain(false, pn, 20)
+            assert !client.seal(.OneRtt, .Some(path), pn, CID_END, mut again)
+        }
+    }
+    // Neither is the number of the path that stays, nor any after an update.
+    client.update_keys()
+    let zero = plain(true, 0, 20)
+    assert !client.seal(.OneRtt, .Some(0), 0, CID_END, mut zero)
+    let other = plain(true, 7, 20)
+    assert !client.seal(.OneRtt, .Some(50), 7, CID_END, mut other)
+    let _ = wire(mut client, 0, 1)
+}
+
+test "an update is taken when the packet of the current keys came on a path that is forgotten" {
+    let client = end_of(.Client, .Aes128GcmSha256)
+    let server = end_of(.Server, .Aes128GcmSha256)
+    client.update_keys()
+    assert opens(mut server, 1, .None, wire(mut client, 1, 0))
+    client.forget_path(1)
+    server.forget_path(1)
+    client.update_keys()
+    assert opens(mut server, 0, .None, wire(mut client, 0, 0))
+}
+
 test "sealing and opening allocate nothing once the paths are known" {
     let a = end_of(.Client, .Aes128GcmSha256)
     let b = end_of(.Server, .Aes128GcmSha256)
