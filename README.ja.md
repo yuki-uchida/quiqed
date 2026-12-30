@@ -66,6 +66,8 @@ Bloodの接続の処理はRattle版を移植したものなので、そこでは
 
 1台のWindowsのPCの中で測った値で、本物の回線での速さではありません。使う暗号も違います。RattleとBloodの版はChaCha20-Poly1305、ほかの3つはCPUの命令を使うAES-GCMです。「小さな要求」では、すべてのストリームを1本の接続で開きます。RattleとBloodの版は1つのスレッドで処理し、ほかの3つのプログラムは、よくある使い方に合わせて、ストリームごとにTokioのタスクを作ります。この使い方の違いも、数字に含まれています。
 
+**Macでは様子が違います。** 小さな要求では、RattleとBloodの版はMacでもQuinnのおよそ5倍以上です。しかし、大きな転送ではQuinnより1割ほど遅く、新しい接続ではQuinnの半分に届きません。2つのOSの結果と、違いの理由は[bench/README.ja.md](bench/README.ja.md#windowsとmacos)にあります。
+
 ![Quinnにくらべた速さの移り変わりと、行った変更の一覧](bench/log-history.ja.svg)
 
 ### ほかのライブラリの、版ごとの速さ
@@ -99,11 +101,11 @@ AppleシリコンのMac、Xcodeのコマンドラインツール、Python 3.10�
 .tools/python/bin/python verify.py                                     # すべての検査。約2分
 ```
 
-RattleのコンパイラにはまだmacOS版がないので、MacではRattle版をrustcでビルドします（[`rattle/rustc.py`](rattle/rustc.py)）。Windowsを呼ぶファイルは、`rattle/for_macos/`のものに差し替えます。Macでは次の4つができません。
+RattleのコンパイラにはまだmacOS版がないので、MacではRattle版をrustcでビルドします（[`rattle/rustc.py`](rattle/rustc.py)）。Windowsを呼ぶファイルは、`rattle/for_macos/`のものに差し替えます。Macには次の4つの制限があります。
 
 - 契約の証明はしません。
 - macOSには複数のデータグラムをまとめて送る公開の呼び出しがないので、1つずつ送ります。
-- `bench/`の測定は動きません。
+- `bench/bench.py`はWindowsと同じように測り、記録を別に持ちます。`bench/hotspots.py`は動きません。
 - noqのクライアントで複数経路を使う試験は、`127.0.0.2`と`127.0.0.3`がなければ飛ばします（`sudo ifconfig lo0 alias 127.0.0.2`で足せます。もう1つも同じ）。
 
 ### プログラムから使う
