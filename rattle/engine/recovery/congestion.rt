@@ -2,6 +2,7 @@
 // Congestion control of one path: how many bytes may be in flight. What every algorithm needs is here, what it
 // does with that is its own (docs/design.md). Times are microseconds.
 use super::rate::{Rate, Stamp};
+use super::scream::{limit, pace, Scream};
 use super::{Rtt, Sent};
 
 const INITIAL_WINDOW_FLOOR: u64 = 14_720;
@@ -10,14 +11,17 @@ const INITIAL_WINDOW_FLOOR: u64 = 14_720;
 pub enum Algorithm {
     // RFC 9002 section 7.
     NewReno,
+    // draft-ietf-ccwg-rfc8298bis-screamv2-03.
+    Scream,
 }
 
 impl Algorithm {
-    pub const ALL: &'static [Algorithm] = &[Algorithm::NewReno];
+    pub const ALL: &'static [Algorithm] = &[Algorithm::NewReno, Algorithm::Scream];
 
     pub fn name(&self) -> &'static str {
         match self {
             Algorithm::NewReno => "newreno",
+            Algorithm::Scream => "scream",
         }
     }
 
@@ -28,9 +32,10 @@ impl Algorithm {
 
 // What an algorithm keeps for itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Control {
+pub enum Control {
     // Bytes acknowledged that have not yet widened the window.
     NewReno { credit: u64 },
+    Scream(Scream),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,7 +49,7 @@ pub struct Congestion {
     pub delivery_rate: u64,
     recovery_start: Option<u64>,
     rate: Rate,
-    control: Control,
+    pub control: Control,
 }
 
 impl Congestion {
@@ -60,6 +65,7 @@ impl Congestion {
             rate: Rate::new(),
             control: match algorithm {
                 Algorithm::NewReno => Control::NewReno { credit: 0 },
+                Algorithm::Scream => Control::Scream(Scream::new()),
             },
         }
     }
@@ -75,6 +81,10 @@ impl Congestion {
     pub fn on_acked<T>(&mut self, packet: &Sent<T>, limited: bool) {
         self.in_flight = self.in_flight.saturating_sub(packet.bytes);
         self.rate.on_acked(packet.bytes, packet.time, packet.stamp);
+        // Looks at all packets of an ACK together.
+        if let Control::Scream(_) = &self.control {
+            return;
+        }
         if !limited || self.recovers(packet.time) {
             return;
         }
@@ -90,6 +100,7 @@ impl Congestion {
                     self.window = self.window.saturating_add(self.mtu);
                 }
             }
+            Control::Scream(_) => {}
         }
     }
 
@@ -97,6 +108,14 @@ impl Congestion {
     pub fn on_ack(&mut self, now: u64, rtt: &Rtt) {
         if let Some(sample) = self.rate.sample(now, rtt.min) {
             self.delivery_rate = sample.rate();
+        }
+        if let Control::Scream(scream) = &mut self.control {
+            let settled = self.rate.delivered.saturating_add(self.rate.lost);
+            let window = scream.on_ack(self.window, self.mtu, self.in_flight, settled, now, rtt);
+            if window < self.window {
+                self.threshold = Some(window);
+            }
+            self.window = window;
         }
     }
 
@@ -115,6 +134,7 @@ impl Congestion {
                 *credit = 0;
                 self.window / 2
             }
+            Control::Scream(scream) => scream.on_loss(self.window, self.mtu, now),
         };
         self.threshold = Some(reduced);
         self.window = reduced.max(least_window(self.mtu));
@@ -129,6 +149,7 @@ impl Congestion {
         self.recovery_start = None;
         match &mut self.control {
             Control::NewReno { credit } => *credit = 0,
+            Control::Scream(scream) => scream.on_persistent(),
         }
     }
 
@@ -142,7 +163,19 @@ impl Congestion {
     }
 
     pub fn available(&self) -> u64 {
-        self.window.saturating_sub(self.in_flight)
+        let most = match &self.control {
+            Control::Scream(_) => limit(self.window),
+            _ => self.window,
+        };
+        most.saturating_sub(self.in_flight)
+    }
+
+    // The window that the pacer spreads over a round trip.
+    pub fn pace(&self, rtt: u64) -> u64 {
+        match &self.control {
+            Control::Scream(_) => pace(self.window, rtt),
+            _ => self.window,
+        }
     }
 
     pub fn slow_start(&self) -> bool {

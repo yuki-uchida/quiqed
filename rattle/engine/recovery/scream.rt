@@ -1,0 +1,229 @@
+#![dialect(Rust)]
+// SCReAM version 2, draft-ietf-ccwg-rfc8298bis-screamv2-03, without the control of the media rate: a window that
+// gives way before the queue of the path gets long. What the names of the draft are here, and what is left out,
+// is in docs/design.md. Times are microseconds, fractions are parts of ONE.
+use super::Rtt;
+
+const ONE: u64 = 1 << 20;
+
+// QDELAY_TARGET_LO, VIRTUAL_RTT and MIN_REF_WND.
+const TARGET: u64 = 60_000;
+const VIRTUAL_RTT: u64 = 25_000;
+const LEAST_WINDOW: u64 = 3_000;
+// POST_CONGESTION_DELAY_RTTS and REF_WND_I_UPDATE_MAX_HOLD_RTTS.
+const CAUTIOUS_RTTS: u64 = 100;
+const PEAK_RTTS: u64 = 50;
+// REF_WND_OVERHEAD_MAX.
+const OVERHEAD: u64 = 3;
+// RATE_PACE_MIN with its headroom, in bytes per second, of which the pacer adds a quarter itself.
+const LEAST_PACE: u64 = 7_500;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scream {
+    // The lowest RTT, from which the queue delay counts.
+    pub base: Option<u64>,
+    // The averaged queue delay, and what it was before it last changed.
+    pub delay: u64,
+    pub delay_before: u64,
+    averaged_at: Option<u64>,
+    // The round trip under way: its lowest queue delay and most bytes in flight, and those of the one before.
+    round_at: Option<u64>,
+    round_delay: u64,
+    in_flight: u64,
+    in_flight_before: u64,
+    // 256 times the average of the lowest queue delay of each round trip.
+    pub standing: u64,
+    // Until when half the window lets the queue drain, and the window after that.
+    pub drain: Option<(u64, u64)>,
+    // A loss for which the window has not been reduced yet.
+    pub lost: bool,
+    reduced_at: Option<u64>,
+    congested_at: Option<u64>,
+    // The window that was last too large, since when, and what became of it.
+    pub peak: u64,
+    peak_at: u64,
+    lowest: u64,
+    // Bytes acknowledged or lost up to the last ACK, and what they have yet to add to the window, in parts of ONE.
+    settled: u64,
+    credit: u64,
+    rtt: u64,
+}
+
+impl Scream {
+    pub fn new() -> Self {
+        Self {
+            base: None,
+            delay: 0,
+            delay_before: 0,
+            averaged_at: None,
+            round_at: None,
+            round_delay: u64::MAX,
+            in_flight: 0,
+            in_flight_before: 0,
+            standing: 0,
+            drain: None,
+            lost: false,
+            reduced_at: None,
+            congested_at: None,
+            peak: 1,
+            peak_at: 0,
+            lowest: 0,
+            settled: 0,
+            credit: 0,
+            rtt: 0,
+        }
+    }
+
+    // The window after a loss. It stays for now if the last reduction is less than a round trip ago.
+    pub fn on_loss(&mut self, window: u64, mtu: u64, now: u64) -> u64 {
+        self.lost = true;
+        self.congested_at = Some(now);
+        self.reduce(window, mtu, now)
+    }
+
+    // The window after an ACK. `settled`: all bytes acknowledged or lost so far.
+    pub fn on_ack(&mut self, window: u64, mtu: u64, in_flight: u64, settled: u64, now: u64, rtt: &Rtt) -> u64 {
+        if !rtt.sampled() {
+            return window;
+        }
+        self.rtt = rtt.smoothed;
+        let newly = settled.saturating_sub(self.settled);
+        self.settled = settled;
+        // Between two ACKs the bytes in flight only grow, so there were most just before this one.
+        self.in_flight = self.in_flight.max(in_flight.saturating_add(newly));
+        self.measure(rtt.latest, now);
+        let drifted = self.drift(window, mtu, now);
+        let reduced = self.reduce(drifted, mtu, now);
+        self.grow(reduced, mtu, newly, now)
+    }
+
+    // The path may be another one, so its lowest RTT is too.
+    pub fn on_persistent(&mut self) {
+        self.forget_delay();
+        self.drain = None;
+        self.lost = false;
+        self.credit = 0;
+    }
+
+    fn forget_delay(&mut self) {
+        self.base = None;
+        self.delay = 0;
+        self.delay_before = 0;
+        self.standing = 0;
+        self.round_delay = u64::MAX;
+    }
+
+    // Section 4.2.1.4: the average rises slowly and falls at once.
+    fn measure(&mut self, latest: u64, now: u64) {
+        let base = self.base.map_or(latest, |base| base.min(latest));
+        self.base = Some(base);
+        let delay = latest - base;
+        self.round_delay = self.round_delay.min(delay);
+        if !passed(self.averaged_at, self.rtt.min(VIRTUAL_RTT), now) {
+            return;
+        }
+        self.averaged_at = Some(now);
+        self.delay_before = self.delay;
+        self.delay = if delay < self.delay { delay } else { self.delay + (delay - self.delay) / 4 };
+    }
+
+    // Section 4.5.1, once per round trip. A queue delay that never goes away is a base that is too low, or a
+    // queue of our own. So the window is halved until such a queue is empty, and the base measured anew.
+    fn drift(&mut self, window: u64, mtu: u64, now: u64) -> u64 {
+        let mut window = window;
+        if let Some((until, full)) = self.drain {
+            if now >= until {
+                self.drain = None;
+                window = window.max(full);
+            }
+        }
+        if !passed(self.round_at, self.rtt, now) {
+            return window;
+        }
+        self.round_at = Some(now);
+        self.in_flight_before = self.in_flight;
+        self.in_flight = 0;
+        self.standing = self.standing - self.standing / 256 + self.round_delay.min(u64::MAX / 512);
+        self.round_delay = u64::MAX;
+        if self.standing / 256 <= TARGET / 4 || self.drain.is_some() {
+            return window;
+        }
+        self.forget_delay();
+        let time = self.rtt.saturating_mul(5).max(200_000);
+        self.drain = Some((now.saturating_add(time), window));
+        (window / 2).max(least_window(mtu))
+    }
+
+    // Section 4.2.2.1, at most once per round trip.
+    fn reduce(&mut self, window: u64, mtu: u64, now: u64) -> u64 {
+        if !passed(self.reduced_at, self.rtt, now) {
+            return window;
+        }
+        let kept = if self.lost {
+            ONE * 7 / 10
+        } else if self.delay > TARGET / 2 && self.delay >= self.delay_before {
+            ONE - (self.delay - TARGET / 2).min(TARGET / 2) * ONE / TARGET
+        } else {
+            return window;
+        };
+        let full = self.drain.take().map_or(window, |(_, full)| full);
+        // Several reductions in a row have one peak, the window before the first of them.
+        let regained = self.lowest.saturating_add(mtu).max(self.lowest.saturating_add(self.lowest / 20));
+        let held = now.saturating_sub(self.peak_at) > self.rtt.saturating_mul(PEAK_RTTS);
+        if full > regained || held {
+            self.peak = full;
+            self.peak_at = now;
+        }
+        self.lost = false;
+        self.congested_at = Some(now);
+        self.reduced_at = Some(now);
+        self.lowest = window.min(full.saturating_mul(kept) / ONE).max(least_window(mtu));
+        self.lowest
+    }
+
+    // Section 4.2.2.2: a datagram per round trip, and 2% of the window once there was no congestion for long.
+    fn grow(&mut self, window: u64, mtu: u64, newly: u64, now: u64) -> u64 {
+        if self.drain.is_some() {
+            return window;
+        }
+        let steady = mtu.saturating_mul(ONE) / window.max(mtu).max(1);
+        let cautious = self.rtt.max(VIRTUAL_RTT).saturating_mul(CAUTIOUS_RTTS);
+        let calm = self.congested_at.map_or(cautious, |at| now.saturating_sub(at).min(cautious));
+        let faster = ONE / 50 * (calm / (cautious / 1_000)).min(1_000) / 1_000;
+        // Paths with a short round trip get no more than one of VIRTUAL_RTT.
+        let share = (steady + faster) * self.rtt.min(VIRTUAL_RTT) / VIRTUAL_RTT;
+        // Slowly past the window that was last too large.
+        let gap = (window.abs_diff(self.peak).saturating_mul(8 * ONE) / self.peak.max(1)).min(ONE);
+        let near = (gap * gap / ONE).max(ONE / 5);
+        self.credit = self.credit.saturating_add(newly.saturating_mul(share * near / ONE));
+        let grown = window.saturating_add(self.credit / ONE);
+        self.credit %= ONE;
+        // Not beyond what the application uses.
+        let used = self.in_flight.max(self.in_flight_before);
+        if grown <= mtu.saturating_add(used).saturating_add(used / 2) {
+            grown
+        } else {
+            window
+        }
+    }
+}
+
+// Section 4.3.1: a large frame may leave at once, and the pacer alone spreads it.
+pub fn limit(window: u64) -> u64 {
+    window.saturating_mul(OVERHEAD)
+}
+
+// Section 4.3.2: 1.5 times the rate to aim for, which is the window per round trip over 1.2, makes the 5/4 that
+// the pacer sends of any window.
+pub fn pace(window: u64, rtt: u64) -> u64 {
+    window.max(rtt.saturating_mul(LEAST_PACE) / 1_000_000)
+}
+
+// Whether `time` has passed since `start`, or nothing has started yet.
+fn passed(start: Option<u64>, time: u64, now: u64) -> bool {
+    start.map_or(true, |start| now.saturating_sub(start) >= time)
+}
+
+fn least_window(mtu: u64) -> u64 {
+    LEAST_WINDOW.max(mtu.saturating_mul(2))
+}

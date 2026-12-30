@@ -177,6 +177,13 @@ MISTAKES = [
      "        ids.unsent.push_back(ids.before[0].sequence)\n", ""),
     ("early streams counted one too many", "engine/connection.blood",
      "(id >> 2) < c.early_streams", "(id >> 2) <= c.early_streams"),
+    ("SCReAM forgets a loss soon after another", "engine/scream.blood", "    s.lost = true\n", ""),
+    ("SCReAM gives way to a queue that gets shorter", "engine/scream.blood", " && s.delay >= s.delay_before", ""),
+    ("SCReAM keeps the lowest round trip for ever", "engine/scream.blood",
+     "    s.forget_delay()\n    let time", "    let time"),
+    ("SCReAM grows without being used", "engine/scream.blood", "{ grown } else { window }", "{ grown } else { grown }"),
+    ("SCReAM paces without a lowest rate", "engine/scream.blood",
+     "std.num.max(window, rtt.saturating_mul(LEAST_PACE) / 1_000_000)", "window"),
 ]
 
 
@@ -239,10 +246,18 @@ def validate(lines):
     for prefix in ("connection tx ", "connection recv ", "connection timeout ", "connection stats ", "connection paths ", "connection end "):
         if not any(line.startswith(prefix) for line in connection):
             raise AssertionError(f"connection trace has no {prefix.strip()!r} lines")
+    validate_scream(lines)
     validate_choice(connection)
     validate_sizes(connection)
     validate_peer(lines)
     return counts
+
+
+def validate_scream(lines):
+    """A loss waits for its round trip, and the lowest round trip is measured anew."""
+    scream = [line for line in lines if line.startswith("recovery scream ")]
+    if not any(" lost=true " in line for line in scream) or all(line.endswith(" drain=-") for line in scream):
+        raise AssertionError("the trace of SCReAM has no loss that waits, or never lets the queue drain")
 
 
 def validate_choice(connection):
