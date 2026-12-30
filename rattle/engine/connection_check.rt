@@ -2462,6 +2462,31 @@ fn full_datagram_queue_can_drop_the_oldest() {
     assert!(p.server.receive_datagram().is_none());
 }
 
+// RFC 9000 section 13.1. The work for an ACK grows with its length, not with the square of it.
+fn an_ack_of_many_ranges() {
+    const RANGES: u64 = 1 << 18;
+    for sent in [true, false] {
+        let (mut p, now) = finished_pair(547);
+        let numbers = &mut p.client.paths.get_mut(&0).unwrap().space.sent;
+        for _ in 0..2 * RANGES {
+            numbers.skip();
+        }
+        let next = numbers.next_pn().unwrap();
+        let largest = if sent { next - 1 } else { next };
+        let mut payload = Vec::new();
+        assert!(encode::numbers(&mut payload, 100, &[2, largest, 0, RANGES - 1, 0]));
+        payload.resize(payload.len() + 2 * (RANGES as usize - 1), 0);
+        let mut packet = crafted(&mut p.server, crypto::Level::OneRtt, &[], &payload);
+        let start = std::time::Instant::now();
+        p.client.receive(now, 0, &mut packet);
+        // Takes milliseconds. Moving all ranges for each new one takes many seconds.
+        assert!(start.elapsed().as_millis() < 3000);
+        let acked = p.client.paths[&0].space.sent.largest_acked();
+        assert!((acked == Some(largest)) == sent);
+        assert!(local_close(&mut p.client) == if sent { None } else { Some(connection::PROTOCOL_VIOLATION) });
+    }
+}
+
 fn packets_without_frames_are_an_error() {
     let (mut p, now) = finished_pair(513);
     let mut empty = crafted(&mut p.client, crypto::Level::OneRtt, &[], &[]);
@@ -2985,6 +3010,7 @@ fn main() {
     route_change_with_data_in_flight();
     packets_without_frames_are_an_error();
     ack_only_packets_are_not_kept();
+    an_ack_of_many_ranges();
     no_new_id_for_an_empty_one();
     a_broken_preferred_address_is_refused();
     a_limit_not_yet_sent_does_not_bind();
