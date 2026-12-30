@@ -35,7 +35,7 @@ The connection engine in Blood is a port of the one in Rattle, so the two can sh
 | TLS 1.3 with session resumption and 0-RTT | yes | yes |
 | Cryptography: AES-GCM, ChaCha20-Poly1305, X25519, P-256, P-384, X25519MLKEM768, Ed25519, ECDSA, RSA | yes | yes |
 | Endpoint with Retry, UDP driver | yes | yes |
-| ECN, client certificates, sending stateless resets and `NEW_TOKEN` | no | no |
+| ECN, client certificates, sending stateless resets and `NEW_TOKEN`, and [other features](#missing-features) | no | no |
 
 Both libraries exchange data with each other and with [Quinn](https://github.com/quinn-rs/quinn) and [noq](https://github.com/n0-computer/noq) in all 16 combinations of client and server. That includes 3% packet loss and, where both ends support multiple paths, cutting the busiest network in the middle of a transfer.
 
@@ -46,6 +46,41 @@ What the proofs cover, and what they do not:
 - **Not proved**: the connection as a whole, timers, the TLS handshake and most of the cryptography. Tests, simulation and model checking cover these.
 
 [docs/verification.md](docs/verification.md) lists every property and its limits.
+
+### Missing features
+
+These features are in a specification and at least one other QUIC library has them, but quiqed does not. Rattle and Blood lack the same ones. The list comes from reading 24 RFCs, 12 drafts and the sources of 11 libraries (Quinn, noq, s2n-quic, quiche, msquic, ngtcp2, quic-go, picoquic, neqo, aioquic and lsquic) as of 2026-12-30. Most of the features are optional in the specifications, and no library was checked for all of them.
+
+| Feature | Specification | For example in |
+|---|---|---|
+| ECN: marking, reporting, validation and the reaction to congestion | RFC 9000 13.4 | Quinn, msquic, quic-go |
+| CUBIC | RFC 9438 | Quinn, s2n-quic, msquic |
+| BBR | draft-ietf-ccwg-bbr | noq, quiche, picoquic |
+| Choosing the congestion control | RFC 9002 7 | Quinn, msquic, neqo |
+| Receive windows that grow by themselves. Ours keep the size they start with, 1 MiB by default | RFC 9000 4.2 | quiche, quic-go, msquic |
+| Moving a connection to another local address without multiple paths. A server does follow a client whose address changes | RFC 9000 9 | Quinn, quiche, quic-go |
+| `NEW_TOKEN`: sending it, keeping it and using it for the next connection | RFC 9000 8.1.3 | Quinn, quic-go, neqo |
+| Sending stateless resets. Those that arrive are understood | RFC 9000 10.3 | Quinn, quic-go, msquic |
+| Client certificates | RFC 8446 4.3.2 | s2n-quic, msquic, picoquic |
+| Several certificates on a server, chosen by the name the client asks for | RFC 8446 4.4.2.2 | lsquic, Quinn (with rustls) |
+| Keys for the application from the TLS session (exporters) | RFC 8446 7.5 | Quinn, neqo, msquic |
+| qlog | draft-ietf-quic-qlog-main-schema | Quinn, quiche, ngtcp2 |
+| Writing the TLS secrets to a file, to read captured packets | draft-ietf-tls-keylogfile | quiche, msquic, picoquic |
+| HTTP/3 with QPACK, and WebTransport on top | RFC 9114, RFC 9204, draft-ietf-webtrans-http3 | neqo, picoquic, aioquic |
+
+Smaller ones, by area:
+
+| Area | Missing |
+|---|---|
+| Versions | QUIC version 2 (RFC 9369), compatible version negotiation (RFC 9368) |
+| Connection IDs | replacing our own after some time, another way to generate them, routable ones for load balancers (draft), empty ones on our side |
+| Paths | the preferred address of a server, raising the limit of paths during a connection, sending `PATHS_BLOCKED`, telling the peer its address (draft) |
+| Streams | `RESET_STREAM_AT` (draft), reading out of order, changing windows and the number of streams during a connection |
+| Datagrams | hearing whether one arrived or was lost, priorities, an expiry time |
+| Loss recovery | HyStart++ (RFC 9406), control of the ACK frequency (draft), undoing a loss that was none, starting with the RTT and window of an earlier connection, setting the initial window, sending handshake data again early, proportional rate reduction |
+| TLS | OCSP stapling, verifying certificates in the application, reading the certificates of the peer, certificate compression (RFC 8879), Encrypted Client Hello (RFC 9849), several ticket keys at once, a key update on request |
+| Protection and operation | skipping packet numbers, padding that hides sizes, a PING on request, DSCP, an event when the address of the peer changes, detailed statistics |
+| Of little use to most | the spin bit, greasing (RFC 9287, reserved transport parameters), P-521, Ed448, AES-CCM, timestamps (draft) |
 
 ## Performance
 

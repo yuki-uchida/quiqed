@@ -35,7 +35,7 @@ Bloodの接続の処理はRattle版を移植したものなので、そこでは
 | TLS 1.3（セッションの再開と0-RTTを含む） | ある | ある |
 | 暗号（AES-GCM、ChaCha20-Poly1305、X25519、P-256、P-384、X25519MLKEM768、Ed25519、ECDSA、RSA） | ある | ある |
 | エンドポイント（Retryを含む）とUDPドライバー | ある | ある |
-| ECN、クライアント証明書、ステートレスリセットと`NEW_TOKEN`の送信 | ない | ない |
+| ECN、クライアント証明書、ステートレスリセットと`NEW_TOKEN`の送信、[そのほかの機能](#まだない機能) | ない | ない |
 
 2つのライブラリと[Quinn](https://github.com/quinn-rs/quinn)、[noq](https://github.com/n0-computer/noq)の間で、クライアントとサーバーの16通りの組み合わせすべてが通信できます。3%の損失や、両端が複数経路に対応する組み合わせでは、転送の途中でいちばん使われている回線を切る場合も確かめています。
 
@@ -46,6 +46,41 @@ Bloodの接続の処理はRattle版を移植したものなので、そこでは
 - **証明していないもの**: 接続の処理の全体、タイマー、TLSのハンドシェイク、暗号の大部分。試験、シミュレーション、モデル検査で確かめています。
 
 証明した性質と限界の一覧は[docs/verification.ja.md](docs/verification.ja.md)にあります。
+
+### まだない機能
+
+仕様にあり、ほかのQUICライブラリの少なくとも1つが持っていて、quiqedにはない機能です。Rattle版とBlood版で、ない機能は同じです。2026-12-30の時点で、24本のRFC、12本のドラフト、11のライブラリ（Quinn、noq、s2n-quic、quiche、msquic、ngtcp2、quic-go、picoquic、neqo、aioquic、lsquic）のソースを読んで調べました。多くは、仕様でも任意の機能です。どのライブラリについても、全部の機能の有無を調べたわけではありません。
+
+| 機能 | 仕様 | 持っているライブラリの例 |
+|---|---|---|
+| ECN（印を付ける、報告する、確かめる、輻輳に反応する） | RFC 9000 13.4 | Quinn、msquic、quic-go |
+| CUBIC | RFC 9438 | Quinn、s2n-quic、msquic |
+| BBR | draft-ietf-ccwg-bbr | noq、quiche、picoquic |
+| 輻輳制御を選ぶこと | RFC 9002 7 | Quinn、msquic、neqo |
+| 自動で広がる受信ウィンドウ。quiqedでは最初の大きさ（既定は1 MiB）のまま変わらない | RFC 9000 4.2 | quiche、quic-go、msquic |
+| 複数経路を使わずに、接続を手元の別のアドレスへ移すこと。クライアントのアドレスが変わったとき、サーバーは付いていく | RFC 9000 9 | Quinn、quiche、quic-go |
+| `NEW_TOKEN`を送ること、取っておくこと、次の接続で使うこと | RFC 9000 8.1.3 | Quinn、quic-go、neqo |
+| ステートレスリセットの送信。届いたものは分かる | RFC 9000 10.3 | Quinn、quic-go、msquic |
+| クライアント証明書 | RFC 8446 4.3.2 | s2n-quic、msquic、picoquic |
+| サーバーに証明書をいくつか置き、クライアントが求めた名前で選ぶこと | RFC 8446 4.4.2.2 | lsquic、Quinn（rustlsを使う） |
+| TLSのセッションからアプリケーション用の鍵を作ること（エクスポーター） | RFC 8446 7.5 | Quinn、neqo、msquic |
+| qlog | draft-ietf-quic-qlog-main-schema | Quinn、quiche、ngtcp2 |
+| 記録したパケットを読むために、TLSの秘密をファイルに書くこと | draft-ietf-tls-keylogfile | quiche、msquic、picoquic |
+| HTTP/3とQPACK、その上のWebTransport | RFC 9114、RFC 9204、draft-ietf-webtrans-http3 | neqo、picoquic、aioquic |
+
+もっと小さいものを、分野ごとにまとめます。
+
+| 分野 | ない機能 |
+|---|---|
+| バージョン | QUICバージョン2（RFC 9369）、互換バージョンネゴシエーション（RFC 9368） |
+| コネクションID | 自分のIDを時間がたったら替えること、作り方を変えること、ロードバランサーが宛先を読めるID（ドラフト）、自分の側の長さ0のID |
+| 経路 | サーバーの優先アドレス、接続の途中で経路の上限を増やすこと、`PATHS_BLOCKED`の送信、相手から見えるアドレスを知らせること（ドラフト） |
+| ストリーム | `RESET_STREAM_AT`（ドラフト）、順番を待たない読み出し、接続の途中でウィンドウとストリームの数を変えること |
+| データグラム | 届いたか失われたかを知ること、優先度、期限 |
+| 損失からの回復 | HyStart++（RFC 9406）、ACKの頻度の調整（ドラフト）、損失ではなかったときに取り消すこと、前の接続のRTTとウィンドウから始めること、最初のウィンドウの設定、ハンドシェイクのデータを早めに送り直すこと、PRR（Proportional Rate Reduction） |
+| TLS | OCSPステープリング、アプリケーションによる証明書の検証、相手の証明書を読むこと、証明書の圧縮（RFC 8879）、Encrypted Client Hello（RFC 9849）、チケットの鍵を同時にいくつか使うこと、求めたときの鍵の更新 |
+| 防御と運用 | パケット番号を飛ばすこと、大きさを隠すパディング、求めたときのPING、DSCP、相手のアドレスが変わったことを知らせるイベント、詳しい統計 |
+| 多くの人には要らないもの | スピンビット、GREASE（RFC 9287、予約されたトランスポートパラメーター）、P-521、Ed448、AES-CCM、タイムスタンプ（ドラフト） |
 
 ## 速さ
 
