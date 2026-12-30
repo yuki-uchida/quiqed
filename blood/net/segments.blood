@@ -9,6 +9,13 @@ const IPPROTO_IPV6: i32 = 41
 const DONT_FRAGMENT: i32 = 14
 const MACOS_DONT_FRAGMENT: i32 = 28
 const MACOS_DONT_FRAGMENT_IPV6: i32 = 62
+const LINUX_SOL_SOCKET: i32 = 1
+const LINUX_SO_SNDBUF: i32 = 7
+const LINUX_SO_RCVBUF: i32 = 8
+const IP_MTU_DISCOVER: i32 = 10
+const IPV6_MTU_DISCOVER: i32 = 23
+// Set DF and let QUIC probe above a cached path MTU.
+const IP_PMTUDISC_PROBE: u32 = 3
 const IPPROTO_UDP: i32 = 17
 const UDP_SEND_MSG_SIZE: i32 = 2
 // The same on Windows and macOS, as are the two below.
@@ -37,13 +44,13 @@ priv struct Number {
     value: u32
 }
 
-// On macOS the function has the same name and takes the number of the descriptor.
+// On Linux and macOS the function has the same name and takes the number of the descriptor.
 priv extern service Winsock {
     fn setsockopt(socket: u64, level: i32, name: i32, value: Number, len: i32) -> i32 = "setsockopt"
 }
 
 priv fn set(fd: std.os.Fd, level: i32, name: i32, value: u32) -> bool needs { Winsock } {
-    if std.os.target() is .MacOs {
+    if !(std.os.target() is .Windows) {
         return Winsock.setsockopt(fd.borrow().raw_fd().to_u64(), level, name, Number { value }, 4) == 0
     }
     std.os.with_win32_socket(fd.borrow()) { socket =>
@@ -51,17 +58,25 @@ priv fn set(fd: std.os.Fd, level: i32, name: i32, value: u32) -> bool needs { Wi
     } ?? false
 }
 
-/// Only Windows cuts, and only Windows and macOS do the rest so far.
+/// Only Windows uses segmentation here.
 pub layer Segments.System: Segments needs { Winsock } {
     fn cut(fd: std.os.Fd, size: u32) -> bool {
         std.os.target() is .Windows && set(fd, IPPROTO_UDP, UDP_SEND_MSG_SIZE, size)
     }
 
     fn widen(fd: std.os.Fd) -> bool {
+        if std.os.target() is .Linux {
+            return set(fd, LINUX_SOL_SOCKET, LINUX_SO_RCVBUF, ROOM) && set(fd, LINUX_SOL_SOCKET, LINUX_SO_SNDBUF, ROOM)
+        }
         set(fd, SOL_SOCKET, SO_RCVBUF, ROOM) && set(fd, SOL_SOCKET, SO_SNDBUF, ROOM)
     }
 
     fn keep_whole(fd: std.os.Fd, v4: bool) -> bool {
+        if std.os.target() is .Linux {
+            // A dual-stack socket uses the IPv4 setting for mapped addresses.
+            return set(fd, IPPROTO_IP, IP_MTU_DISCOVER, IP_PMTUDISC_PROBE)
+                && (v4 || set(fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, IP_PMTUDISC_PROBE))
+        }
         let name = if !(std.os.target() is .MacOs) {
             DONT_FRAGMENT
         } else if v4 {
