@@ -937,6 +937,10 @@ fn spoofed_route_timeout_fallback() {
     );
     let mut challenge: Vec<u8> = Vec::new();
     assert!(
+        p.server.transmit(t0, &mut challenge) == Some(0),
+        "the old route is asked too, and does not answer"
+    );
+    assert!(
         p.server.transmit(t0, &mut challenge) == Some(9),
         "answer on the new route"
     );
@@ -1950,9 +1954,11 @@ fn outage_keeps_the_threshold() {
     run_net(&mut p, &mut net, &mut now, 400_000, &mut app);
     let before = p.client.stats().cwnd;
     assert!(before > 40_000, "window {}", before);
+    assert!(p.client.stats().min_rtt < 25_000);
     net.block_all = true;
     run_net(&mut p, &mut net, &mut now, 2_400_000, &mut app);
     net.block_all = false;
+    net.delay = 30_000;
     let mut waited = 0;
     while p.client.stats().congestion_events == 0 {
         let until = now + 1_000;
@@ -1981,6 +1987,8 @@ fn outage_keeps_the_threshold() {
         threshold,
         before
     );
+    // RFC 9002 section 5.2: the line may be another one now.
+    assert!(p.client.stats().min_rtt >= 60_000, "{}", p.client.stats().min_rtt);
 }
 
 // The server may send three times what it received, which is not a whole number of its datagrams.
@@ -2108,7 +2116,7 @@ fn a_window_is_spread_over_a_round_trip() {
     assert!(p.client.streams().write(ping, &[1]) == Ok(1));
     assert!(p.client.transmit(now, &mut moved).is_some());
     p.server.receive(now, 9, &mut moved);
-    assert!(p.server.transmit(now, &mut buf) == Some(9));
+    assert!(p.server.transmit(now, &mut buf) == Some(0) && p.server.transmit(now, &mut buf) == Some(9));
 }
 
 // RFC 9002 section 7.8: waiting for the pacer is no lack of data, so the window grows.
@@ -2191,6 +2199,7 @@ fn lost_challenge_is_repeated() {
     let mut buf: Vec<u8> = Vec::new();
     assert!(p.client.transmit(now, &mut buf).is_some());
     p.server.receive(now, 4, &mut buf);
+    assert!(p.server.transmit(now, &mut buf) == Some(0), "the route before is asked too");
     assert!(p.server.transmit(now, &mut buf) == Some(4), "challenge");
     // It is lost, the next packets arrive.
     let id = p.server.streams().open(streams::Dir::Uni).unwrap();
@@ -2198,16 +2207,198 @@ fn lost_challenge_is_repeated() {
         now += 100;
         assert!(p.server.streams().write(id, &[7; 20]).is_ok());
         assert!(p.server.transmit(now, &mut buf).is_some());
-        assert!(!p.server.paths.get(&0).unwrap().challenge_due);
+        assert!(!p.server.paths[&0].challenge.as_ref().unwrap().due);
         p.client.receive(now, 0, &mut buf);
     }
     now += 100;
     assert!(p.client.transmit(now, &mut buf).is_some());
     p.server.receive(now, 4, &mut buf);
     assert!(
-        p.server.paths.get(&0).unwrap().challenge_due,
+        p.server.paths[&0].challenge.as_ref().unwrap().due,
         "the lost challenge is sent again"
     );
+}
+
+// The server hears the client from another route. Returns the first packet that it sends there.
+fn moved(p: &mut Pair, now: u64, packet: &mut Vec<u8>) -> Vec<u8> {
+    p.server.receive(now, 4, packet);
+    let mut out: Vec<u8> = Vec::new();
+    assert!(p.server.transmit(now, &mut out) == Some(0) && out.len() == 1200);
+    assert!(p.server.transmit(now, &mut out) == Some(4));
+    out
+}
+
+// RFC 9000 section 9.3.3: somebody copies a packet to another address and is faster than the
+// client. The client answers where it still is, and the path returns there.
+fn a_copied_packet_does_not_keep_the_path() {
+    let (mut p, now) = finished_pair(541);
+    let known = p.server.paths[&0].remote_ids.current().unwrap().to_vec();
+    let id = p.client.streams().open(streams::Dir::Uni).unwrap();
+    assert!(p.client.streams().write(id, &[1; 900]).is_ok());
+    let mut buf: Vec<u8> = Vec::new();
+    assert!(p.client.transmit(now, &mut buf).is_some());
+    p.server.receive(now, 9, &mut buf);
+    assert!(p.server.route(0) == Some(9));
+    let mut asked: Vec<u8> = Vec::new();
+    assert!(p.server.transmit(now, &mut asked) == Some(0) && asked.len() == 1200);
+    assert!(p.server.transmit(now, &mut buf) == Some(9));
+    // Section 9.5: no connection ID goes to two addresses.
+    assert!(asked[1..1 + known.len()] == known[..] && buf[1..1 + known.len()] != known[..]);
+    p.client.receive(now, 0, &mut asked);
+    assert!(p.client.transmit(now, &mut buf).is_some());
+    p.server.receive(now, 0, &mut buf);
+    assert!(p.server.route(0) == Some(0) && p.server.paths[&0].probe.is_none());
+    while p.server.transmit(now, &mut buf) == Some(0) {
+        p.client.receive(now, 0, &mut buf);
+        while p.client.transmit(now, &mut buf).is_some() {
+            p.server.receive(now, 0, &mut buf);
+        }
+    }
+    let path = &p.server.paths[&0];
+    assert!(path.route == 0 && path.validated && path.challenge.is_none());
+    assert!(!p.server.uses_route(9));
+}
+
+// A client that moved does not answer where it was. After three periods the server forgets the
+// route and gives its connection ID back.
+fn the_route_before_is_asked_three_times() {
+    let (mut p, start) = finished_pair(542);
+    let id = p.client.streams().open(streams::Dir::Uni).unwrap();
+    assert!(p.client.streams().write(id, &[1; 600]).is_ok());
+    let (mut now, mut asked) = (start, 0);
+    let mut buf: Vec<u8> = Vec::new();
+    while now < start + 5_000_000 {
+        while p.client.transmit(now, &mut buf).is_some() {
+            p.server.receive(now, 4, &mut buf);
+        }
+        while let Some(route) = p.server.transmit(now, &mut buf) {
+            if route == 0 {
+                assert!(buf.len() == 1200 && p.server.uses_route(0));
+                asked += 1;
+            } else {
+                p.client.receive(now, 0, &mut buf);
+            }
+        }
+        now += 10_000;
+        p.client.on_timeout(now);
+        p.server.on_timeout(now);
+    }
+    assert!(asked == 3 && !p.server.uses_route(0) && p.server.route(0) == Some(4));
+    assert!(p.server.paths[&0].validated && !p.server.paths[&0].remote_ids.retiring());
+    assert!(p.client.local_cids.len() == 4, "the one it gave back was replaced");
+}
+
+// RFC 9000 section 8.2.1: three times a short packet is no full datagram. The answer lifts the
+// limit, and only the answer to a full one shows that the path carries those.
+fn a_short_datagram_validates_only_the_address() {
+    for carries in [true, false] {
+        let (mut p, mut now) = finished_pair(543);
+        let mut ping = crafted(&mut p.client, crypto::Level::OneRtt, &[], &[1]);
+        let mut buf = moved(&mut p, now, &mut ping);
+        assert!(buf.len() < 100);
+        let shown = buf[1..9].to_vec();
+        p.client.receive(now, 0, &mut buf);
+        assert!(p.client.transmit(now, &mut buf).is_some());
+        p.server.receive(now, 4, &mut buf);
+        let path = &p.server.paths[&0];
+        assert!(path.validated && path.challenge.is_some() && path.prev_route == Some(0));
+        if carries {
+            assert!(p.server.transmit(now, &mut buf) == Some(4) && buf.len() == 1200);
+            p.client.receive(now, 0, &mut buf);
+            assert!(p.client.transmit(now, &mut buf).is_some());
+            p.server.receive(now, 4, &mut buf);
+            let path = &p.server.paths[&0];
+            assert!(path.route == 4 && path.challenge.is_none() && path.prev_route == Some(4));
+        } else {
+            while p.server.route(0) == Some(4) {
+                while p.server.transmit(now, &mut buf).is_some() {}
+                now = p.server.timeout().unwrap();
+                p.server.on_timeout(now);
+            }
+            assert!(p.server.route(0) == Some(0) && p.server.paths[&0].validated);
+            // Section 9.5: what the other address saw does not go on to this one.
+            assert!(p.server.paths[&0].remote_ids.current().unwrap() != &shown[..]);
+        }
+    }
+}
+
+// The next packet comes from where the peer was before: there is nothing left to ask there.
+fn a_return_ends_the_question() {
+    let (mut p, now) = finished_pair(547);
+    let mut other = crafted(&mut p.client, crypto::Level::OneRtt, &[], &[1]);
+    let mut back = crafted(&mut p.client, crypto::Level::OneRtt, &[], &[1]);
+    p.server.receive(now, 4, &mut other);
+    assert!(p.server.route(0) == Some(4) && p.server.paths[&0].probe.is_some());
+    p.server.receive(now, 0, &mut back);
+    let path = &p.server.paths[&0];
+    assert!(path.route == 0 && path.probe.is_none() && path.remote_ids.retiring());
+}
+
+// RFC 9000 section 13.3: each PATH_CHALLENGE carries other bytes. The answer to an earlier one
+// still counts, as on a line whose round trip is longer than the period.
+fn an_earlier_challenge_still_counts() {
+    let (mut p, mut now) = finished_pair(544);
+    let id = p.client.streams().open(streams::Dir::Uni).unwrap();
+    assert!(p.client.streams().write(id, &[1; 600]).is_ok());
+    let mut buf: Vec<u8> = Vec::new();
+    assert!(p.client.transmit(now, &mut buf).is_some());
+    let mut first = moved(&mut p, now, &mut buf);
+    now = p.server.paths[&0].challenge.as_ref().unwrap().at;
+    p.server.on_timeout(now);
+    p.client.receive(now, 0, &mut first);
+    let token = p.client.paths[&0].response.unwrap().token;
+    let mut answer: Vec<u8> = Vec::new();
+    assert!(p.client.transmit(now, &mut answer).is_some());
+    while p.server.transmit(now, &mut buf).is_some() {
+        p.client.receive(now, 0, &mut buf);
+    }
+    assert!(p.client.paths[&0].response.unwrap().token != token);
+    p.server.receive(now, 4, &mut answer);
+    assert!(p.server.paths[&0].validated && p.server.paths[&0].challenge.is_none());
+}
+
+// RFC 9002 section 6.2.1: Initial and Handshake packets have one timer and one backoff, and at the
+// client an ACK for an Initial packet does not end that.
+fn the_handshake_has_one_backoff() {
+    let mut p = pair(545);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut now = 0;
+    assert!(p.client.transmit(now, &mut buf).is_some());
+    p.server.receive(now, 0, &mut buf);
+    let mut flight: Vec<u8> = Vec::new();
+    assert!(p.server.transmit(now, &mut flight).is_some());
+    while p.server.transmit(now, &mut buf).is_some() {}
+    p.server.on_timeout(p.server.timeout().unwrap());
+    assert!(p.server.paths[&0].pto_count == 1);
+    assert!(p.server.initial.as_ref().unwrap().probes == 2 && p.server.handshake.as_ref().unwrap().probes == 2);
+    for _ in 0..2 {
+        now = p.client.timeout().unwrap();
+        p.client.on_timeout(now);
+        while p.client.transmit(now, &mut buf).is_some() {}
+    }
+    assert!(p.client.paths[&0].pto_count == 2);
+    p.client.receive(now, 0, &mut flight);
+    assert!(p.client.initial.as_ref().unwrap().sent.largest_acked().is_some());
+    assert!(p.client.paths[&0].pto_count == 2);
+}
+
+// RFC 9001 section 6.4: old keys for a number above one that already had new keys.
+fn going_back_to_old_keys_ends_the_connection() {
+    let (mut p, now) = finished_pair(546);
+    let next = p.client.paths[&0].space.sent.next_pn().unwrap();
+    p.client.paths.get_mut(&0).unwrap().space.sent.skip();
+    let mut old = crafted(&mut p.client, crypto::Level::OneRtt, &[], &[1]);
+    let sent = &mut p.client.paths.get_mut(&0).unwrap().space.sent;
+    *sent = recovery::SentPackets::new(3);
+    for _ in 0..next {
+        sent.skip();
+    }
+    p.client.tls.update_keys();
+    let mut new = crafted(&mut p.client, crypto::Level::OneRtt, &[], &[1]);
+    p.server.receive(now, 0, &mut new);
+    assert!(p.server.tls.key_phase() && local_close(&mut p.server).is_none());
+    p.server.receive(now, 0, &mut old);
+    assert!(local_close(&mut p.server) == Some(0xe));
 }
 
 // The client has 1-RTT keys before it knows that the server can use them.
@@ -2230,11 +2421,8 @@ fn no_probe_before_confirmation() {
         now = p.client.timeout().unwrap();
         p.client.on_timeout(now);
     }
-    assert!(p.client.paths.get(&0).unwrap().space.pto_count == 0);
-    assert!(
-        p.client.handshake.as_ref().unwrap().pto_count >= 3,
-        "the handshake is probed instead"
-    );
+    assert!(p.client.paths[&0].space.probes == 0);
+    assert!(p.client.paths[&0].pto_count >= 3, "the handshake is probed instead");
 }
 
 // An ACK that is due while the window is closed does not take data along.
@@ -2487,7 +2675,7 @@ fn discarding_keys_ends_the_backoff() {
     p.server.receive(0, 0, &mut buf);
     while p.server.transmit(0, &mut buf).is_some() {}
     let first = p.server.timeout().unwrap();
-    for _ in 0..8 {
+    for _ in 0..4 {
         let now = p.server.timeout().unwrap();
         p.server.on_timeout(now);
         while p.server.transmit(now, &mut buf).is_some() {}
@@ -2817,6 +3005,13 @@ fn main() {
     a_window_is_spread_over_a_round_trip();
     the_window_grows_under_the_pacer();
     lost_challenge_is_repeated();
+    a_copied_packet_does_not_keep_the_path();
+    the_route_before_is_asked_three_times();
+    a_short_datagram_validates_only_the_address();
+    a_return_ends_the_question();
+    an_earlier_challenge_still_counts();
+    the_handshake_has_one_backoff();
+    going_back_to_old_keys_ends_the_connection();
     a_slow_route_is_validated_in_time();
     no_probe_before_confirmation();
     closed_window_sends_only_acks();

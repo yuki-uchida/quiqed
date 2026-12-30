@@ -16,12 +16,15 @@ pub const CRYPTO_BUFFER_EXCEEDED: u64 = 0xd;
 pub const FRAME_ENCODING_ERROR: u64 = 0x7;
 pub const TRANSPORT_PARAMETER_ERROR: u64 = 0x8;
 pub const PROTOCOL_VIOLATION: u64 = 0xa;
+pub const KEY_UPDATE_ERROR: u64 = 0xe;
 pub const AEAD_LIMIT_REACHED: u64 = 0xf;
 pub const PATH_UNSTABLE_OR_POOR: u64 = 0x3e76;
 
 // Handshake bytes buffered ahead of the read offset. RFC 9000 section 7.5 asks for at least 4096.
 pub const CRYPTO_LIMIT: u64 = 1 << 16;
 pub const MAX_CID_LEN: usize = 20;
+// PATH_CHALLENGE frames of one validation whose answers still count.
+pub const MAX_CHALLENGES: usize = 8;
 // An RTT measured longer ago is no base for choosing between paths, in microseconds.
 pub const RTT_AGE: u64 = 1_000_000;
 // RFC 9001 section 6.6: how many forged packets the weakest cipher of TLS 1.3 stands.
@@ -276,6 +279,57 @@ pub struct Response {
     pub budget: usize,
 }
 
+// Asks whether an address is reachable (RFC 9000 section 8.2).
+pub struct Challenge {
+    // What the last ones carried and whether their datagrams had full size. Each carries other bytes
+    // (section 13.3), and an answer to any of them counts, as it may take longer than a period.
+    sent: [Option<([u8; 8], bool)>; MAX_CHALLENGES],
+    count: usize,
+    pub due: bool,
+    // When it is sent again, or given up if none are left.
+    pub at: u64,
+    pub left: u32,
+    pub period: u64,
+}
+
+impl Challenge {
+    // Sent until it is answered (RFC 9000 section 13.3), for three periods.
+    pub fn new(now: u64, period: u64) -> Self {
+        Self {
+            sent: [None; MAX_CHALLENGES],
+            count: 0,
+            due: true,
+            at: now.saturating_add(period),
+            left: 2,
+            period,
+        }
+    }
+
+    pub fn again(&mut self, now: u64) {
+        self.left = self.left.saturating_sub(1);
+        self.due = true;
+        self.at = now.saturating_add(self.period);
+    }
+
+    pub fn sends(&mut self, token: [u8; 8]) {
+        self.due = false;
+        self.sent[self.count % MAX_CHALLENGES] = Some((token, false));
+        self.count += 1;
+    }
+
+    // The datagram of the last one turned out to have full size.
+    pub fn last_was_full(&mut self) {
+        if let Some(sent) = &mut self.sent[(self.count - 1) % MAX_CHALLENGES] {
+            sent.1 = true;
+        }
+    }
+
+    // Whether the bytes answer one that was sent, and whether that one had full size.
+    pub fn answered(&self, token: &[u8]) -> Option<bool> {
+        self.sent.iter().flatten().find(|(sent, _)| &sent[..] == token).map(|(_, full)| *full)
+    }
+}
+
 pub struct PacketSpace {
     pub sent: SentPackets<Payload>,
     pub received: Received,
@@ -286,7 +340,6 @@ pub struct PacketSpace {
     pub non_eliciting: u32,
     // Time the PTO counts from when nothing is in flight.
     pub base: u64,
-    pub pto_count: u32,
 }
 
 impl PacketSpace {
@@ -298,7 +351,6 @@ impl PacketSpace {
             tracked: 0,
             non_eliciting: 0,
             base: now,
-            pto_count: 0,
         }
     }
 }
@@ -319,6 +371,9 @@ pub struct Path {
     pub bytes_received: u64,
     pub bytes_sent: u64,
     pub space: PacketSpace,
+    // PTOs in a row without an answer. Path 0 counts those of the handshake spaces too (RFC 9002
+    // section 6.2.1).
+    pub pto_count: u32,
     pub rtt: Rtt,
     pub congestion: NewReno,
     pub pacer: Pacer,
@@ -327,12 +382,9 @@ pub struct Path {
     pub paced_until: Option<u64>,
     pub first_rtt_sample: Option<u64>,
     pub last_rtt_sample: u64,
-    pub challenge: Option<[u8; 8]>,
-    pub challenge_due: bool,
-    // When it is sent again, or given up if none are left.
-    pub challenge_at: Option<u64>,
-    pub challenge_left: u32,
-    pub challenge_period: u64,
+    pub challenge: Option<Challenge>,
+    // After a migration, asks the route before it as well (RFC 9000 section 9.3.3).
+    pub probe: Option<(u32, Challenge)>,
     pub response: Option<Response>,
     // Silent for a PTO while another path works: only PING and ACK until one is answered.
     pub suspect: bool,
@@ -371,6 +423,7 @@ impl Path {
             bytes_received: 0,
             bytes_sent: 0,
             space: PacketSpace::new(false, now, config),
+            pto_count: 0,
             rtt: Rtt::new(config.initial_rtt),
             congestion: NewReno::new(config.mtu as u64),
             pacer: Pacer::new(config.mtu as u64),
@@ -379,10 +432,7 @@ impl Path {
             first_rtt_sample: None,
             last_rtt_sample: now,
             challenge: None,
-            challenge_due: false,
-            challenge_at: None,
-            challenge_left: 0,
-            challenge_period: 0,
+            probe: None,
             response: None,
             suspect: false,
             suspect_since: 0,
@@ -404,13 +454,9 @@ impl Path {
         }
     }
 
-    // Sent until it is answered (RFC 9000 section 13.3), for three periods.
-    pub fn challenge(&mut self, now: u64, token: [u8; 8], period: u64) {
-        self.challenge = Some(token);
-        self.challenge_due = true;
-        self.challenge_period = period;
-        self.challenge_at = Some(now.saturating_add(self.challenge_period));
-        self.challenge_left = 2;
+    pub fn end_probe(&mut self) {
+        self.probe = None;
+        self.remote_ids.release();
     }
 
     // Whether the connection can go on with this path alone.
@@ -772,11 +818,8 @@ impl<C: Crypto> Connection<C> {
             }
         }
         // RFC 9002 section 6.2.2: the handshake goes on, and no space waits out its backoff.
-        if let Some(handshake) = &mut self.handshake {
-            handshake.pto_count = 0;
-        }
         for p in self.paths.values_mut() {
-            p.space.pto_count = 0;
+            p.pto_count = 0;
         }
         self.tls.discard(level);
         self.crypto_streams[level_index(level)] = CryptoStream {

@@ -151,6 +151,22 @@ pub fn Trace.put_record(mut t: Trace, rec: quiqed.engine.streams.StreamRecord) {
             t.text("MaxStreams dir=")
             t.text(dir_name(d))
         }
+        .DataBlocked(limit) => {
+            t.text("DataBlocked limit=")
+            t.num(limit)
+        }
+        .StreamDataBlocked { id, limit } => {
+            t.text("StreamDataBlocked id=")
+            t.num(id)
+            t.text(" limit=")
+            t.num(limit)
+        }
+        .StreamsBlocked { dir, limit } => {
+            t.text("StreamsBlocked dir=")
+            t.text(dir_name(dir))
+            t.text(" limit=")
+            t.num(limit)
+        }
     }
 }
 
@@ -301,7 +317,8 @@ priv fn Trace.trace_stream_invalid(mut t: Trace, round: u64) {
     t.put_invalid_events(round, mut client, mut server)
 }
 
-// Three streams share a connection window of 10 bytes, which grows twice.
+// Three streams share a connection window of 10 bytes, which grows twice. Each wants to send one byte
+// more than its own limit. The first two packets with each window are lost.
 priv fn Trace.trace_stream_parked(mut t: Trace) {
     let peer = small_params(3, 0)
     peer.initial_max_data = 10
@@ -312,6 +329,7 @@ priv fn Trace.trace_stream_parked(mut t: Trace) {
     while client.open(quiqed.engine.streams.Dir.Bi) is .Some(id) {
         try {
             let _ = client.write(id, text[..])?
+            let _ = client.write(id, text[..1])?
         } catch {
             _ => {}
         }
@@ -319,16 +337,21 @@ priv fn Trace.trace_stream_parked(mut t: Trace) {
     let limits: [u64; 3] = [10, 14, 40]
     for limit in limits {
         let _ = feed_frame(mut client, quiqed.engine.frames.Frame.MaxData(limit))
-        let bytes: Vec<u8> = Vec.new()
-        let records: Vec<quiqed.engine.streams.StreamRecord> = Vec.new()
-        client.fill(mut bytes, 64, mut records)
-        t.text("streams parked limit=")
-        t.num(limit)
-        t.text(" out=")
-        t.hex(bytes.view_of())
-        t.text(" pending=")
-        t.boolean(client.pending())
-        t.nl()
+        for lost in [true, true, false] {
+            let bytes: Vec<u8> = Vec.new()
+            let records: Vec<quiqed.engine.streams.StreamRecord> = Vec.new()
+            client.fill(mut bytes, 64, mut records)
+            if lost {
+                for record in records { client.lost(record) }
+            }
+            t.text("streams parked limit=")
+            t.num(limit)
+            t.text(" out=")
+            t.hex(bytes.view_of())
+            t.text(" pending=")
+            t.boolean(client.pending())
+            t.nl()
+        }
     }
 }
 

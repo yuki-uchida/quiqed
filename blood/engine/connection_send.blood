@@ -93,17 +93,6 @@ pub fn Connection.space_last_eliciting<C: quiqed.engine.crypto.Crypto>(c: Connec
     }
 }
 
-pub fn Connection.space_pto_count<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, id: SpaceId) -> u32 {
-    match id {
-        .Initial => if c.has_initial { c.initial.pto_count } else { 0 },
-        .Handshake => if c.has_handshake { c.handshake.pto_count } else { 0 },
-        .Path(path) => match c.path_index(path) {
-            .Some(i) => c.paths[i].space.pto_count,
-            .None => 0,
-        },
-    }
-}
-
 pub fn Connection.space_base<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, id: SpaceId) -> u64 {
     match id {
         .Initial => if c.has_initial { c.initial.base } else { 0 },
@@ -163,8 +152,8 @@ pub fn Connection.transmit<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>,
         c.paths[pacer_i].paced_until = .None
         pacer_i += 1
     }
-    let response_route = c.transmit_response(now, mut out)
-    if response_route is .Some(r) {
+    let off_route = c.transmit_off_route(now, mut out)
+    if off_route is .Some(r) {
         return .Some(r)
     }
     let question_route = c.transmit_question(now, mut out)
@@ -233,9 +222,9 @@ pub fn Connection.transmit<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>,
     route
 }
 
-// RFC 9000 section 8.2.2: the answer goes where the PATH_CHALLENGE came from, even
-// when the path uses another route.
-priv fn Connection.transmit_response<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, now: u64, mut out: Vec<u8>) -> Option<u32> {
+// Path validation on a route that the path does not use: an answer goes where the PATH_CHALLENGE
+// came from (RFC 9000 section 8.2.2), and the route before a migration is asked too.
+priv fn Connection.transmit_off_route<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, now: u64, mut out: Vec<u8>) -> Option<u32> {
     let found_path: u32 = 0
     let found_response: Option<Response> = .None
     let i: u64 = 0
@@ -251,24 +240,57 @@ priv fn Connection.transmit_response<C: quiqed.engine.crypto.Crypto>(mut c: Conn
         }
         i += 1
     }
-    let response = match found_response {
-        .Some(r) => r,
-        .None => return .None,
-    }
-    if c.path_index(found_path) is .Some(pi) {
-        c.paths[pi].response = .None
+    let token = [0u8; 8]
+    let route: u32 = 0
+    let budget = std.u64.MAX
+    match found_response {
+        .Some(response) => {
+            if c.path_index(found_path) is .Some(pi) {
+                c.paths[pi].response = .None
+            }
+            token = response.token
+            route = response.route
+            budget = response.budget
+        }
+        .None => {
+            let asked = false
+            for p in 0..c.paths.len() {
+                if !asked && c.paths[p].probe is .Some(probe) {
+                    if probe.challenge.due {
+                        c.tls.random(mut token)
+                        let next = probe
+                        next.challenge.sends(token)
+                        c.paths[p].probe = .Some(next)
+                        found_path = c.paths[p].id
+                        // It was validated before.
+                        route = probe.route
+                        asked = true
+                    }
+                }
+            }
+            if !asked { return .None }
+        }
     }
     let id = SpaceId.Path(found_path)
-    let room = lo(lo(c.config.mtu, FULL), response.budget)
+    let room = lo(lo(c.config.mtu, FULL), budget)
     if room < c.least_room(id) || !c.handshake_complete {
         return .None
     }
-    let pkt = match c.start_packet(id, mut out, true) {
+    let before = false
+    if c.path_index(found_path) is .Some(pi) {
+        if c.paths[pi].probe is .Some(probe) { before = probe.route == route }
+    }
+    let pkt = match c.start_packet(id, mut out, true, before) {
         .Some(v) => v,
         .None => return .None,
     }
     let limit = room - 16
-    if !quiqed.engine.encode.path_response(mut out, limit, response.token) {
+    let written = if found_response.is_some() {
+        quiqed.engine.encode.path_response(mut out, limit, token)
+    } else {
+        quiqed.engine.encode.path_challenge(mut out, limit, token)
+    }
+    if !written {
         out.clear()
         return .None
     }
@@ -283,7 +305,8 @@ priv fn Connection.transmit_response<C: quiqed.engine.crypto.Crypto>(mut c: Conn
     let built = Built {
         pn: pkt.pn,
         len: out.len(),
-        // It is sent only once (RFC 9000 section 13.3): nothing to keep until an ACK comes.
+        // An answer is sent only once (RFC 9000 section 13.3), a question again by its own timer:
+        // nothing to keep until an ACK comes.
         eliciting: false,
         off_route: true,
         asks: false,
@@ -291,7 +314,7 @@ priv fn Connection.transmit_response<C: quiqed.engine.crypto.Crypto>(mut c: Conn
         records,
     }
     c.record_sent(id, now, built)
-    .Some(response.route)
+    .Some(route)
 }
 
 // Asks a path whether it carries larger datagrams, see mtu.blood, once there is data to fill them. A path that
@@ -304,7 +327,7 @@ priv fn Connection.transmit_question<C: quiqed.engine.crypto.Crypto>(mut c: Conn
     let found: Option<(u64, u64)> = .None
     for i in 0..c.paths.len() {
         // What is lost while nothing arrives says nothing about its size.
-        if !c.paths[i].usable() || c.paths[i].space.pto_count > 0 {
+        if !c.paths[i].usable() || c.paths[i].pto_count > 0 {
             continue
         }
         let patience = c.paths[i].rtt.pto(delay).saturating_mul(3)
@@ -319,7 +342,7 @@ priv fn Connection.transmit_question<C: quiqed.engine.crypto.Crypto>(mut c: Conn
     }
     let path = c.paths[pi].id
     let id = SpaceId.Path(path)
-    let pkt = match c.start_packet(id, mut out, true) {
+    let pkt = match c.start_packet(id, mut out, true, false) {
         .Some(v) => v,
         .None => return .None,
     }
@@ -548,7 +571,7 @@ priv fn Connection.takes_data<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, 
     while i < c.paths.len() {
         let ahead = c.paths[i].rtt.smoothed
         // Nor is one to wait for that has not answered since its probe timeout ran out.
-        let answers = c.paths[i].usable() && c.paths[i].space.pto_count == 0
+        let answers = c.paths[i].usable() && c.paths[i].pto_count == 0
         // The first datagram may be too large for it.
         let cid = if c.paths[i].remote_ids.current() is .Some(id) { id.len() } else { 0 }
         let holds = first + cid <= c.paths[i].mtu.size
@@ -578,7 +601,7 @@ priv fn Connection.take_over<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C
     // Only the fastest: another would not send what `takes_data` leaves to that one. Of two that
     // are as fast, the one that can send first; one with a full window waits for an ACK.
     for i in 0..c.paths.len() {
-        if !c.paths[i].usable() || c.paths[i].space.pto_count > 0 || !c.carries_data(c.paths[i].id) {
+        if !c.paths[i].usable() || c.paths[i].pto_count > 0 || !c.carries_data(c.paths[i].id) {
             continue
         }
         let own = c.paths[i].rtt.smoothed
@@ -647,7 +670,7 @@ priv fn Connection.other_content<C: quiqed.engine.crypto.Crypto>(c: Connection<C
     }
     if c.paths[pi].abandon_code.is_none() && !c.paths[pi].suspect {
         if c.paths[pi].response.is_some()
-            || c.paths[pi].challenge_due
+            || c.paths[pi].challenge is .Some(challenge) && challenge.due
             || c.paths[pi].local_ids.unsent()
             || c.paths[pi].remote_ids.retiring()
         {
@@ -874,12 +897,15 @@ priv fn Connection.send_level<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, 
     if id == .Path(0) && c.remembered.is_some() { .ZeroRtt } else { id.level() }
 }
 
-// Appends a packet header at the current end of `out` and prepares to write frames.
+// Appends a packet header at the current end of `out` and prepares to write frames. `before` says that
+// it goes to the route before a migration, whose connection ID no other route may show (RFC 9000
+// section 9.5).
 priv fn Connection.start_packet<C: quiqed.engine.crypto.Crypto>(
     mut c: Connection<C>,
     id: SpaceId,
     mut out: Vec<u8>,
     allow_update: bool,
+    before: bool,
 ) -> Option<PacketStart> {
     let start = out.len()
     let level = c.send_level(id)
@@ -915,10 +941,11 @@ priv fn Connection.start_packet<C: quiqed.engine.crypto.Crypto>(
         }
     } else {
         match c.path_space_index(id) {
-            .Some(pi) => match c.paths[pi].remote_ids.current() {
-                .Some(cid) => cid,
-                .None => return .None,
-            },
+            .Some(pi) => {
+                let ids = c.paths[pi].remote_ids
+                let cid = if before { ids.before_or_current() } else { ids.current() }
+                cid?
+            }
             .None => return .None,
         }
     }
@@ -996,7 +1023,7 @@ priv fn Connection.build<C: quiqed.engine.crypto.Crypto>(
     window_open: bool,
     mut out: Vec<u8>,
 ) -> Option<Built> {
-    let pkt = match c.start_packet(id, mut out, true) {
+    let pkt = match c.start_packet(id, mut out, true, false) {
         .Some(v) => v,
         .None => return .None,
     }
@@ -1171,6 +1198,17 @@ priv fn Connection.build<C: quiqed.engine.crypto.Crypto>(
         out.truncate(start)
         return .None
     }
+    if out.len() >= lo(FULL, c.config.mtu) && id is .Path(path) {
+        for r in records {
+            if r is .PathChallenge { .. } && c.path_index(path) is .Some(pi) {
+                if c.paths[pi].challenge is .Some(challenge) {
+                    let next = challenge
+                    next.last_was_full()
+                    c.paths[pi].challenge = .Some(next)
+                }
+            }
+        }
+    }
     .Some(Built {
         pn: pkt.pn,
         len: out.len() - start,
@@ -1203,10 +1241,14 @@ priv fn Connection.write_path_frames<C: quiqed.engine.crypto.Crypto>(
             validation = true
         }
     }
-    if c.paths[pi].challenge_due {
-        if c.paths[pi].challenge is .Some(token) {
+    if c.paths[pi].challenge is .Some(challenge) {
+        if challenge.due {
+            let token = [0u8; 8]
+            c.tls.random(mut token)
             if quiqed.engine.encode.path_challenge(mut out, limit, token) {
-                c.paths[pi].challenge_due = false
+                let next = challenge
+                next.sends(token)
+                c.paths[pi].challenge = .Some(next)
                 records.push(Record.PathChallenge { path })
                 validation = true
             }
@@ -1366,7 +1408,7 @@ priv fn Connection.pto_deadline<C: quiqed.engine.crypto.Crypto>(c: Connection<C>
         .Some(i) => i,
         .None => return .None,
     }
-    if c.paths[pi].abandon_code.is_some() && c.space_pto_count(id) > 0 {
+    if c.paths[pi].abandon_code.is_some() && c.paths[pi].pto_count > 0 {
         // Everything was handed over already.
         return .None
     }
@@ -1376,7 +1418,7 @@ priv fn Connection.pto_deadline<C: quiqed.engine.crypto.Crypto>(c: Connection<C>
         0
     }
     let pto = c.paths[pi].rtt.pto(extra)
-    let count = c.space_pto_count(id)
+    let count = c.paths[pi].pto_count
     let shift: u64 = if count < 16 { count.to_u64() } else { 16 }
     let mut_full = pto.saturating_mul(1u64 << shift)
     if c.paths.len() > 1 {
@@ -1526,7 +1568,8 @@ pub fn Connection.timeout<C: quiqed.engine.crypto.Crypto>(c: Connection<C>) -> O
         let open = c.paths[j].abandon_code.is_none() && c.paths[j].remote_ids.current().is_some()
         if open || (c.paths[j].abandon_code.is_some() && carried) {
             best = include_min(best, c.space_deadline(SpaceId.Path(c.paths[j].id)))
-            best = include_min(best, c.paths[j].challenge_at)
+            if c.paths[j].challenge is .Some(challenge) { best = include_min(best, .Some(challenge.at)) }
+            if c.paths[j].probe is .Some(probe) { best = include_min(best, .Some(probe.challenge.at)) }
         }
         best = include_min(best, c.paths[j].abandon_deadline)
         j += 1
@@ -1584,20 +1627,25 @@ priv fn Connection.expire_pto<C: quiqed.engine.crypto.Crypto>(mut c: Connection<
     }
     let most: u64 = if closed || suspect { std.u64.MAX } else { 2 }
     c.requeue_unanswered(id, most)
+    if c.path_space_index(id) is .Some(pi) {
+        c.paths[pi].pto_count = c.paths[pi].pto_count.saturating_add(1)
+    }
+    // RFC 9002 section 6.2.4: the other handshake space has the same timer, which starts again now.
+    if id == .Handshake && c.space_last_eliciting(.Initial).is_some() {
+        c.requeue_unanswered(.Initial, 2)
+        c.initial.probes = 2
+    }
+    if id == .Initial && c.space_last_eliciting(.Handshake).is_some() {
+        c.requeue_unanswered(.Handshake, 2)
+        c.handshake.probes = 2
+    }
     match id {
-        .Initial => if c.has_initial {
-            c.initial.pto_count = c.initial.pto_count.saturating_add(1)
-            c.initial.probes = 2
-        },
-        .Handshake => if c.has_handshake {
-            c.handshake.pto_count = c.handshake.pto_count.saturating_add(1)
-            c.handshake.probes = 2
-        },
+        .Initial => if c.has_initial { c.initial.probes = 2 },
+        .Handshake => if c.has_handshake { c.handshake.probes = 2 },
         .Path(path) => match c.path_index(path) {
             .Some(pi) => {
-                c.paths[pi].space.pto_count = c.paths[pi].space.pto_count.saturating_add(1)
                 c.paths[pi].space.probes = 2
-                if c.paths[pi].space.pto_count >= 2 {
+                if c.paths[pi].pto_count >= 2 {
                     c.paths[pi].mtu.start_over()
                     c.paths[pi].resized()
                 }
@@ -1644,7 +1692,7 @@ pub fn Connection.path_returned<C: quiqed.engine.crypto.Crypto>(mut c: Connectio
     let silent: Vec<u32> = Vec.new()
     let i: u64 = 0
     while i < c.paths.len() {
-        if c.paths[i].id != path && c.paths[i].usable() && c.paths[i].space.pto_count > 0 {
+        if c.paths[i].id != path && c.paths[i].usable() && c.paths[i].pto_count > 0 {
             silent.push(c.paths[i].id)
         }
         i += 1
@@ -1694,8 +1742,8 @@ pub fn Connection.on_timeout<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C
     let unanswered: Vec<u32> = Vec.new()
     i = 0
     while i < c.paths.len() {
-        if c.paths[i].challenge_at is .Some(d) {
-            if now >= d {
+        if c.paths[i].challenge is .Some(challenge) {
+            if now >= challenge.at {
                 unanswered.push(c.paths[i].id)
             }
         }
@@ -1703,6 +1751,19 @@ pub fn Connection.on_timeout<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C
     }
     for path in unanswered {
         c.challenge_again(path, now)
+    }
+    for p in 0..c.paths.len() {
+        if c.paths[p].probe is .Some(probe) {
+            if now >= probe.challenge.at {
+                if probe.challenge.left > 0 {
+                    let next = probe
+                    next.challenge.again(now)
+                    c.paths[p].probe = .Some(next)
+                } else {
+                    c.paths[p].end_probe()
+                }
+            }
+        }
     }
     // Only the client gives paths up. If both did, each could give up the one that the other
     // still uses, and nothing would be left.
@@ -1747,22 +1808,28 @@ pub fn Connection.on_timeout<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C
 
 pub fn Connection.migrate<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, now: u64, path: u32, route: u32, received: u64) {
     let period = c.validation_period()
-    let token = [0u8; 8]
-    c.tls.random(mut token)
     match c.path_index(path) {
         .Some(pi) => {
             if c.paths[pi].route == route || c.paths[pi].abandon_code.is_some() {
                 return
             }
-            if c.paths[pi].validated {
-                c.paths[pi].prev_route = .Some(c.paths[pi].route)
+            let validated = c.paths[pi].validated
+            if validated {
+                // RFC 9000 section 9.3.3: if somebody only copied a packet to another address, the
+                // peer answers on the route that it still uses, and the path returns there.
+                c.paths[pi].end_probe()
+                let old = c.paths[pi].route
+                c.paths[pi].prev_route = .Some(old)
+                c.paths[pi].probe = .Some(Probe { route: old, challenge: Challenge.new(now, period) })
+            } else if c.paths[pi].probe is .Some(probe) {
+                if probe.route == route { c.paths[pi].end_probe() }
             }
+            let _ = c.paths[pi].remote_ids.switch(validated)
             c.paths[pi].reset_route(route, c.config)
             c.paths[pi].validated = false
             c.paths[pi].suspect = false
             c.paths[pi].bytes_received = received
-            c.paths[pi].challenge(now, token, period)
-            let switched = c.paths[pi].remote_ids.switch()
+            c.paths[pi].challenge = .Some(Challenge.new(now, period))
         }
         .None => {}
     }
@@ -1775,7 +1842,7 @@ priv fn Connection.challenge_again<C: quiqed.engine.crypto.Crypto>(mut c: Connec
     // leaves it to the client to give up, see on_timeout.
     let needed = true
     for i in 0..c.paths.len() {
-        if c.side == .Client && c.paths[i].id != path && c.paths[i].usable() && c.paths[i].space.pto_count == 0 {
+        if c.side == .Client && c.paths[i].id != path && c.paths[i].usable() && c.paths[i].pto_count == 0 {
             needed = false
         }
     }
@@ -1783,13 +1850,15 @@ priv fn Connection.challenge_again<C: quiqed.engine.crypto.Crypto>(mut c: Connec
         .Some(v) => v,
         .None => return,
     }
-    if c.paths[pi].challenge_left > 0 || (needed && c.paths[pi].prev_route.is_none()) {
-        c.paths[pi].challenge_left = c.paths[pi].challenge_left.saturating_sub(1)
-        c.paths[pi].challenge_due = true
-        c.paths[pi].challenge_at = .Some(now.saturating_add(c.paths[pi].challenge_period))
-    } else {
-        c.path_validation_failed(path, now)
+    if c.paths[pi].challenge is .Some(challenge) {
+        if challenge.left > 0 || (needed && c.paths[pi].prev_route.is_none()) {
+            let next = challenge
+            next.again(now)
+            c.paths[pi].challenge = .Some(next)
+            return
+        }
     }
+    c.path_validation_failed(path, now)
 }
 
 priv fn Connection.path_validation_failed<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, path: u32, now: u64) {
@@ -1798,10 +1867,10 @@ priv fn Connection.path_validation_failed<C: quiqed.engine.crypto.Crypto>(mut c:
         .None => return,
     }
     c.paths[pi].challenge = .None
-    c.paths[pi].challenge_due = false
-    c.paths[pi].challenge_at = .None
     match c.paths[pi].prev_route {
         .Some(prev) => {
+            c.paths[pi].end_probe()
+            let _ = c.paths[pi].remote_ids.switch(false)
             c.paths[pi].reset_route(prev, c.config)
             c.paths[pi].validated = true
             c.paths[pi].prev_route = .None
@@ -1880,7 +1949,7 @@ priv fn Connection.build_close_packet<C: quiqed.engine.crypto.Crypto>(mut c: Con
     if room < c.least_room(id) {
         return
     }
-    let pkt = match c.start_packet(id, mut out, false) {
+    let pkt = match c.start_packet(id, mut out, false, false) {
         .Some(p) => p,
         .None => return,
     }
@@ -2179,10 +2248,8 @@ pub fn Connection.start_path<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C
         .Some(v) => v,
         .None => return false,
     }
-    let token = [0u8; 8]
-    c.tls.random(mut token)
     let p = Path.new(path, route, unused, now, c.config)
-    p.challenge(now, token, c.validation_period())
+    p.challenge = .Some(Challenge.new(now, c.validation_period()))
     c.path_insert(p)
     true
 }
@@ -2269,8 +2336,7 @@ pub fn Connection.start_abandon<C: quiqed.engine.crypto.Crypto>(mut c: Connectio
                 c.paths[pi].space.probes = 0
                 c.paths[pi].response = .None
                 c.paths[pi].challenge = .None
-                c.paths[pi].challenge_due = false
-                c.paths[pi].challenge_at = .None
+                c.paths[pi].probe = .None
                 c.paths[pi].status_due = false
             }
         }
@@ -2279,7 +2345,7 @@ pub fn Connection.start_abandon<C: quiqed.engine.crypto.Crypto>(mut c: Connectio
     // Silent paths may have to carry the data now, and do not wait out their backoff.
     let i: u64 = 0
     while i < c.paths.len() {
-        c.paths[i].space.pto_count = 0
+        c.paths[i].pto_count = 0
         i += 1
     }
     // An application that open_path refused for the number of paths can try again now.
@@ -2361,6 +2427,9 @@ pub fn Connection.uses_route<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, r
         if p.route == route || p.prev_route == .Some(route) {
             return true
         }
+        if p.probe is .Some(probe) {
+            if probe.route == route { return true }
+        }
         match p.response {
             .Some(r) => {
                 if r.route == route {
@@ -2430,7 +2499,7 @@ fn Path.reset_route(mut p: Path, route: u32, config: Config) {
     p.congestion = quiqed.engine.recovery.NewReno.new(config.mtu)
     p.pacer = quiqed.engine.recovery.Pacer.new(config.mtu)
     p.mtu = quiqed.engine.mtu.Mtu.new(config.mtu, config.max_mtu)
-    p.space.pto_count = 0
+    p.pto_count = 0
     p.space.probes = 0
     p.space.sent.clear_bytes()
 }
