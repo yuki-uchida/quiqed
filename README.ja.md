@@ -1,3 +1,5 @@
+<img src="docs/images/quiqed.png" width="96" height="96" alt="">
+
 # quiqed
 
 **QUICをRattleとBloodで1つずつ書き、互いに確かめ合うプロジェクト。**

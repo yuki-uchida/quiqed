@@ -1,3 +1,5 @@
+<img src="docs/images/quiqed.png" width="96" height="96" alt="">
+
 # quiqed
 
 **QUIC, written once in Rattle and once in Blood, so that each implementation checks the other.**
