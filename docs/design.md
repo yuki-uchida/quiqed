@@ -270,7 +270,7 @@ These are the rules where RFC 9001 and 9002 leave the choice to the implementati
 | Name | Specification | How it works |
 |---|---|---|
 | `newreno` (default) | RFC 9002 section 7 | Halves the window after a loss, then widens it by one datagram per round trip |
-| `bbr3` | draft-ietf-ccwg-bbr-07 | Measures the highest delivery rate and the lowest round trip. Sends at that rate, with at most about twice as much in flight as the path holds. Losses count from 2% on. See [BBR](#bbr) |
+| `bbr3` | draft-ietf-ccwg-bbr-07 | Measures the highest delivery rate and the lowest round trip. Sends at that rate, with at most about twice as much in flight as the path holds. See [BBR](#bbr) |
 | `bbr2` | draft-cardwell-iccrg-bbr-congestion-control-02 | The version before |
 
 `Congestion` keeps what all algorithms need: the bytes in flight, the recovery period, the smallest window of 2 datagrams and the search for the first threshold (slow start). What an algorithm does with that is in its `Control`. The engine tells it of:
@@ -304,7 +304,7 @@ Both versions are one module, `bbr.rt` and `bbr.blood`, which follows the drafts
 | Too much loss is noticed | When a packet is lost | Also when one is acknowledged |
 | A round for losses starts | With the first loss | One after the other. With the first loss only in Startup |
 | The loss that ended a search | Has no other effect | Also lowers the rate of the round that follows |
-| Least in flight for 200 ms, to find a lower round trip | Every 10 seconds | Every 5 seconds |
+| Least in flight for 200 ms, to find a lower round trip | Every 10 seconds. No more than half of what the path held by the old round trip | Every 5 seconds |
 | After a loss | The window stays | For a round, only as much is sent as arrives |
 | ACKs for many packets widen the window | In Startup for one round, later for 10 | Always for 10 rounds |
 
@@ -321,9 +321,16 @@ Where the drafts leave a choice, or do not work as written:
 - A search also starts after as many rounds as datagrams are in flight, as NewReno would have grown by then. At least 4 count, or a very short path would do nothing but search.
 - What is in flight counts as having reached the limit when no whole datagram fits below it any more, before the ACK is taken off. Otherwise it never reaches it.
 - The rate never falls below one datagram per round trip, and a search without a measurement does not push out the highest rate. A path could otherwise stop for good.
+- Version 3's draft ends Startup by loss only while fast recovery goes on. Here recovery ends with the same ACK as the round of the losses, so that round alone counts.
+- Version 2's draft never says when the packets of a search have all been answered (`ACKS_PROBE_STOPPING` has no end), and forgets `bw_probe_samples` only after too much loss. Both versions follow version 3: the first round after the search ends it.
 - The draft of version 2 has a limit `bw_hi` that never gets a value, so that `inflight_hi` could never rise. It is left out, as in version 3.
 
-On a path that holds fewer than 50 datagrams, one lost packet is already more than 2%, so random losses slow BBR down more there.
+What follows from the rules of the drafts:
+
+- Only in Startup and during a search does BBR wait until more than 2% are lost. At other times a single lost packet lowers the rate and the window for a while, to what arrived in that round and by at most 30%. The next search lifts that again.
+- On a path that holds fewer than 50 datagrams, one lost packet is already more than 2%, so random losses slow BBR down more there.
+- On a very short path, version 2 can stay in its search until the next time that it looks for a lower round trip, up to 5 seconds, because less than 1.25 times what the path holds is ever in flight.
+- Low rates do not count while the application limits what is sent. An application that sends more in DATAGRAM frames than the path carries, but less than the path once carried, therefore keeps losing much of it: BBR goes on believing the old rate.
 
 ## Cryptography
 

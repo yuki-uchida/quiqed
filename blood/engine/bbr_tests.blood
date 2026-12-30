@@ -441,6 +441,163 @@ test "an old sample of the round trip does not keep ProbeRTT away" {
     }
 }
 
+// The ACK of one packet.
+priv fn arrive(mut congestion: quiqed.engine.congestion.Congestion, packet: quiqed.engine.recovery.Sent<u64>, now: u64) {
+    congestion.on_acked(packet, true)
+    let rtt = quiqed.engine.recovery.Rtt.new(100_000)
+    rtt.update(now - packet.time, 0)
+    congestion.on_ack(now, rtt)
+}
+
+priv fn lose(mut congestion: quiqed.engine.congestion.Congestion, packet: quiqed.engine.recovery.Sent<u64>, now: u64) {
+    congestion.on_lost(packet, now)
+    congestion.on_congestion(packet.time, now)
+}
+
+// Section 5.3.2: version 3 leaves Drain after three rounds, even if the link has become so slow that the queue does
+// not get shorter. Version 2 waits for it.
+test "version 3 leaves Drain after three rounds" {
+    for algorithm in BOTH {
+        let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, RATE, 4 * BDP, RTT)
+        reach(mut link, .Drain)
+        link.rate = RATE / 4
+        let round = model(link.congestion).round_count
+        while state(link) == .Drain && model(link.congestion).round_count < round + 6 {
+            link.step(link.now + SECOND)
+        }
+        let rounds = model(link.congestion).round_count - round
+        assert rounds == if algorithm == .Bbr3 { 4 } else { 6 }
+    }
+}
+
+// Section 5.3.1.3: version 3 counts lost packets and version 2 gaps. The limit that version 3 sets is no lower than
+// what the path holds, even if the round of the losses was a small one.
+test "version 3 counts lost packets and version 2 gaps" {
+    // 8 packets in one gap, or 3 packets with others between them.
+    let cases: [(u64, u64); 2] = [(1, 8), (2, 3)]
+    for algorithm in BOTH {
+        for (step, count) in cases {
+            let congestion = quiqed.engine.congestion.Congestion.new(algorithm, MTU)
+            // 50 datagrams in a round trip, then 30.
+            let now = SECOND
+            let first: Vec<quiqed.engine.recovery.Sent<u64>> = []
+            for n in 0..50 {
+                first.push(send(mut congestion, now + n))
+            }
+            now += RTT + 50
+            for packet in first {
+                arrive(mut congestion, packet, now)
+            }
+            let second: Vec<quiqed.engine.recovery.Sent<u64>> = []
+            for n in 0..30 {
+                second.push(send(mut congestion, now + n))
+            }
+            now += RTT + 50
+            for packet in second[..5] {
+                arrive(mut congestion, packet, now)
+            }
+            // The round of the losses begins with the first one.
+            lose(mut congestion, second[10], now)
+            let next = send(mut congestion, now)
+            for n in 1..count {
+                lose(mut congestion, second[10 + n * step], now)
+            }
+            arrive(mut congestion, next, now + RTT)
+            let bbr = model(congestion)
+            assert (bbr.state == .Startup) == ((algorithm == .Bbr3) == (step == 2))
+            if algorithm == .Bbr3 && step == 1 {
+                assert near(bbr.inflight_longterm, 50 * MTU, 1)
+            }
+        }
+    }
+}
+
+// Section 5.5.10.2: while the application limits what is sent, losses end the search but set no limit.
+test "losses of a limited application set no limit" {
+    for algorithm in BOTH {
+        let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, RATE, 4 * BDP, RTT)
+        reach(mut link, .Up)
+        link.unsent = 0
+        link.run(RTT / 4)
+        link.lose_one_in = 2
+        while state(link) == .Up {
+            link.unsent = 2
+            link.run(5_000)
+        }
+        assert link.lost > 0 && model(link.congestion).inflight_longterm == NONE
+    }
+}
+
+// Section 5.5.5: a cycle at whose end the application limits what is sent does not push out the one before.
+test "a limited cycle does not push out the one before" {
+    for algorithm in BOTH {
+        let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, RATE, 8 * BDP, RTT)
+        reach(mut link, .Down)
+        link.run(8 * RTT)
+        link.rate = RATE / 2
+        reach(mut link, .Down)
+        // At the end of the next one, only the cycle before still knows the old rate.
+        reach(mut link, .Down)
+        link.unsent = 0
+        link.run(4 * RTT)
+        for _ in 0..20 {
+            link.unsent = 1
+            link.run(10_000)
+        }
+        assert near(model(link.congestion).bw, RATE, 5)
+    }
+}
+
+// Sections 5.3.3.9 and 5.5.10.2: version 2 also ends the search when the newest packet of an ACK shows too many losses
+// that were not too many for the lost packet itself.
+test "version 2 also learns of too many losses from an ACK" {
+    for algorithm in BOTH {
+        let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, RATE, 4 * BDP, RTT)
+        reach(mut link, .Up)
+        let congestion = link.congestion
+        congestion.forget(congestion.in_flight)
+        let sent: Vec<quiqed.engine.recovery.Sent<u64>> = []
+        for n in 0..52 {
+            sent.push(send(mut congestion, link.now + n))
+        }
+        let now = link.now + RTT + 100
+        for packet in sent[..40] {
+            arrive(mut congestion, packet, now)
+        }
+        let next = send(mut congestion, now)
+        lose(mut congestion, sent[51], now)
+        assert model(congestion).state == .Up
+        arrive(mut congestion, next, now + RTT)
+        let bbr = model(congestion)
+        assert (bbr.state == .Up) == (algorithm == .Bbr3)
+        assert (bbr.inflight_longterm == NONE) == (algorithm == .Bbr3)
+    }
+}
+
+// Section 5.5.10.2: the limit is at least 70% of what the path holds, however little was in flight when it lost.
+test "the limit is at least 70% of what the path holds" {
+    for algorithm in BOTH {
+        let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, RATE, 4 * BDP, RTT)
+        reach(mut link, .Up)
+        let congestion = link.congestion
+        congestion.forget(congestion.in_flight)
+        let packet = send(mut congestion, link.now)
+        lose(mut congestion, packet, link.now + RTT)
+        assert near(model(congestion).inflight_longterm, BDP * 7 / 10, 5)
+    }
+}
+
+// Section 5.3.4.3: what is sent in ProbeRTT counts as limited, as its low rate says nothing about the path.
+test "what is sent in ProbeRTT counts as limited" {
+    for algorithm in BOTH {
+        let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, RATE, 4 * BDP, RTT)
+        reach(mut link, .Cruise)
+        assert !link.congestion.on_sent(MTU, link.now).limited
+        reach(mut link, .ProbeRtt)
+        assert link.congestion.on_sent(MTU, link.now).limited
+    }
+}
+
 // An ACK that only repeats what is known changes nothing, in no state and at no time.
 test "an ACK without news changes nothing" {
     for algorithm in BOTH {
