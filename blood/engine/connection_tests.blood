@@ -444,6 +444,28 @@ test "an ID that was never sent is not given back" {
     assert server.paths[0].local_ids.next_sequence() == next + 1
 }
 
+// RFC 9000 section 13.1. The work for an ACK grows with its length, not with the square of it: this takes
+// milliseconds.
+@timeout(ms: 3000)
+test "an ACK of many ranges" {
+    let ranges: u64 = 1 << 18
+    for sent in [true, false] {
+        let (client, server) = pair(Config.new(), Config.new(), 0)
+        let now: u64 = 0
+        exchange(mut client, mut server, mut now, 200_000, 5_000, 5_000, 0)
+        for _ in 0..2 * ranges { client.paths[0].space.sent.skip() }
+        let .Some(next) = client.paths[0].space.sent.next_pn() else { assert false; return }
+        let largest = if sent { next - 1 } else { next }
+        let payload: Vec<u8> = Vec.new()
+        assert quiqed.engine.encode.numbers(mut payload, 100, [0x02u64, largest, 0, ranges - 1, 0])
+        payload.resize_u8(payload.len() + 2 * (ranges - 1), 0)
+        let packet = crafted(mut server, payload.view_of())
+        client.receive(now, 0, mut packet)
+        assert (client.paths[0].space.sent.largest_acked() == .Some(largest)) == sent
+        assert closed_with(mut client) == (if sent { Option<u64>.None } else { .Some(0xa) })
+    }
+}
+
 // A PATH_ACK for the newest packet of path 0 and the `before` packets ahead of it.
 fn ack_path_0(mut client: Connection<quiqed.engine.fake_crypto.FakeCrypto>, mut server: Connection<quiqed.engine.fake_crypto.FakeCrypto>, now: u64, before: u64) {
     let .Some(next) = client.paths[0].space.sent.next_pn() else { assert false; return }
