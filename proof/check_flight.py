@@ -659,11 +659,11 @@ def driver_source(ops: list[tuple[int, ...]]) -> str:
 def apply_mutation(sources: dict[str, str], kind: str) -> None:
     if kind == "a":
         old = (
-            "    pub fn on_lost<T>(&mut self, packet: &Sent<T>) {\n"
+            "    pub fn on_lost<T>(&mut self, packet: &Sent<T>, now: u64) {\n"
             "        self.in_flight = self.in_flight.saturating_sub(packet.bytes);\n"
         )
         new = (
-            "    pub fn on_lost<T>(&mut self, packet: &Sent<T>) {\n"
+            "    pub fn on_lost<T>(&mut self, packet: &Sent<T>, now: u64) {\n"
         )
         label = "on_lost does not reduce in_flight"
     elif kind == "b":
