@@ -345,9 +345,8 @@ priv fn Connection.on_retry<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>
     c.sent_since_recv = false
     // The server has forgotten what we sent. It all goes out again, in packets with new numbers.
     let sent = c.initial.sent.take_all()
-    let repeated = c.initial.pto_count > 0
-    c.initial.pto_count = 0
     if c.path_index(0) is .Some(i) {
+        let repeated = c.paths[i].pto_count > 0
         let route = c.paths[i].route
         c.paths[i].reset_route(route, c.config)
         // RFC 9002 section 6.2.2. Nothing tells which of several packets was answered.
@@ -474,6 +473,9 @@ priv fn Connection.receive_packet<C: quiqed.engine.crypto.Crypto>(
     }
     if reserved {
         fail TransportError { code: PROTOCOL_VIOLATION }
+    }
+    if opened.stale {
+        fail TransportError { code: KEY_UPDATE_ERROR }
     }
     if first && c.start_path(now, route, path_id) {
         if c.path_index(path_id) is .Some(pi) {
@@ -687,9 +689,9 @@ priv fn Connection.on_path_frame<C: quiqed.engine.crypto.Crypto>(
                         e => fail TransportError { code: e.code() }
                     }
                     if waited {
-                        if c.paths[pi].challenge is .Some(tok) {
+                        if c.paths[pi].challenge.is_some() {
                             // Only now can the challenge leave.
-                            c.paths[pi].challenge(now, tok, period)
+                            c.paths[pi].challenge = .Some(Challenge.new(now, period))
                         }
                     }
                 }
@@ -920,21 +922,25 @@ priv fn Connection.on_frame<C: quiqed.engine.crypto.Crypto>(
             }
         }
         .PathResponse(data) => {
-            let token = [0u8; 8]
-            let d: u64 = 0
-            while d < 8 {
-                token[d] = data[d]
-                d += 1
-            }
             let path = SpaceId.path_id(space)
+            let period = c.validation_period()
             if c.path_index(path) is .Some(pi) {
-                if c.paths[pi].challenge == .Some(token) {
+                if c.paths[pi].probe is .Some(probe) {
+                    if probe.challenge.answered(data).is_some() { c.paths[pi].end_probe() }
+                }
+                let answered: Option<bool> = .None
+                if c.paths[pi].challenge is .Some(challenge) { answered = challenge.answered(data) }
+                if answered is .Some(full) {
                     c.paths[pi].validated = true
-                    let r = c.paths[pi].route
-                    c.paths[pi].prev_route = .Some(r)
-                    c.paths[pi].challenge = .None
-                    c.paths[pi].challenge_due = false
-                    c.paths[pi].challenge_at = .None
+                    if full {
+                        let r = c.paths[pi].route
+                        c.paths[pi].prev_route = .Some(r)
+                        c.paths[pi].challenge = .None
+                    } else {
+                        // RFC 9000 section 8.2.1: the limit for an address that is not validated kept
+                        // the datagram small. Another one shows that full datagrams get through.
+                        c.paths[pi].challenge = .Some(Challenge.new(now, period))
+                    }
                     c.paths[pi].last_received = now
                     if !c.paths[pi].opened {
                         c.paths[pi].opened = true
@@ -1081,21 +1087,13 @@ priv fn Connection.on_ack<C: quiqed.engine.crypto.Crypto>(
     }
     if answered {
         match space {
-            .Initial => if c.has_initial {
-                c.initial.pto_count = 0
-                c.initial.probes = 0
-            },
-            .Handshake => if c.has_handshake {
-                c.handshake.pto_count = 0
-                c.handshake.probes = 0
-            },
-            .Path(path) => match c.path_index(path) {
-                .Some(pi) => {
-                    c.paths[pi].space.pto_count = 0
-                    c.paths[pi].space.probes = 0
-                }
-                .None => {}
-            },
+            .Initial => if c.has_initial { c.initial.probes = 0 },
+            .Handshake => if c.has_handshake { c.handshake.probes = 0 },
+            .Path(path) => if c.path_index(path) is .Some(pi) { c.paths[pi].space.probes = 0 },
+        }
+        // RFC 9002 section 6.2.1: the server may still wait for a sign that the address is right.
+        if !(c.side == .Client && space == .Initial) {
+            if c.path_space_index(space) is .Some(pi) { c.paths[pi].pto_count = 0 }
         }
     }
     let largest_new: Option<u64> = match ranges.last() {
@@ -1238,7 +1236,11 @@ pub fn Connection.requeue_records<C: quiqed.engine.crypto.Crypto>(mut c: Connect
             }
             .PathChallenge { path } => {
                 if c.path_index(path) is .Some(pi) {
-                    c.paths[pi].challenge_due = c.paths[pi].challenge.is_some()
+                    if c.paths[pi].challenge is .Some(challenge) {
+                        let next = challenge
+                        next.due = true
+                        c.paths[pi].challenge = .Some(next)
+                    }
                 }
             }
             .NewConnectionId { path, sequence } => {
@@ -1345,7 +1347,11 @@ pub fn Connection.detect_lost<C: quiqed.engine.crypto.Crypto>(mut c: Connection<
         rtt.pto(c.peer_max_ack_delay()).saturating_mul(3),
     ) {
         match c.path_space_index(space) {
-            .Some(i) => c.paths[i].congestion.on_persistent(),
+            .Some(i) => {
+                c.paths[i].congestion.on_persistent()
+                // RFC 9002 section 5.2: the route may have changed.
+                c.paths[i].rtt.min = c.paths[i].rtt.latest
+            }
             .None => {}
         }
     }

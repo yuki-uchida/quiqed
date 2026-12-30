@@ -487,6 +487,8 @@ priv fn Protection.seal_one_rtt(mut p: Protection, path: u32, pn: u64, pn_offset
 }
 
 priv struct Unmasked {
+    /// See `Opened`.
+    stale: bool
     first: u8
     pn: u64
     header_end: u64
@@ -505,7 +507,7 @@ priv fn unmask(hp: HeaderKey, largest: Option<u64>, pn_offset: u64, mut packet: 
         truncated = (truncated << 8) | packet[pn_offset + i].to_u64()
     }
     let pn = quiqed.engine.packet.decode_pn(largest, truncated, pn_len)?
-    .Some(Unmasked { first, pn, header_end })
+    .Some(Unmasked { stale: false, first, pn, header_end })
 }
 
 /// Authenticates and decrypts what follows the header, up to the tag.
@@ -564,6 +566,7 @@ pub fn Protection.open(
         first: header.first,
         start: header.header_end,
         end: size - TAG_LEN,
+        stale: header.stale,
     })
 }
 
@@ -604,12 +607,17 @@ priv fn Protection.open_one_rtt(
         at += 1
     }
     let known = at < p.seen.len()
+    // A packet that no key opens is tried with as many keys whatever its key phase bit is, so that the
+    // time does not tell what that hidden bit was (RFC 9001, section 9.5).
     if (header.first & 0x04 != 0) == o.phase {
-        if !decrypt(o.recv, path, header, p.header, mut packet) {
-            return .None
+        if decrypt(o.recv, path, header, p.header, mut packet) {
+            p.note(at, path, header.pn)
+            return .Some(header)
         }
-        p.note(at, path, header.pn)
-        return .Some(header)
+        if !o.previous.is_empty() {
+            let _ = decrypt(o.previous[0], path, header, p.header, mut packet)
+        }
+        return .None
     }
     // Older than all that the current keys opened on this path: the keys before the update.
     let older = !o.previous.is_empty() && (!known || header.pn < p.seen[at].low)
@@ -621,27 +629,29 @@ priv fn Protection.open_one_rtt(
         .None => true,
     }
     let newer = (o.previous.is_empty() || !p.seen.is_empty()) && above
-    // A path with no packet of the current keys can be either; a failed try ruins the bytes.
-    if older && newer {
+    // The likely keys first. The others are tried all the same: a peer that went back to old keys
+    // must not go unnoticed. A failed try ruins the bytes.
+    let old = older
+    if o.previous.is_empty() {
+        if !decrypt(o.next, path, header, p.header, mut packet) { return .None }
+    } else {
         p.scratch.clear()
         p.scratch.push_bytes(packet[header.header_end..])
-    }
-    if older {
-        if decrypt(o.previous[0], path, header, p.header, mut packet) {
-            return .Some(header)
+        let likely = if older { o.previous[0] } else { o.next }
+        if !decrypt(likely, path, header, p.header, mut packet) {
+            for i in 0..p.scratch.len() {
+                packet[header.header_end + i] = p.scratch[i]
+            }
+            let other = if older { o.next } else { o.previous[0] }
+            if !decrypt(other, path, header, p.header, mut packet) { return .None }
+            old = !older
         }
     }
-    if older {
-        if !newer {
-            return .None
-        }
-        for i in 0..p.scratch.len() {
-            packet[header.header_end + i] = p.scratch[i]
-        }
+    if old {
+        header.stale = !older
+        return .Some(header)
     }
-    // A packet that no key may open is decrypted all the same, so that the time does not tell
-    // what the hidden bits were (RFC 9001, section 9.5).
-    if !decrypt(o.next, path, header, p.header, mut packet) || !newer {
+    if !newer {
         return .None
     }
     p.update_keys()

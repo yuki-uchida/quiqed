@@ -115,6 +115,8 @@ pub struct RemoteIds {
     seen_from: u64,
     retire_prior_to: u64,
     unsent: VecDeque<u64>,
+    // The one before a migration, while the route before it is still asked for an answer.
+    before: Option<RemoteId>,
 }
 
 struct RemoteId {
@@ -132,6 +134,7 @@ impl RemoteIds {
             seen_from: 0,
             retire_prior_to: 0,
             unsent: VecDeque::new(),
+            before: None,
         };
         if let Some(id) = first {
             ids.replace_first(id, None);
@@ -196,7 +199,11 @@ impl RemoteIds {
                 i += 1;
             }
         }
-        if self.active.len() as u64 > self.limit || self.unsent.len() as u64 > 4 * self.limit {
+        if self.before.as_ref().map_or(false, |e| e.sequence < self.retire_prior_to) {
+            self.release();
+        }
+        let held = self.active.len() + self.before.is_some() as usize;
+        if held as u64 > self.limit || self.unsent.len() as u64 > 4 * self.limit {
             return Err(CONNECTION_ID_LIMIT);
         }
         Ok(())
@@ -206,32 +213,52 @@ impl RemoteIds {
         self.active.first().map(|e| e.id.as_slice())
     }
 
-    pub fn switch(&mut self) -> bool {
+    // Goes on with a spare one. `keep` says that packets to the route before still need the old one.
+    pub fn switch(&mut self, keep: bool) -> bool {
         if self.active.len() < 2 {
             return false;
         }
-        self.unsent.push_back(self.active.remove(0).sequence);
+        let old = self.active.remove(0);
+        if keep {
+            self.before = Some(old);
+        } else {
+            self.unsent.push_back(old.sequence);
+        }
         true
+    }
+
+    // What the route before a migration knows. Without a spare one it is still in use.
+    pub fn before(&self) -> Option<&[u8]> {
+        self.before.as_ref().map(|e| e.id.as_slice()).or(self.current())
+    }
+
+    pub fn release(&mut self) {
+        if let Some(old) = self.before.take() {
+            self.unsent.push_back(old.sequence);
+        }
     }
 
     // Compared without an early exit, so that timing tells nothing about the token.
     pub fn is_reset(&self, token: &[u8]) -> bool {
-        let known = match self.active.first() {
-            Some(RemoteId {
-                token: Some(known), ..
-            }) => known,
-            _ => return false,
+        let matches = |used: Option<&RemoteId>| {
+            let known = match used {
+                Some(RemoteId {
+                    token: Some(known), ..
+                }) => known,
+                _ => return false,
+            };
+            if token.len() != 16 {
+                return false;
+            }
+            let mut difference = 0;
+            let mut i = 0;
+            while i < 16 {
+                difference |= known[i] ^ token[i];
+                i += 1;
+            }
+            difference == 0
         };
-        if token.len() != 16 {
-            return false;
-        }
-        let mut difference = 0;
-        let mut i = 0;
-        while i < 16 {
-            difference |= known[i] ^ token[i];
-            i += 1;
-        }
-        difference == 0
+        matches(self.active.first()) | matches(self.before.as_ref())
     }
 
     pub fn retiring(&self) -> bool {

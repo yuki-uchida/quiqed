@@ -49,6 +49,10 @@ pub enum StreamRecord {
     MaxData
     MaxStreamData(u64)
     MaxStreams(Dir)
+    // With the limit that they named.
+    DataBlocked(u64)
+    StreamDataBlocked { id: u64, limit: u64 }
+    StreamsBlocked { dir: Dir, limit: u64 }
 }
 
 // A transport error code raised while handling a frame, as a failure value.
@@ -1179,6 +1183,7 @@ pub fn Streams.emit_controls(mut s: Streams, mut out: Vec<u8>, limit: u64, mut s
                     return
                 }
                 s.control_remove(next)
+                sent.push(StreamRecord.DataBlocked(s.peer_max_data))
             }
             .StreamDataBlocked(id) => {
                 let value: Option<u64> = .None
@@ -1194,6 +1199,7 @@ pub fn Streams.emit_controls(mut s: Streams, mut out: Vec<u8>, limit: u64, mut s
                         return
                     }
                     s.control_remove(next)
+                    sent.push(StreamRecord.StreamDataBlocked { id, limit: v })
                 } else {
                     s.control_remove(next)
                 }
@@ -1206,6 +1212,7 @@ pub fn Streams.emit_controls(mut s: Streams, mut out: Vec<u8>, limit: u64, mut s
                     return
                 }
                 s.control_remove(next)
+                sent.push(StreamRecord.StreamsBlocked { dir, limit: s.peer_streams[idx] })
             }
         }
     }
@@ -1351,6 +1358,7 @@ pub fn Streams.acked(mut s: Streams, record: StreamRecord) {
         .MaxData => {}
         .MaxStreamData(_) => {}
         .MaxStreams(_) => {}
+        .DataBlocked(_) | .StreamDataBlocked { .. } | .StreamsBlocked { .. } => {}
     }
 }
 
@@ -1378,6 +1386,27 @@ pub fn Streams.owes(s: Streams, record: StreamRecord) -> bool {
         }
         .MaxData => true,
         .MaxStreams(_) => true,
+        // RFC 9000 section 13.3: only while the same limit still blocks.
+        .DataBlocked(limit) => {
+            if limit != s.peer_max_data { return false }
+            for id in s.parked {
+                if s.stream_index(id) is .Some(i) {
+                    if s.streams[i].has_send && s.streams[i].send.place == Place.Parked { return true }
+                }
+            }
+            false
+        }
+        .StreamDataBlocked { id, limit } => {
+            let .Some(i) = s.stream_index(id) else { return false }
+            s.streams[i].has_send
+                && s.streams[i].send.limited
+                && !s.streams[i].send.finished
+                && s.streams[i].send.limit == limit
+        }
+        .StreamsBlocked { dir, limit } => {
+            let idx = dir_index(dir)
+            s.open_blocked[idx] && s.peer_streams[idx] == limit
+        }
     }
 }
 
@@ -1399,6 +1428,9 @@ pub fn Streams.lost(mut s: Streams, record: StreamRecord) {
         .MaxData => s.control_insert(Control.MaxData),
         .MaxStreamData(id) => s.control_insert(Control.MaxStreamData(id)),
         .MaxStreams(dir) => s.control_insert(Control.MaxStreams(dir)),
+        .DataBlocked(_) => s.control_insert(Control.DataBlocked),
+        .StreamDataBlocked { id, .. } => s.control_insert(Control.StreamDataBlocked(id)),
+        .StreamsBlocked { dir, .. } => s.control_insert(Control.StreamsBlocked(dir)),
     }
 }
 

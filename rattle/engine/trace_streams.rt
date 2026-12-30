@@ -119,6 +119,22 @@ fn put_record(out: &mut String, rec: StreamRecord) {
             out.push_str("MaxStreams dir=");
             out.push_str(dir_name(d));
         }
+        StreamRecord::DataBlocked(limit) => {
+            out.push_str("DataBlocked limit=");
+            put_u64(out, limit);
+        }
+        StreamRecord::StreamDataBlocked { id, limit } => {
+            out.push_str("StreamDataBlocked id=");
+            put_u64(out, id);
+            out.push_str(" limit=");
+            put_u64(out, limit);
+        }
+        StreamRecord::StreamsBlocked { dir, limit } => {
+            out.push_str("StreamsBlocked dir=");
+            out.push_str(dir_name(dir));
+            out.push_str(" limit=");
+            put_u64(out, limit);
+        }
     }
 }
 
@@ -306,7 +322,8 @@ fn trace_stream_invalid(out: &mut String, round: u64) {
     put_invalid_events(out, round, &mut client, &mut server);
 }
 
-// Three streams share a connection window of 10 bytes, which grows twice.
+// Three streams share a connection window of 10 bytes, which grows twice. Each wants to send one byte
+// more than its own limit. The first two packets with each window are lost.
 fn trace_stream_parked(out: &mut String) {
     let mut peer = small_params(3, 0);
     peer.initial_max_data = 10;
@@ -315,19 +332,27 @@ fn trace_stream_parked(out: &mut String) {
     client.set_peer(&peer);
     while let Some(id) = client.open(Dir::Bi) {
         let _ = client.write(id, b"abcdefgh");
+        let _ = client.write(id, b"a");
     }
     for limit in [10u64, 14, 40] {
         let _ = client.on_frame(&Frame::MaxData(limit));
-        let mut bytes: Vec<u8> = Vec::new();
-        let mut records: Vec<StreamRecord> = Vec::new();
-        client.fill(&mut bytes, 64, &mut records);
-        out.push_str("streams parked limit=");
-        put_u64(out, limit);
-        out.push_str(" out=");
-        put_hex(out, &bytes);
-        out.push_str(" pending=");
-        put_bool(out, client.pending());
-        out.push('\n');
+        for lost in [true, true, false] {
+            let mut bytes: Vec<u8> = Vec::new();
+            let mut records: Vec<StreamRecord> = Vec::new();
+            client.fill(&mut bytes, 64, &mut records);
+            if lost {
+                for record in &records {
+                    client.lost(record);
+                }
+            }
+            out.push_str("streams parked limit=");
+            put_u64(out, limit);
+            out.push_str(" out=");
+            put_hex(out, &bytes);
+            out.push_str(" pending=");
+            put_bool(out, client.pending());
+            out.push('\n');
+        }
     }
 }
 

@@ -431,7 +431,7 @@ fn flow_directed() {
     out.clear();
     recs.clear();
     s.fill(&mut out, 100, &mut recs);
-    assert!(recs.is_empty());
+    assert!(recs == vec![StreamRecord::StreamDataBlocked { id, limit: 5 }]);
     let (frame, used) = crate::frames::parse(&out).unwrap();
     assert!(used == out.len());
     match frame {
@@ -439,11 +439,22 @@ fn flow_directed() {
         _ => assert!(false),
     }
     assert!(!s.pending() && s.event().is_none());
+    // RFC 9000 section 13.3: it goes again when it is lost, as long as the limit is the same.
+    let told = recs[0];
+    let first = out.clone();
+    s.lost(&told);
+    assert!(s.pending());
+    out.clear();
+    recs.clear();
+    s.fill(&mut out, 100, &mut recs);
+    assert!(out == first && recs == vec![told] && s.blocked_stream == 1);
     // An old limit changes nothing.
     assert!(s.on_frame(&Frame::MaxStreamData { id, limit: 5 }).unwrap());
     assert!(s.event().is_none());
     assert!(s.on_frame(&Frame::MaxStreamData { id, limit: 8 }).unwrap());
     assert!(s.event() == Some(StreamEvent::Writable(id)) && s.event().is_none());
+    s.lost(&told);
+    assert!(!s.pending());
     assert!(s.write(id, b"56789").unwrap() == 3);
     out.clear();
     recs.clear();
@@ -488,14 +499,22 @@ fn flow_directed() {
     out.clear();
     recs.clear();
     c.fill(&mut out, 100, &mut recs);
-    assert!(recs.is_empty() && c.blocked_connection == 1);
+    assert!(recs == vec![StreamRecord::DataBlocked(5)] && c.blocked_connection == 1);
     let (frame, _) = crate::frames::parse(&out).unwrap();
     match frame {
         Frame::DataBlocked(limit) => assert!(limit == 5),
         _ => assert!(false),
     }
     assert!(!c.pending());
+    let told = recs[0];
+    let first = out.clone();
+    c.lost(&told);
+    out.clear();
+    recs.clear();
+    c.fill(&mut out, 100, &mut recs);
+    assert!(out == first && recs == vec![told] && c.blocked_connection == 1);
     assert!(c.on_frame(&Frame::MaxData(8)).unwrap());
+    assert!(!c.owes(&told));
     out.clear();
     recs.clear();
     c.fill(&mut out, 100, &mut recs);
@@ -517,6 +536,10 @@ fn flow_directed() {
         _ => assert!(false),
     }
     assert!(!c.pending());
+    // Nobody waits any more after a reset.
+    assert!(c.owes(&StreamRecord::DataBlocked(8)));
+    assert!(c.reset(id, 1).is_ok());
+    assert!(!c.owes(&StreamRecord::DataBlocked(8)));
 
     // STREAMS_BLOCKED once per limit and Available on MAX_STREAMS.
     let mut p3 = server_params();
@@ -538,6 +561,14 @@ fn flow_directed() {
         _ => assert!(false),
     }
     assert!(!o.pending());
+    let told = StreamRecord::StreamsBlocked { dir: Dir::Bi, limit: 1 };
+    let first = out.clone();
+    assert!(recs == vec![told]);
+    o.lost(&told);
+    out.clear();
+    recs.clear();
+    o.fill(&mut out, 100, &mut recs);
+    assert!(out == first && recs == vec![told]);
     assert!(o.open(Dir::Bi).is_none());
     assert!(!o.pending());
     assert!(o
@@ -547,6 +578,7 @@ fn flow_directed() {
         })
         .unwrap());
     assert!(o.event().unwrap() == StreamEvent::Available(Dir::Bi));
+    assert!(!o.owes(&told));
     assert!(o.open(Dir::Bi) == Some(4));
     assert!(o.open(Dir::Bi).is_none());
     out.clear();
@@ -992,7 +1024,7 @@ fn perf_blocked() {
     }
     // Drain the per-stream STREAM_DATA_BLOCKED controls once.
     s.fill(&mut out, 1_000_000, &mut recs);
-    assert!(recs.is_empty() && !s.pending());
+    assert!(recs.len() == 10_000 && !s.pending());
     i = 0;
     while i < 10_000 {
         let id = s.open(Dir::Uni).unwrap();

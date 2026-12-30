@@ -54,6 +54,10 @@ pub enum StreamRecord {
     MaxData,
     MaxStreamData(u64),
     MaxStreams(Dir),
+    // With the limit that they named.
+    DataBlocked(u64),
+    StreamDataBlocked { id: u64, limit: u64 },
+    StreamsBlocked { dir: Dir, limit: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1046,6 +1050,7 @@ impl Streams {
                         return;
                     }
                     self.control.remove(&next);
+                    sent.push(StreamRecord::DataBlocked(self.peer_max_data));
                 }
                 Control::StreamDataBlocked(id) => {
                     let value = self
@@ -1059,6 +1064,7 @@ impl Streams {
                                 return;
                             }
                             self.control.remove(&next);
+                            sent.push(StreamRecord::StreamDataBlocked { id, limit: v });
                         }
                         None => {
                             self.control.remove(&next);
@@ -1072,6 +1078,7 @@ impl Streams {
                         return;
                     }
                     self.control.remove(&next);
+                    sent.push(StreamRecord::StreamsBlocked { dir, limit: self.peer_streams[idx] });
                 }
             }
         }
@@ -1202,6 +1209,9 @@ impl Streams {
             StreamRecord::MaxData => {}
             StreamRecord::MaxStreamData(_) => {}
             StreamRecord::MaxStreams(_) => {}
+            StreamRecord::DataBlocked(_)
+            | StreamRecord::StreamDataBlocked { .. }
+            | StreamRecord::StreamsBlocked { .. } => {}
         }
     }
 
@@ -1221,6 +1231,18 @@ impl Streams {
                 !r.ended && r.reset.is_none() && r.final_size.is_none()
             }),
             StreamRecord::MaxData | StreamRecord::MaxStreams(_) => true,
+            // RFC 9000 section 13.3: only while the same limit still blocks.
+            StreamRecord::DataBlocked(limit) => {
+                let waits = |id: &u64| send(*id).map_or(false, |s| s.place == Place::Parked);
+                limit == self.peer_max_data && self.parked.iter().any(waits)
+            }
+            StreamRecord::StreamDataBlocked { id, limit } => {
+                send(id).map_or(false, |s| s.limited && !s.finished && s.limit == limit)
+            }
+            StreamRecord::StreamsBlocked { dir, limit } => {
+                let idx = dir_index(dir);
+                self.open_blocked[idx] && self.peer_streams[idx] == limit
+            }
         }
     }
 
@@ -1244,6 +1266,9 @@ impl Streams {
             StreamRecord::MaxData => Control::MaxData,
             StreamRecord::MaxStreamData(id) => Control::MaxStreamData(id),
             StreamRecord::MaxStreams(dir) => Control::MaxStreams(dir),
+            StreamRecord::DataBlocked(_) => Control::DataBlocked,
+            StreamRecord::StreamDataBlocked { id, .. } => Control::StreamDataBlocked(id),
+            StreamRecord::StreamsBlocked { dir, .. } => Control::StreamsBlocked(dir),
         };
         self.control.insert(control);
     }

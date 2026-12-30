@@ -261,10 +261,9 @@ impl<C: Crypto> Connection<C> {
         let mut repeated = false;
         if let Some(space) = &mut self.initial {
             sent = space.sent.take_all();
-            repeated = space.pto_count > 0;
-            space.pto_count = 0;
         }
         if let Some(p) = self.paths.get_mut(&0) {
+            repeated = p.pto_count > 0;
             early = p.space.sent.take_all();
             let route = p.route;
             reset_route(p, route, &self.config);
@@ -366,6 +365,9 @@ impl<C: Crypto> Connection<C> {
         };
         if reserved {
             return Err(PROTOCOL_VIOLATION);
+        }
+        if opened.stale {
+            return Err(KEY_UPDATE_ERROR);
         }
         if first && self.start_path(now, route, path_id) {
             if let Some(p) = self.paths.get_mut(&path_id) {
@@ -556,9 +558,9 @@ impl<C: Crypto> Connection<C> {
                     }
                     let waited = p.remote_ids.current().is_none();
                     p.remote_ids.add(*sequence, *retire_prior_to, id, token)?;
-                    if let (true, Some(token)) = (waited, p.challenge) {
+                    if waited && p.challenge.is_some() {
                         // Only now can the challenge leave.
-                        p.challenge(now, token, period);
+                        p.challenge = Some(Challenge::new(now, period));
                     }
                 } else if let Some(unused) = self.unused_path(*path) {
                     unused
@@ -750,16 +752,22 @@ impl<C: Crypto> Connection<C> {
                 Ok(())
             }
             Frame::PathResponse(data) => {
-                let mut token = [0u8; 8];
-                token.copy_from_slice(data);
                 let path = Self::path_id(space);
+                let period = self.validation_period();
                 if let Some(p) = self.paths.get_mut(&path) {
-                    if p.challenge == Some(token) {
+                    if p.probe.as_ref().map_or(false, |(_, c)| c.answered(data).is_some()) {
+                        p.end_probe();
+                    }
+                    if let Some(full) = p.challenge.as_ref().and_then(|c| c.answered(data)) {
                         p.validated = true;
-                        p.prev_route = Some(p.route);
-                        p.challenge = None;
-                        p.challenge_due = false;
-                        p.challenge_at = None;
+                        if full {
+                            p.prev_route = Some(p.route);
+                            p.challenge = None;
+                        } else {
+                            // RFC 9000 section 8.2.1: the limit for an address that is not validated kept
+                            // the datagram small. Another one shows that full datagrams get through.
+                            p.challenge = Some(Challenge::new(now, period));
+                        }
                         p.last_received = now;
                         if !p.opened {
                             p.opened = true;
@@ -875,8 +883,12 @@ impl<C: Crypto> Connection<C> {
         };
         if acked.iter().any(|pkt| pkt.eliciting && pkt.time >= since) {
             if let Some(s) = self.space_mut(space) {
-                s.pto_count = 0;
                 s.probes = 0;
+            }
+            // RFC 9002 section 6.2.1: the server may still wait for a sign that the address is right.
+            let waits = self.side == Side::Client && space == SpaceId::Initial;
+            if let (Some(p), false) = (self.path_of_mut(space), waits) {
+                p.pto_count = 0;
             }
         }
         let largest_new = ranges.last().map(|(_, end)| end - 1);
@@ -1011,7 +1023,9 @@ impl<C: Crypto> Connection<C> {
                 }
                 Record::PathChallenge { path } => {
                     if let Some(p) = self.paths.get_mut(&path) {
-                        p.challenge_due = p.challenge.is_some();
+                        if let Some(challenge) = &mut p.challenge {
+                            challenge.due = true;
+                        }
                     }
                 }
                 Record::NewConnectionId { path, sequence } => {
@@ -1102,6 +1116,8 @@ impl<C: Crypto> Connection<C> {
         ) {
             if let Some(p) = self.path_of_mut(space) {
                 p.congestion.on_persistent();
+                // RFC 9002 section 5.2: the route may have changed.
+                p.rtt.min = p.rtt.latest;
             }
         }
         // Without a probe under way nobody would notice that a suspect path works again.

@@ -171,6 +171,8 @@ pub struct RemoteIds {
     seen_from: u64
     retire_prior_to: u64
     unsent: std.VecDeque<u64>
+    // The one before a migration, while the route before it is still asked for an answer: one or none.
+    before: Vec<RemoteId>
 }
 
 struct RemoteId {
@@ -187,6 +189,7 @@ pub fn RemoteIds.new(move first: Option<Vec<u8>>, limit: u64) -> RemoteIds {
         seen_from: 0,
         retire_prior_to: 0,
         unsent: std.VecDeque.new(),
+        before: Vec.new(),
     }
     match move first {
         .Some(id) => ids.replace_first(move id, .None),
@@ -271,7 +274,10 @@ pub fn RemoteIds.add(mut ids: RemoteIds, sequence: u64, retire_prior_to: u64, id
             index += 1
         }
     }
-    if ids.active.len() > ids.limit || ids.unsent.len() > std.u64.saturating_mul(4, ids.limit) {
+    if ids.before.len() > 0 && ids.before[0].sequence < ids.retire_prior_to {
+        ids.release()
+    }
+    if ids.active.len() + ids.before.len() > ids.limit || ids.unsent.len() > std.u64.saturating_mul(4, ids.limit) {
         fail .ConnectionIdLimit
     }
 }
@@ -287,22 +293,43 @@ pub fn RemoteIds.current(ids: RemoteIds) -> Option<Vec<u8>> {
     .Some(ids.active[0].id.clone())
 }
 
-pub fn RemoteIds.switch(mut ids: RemoteIds) -> bool {
+// Goes on with a spare one. `keep` says that packets to the route before still need the old one.
+pub fn RemoteIds.switch(mut ids: RemoteIds, keep: bool) -> bool {
     if ids.active.len() < 2 {
         return false
     }
-    let sequence = ids.active[0].sequence
-    ids.active.drop_front(1)
-    ids.unsent.push_back(sequence)
+    if ids.active.try_remove(0) is .Some(old) {
+        if keep {
+            ids.before.push(old)
+        } else {
+            ids.unsent.push_back(old.sequence)
+        }
+    }
     true
 }
 
-// Compared without an early exit, so that timing tells nothing about the token.
-pub fn RemoteIds.is_reset(ids: RemoteIds, token: [u8]) -> bool {
-    if ids.active.len() == 0 {
-        return false
+// What the route before a migration knows. Without a spare one it is still in use.
+pub fn RemoteIds.before_or_current(ids: RemoteIds) -> Option<Vec<u8>> {
+    if ids.before.len() > 0 { .Some(ids.before[0].id.clone()) } else { ids.current() }
+}
+
+pub fn RemoteIds.release(mut ids: RemoteIds) {
+    if ids.before.len() > 0 {
+        ids.unsent.push_back(ids.before[0].sequence)
+        ids.before.clear()
     }
-    let known = match ids.active[0].token {
+}
+
+// Whether it is the token of an ID that was used and is not retired.
+pub fn RemoteIds.is_reset(ids: RemoteIds, token: [u8]) -> bool {
+    let current = ids.active.len() > 0 && ids.active[0].resets(token)
+    let before = ids.before.len() > 0 && ids.before[0].resets(token)
+    current || before
+}
+
+// Compared without an early exit, so that timing tells nothing about the token.
+priv fn RemoteId.resets(used: RemoteId, token: [u8]) -> bool {
+    let known = match used.token {
         .Some(value) => value,
         .None => return false,
     }

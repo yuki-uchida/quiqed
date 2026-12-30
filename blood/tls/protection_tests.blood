@@ -45,7 +45,7 @@ priv fn opens(mut p: Protection, path: u32, largest: Option<u64>, packet: Vec<u8
     let copy = packet.clone()
     let .Some(opened) = p.open(.OneRtt, .Some(path), largest, CID_END, mut copy) else { return false }
     let sent = plain(copy[0] & 0x04 != 0, opened.pn, 20)
-    assert copy[0..opened.end].to_vec() == sent
+    assert copy[0..opened.end].to_vec() == sent && !opened.stale
     true
 }
 
@@ -62,7 +62,7 @@ test "the short header packet of RFC 9001, appendix A.5" {
     assert p.seal(.OneRtt, .None, 654360564, 1, mut packet)
     assert packet == hex("4cfe4189655e5cd55c41f69080575d7999c25a5bfb")
     let .Some(opened) = p.open(.OneRtt, .None, .Some(654360563), 1, mut packet) else { assert false }
-    assert opened == quiqed.engine.crypto.Opened { pn: 654360564, first: 0x42, start: 4, end: 5 }
+    assert opened == quiqed.engine.crypto.Opened { pn: 654360564, first: 0x42, start: 4, end: 5, stale: false }
     assert packet[0..5].to_vec() == hex("4200bff401")
 }
 
@@ -364,11 +364,17 @@ test "a packet number that the keys of its phase cannot have is refused" {
     assert !opens(mut b, 0, .Some(5), wire(mut twice, 0, 9))
     assert b.key_phase()
 
-    // The old keys with a number above one of the current keys.
+    // The old keys with a number above one of the current keys. The connection has to end then
+    // (RFC 9001, section 6.4), so this one is told apart from a forged packet.
     a.update_keys()
     assert opens(mut b, 0, .Some(5), wire(mut a, 0, 6))
-    let stale = end_of(.Client, .Aes128GcmSha256)
-    assert !opens(mut b, 0, .Some(6), wire(mut stale, 0, 7))
+    let behind = end_of(.Client, .Aes128GcmSha256)
+    let packet = wire(mut behind, 0, 7)
+    let forged = packet.clone()
+    forged[forged.len() - 1] ^= 1
+    assert !opens(mut b, 0, .Some(6), forged)
+    let .Some(opened) = b.open(.OneRtt, .Some(0), .Some(6), CID_END, mut packet) else { assert false }
+    assert opened.stale && opened.pn == 7 && b.key_phase()
 }
 
 test "sealing and opening allocate nothing once the paths are known" {
