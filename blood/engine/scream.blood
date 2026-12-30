@@ -1,0 +1,229 @@
+namespace quiqed.engine.scream
+
+// SCReAM version 2, draft-ietf-ccwg-rfc8298bis-screamv2-03, without the control of the media rate: a window that
+// gives way before the queue of the path gets long. What the names of the draft are here, and what is left out,
+// is in docs/design.md. Times are microseconds, fractions are parts of ONE.
+
+const ONE: u64 = 1 << 20
+
+// QDELAY_TARGET_LO, VIRTUAL_RTT and MIN_REF_WND.
+const TARGET: u64 = 60_000
+const VIRTUAL_RTT: u64 = 25_000
+const LEAST_WINDOW: u64 = 3_000
+// POST_CONGESTION_DELAY_RTTS and REF_WND_I_UPDATE_MAX_HOLD_RTTS.
+const CAUTIOUS_RTTS: u64 = 100
+const PEAK_RTTS: u64 = 50
+// REF_WND_OVERHEAD_MAX.
+const OVERHEAD: u64 = 3
+// RATE_PACE_MIN with its headroom, in bytes per second, of which the pacer adds a quarter itself.
+const LEAST_PACE: u64 = 7_500
+
+@derive(Copy, Eq, Show)
+pub struct Scream {
+    // The lowest RTT, from which the queue delay counts.
+    pub base: Option<u64>
+    // The averaged queue delay, and what it was before it last changed.
+    pub delay: u64
+    pub delay_before: u64
+    averaged_at: Option<u64>
+    // The round trip under way: its lowest queue delay and most bytes in flight, and those of the one before.
+    round_at: Option<u64>
+    round_delay: u64
+    in_flight: u64
+    in_flight_before: u64
+    // 256 times the average of the lowest queue delay of each round trip.
+    pub standing: u64
+    // Until when half the window lets the queue drain, and the window and the RTT before that.
+    pub drain: Option<(u64, u64, u64)>
+    // A loss for which the window has not been reduced yet.
+    pub lost: bool
+    reduced_at: Option<u64>
+    congested_at: Option<u64>
+    // The window that was last too large, since when, and what became of it.
+    pub peak: u64
+    peak_at: u64
+    lowest: u64
+    // Bytes acknowledged or lost up to the last ACK, and what they have yet to add to the window, in parts of ONE.
+    settled: u64
+    credit: u64
+    rtt: u64
+}
+
+pub fn Scream.new() -> Scream {
+    Scream {
+        base: .None,
+        delay: 0,
+        delay_before: 0,
+        averaged_at: .None,
+        round_at: .None,
+        round_delay: std.u64.MAX,
+        in_flight: 0,
+        in_flight_before: 0,
+        standing: 0,
+        drain: .None,
+        lost: false,
+        reduced_at: .None,
+        congested_at: .None,
+        peak: 1,
+        peak_at: 0,
+        lowest: 0,
+        settled: 0,
+        credit: 0,
+        rtt: 0,
+    }
+}
+
+// The window after a loss. It stays for now if the last reduction is less than a round trip ago.
+pub fn Scream.on_loss(mut s: Scream, window: u64, mtu: u64, now: u64) -> u64 {
+    s.lost = true
+    s.congested_at = .Some(now)
+    s.reduce(window, mtu, now)
+}
+
+// The window after an ACK. `settled`: all bytes acknowledged or lost so far. `latest`: how long ago the newest
+// packet was sent that it is for. `rtt.latest` may be from an ACK before, as not every ACK gives an RTT.
+pub fn Scream.on_ack(mut s: Scream, window: u64, mtu: u64, in_flight: u64, settled: u64, now: u64, latest: u64, rtt: quiqed.engine.recovery.Rtt) -> u64 {
+    if !rtt.sampled() {
+        return window
+    }
+    s.rtt = rtt.smoothed
+    let newly = settled.saturating_sub(s.settled)
+    s.settled = settled
+    // Between two ACKs the bytes in flight only grow, so there were most just before this one.
+    s.in_flight = std.num.max(s.in_flight, in_flight.saturating_add(newly))
+    s.measure(latest, now)
+    let drifted = s.drift(window, mtu, now)
+    let reduced = s.reduce(drifted, mtu, now)
+    s.grow(reduced, mtu, newly, now)
+}
+
+// The path may be another one, so its lowest RTT is too. What was lost before must not widen the window again.
+pub fn Scream.on_persistent(mut s: Scream, settled: u64) {
+    s.forget_delay()
+    s.settled = settled
+    s.drain = .None
+    s.lost = false
+    s.credit = 0
+}
+
+priv fn Scream.forget_delay(mut s: Scream) {
+    s.base = .None
+    s.delay = 0
+    s.delay_before = 0
+    s.standing = 0
+    s.round_delay = std.u64.MAX
+}
+
+// Section 4.2.1.4: the average rises slowly and falls at once.
+priv fn Scream.measure(mut s: Scream, latest: u64, now: u64) {
+    let base = if s.base is .Some(old) { std.num.min(old, latest) } else { latest }
+    s.base = .Some(base)
+    let delay = latest - base
+    s.round_delay = std.num.min(s.round_delay, delay)
+    if !passed(s.averaged_at, std.num.min(s.rtt, VIRTUAL_RTT), now) {
+        return
+    }
+    s.averaged_at = .Some(now)
+    s.delay_before = s.delay
+    s.delay = if delay < s.delay { delay } else { s.delay + (delay - s.delay) / 4 }
+}
+
+// Section 4.5.1, once per round trip. A queue delay that never goes away is a base that is too low, or a
+// queue of our own. So the window is halved until such a queue is empty, and the base measured anew.
+priv fn Scream.drift(mut s: Scream, window: u64, mtu: u64, now: u64) -> u64 {
+    let window = window
+    if s.drain is .Some(drain) && now >= drain.0 {
+        s.drain = .None
+        // The rate from before. With the old window the shorter RTT would fill the queue at once.
+        window = std.num.max(window, drain.1.saturating_mul(std.num.min(s.rtt, drain.2)) / std.num.max(drain.2, 1))
+    }
+    if !passed(s.round_at, s.rtt, now) {
+        return window
+    }
+    s.round_at = .Some(now)
+    s.in_flight_before = s.in_flight
+    s.in_flight = 0
+    s.standing = s.standing - s.standing / 256 + std.num.min(s.round_delay, std.u64.MAX / 512)
+    s.round_delay = std.u64.MAX
+    if s.standing / 256 <= TARGET / 4 || s.drain.is_some() {
+        return window
+    }
+    s.forget_delay()
+    let time = std.num.max(s.rtt.saturating_mul(5), 200_000)
+    s.drain = .Some((now.saturating_add(time), window, s.rtt))
+    std.num.max(window / 2, least_window(mtu))
+}
+
+// Section 4.2.2.1, at most once per round trip.
+priv fn Scream.reduce(mut s: Scream, window: u64, mtu: u64, now: u64) -> u64 {
+    if !passed(s.reduced_at, s.rtt, now) {
+        return window
+    }
+    let kept = if s.lost {
+        ONE * 7 / 10
+    } else if s.delay > TARGET / 2 && s.delay >= s.delay_before {
+        ONE - std.num.min(s.delay - TARGET / 2, TARGET / 2) * ONE / TARGET
+    } else {
+        return window
+    }
+    let full = if s.drain is .Some(drain) { drain.1 } else { window }
+    s.drain = .None
+    // Several reductions in a row have one peak, the window before the first of them.
+    let regained = std.num.max(s.lowest.saturating_add(mtu), s.lowest.saturating_add(s.lowest / 20))
+    let held = now.saturating_sub(s.peak_at) > s.rtt.saturating_mul(PEAK_RTTS)
+    if full > regained || held {
+        s.peak = full
+        s.peak_at = now
+    }
+    s.lost = false
+    s.congested_at = .Some(now)
+    s.reduced_at = .Some(now)
+    s.lowest = std.num.max(std.num.min(window, full.saturating_mul(kept) / ONE), least_window(mtu))
+    s.lowest
+}
+
+// Section 4.2.2.2: a datagram per round trip, and 2% of the window once there was no congestion for long.
+priv fn Scream.grow(mut s: Scream, window: u64, mtu: u64, newly: u64, now: u64) -> u64 {
+    if s.drain.is_some() {
+        return window
+    }
+    let steady = mtu.saturating_mul(ONE) / std.num.max(std.num.max(window, mtu), 1)
+    let cautious = std.num.max(s.rtt, VIRTUAL_RTT).saturating_mul(CAUTIOUS_RTTS)
+    let calm = if s.congested_at is .Some(at) { std.num.min(now.saturating_sub(at), cautious) } else { cautious }
+    let faster = ONE / 50 * std.num.min(calm / (cautious / 1_000), 1_000) / 1_000
+    // Paths with a short round trip get no more than one of VIRTUAL_RTT.
+    let share = (steady + faster) * std.num.min(s.rtt, VIRTUAL_RTT) / VIRTUAL_RTT
+    // Slowly past the window that was last too large.
+    let distance = if window > s.peak { window - s.peak } else { s.peak - window }
+    let gap = std.num.min(distance.saturating_mul(8 * ONE) / std.num.max(s.peak, 1), ONE)
+    let near = std.num.max(gap * gap / ONE, ONE / 5)
+    s.credit = s.credit.saturating_add(newly.saturating_mul(share * near / ONE))
+    let grown = window.saturating_add(s.credit / ONE)
+    s.credit %= ONE
+    // Not beyond what the application uses.
+    let used = std.num.max(s.in_flight, s.in_flight_before)
+    if grown <= mtu.saturating_add(used).saturating_add(used / 2) { grown } else { window }
+}
+
+// Section 4.3.1: a large frame may leave at once, and the pacer alone spreads it.
+pub fn limit(window: u64) -> u64 {
+    window.saturating_mul(OVERHEAD)
+}
+
+// Section 4.3.2: 1.5 times the rate to aim for, which is the window per round trip over 1.2, makes the 5/4 that
+// the pacer sends of any window.
+pub fn pace(window: u64, rtt: u64) -> u64 {
+    std.num.max(window, rtt.saturating_mul(LEAST_PACE) / 1_000_000)
+}
+
+// Whether `time` has passed since `start`, or nothing has started yet.
+priv fn passed(start: Option<u64>, time: u64, now: u64) -> bool {
+    match start {
+        .Some(start) => now.saturating_sub(start) >= time,
+        .None => true,
+    }
+}
+
+priv fn least_window(mtu: u64) -> u64 {
+    std.num.max(LEAST_WINDOW, mtu.saturating_mul(2))
+}

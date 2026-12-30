@@ -1,0 +1,454 @@
+namespace quiqed.engine.scream
+
+priv fn packet(time: u64, bytes: u64, stamp: quiqed.engine.rate.Stamp) -> quiqed.engine.recovery.Sent<u64> {
+    quiqed.engine.recovery.Sent { pn: 0, time, bytes, eliciting: true, stamp, payload: 0 }
+}
+
+priv fn started(mtu: u64, window: u64) -> quiqed.engine.congestion.Congestion {
+    let cc = quiqed.engine.congestion.Congestion.new(.Scream, mtu)
+    cc.window = window
+    cc
+}
+
+// Acknowledges at `now` a flight of `bytes` that left `latest` before.
+priv fn answer(mut cc: quiqed.engine.congestion.Congestion, mut rtt: quiqed.engine.recovery.Rtt, bytes: u64, latest: u64, now: u64) {
+    let time = now - latest
+    let stamp = cc.on_sent(bytes, time)
+    cc.on_acked(packet(time, bytes, stamp), true)
+    rtt.update(latest, 0)
+    cc.on_ack(now, rtt)
+}
+
+// draft-ietf-ccwg-rfc8298bis-screamv2-03 section 4.2.2.1.
+test "a loss leaves 70% of the window, and one within a round trip waits" {
+    let cc = started(1200, 100_000)
+    let rtt = quiqed.engine.recovery.Rtt.new(100_000)
+    // Nothing grows by an ACK of one byte.
+    answer(mut cc, mut rtt, 1, 50_000, 1_000_000)
+    cc.on_congestion(1_000_001, 1_010_000)
+    assert cc.window == 69_999 && cc.events == 1
+    // Another flight loses packets less than a round trip later: the window waits, and gives way only once.
+    cc.on_congestion(1_010_001, 1_020_000)
+    cc.on_congestion(1_010_002, 1_020_000)
+    assert cc.window == 69_999 && cc.events == 2
+    answer(mut cc, mut rtt, 1, 50_000, 1_059_999)
+    assert cc.window == 69_999
+    answer(mut cc, mut rtt, 1, 50_000, 1_060_000)
+    assert cc.window == 48_999
+    answer(mut cc, mut rtt, 1, 50_000, 1_200_000)
+    assert cc.window == 48_999
+}
+
+// The window after round trips with these queue delays.
+priv fn delayed(delays: [u64]) -> u64 {
+    let cc = started(1200, 1_000_000)
+    let rtt = quiqed.engine.recovery.Rtt.new(100_000)
+    let now: u64 = 1_000_000
+    answer(mut cc, mut rtt, 1, 50_000, now)
+    for delay in delays {
+        now += 200_000
+        answer(mut cc, mut rtt, 1, 50_000 + delay, now)
+    }
+    assert cc.events == 0
+    cc.window
+}
+
+// Sections 4.2.1.4 and 4.2.2.1.
+test "from half the target delay the window gives way, by half of itself at the target" {
+    assert delayed([30_000u64; 50][..]) == 1_000_000
+    // The average is a quarter of a sudden delay at first: 30 and 45 ms.
+    assert delayed([120_000u64][..]) == 1_000_000
+    let window = delayed([180_000u64][..])
+    assert window >= 749_990 && window <= 750_010
+    let halved = delayed([400_000u64][..])
+    assert halved >= 499_990 && halved <= 500_010
+    // A queue that gets shorter needs no help: 100, then 60 and 50 ms.
+    assert delayed([400_000u64, 60_000, 50_000][..]) == halved
+    assert delayed([400_000u64, 60_000, 50_000, 58_000][..]) < halved
+}
+
+test "the smallest window is that of a loss, and larger datagrams do not bring the initial one back" {
+    for (mtu, least) in [(1200u64, 3000u64), (2000, 4000)] {
+        let lossy = started(mtu, 5000)
+        for at in 1u64..6 {
+            lossy.on_congestion(at, at)
+        }
+        assert lossy.window == least
+        let cc = started(mtu, 5000)
+        let rtt = quiqed.engine.recovery.Rtt.new(100_000)
+        for at in 1u64..20 {
+            answer(mut cc, mut rtt, 1, if at == 1 { 50_000 } else { 200_000 }, at * 1_000_000)
+        }
+        assert cc.window == least
+        cc.resize(mtu + 1)
+        assert cc.window < least + 3
+    }
+}
+
+priv fn grown(window: u64, latest: u64, used: u64) -> u64 {
+    let cc = started(1200, window)
+    let rtt = quiqed.engine.recovery.Rtt.new(100_000)
+    answer(mut cc, mut rtt, used, latest, 1_000_000)
+    cc.window - window
+}
+
+// Section 4.2.2.2.
+test "the window grows by a datagram and 2%, less on a short path, and only if it is used" {
+    let share = grown(120_000, 50_000, 120_000)
+    assert share >= 3590 && share <= 3600
+    let short = grown(120_000, 2500, 120_000)
+    assert short >= 358 && short <= 360
+    assert grown(120_000, 50_000, 81_000) > 0 && grown(120_000, 50_000, 80_000) == 0
+    // Many small ACKs count as much as one.
+    let cc = started(1200, 1_000_000)
+    let rtt = quiqed.engine.recovery.Rtt.new(100_000)
+    let _ = cc.on_sent(1_000_000, 900_000)
+    for _ in 0..1000 {
+        answer(mut cc, mut rtt, 100, 50_000, 1_000_000)
+    }
+    assert cc.window >= 1_002_100 && cc.window <= 1_002_130
+}
+
+test "after congestion the window grows slowly near the one that was too large" {
+    let cc = started(1200, 120_000)
+    let rtt = quiqed.engine.recovery.Rtt.new(100_000)
+    answer(mut cc, mut rtt, 1, 50_000, 1_000_000)
+    cc.on_congestion(1_000_001, 1_010_000)
+    answer(mut cc, mut rtt, 84_000, 50_000, 1_060_000)
+    assert cc.window >= 85_200 && cc.window <= 85_230
+    cc.window = 120_000
+    answer(mut cc, mut rtt, 120_000, 50_000, 1_110_000)
+    assert cc.window >= 120_240 && cc.window <= 120_260
+    // Losses in a row leave the first window as the one that was too large, but not for more than 50 round trips.
+    for (second, near) in [(1_070_000u64, false), (4_000_000, true)] {
+        let cc = started(1200, 120_000)
+        let rtt = quiqed.engine.recovery.Rtt.new(100_000)
+        answer(mut cc, mut rtt, 1, 50_000, 1_000_000)
+        cc.on_congestion(1_000_001, 1_010_000)
+        cc.on_congestion(1_010_001, second)
+        cc.window = 84_000
+        answer(mut cc, mut rtt, 84_000, 50_000, second + 50_000)
+        assert (cc.window < 84_300) == near
+    }
+}
+
+// Sections 4.3.1 and 4.3.2.
+test "three windows may be in flight, and the pacer never falls below 75 kbit/s" {
+    let cc = started(1200, 3000)
+    assert cc.available() == 9000
+    let _ = cc.on_sent(4000, 0)
+    assert cc.available() == 5000
+    assert cc.pace(100_000) == 3000 && cc.pace(1_000_000) == 7500
+    assert quiqed.engine.congestion.Congestion.new(.NewReno, 1200).pace(1_000_000) == 12_000
+}
+
+test "no times or sizes, however strange, make it stop" {
+    let values = [0u64, 1, 25_000, 1 << 40, std.u64.MAX / 2, std.u64.MAX]
+    for mtu in [1u64, 1200, 1 << 40] {
+        for first in values {
+            for second in values {
+                let cc = started(mtu, first)
+                let rtt = quiqed.engine.recovery.Rtt.new(second)
+                for now in [first, second, 0, std.u64.MAX, first / 2] {
+                    let stamp = cc.on_sent(second, now)
+                    cc.on_acked(packet(now, second / 2, stamp), true)
+                    rtt.update(first ^ now, second)
+                    cc.on_congestion(now, second)
+                    cc.on_ack(now, rtt)
+                    assert cc.pace(first) >= cc.window
+                }
+            }
+        }
+    }
+}
+
+// Section 4.5.1.
+test "after a queue delay of 20 ms for hundreds of round trips half the window goes out for a while" {
+    let cc = started(1200, 100_000)
+    let rtt = quiqed.engine.recovery.Rtt.new(100_000)
+    let now: u64 = 1_000_000
+    answer(mut cc, mut rtt, 1, 50_000, now)
+    let trips: u64 = 0
+    while cc.window == 100_000 {
+        now += 100_000
+        trips += 1
+        answer(mut cc, mut rtt, 1, 70_000, now)
+    }
+    assert trips > 300 && trips < 400 && cc.window == 50_000
+    // Then the rate is that from before: the window follows the RTT if a queue is gone, and is whole if it was none.
+    for (latest, least) in [(50_000u64, 71_400u64), (70_000, 99_900)] {
+        let drained = cc
+        let after = rtt
+        for step in 1u64..35 {
+            answer(mut drained, mut after, 1000, latest, now + step * 10_000)
+        }
+        assert drained.window == 50_000
+        answer(mut drained, mut after, 1, latest, now + 360_000)
+        assert drained.window >= least && drained.window <= least + 1000
+    }
+    // A loss meanwhile finds the window reduced already, and it stays so.
+    cc.on_congestion(now, now)
+    answer(mut cc, mut rtt, 1, 50_000, now + 360_000)
+    assert cc.window == 50_000
+}
+
+test "after persistent congestion a longer round trip is no queue" {
+    let cc = started(1200, 100_000)
+    let rtt = quiqed.engine.recovery.Rtt.new(100_000)
+    answer(mut cc, mut rtt, 1, 50_000, 1_000_000)
+    cc.on_persistent()
+    assert cc.window == 2400
+    cc.window = 100_000
+    for at in 2u64..20 {
+        answer(mut cc, mut rtt, 1, 200_000, at * 1_000_000)
+    }
+    assert cc.window == 100_000
+}
+
+test "the ACK that shows persistent congestion does not count the packets lost before it for a wider window" {
+    let cc = started(1200, 100_000)
+    let rtt = quiqed.engine.recovery.Rtt.new(100_000)
+    answer(mut cc, mut rtt, 1, 50_000, 1_000_000)
+    let stamps: Vec<quiqed.engine.rate.Stamp> = Vec.new()
+    for at in 0u64..250 {
+        stamps.push(cc.on_sent(1200, 1_000_000 + at))
+    }
+    let stamp = cc.on_sent(1200, 3_000_000)
+    cc.on_acked(packet(3_000_000, 1200, stamp), true)
+    rtt.update(50_000, 0)
+    for at in 0u64..250 {
+        cc.on_lost(packet(1_000_000 + at, 1200, stamps[at]))
+        cc.on_congestion(1_000_000 + at, 3_050_000)
+    }
+    cc.on_persistent()
+    cc.on_ack(3_050_000, rtt)
+    assert cc.window == 2400 && cc.in_flight == 0
+}
+
+// With packets both ways many ACKs give no RTT, as the newest number that they name had only an ACK in it.
+test "a long round trip from before is not measured again by an ACK that gives none" {
+    let cc = started(1200, 100_000)
+    let rtt = quiqed.engine.recovery.Rtt.new(100_000)
+    answer(mut cc, mut rtt, 1, 60_000, 1_000_000)
+    answer(mut cc, mut rtt, 1, 150_000, 1_200_000)
+    for step in 1u64..20 {
+        let now = 1_200_000 + step * 100_000
+        let stamp = cc.on_sent(1, now - 60_000)
+        cc.on_acked(packet(now - 60_000, 1, stamp), true)
+        cc.on_ack(now, rtt)
+    }
+    assert rtt.latest == 150_000 && cc.window == 100_000
+}
+
+// With a queue that is too long and a loss that waits, and while the queue drains.
+test "an ACK that repeats another one changes nothing, however late it comes" {
+    let rtt = quiqed.engine.recovery.Rtt.new(100_000)
+    let waits = started(1200, 100_000)
+    answer(mut waits, mut rtt, 1, 50_000, 1_000_000)
+    answer(mut waits, mut rtt, 1, 250_000, 2_000_000)
+    waits.on_congestion(2_000_001, 2_000_001)
+    assert waits.events == 1 && waits.window > 50_000
+
+    let drains = started(1200, 100_000)
+    let now: u64 = 1_000_000
+    answer(mut drains, mut rtt, 1, 50_000, now)
+    while drains.window == 100_000 {
+        now += 100_000
+        answer(mut drains, mut rtt, 1, 70_000, now)
+    }
+    for (first, at) in [(waits, 2_000_001u64), (drains, now)] {
+        let cc = first
+        for later in [2u64, 30_000, 10_000_000] {
+            cc.on_ack(at + later, rtt)
+            assert cc == first
+        }
+    }
+}
+
+// A path with a bottleneck: bytes per second, the round trip without a queue, how many bytes the queue holds.
+@derive(Copy)
+priv struct Link {
+    rate: u64
+    rtt: u64
+    queue: u64
+}
+
+const LINK: Link = Link { rate: 1_250_000, rtt: 50_000, queue: 1 << 30 }
+
+// A packet under way with the time of its answer, or None if the queue was full.
+@derive(Copy)
+priv struct Flying {
+    at: Option<u64>
+    time: u64
+    stamp: quiqed.engine.rate.Stamp
+}
+
+// A sender of packets of 1,200 bytes, in steps of half a millisecond.
+priv struct Transfer {
+    cc: quiqed.engine.congestion.Congestion
+    pacer: quiqed.engine.recovery.Pacer
+    rtt: quiqed.engine.recovery.Rtt
+    now: u64
+    // What the application has written and not sent.
+    backlog: u64
+    // When the queue of the link is empty.
+    free_at: u64
+    sent: std.VecDeque<Flying>
+    delivered: u64
+    lost: u64
+    // Of the packets since the last look: their number, the time in the queue of all together and the longest.
+    packets: u64
+    queued: u64
+    longest: u64
+}
+
+priv fn Transfer.new() -> Transfer {
+    Transfer {
+        cc: quiqed.engine.congestion.Congestion.new(.Scream, 1200),
+        pacer: quiqed.engine.recovery.Pacer.new(1200),
+        rtt: quiqed.engine.recovery.Rtt.new(100_000),
+        now: 0,
+        backlog: 0,
+        free_at: 0,
+        sent: std.VecDeque.new(),
+        delivered: 0,
+        lost: 0,
+        packets: 0,
+        queued: 0,
+        longest: 0,
+    }
+}
+
+priv fn Transfer.answers(mut t: Transfer) {
+    let due: u64 = 0
+    for i in 0..t.sent.len() {
+        if t.sent.get(i) is .Some(flying) && flying.at is .Some(at) && at <= t.now {
+            due = i + 1
+        }
+    }
+    if due == 0 {
+        return
+    }
+    let missing: Vec<Flying> = Vec.new()
+    for _ in 0..due {
+        if t.sent.pop_front() is .Some(flying) {
+            if flying.at is .Some(at) {
+                t.rtt.update(at - flying.time, 0)
+                t.cc.on_acked(packet(flying.time, 1200, flying.stamp), true)
+                t.delivered += 1200
+            } else {
+                missing.push(flying)
+            }
+        }
+    }
+    for flying in missing {
+        t.cc.on_lost(packet(flying.time, 1200, flying.stamp))
+        t.cc.on_congestion(flying.time, t.now)
+        t.lost += 1200
+    }
+    t.cc.on_ack(t.now, t.rtt)
+}
+
+priv fn Transfer.send(mut t: Transfer, link: Link) {
+    while t.backlog >= 1200 && t.cc.available() >= 1200 {
+        let pace = t.cc.pace(t.rtt.smoothed)
+        if t.pacer.credit(t.now, pace, t.rtt.smoothed) < 1200 {
+            return
+        }
+        t.pacer.on_sent(1200, t.now, pace, t.rtt.smoothed)
+        let stamp = t.cc.on_sent(1200, t.now)
+        let wait = t.free_at.saturating_sub(t.now)
+        let at: Option<u64> = .None
+        if wait * link.rate / 1_000_000 <= link.queue {
+            t.free_at = t.now + wait + 1_200_000_000 / link.rate
+            at = .Some(t.free_at + link.rtt)
+            t.packets += 1
+            t.queued += wait
+            t.longest = std.num.max(t.longest, wait)
+        }
+        t.sent.push_back(Flying { at, time: t.now, stamp })
+        t.backlog -= 1200
+    }
+}
+
+// `frame` bytes every 33 ms, or without an end. Returns the bytes per second that arrived.
+priv fn Transfer.run(mut t: Transfer, link: Link, frame: Option<u64>, time: u64) -> u64 {
+    let before = t.delivered
+    t.packets = 0
+    t.queued = 0
+    t.longest = 0
+    for _ in 0..time / 500 {
+        match frame {
+            .Some(bytes) => if t.now % 33_000 == 0 { t.backlog += bytes },
+            .None => { t.backlog = 1 << 40 }
+        }
+        t.answers()
+        t.send(link)
+        t.now += 500
+    }
+    (t.delivered - before) * 1_000_000 / time
+}
+
+priv fn Transfer.mean(t: Transfer) -> u64 {
+    t.queued / std.num.max(t.packets, 1)
+}
+
+test "a transfer without an end uses the path and keeps the queue at half of the target delay, or at most full" {
+    let cases = [
+        (LINK, 33_000u64),
+        (Link { rate: 1_250_000, rtt: 50_000, queue: 30_000 }, 24_000),
+        (Link { rate: 12_500_000, rtt: 50_000, queue: 1 << 30 }, 33_000),
+        // The lowest RTT is measured with some of the queue still there.
+        (Link { rate: 1_250_000, rtt: 1000, queue: 1 << 30 }, 45_000),
+        (Link { rate: 1_250_000, rtt: 200_000, queue: 1 << 30 }, 33_000),
+    ]
+    for (link, queued) in cases {
+        let transfer = Transfer.new()
+        let _ = transfer.run(link, .None, 15_000_000)
+        let rate = transfer.run(link, .None, 40_000_000)
+        assert rate * 100 >= link.rate * 97
+        assert transfer.mean() <= queued
+    }
+}
+
+test "frames of a video below the rate of the path leave at once, and the window stops at what they need" {
+    let transfer = Transfer.new()
+    let _ = transfer.run(LINK, .Some(10_000), 10_000_000)
+    let window = transfer.cc.window
+    let rate = transfer.run(LINK, .Some(10_000), 20_000_000)
+    assert rate >= 300_000 && transfer.backlog < 1200 && transfer.lost == 0
+    assert transfer.longest <= 10_000 && transfer.cc.window == window && window < 60_000
+}
+
+test "an encoder that follows the rate to aim for keeps up with a path that gets slower and faster again" {
+    let slow = Link { rate: 400_000, rtt: 50_000, queue: 1 << 30 }
+    let transfer = Transfer.new()
+    for (link, queued) in [(LINK, 30_000u64), (slow, 35_000), (LINK, 30_000)] {
+        // Five seconds to find the new rate, then five that count.
+        for measured in [false, true] {
+            let arrived: u64 = 0
+            let waited: u64 = 0
+            for _ in 0..25 {
+                let aim = transfer.cc.window * 1_000_000 / transfer.rtt.smoothed * 5 / 6
+                arrived += transfer.run(link, .Some(aim * 33 / 1000), 198_000) / 25
+                waited += transfer.mean() / 25
+            }
+            if measured {
+                assert arrived * 100 >= link.rate * 85
+                assert waited <= queued && transfer.backlog < 60_000
+            }
+        }
+    }
+    assert transfer.lost == 0
+}
+
+// Section 4.5.1.
+test "a longer route looks like a queue at first, and then the lowest round trip is measured anew" {
+    let far = Link { rate: 1_250_000, rtt: 120_000, queue: 1 << 30 }
+    let transfer = Transfer.new()
+    let _ = transfer.run(LINK, .None, 10_000_000)
+    let _ = transfer.run(far, .None, 3_000_000)
+    assert transfer.cc.window < 10_000
+    let _ = transfer.run(far, .None, 12_000_000)
+    assert transfer.run(far, .None, 5_000_000) * 100 >= far.rate * 97
+}

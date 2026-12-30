@@ -182,11 +182,20 @@ MISTAKES = [
     ("CUBIC never grows as fast as Reno", "engine/cubic.blood", "{ FRIENDLY } else { RENO }", "{ FRIENDLY } else { FRIENDLY }"),
     ("CUBIC counts silent time", "engine/congestion.blood", "        cubic.wake(now)\n", ""),
     ("CUBIC counts time with little to send", "engine/cubic.blood", "        c.wake(now)\n", ""),
-    ("CUBIC stands still at a repeated ACK", "engine/congestion.blood", "cc.rate.newest else { return }",
-     "cc.rate.newest else { if cc.control is .Cubic(old) { let cubic = old; cc.window = cubic.on_ack(now, rtt.smoothed, cc.window, cc.mtu); cc.control = .Cubic(cubic) }; return }"),
+    ("CUBIC stands still at a repeated ACK", "engine/congestion.blood",
+     "let .Some(newest) = cc.rate.newest else { return }",
+     "let newest = cc.rate.newest.unwrap_or((quiqed.engine.rate.Stamp.default(), now))"),
     ("CUBIC keeps its plateau after persistent congestion", "engine/cubic.blood", "    c.plateau = 0\n", ""),
     ("CUBIC grows as fast as slow start", "engine/cubic.blood",
      "std.num.min(target.saturating_sub(window), window / 2)", "target.saturating_sub(window)"),
+    ("SCReAM forgets a loss soon after another", "engine/scream.blood", "    s.lost = true\n", ""),
+    ("SCReAM gives way to a queue that gets shorter", "engine/scream.blood", " && s.delay >= s.delay_before", ""),
+    ("SCReAM keeps the lowest round trip for ever", "engine/scream.blood",
+     "    s.forget_delay()\n    let time", "    let time"),
+    ("SCReAM widens the window by what was lost before persistent congestion", "engine/scream.blood", "    s.settled = settled\n    s.drain", "    s.drain"),
+    ("SCReAM grows without being used", "engine/scream.blood", "{ grown } else { window }", "{ grown } else { grown }"),
+    ("SCReAM paces without a lowest rate", "engine/scream.blood",
+     "std.num.max(window, rtt.saturating_mul(LEAST_PACE) / 1_000_000)", "window"),
     ("BBRv1 keeps every bandwidth", "engine/bbr1.blood", "        b.rates[(b.round - back) % BANDWIDTH_ROUNDS] = 0\n", "        let _ = back\n"),
     ("BBRv1 takes the pauses of the application for a slow path", "engine/bbr1.blood",
      "if rate < b.bandwidth && limited {", "if false {"),
@@ -259,11 +268,19 @@ def validate(lines):
     for prefix in ("connection tx ", "connection recv ", "connection timeout ", "connection stats ", "connection paths ", "connection end "):
         if not any(line.startswith(prefix) for line in connection):
             raise AssertionError(f"connection trace has no {prefix.strip()!r} lines")
+    validate_scream(lines)
     validate_choice(connection)
     validate_sizes(connection)
     validate_bbr1(lines)
     validate_peer(lines)
     return counts
+
+
+def validate_scream(lines):
+    """A loss waits for its round trip, and the lowest round trip is measured anew."""
+    scream = [line for line in lines if line.startswith("recovery scream ")]
+    if not any(" lost=true " in line for line in scream) or all(line.endswith(" drain=-") for line in scream):
+        raise AssertionError("the trace of SCReAM has no loss that waits, or never lets the queue drain")
 
 
 def validate_choice(connection):

@@ -4,6 +4,7 @@
 use super::bbr1::Bbr1;
 use super::cubic::Cubic;
 use super::rate::{Rate, Stamp};
+use super::scream::{limit, pace, Scream};
 use super::{Rtt, Sent};
 
 const INITIAL_WINDOW_FLOOR: u64 = 14_720;
@@ -14,17 +15,20 @@ pub enum Algorithm {
     NewReno,
     // RFC 9438.
     Cubic,
+    // draft-ietf-ccwg-rfc8298bis-screamv2-03.
+    Scream,
     // draft-cardwell-iccrg-bbr-congestion-control-00.
     Bbr1,
 }
 
 impl Algorithm {
-    pub const ALL: &'static [Algorithm] = &[Algorithm::NewReno, Algorithm::Cubic, Algorithm::Bbr1];
+    pub const ALL: &'static [Algorithm] = &[Algorithm::NewReno, Algorithm::Cubic, Algorithm::Scream, Algorithm::Bbr1];
 
     pub fn name(&self) -> &'static str {
         match self {
             Algorithm::NewReno => "newreno",
             Algorithm::Cubic => "cubic",
+            Algorithm::Scream => "scream",
             Algorithm::Bbr1 => "bbr1",
         }
     }
@@ -36,10 +40,11 @@ impl Algorithm {
 
 // What an algorithm keeps for itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Control {
+pub enum Control {
     // Bytes acknowledged that have not yet widened the window.
     NewReno { credit: u64 },
     Cubic(Cubic),
+    Scream(Scream),
     Bbr1(Bbr1),
 }
 
@@ -54,7 +59,7 @@ pub struct Congestion {
     pub delivery_rate: u64,
     recovery_start: Option<u64>,
     rate: Rate,
-    control: Control,
+    pub control: Control,
 }
 
 impl Congestion {
@@ -71,6 +76,7 @@ impl Congestion {
             control: match algorithm {
                 Algorithm::NewReno => Control::NewReno { credit: 0 },
                 Algorithm::Cubic => Control::Cubic(Cubic::new()),
+                Algorithm::Scream => Control::Scream(Scream::new()),
                 Algorithm::Bbr1 => Control::Bbr1(Bbr1::new(mtu)),
             },
         }
@@ -96,6 +102,10 @@ impl Congestion {
         let before = self.in_flight;
         self.in_flight = before.saturating_sub(packet.bytes);
         self.rate.on_acked(packet.bytes, packet.time, packet.stamp);
+        // Looks at all packets of an ACK together.
+        if let Control::Scream(_) = &self.control {
+            return;
+        }
         if let Control::Bbr1(bbr) = &mut self.control {
             return bbr.on_acked(packet.bytes, before);
         }
@@ -115,6 +125,7 @@ impl Congestion {
                 }
             }
             Control::Cubic(cubic) => cubic.on_acked(packet.bytes),
+            Control::Scream(_) => {}
             Control::Bbr1(_) => {}
         }
     }
@@ -130,6 +141,14 @@ impl Congestion {
         match &mut self.control {
             Control::NewReno { .. } => {}
             Control::Cubic(cubic) => self.window = cubic.on_ack(now, rtt.smoothed, self.window, self.mtu),
+            Control::Scream(scream) => {
+                let settled = self.rate.delivered.saturating_add(self.rate.lost);
+                let window = scream.on_ack(self.window, self.mtu, self.in_flight, settled, now, now.saturating_sub(newest.1), rtt);
+                if window < self.window {
+                    self.threshold = Some(window);
+                }
+                self.window = window;
+            }
             Control::Bbr1(bbr) => {
                 self.window = bbr.on_ack(now, rtt, newest, sample, &mut self.rate, self.window, self.in_flight, self.mtu);
             }
@@ -155,6 +174,7 @@ impl Congestion {
                 self.window / 2
             }
             Control::Cubic(cubic) => cubic.on_congestion(self.window),
+            Control::Scream(scream) => scream.on_loss(self.window, self.mtu, now),
             Control::Bbr1(bbr) => bbr.on_congestion(now, self.window, self.in_flight, self.mtu),
         };
         self.threshold = Some(reduced);
@@ -171,6 +191,7 @@ impl Congestion {
         match &mut self.control {
             Control::NewReno { credit } => *credit = 0,
             Control::Cubic(cubic) => cubic.on_persistent(),
+            Control::Scream(scream) => scream.on_persistent(self.rate.delivered.saturating_add(self.rate.lost)),
             Control::Bbr1(bbr) => bbr.on_persistent(),
         }
     }
@@ -185,13 +206,22 @@ impl Congestion {
     }
 
     pub fn available(&self) -> u64 {
-        self.window.saturating_sub(self.in_flight)
+        self.limit().saturating_sub(self.in_flight)
+    }
+
+    // The most bytes that may be in flight.
+    pub fn limit(&self) -> u64 {
+        match &self.control {
+            Control::Scream(_) => limit(self.window),
+            _ => self.window,
+        }
     }
 
     // The window that the pacer spreads over a round trip. It sends 5/4 of it.
     pub fn pace(&self, rtt: u64) -> u64 {
         match &self.control {
             Control::NewReno { .. } | Control::Cubic(_) => self.window,
+            Control::Scream(_) => pace(self.window, rtt),
             Control::Bbr1(bbr) => (bbr.pacing_rate.saturating_mul(rtt).saturating_mul(4) / 5_000_000).max(1),
         }
     }
@@ -199,7 +229,7 @@ impl Congestion {
     // What the algorithm keeps for itself, for the traces.
     pub fn numbers(&self) -> (&'static str, Vec<u64>) {
         match &self.control {
-            Control::NewReno { .. } | Control::Cubic(_) => ("", Vec::new()),
+            Control::NewReno { .. } | Control::Cubic(_) | Control::Scream(_) => ("", Vec::new()),
             Control::Bbr1(bbr) => bbr.numbers(),
         }
     }
