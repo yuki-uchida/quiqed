@@ -67,27 +67,35 @@ def main():
         db = database()
 
         first = {"pr": 1, "usage": []}
-        assert usage.add(first, db, "main", T(0), T(6), {})
+        assert usage.add(first, db, "main", None, T(6), {})
         assert rows(first) == {"astra": (100, 90, 0, 5, 2, 0), "seek": (60, 40, 0, 6, 1, 1), "opus": (27, 10, 15, 9, 2, 0),
                                "haiku": (4, 0, 0, 1, 1, 0)}, rows(first)
-        assert (first["from"], first["until"], first["sessions"]) == (T(1), T(6), {"main": T(6)}), first
+        assert (first["from"], first["until"], first["sessions"]) == (T(1), T(6), {"main": [[T(1), T(6)]]}), first
 
         # The next PR of the same session gets only what came after, and so does a second record of the same PR.
+        recorded = json.loads(json.dumps(first["sessions"]))
         second = {"pr": 2, "usage": []}
-        assert usage.add(second, db, "main", T(0), T(9), first["sessions"])
+        assert usage.add(second, db, "main", None, T(9), recorded)
         assert rows(second) == {"astra": (120, 100, 0, 6, 2, 0), "opus": (17, 15, 0, 4, 1, 0)}, rows(second)
-        assert usage.add(first, db, "main", T(0), T(9), first["sessions"])
+        assert usage.add(first, db, "main", None, T(9), recorded)
         assert rows(first)["astra"] == (220, 190, 0, 11, 4, 0) and first["from"] == T(1) and first["until"] == T(9), first
-        assert not usage.add(first, db, "main", T(0), T(9), first["sessions"])
+        assert not usage.add(first, db, "main", None, T(9), first["sessions"])
 
         # One line of request "a" was written before this record and one after it. It belongs to the record before.
         third = {"pr": 3, "usage": []}
-        assert usage.add(third, db, "main", T(1), T(9), {})
+        assert usage.add(third, db, "main", None, T(9), {"main": [[T(0), T(1)]]})
         assert rows(third)["opus"] == (33, 25, 5, 6, 2, 0), rows(third)
-        # A sub-agent that recorded its own PR is not counted again for the session that started it.
-        fourth = {"pr": 4, "usage": []}
-        assert usage.add(fourth, db, "main", T(0), T(9), {"helper": T(9)})
-        assert "astra" not in rows(fourth)
+
+        # Work from before the last record can still be added, but only what no record holds.
+        assert usage.add({"pr": 4, "usage": []}, db, "main", T(0), T(5), {"main": [[T(6), T(9)]]})
+        assert not usage.add({"pr": 4, "usage": []}, db, "main", T(0), T(5), {"main": [[T(1), T(9)]]})
+        # A sub-agent that records a PR of its own is not counted twice, whether it or the session that started it is first.
+        fifth = {"pr": 5, "usage": []}
+        assert usage.add(fifth, db, "main", None, T(9), {"helper": [[T(1), T(9)]]})
+        assert "astra" not in rows(fifth) and "seek" in rows(fifth)
+        sixth = {"pr": 6, "usage": []}
+        assert usage.add(sixth, db, "helper", None, T(9), recorded)
+        assert rows(sixth) == {"astra": (120, 100, 0, 6, 2, 0)}, rows(sixth)
 
         assert "| **All** |  | 328 | 255 | 77.7% | 31 |" in usage.table(first), usage.table(first)
         assert "all numbers: 1." in usage.table(first)

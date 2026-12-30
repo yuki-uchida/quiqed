@@ -3,7 +3,6 @@ usage/<PR>.json, and show the file in a comment on the PR. .agents/skills/record
 import argparse
 import json
 import os
-import re
 import sqlite3
 import subprocess
 import sys
@@ -78,9 +77,10 @@ def turns(db, provider_thread):
             yield finished, ", ".join(models), (*counts, int(usage["usageStatus"] != "complete"))
 
 
-def requests_of(db, thread, since, marks, seen):
-    """(time, provider, model, counts) of everything that the thread and its sub-agents used and that is not recorded yet."""
-    since = max(since, marks.get(thread, ""))
+def requests_of(db, thread, known, recorded, seen):
+    """(time, provider, model, counts) of everything that the thread and its sub-agents used outside of the known times.
+    A record of a thread holds its sub-agents too, so the times of a thread are known for them as well."""
+    known = known + recorded.get(thread, [])
     for provider_thread, driver, text in db.execute(
             "select provider_thread_id, driver, payload_json from orchestration_v2_projection_provider_threads where thread_id = ?", (thread,)).fetchall():
         session = (json.loads(text).get("nativeThreadRef") or {}).get("nativeId") or provider_thread
@@ -88,42 +88,47 @@ def requests_of(db, thread, since, marks, seen):
         found = list(read(session)) if read and session not in seen else []
         if session not in seen:
             for time, model, counts in found or turns(db, provider_thread):
-                if time > since:
+                if not any(start <= time <= end for start, end in known):
                     yield time, driver.replace("claudeAgent", "claude"), model, counts
         if found:
             seen.add(session)
     for (child,) in db.execute("select distinct child_thread_id from orchestration_v2_projection_subagents "
                                "where thread_id = ? and child_thread_id is not null", (thread,)).fetchall():
-        yield from requests_of(db, child, since, marks, seen)
+        yield from requests_of(db, child, known, recorded, seen)
 
 
-def add(entry, db, thread, since, until, marks):
-    """Adds what is new to the entry of a PR. False if there is nothing new."""
+def add(entry, db, thread, since, until, recorded):
+    """Adds what is new to the entry of a PR. Without since, that is everything after the last record. False if there is nothing new."""
+    known, above = [], [thread]
+    while above:
+        known += recorded.get(above[0], [])
+        above = db.execute("select thread_id from orchestration_v2_projection_subagents where child_thread_id = ?", above[:1]).fetchone()
+    since = since or max((end for _, end in known), default="")
     usage = {(row["provider"], row["model"]): row for row in entry["usage"]}
     times = []
-    for time, provider, model, counts in requests_of(db, thread, since, marks, set()):
-        if time <= until and any(counts):
+    for time, provider, model, counts in requests_of(db, thread, known, recorded, set()):
+        if since < time <= until and any(counts):
             times.append(time)
             row = usage.setdefault((provider, model), {"provider": provider, "model": model, **dict.fromkeys(COUNTS, 0)})
             for name, count in zip(COUNTS, counts):
                 row[name] += count
     if times:
         entry["from"], entry["until"] = min([*times, entry.get("from", until)]), max(until, entry.get("until", until))
-        entry["sessions"] = {**entry.get("sessions", {}), thread: until}
+        entry.setdefault("sessions", {}).setdefault(thread, []).append([since or min(times), until])
         entry["usage"] = sorted(usage.values(), key=lambda row: -row["input"])
     return bool(times)
 
 
-def recorded():
-    """Until when each session is recorded, on any branch: its last PR may not be merged yet."""
-    logs = git("log", "--all", "-p", "--format=", "--", "usage/*.json")
-    found = re.findall(r'^\+ {4}"(.+)": "(\d{4}-.+Z)"', logs, re.MULTILINE)
-    for file in (ROOT / "usage").glob("*.json"):
-        found += json.loads(file.read_text(encoding="utf-8"))["sessions"].items()
-    marks = {}
-    for thread, until in found:
-        marks[thread] = max(until, marks.get(thread, ""))
-    return marks
+def records():
+    """The times that are recorded for each session, on any branch: its last PR may not be merged yet."""
+    tips = set(git("for-each-ref", "--format=%(objectname)", "refs/heads", "refs/remotes").split())
+    files = {line.split()[2] for tip in tips for line in git("ls-tree", tip, "usage/").splitlines() if line.endswith(".json")}
+    texts = [git("cat-file", "blob", file) for file in files] + [file.read_text(encoding="utf-8") for file in (ROOT / "usage").glob("*.json")]
+    recorded = {}
+    for text in texts:
+        for thread, times in json.loads(text)["sessions"].items():
+            recorded.setdefault(thread, []).extend(times)
+    return recorded
 
 
 def table(entry):
@@ -160,7 +165,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pr", type=int, help="number of the PR")
     parser.add_argument("--thread", default=os.environ.get("T3CODE_THREAD_ID"), help="another T3 Code thread than the one this runs in")
-    parser.add_argument("--since", type=moment, default="1970-01-01T00:00Z", help="leave out what the thread did before, such as 2026-12-30T01:30Z")
+    parser.add_argument("--since", type=moment, help="leave out what the thread did before, such as 2026-12-30T01:30Z")
     parser.add_argument("--until", type=moment, default=datetime.now(timezone.utc).isoformat(), help="leave out what the thread did after")
     parser.add_argument("--dry-run", action="store_true", help="only print the comment")
     options = parser.parse_args()
@@ -173,9 +178,9 @@ def main():
     file = ROOT / "usage" / f"{options.pr}.json"
     entry = json.loads(file.read_text(encoding="utf-8")) if file.exists() else {"pr": options.pr, "usage": []}
     db = sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)
-    new = add(entry, db, options.thread, options.since, options.until, recorded())
+    new = add(entry, db, options.thread, options.since, options.until, records())
     if not entry["usage"]:
-        sys.exit("nothing to record: this thread used nothing since its last record")
+        sys.exit("nothing to record: there are no new numbers since the last record of this thread")
     text = table(entry)
     print(text)
     if options.dry_run:
