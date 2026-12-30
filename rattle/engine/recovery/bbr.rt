@@ -105,6 +105,8 @@ pub struct Bbr {
     last_lost: Option<u64>,
     recovering: bool,
     prior_window: u64,
+    // The bytes delivered at the last persistent congestion.
+    collapsed_at: u64,
     // The search for more bandwidth, section 5.3.3.
     cycle_at: u64,
     probe_wait: u64,
@@ -180,6 +182,7 @@ impl Bbr {
             last_lost: None,
             recovering: false,
             prior_window: 0,
+            collapsed_at: 0,
             cycle_at: 0,
             probe_wait: 0,
             drain_round: 0,
@@ -224,7 +227,7 @@ impl Bbr {
         if self.min_rtt == INFINITY {
             self.pacing_rate = per_second(percent(path.initial_window, STARTUP_GAIN), ack.rtt);
         }
-        if self.recovering && !ack.recovers {
+        if self.recovering && !ack.recovers && ack.stamp.delivered >= self.collapsed_at {
             self.recovering = false;
             path.window = path.window.max(self.prior_window);
         }
@@ -249,7 +252,10 @@ impl Bbr {
         }
         self.bw = self.max_bw.min(self.bw_shortterm);
         self.set_pacing_rate(self.pacing_gain());
-        self.set_window(acked, path, rate);
+        // The ACK that shows persistent congestion widens nothing.
+        if rate.delivered > self.collapsed_at {
+            self.set_window(acked, path, rate);
+        }
     }
 
     // HandleLostPacket and NoteLoss, section 5.5.10.2. `rate` has counted the packet.
@@ -297,9 +303,10 @@ impl Bbr {
     }
 
     // OnEnterRTO, section 5.6.4.4, but not below the smallest window of RFC 9002.
-    pub fn on_persistent(&mut self, path: &mut Path) {
+    pub fn on_persistent(&mut self, path: &mut Path, rate: &Rate) {
         self.save_window(path);
         self.recovering = true;
+        self.collapsed_at = rate.delivered;
         path.window = path.in_flight.saturating_add(path.mtu).max(path.mtu.saturating_mul(2));
     }
 

@@ -104,6 +104,8 @@ pub struct Bbr {
     last_lost: Option<u64>
     recovering: bool
     prior_window: u64
+    // The bytes delivered at the last persistent congestion.
+    collapsed_at: u64
     // The search for more bandwidth, section 5.3.3.
     cycle_at: u64
     probe_wait: u64
@@ -178,6 +180,7 @@ pub fn Bbr.new(version: Version, initial_window: u64) -> Bbr {
         last_lost: .None,
         recovering: false,
         prior_window: 0,
+        collapsed_at: 0,
         cycle_at: 0,
         probe_wait: 0,
         drain_round: 0,
@@ -222,7 +225,7 @@ pub fn Bbr.on_ack(mut b: Bbr, ack: Ack, mut path: Path, mut rate: quiqed.engine.
     if b.min_rtt == INFINITY {
         b.pacing_rate = per_second(percent(path.initial_window, STARTUP_GAIN), ack.rtt)
     }
-    if b.recovering && !ack.recovers {
+    if b.recovering && !ack.recovers && ack.stamp.delivered >= b.collapsed_at {
         b.recovering = false
         path.window = std.num.max(path.window, b.prior_window)
     }
@@ -247,7 +250,10 @@ pub fn Bbr.on_ack(mut b: Bbr, ack: Ack, mut path: Path, mut rate: quiqed.engine.
     }
     b.bw = std.num.min(b.max_bw, b.bw_shortterm)
     b.set_pacing_rate(b.pacing_gain())
-    b.set_window(acked, mut path, rate)
+    // The ACK that shows persistent congestion widens nothing.
+    if rate.delivered > b.collapsed_at {
+        b.set_window(acked, mut path, rate)
+    }
 }
 
 // HandleLostPacket and NoteLoss, section 5.5.10.2. `rate` has counted the packet.
@@ -299,9 +305,10 @@ pub fn Bbr.on_congestion(mut b: Bbr, mut path: Path, rate: quiqed.engine.rate.Ra
 }
 
 // OnEnterRTO, section 5.6.4.4, but not below the smallest window of RFC 9002.
-pub fn Bbr.on_persistent(mut b: Bbr, mut path: Path) {
+pub fn Bbr.on_persistent(mut b: Bbr, mut path: Path, rate: quiqed.engine.rate.Rate) {
     b.save_window(path)
     b.recovering = true
+    b.collapsed_at = rate.delivered
     path.window = std.num.max(path.in_flight.saturating_add(path.mtu), path.mtu.saturating_mul(2))
 }
 

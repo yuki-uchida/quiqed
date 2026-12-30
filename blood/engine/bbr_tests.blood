@@ -371,6 +371,76 @@ test "the window comes back after a recovery period" {
     }
 }
 
+// Persistent congestion leaves two datagrams, also after the ACK that shows it, whatever that ACK is for and whether
+// or not a recovery period has already begun. The window comes back with a packet that was sent afterwards.
+test "persistent congestion leaves two datagrams until something sent later arrives" {
+    for algorithm in BOTH {
+        for began in [false, true] {
+            let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, RATE, 4 * BDP, RTT)
+            reach(mut link, .Cruise)
+            let congestion = link.congestion
+            congestion.forget(congestion.in_flight)
+            let rtt = quiqed.engine.recovery.Rtt.new(100_000)
+            rtt.update(RTT, 0)
+            let start = link.now
+            let lost = [send(mut congestion, start), send(mut congestion, start + SECOND)]
+            if began {
+                congestion.on_congestion(start, start + SECOND)
+            }
+            let sent = start + SECOND + 1
+            let arrived: Vec<quiqed.engine.recovery.Sent<u64>> = []
+            for _ in 0..10 {
+                arrived.push(send(mut congestion, sent))
+            }
+            let late = send(mut congestion, sent)
+            // In the order of the engine.
+            let now = sent + RTT
+            for packet in arrived {
+                congestion.on_acked(packet, true)
+            }
+            for packet in lost {
+                congestion.on_lost(packet, now)
+                congestion.on_congestion(packet.time, now)
+            }
+            congestion.on_persistent()
+            assert congestion.window == 2 * MTU
+            congestion.on_ack(now, rtt)
+            assert congestion.window == 2 * MTU
+            // One that left before does not end it.
+            congestion.on_acked(late, true)
+            congestion.on_ack(now + 1, rtt)
+            assert congestion.window <= 4 * MTU
+            let next = send(mut congestion, now + 2)
+            congestion.on_acked(next, true)
+            congestion.on_ack(now + 2 + RTT, rtt)
+            assert congestion.window >= 10 * MTU
+        }
+    }
+}
+
+priv fn send(mut congestion: quiqed.engine.congestion.Congestion, now: u64) -> quiqed.engine.recovery.Sent<u64> {
+    quiqed.engine.recovery.Sent { pn: now, time: now, bytes: MTU, eliciting: true, stamp: congestion.on_sent(MTU, now), payload: 0 }
+}
+
+// Section 5.3.4.3: the round trip is that of the newest packet of the ACK. The last sample of the engine may be older,
+// because it only takes one when the largest number is new, and a low one would keep ProbeRTT away.
+test "an old sample of the round trip does not keep ProbeRTT away" {
+    for algorithm in BOTH {
+        let congestion = quiqed.engine.congestion.Congestion.new(algorithm, MTU)
+        let rtt = quiqed.engine.recovery.Rtt.new(100_000)
+        rtt.update(RTT / 2, 0)
+        let now = SECOND
+        while model(congestion).state != .ProbeRtt {
+            assert now < 13 * SECOND
+            let packet = send(mut congestion, now)
+            now += RTT
+            congestion.on_acked(packet, true)
+            congestion.on_ack(now, rtt)
+            assert model(congestion).min_rtt == RTT
+        }
+    }
+}
+
 // An ACK that only repeats what is known changes nothing, in no state and at no time.
 test "an ACK without news changes nothing" {
     for algorithm in BOTH {

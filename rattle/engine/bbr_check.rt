@@ -374,6 +374,73 @@ fn test_recovery() {
     }
 }
 
+// Persistent congestion leaves two datagrams, also after the ACK that shows it, whatever that ACK is for and whether
+// or not a recovery period has already begun. The window comes back with a packet that was sent afterwards.
+fn test_persistent_congestion() {
+    for algorithm in BOTH {
+        for began in [false, true] {
+            let mut link = Bottleneck::new(algorithm, RATE, 4 * BDP, RTT);
+            reach(&mut link, State::Cruise);
+            let mut congestion = link.congestion;
+            congestion.forget(congestion.in_flight);
+            let mut rtt = Rtt::new(100_000);
+            rtt.update(RTT, 0);
+            let start = link.now;
+            let lost = [send(&mut congestion, start), send(&mut congestion, start + SECOND)];
+            if began {
+                congestion.on_congestion(start, start + SECOND);
+            }
+            let sent = start + SECOND + 1;
+            let arrived: Vec<Sent<u64>> = (0..10).map(|_| send(&mut congestion, sent)).collect();
+            let late = send(&mut congestion, sent);
+            // In the order of the engine.
+            let now = sent + RTT;
+            for packet in &arrived {
+                congestion.on_acked(packet, true);
+            }
+            for packet in &lost {
+                congestion.on_lost(packet, now);
+                congestion.on_congestion(packet.time, now);
+            }
+            congestion.on_persistent();
+            assert!(congestion.window == 2 * MTU);
+            congestion.on_ack(now, &rtt);
+            assert!(congestion.window == 2 * MTU);
+            // One that left before does not end it.
+            congestion.on_acked(&late, true);
+            congestion.on_ack(now + 1, &rtt);
+            assert!(congestion.window <= 4 * MTU);
+            let next = send(&mut congestion, now + 2);
+            congestion.on_acked(&next, true);
+            congestion.on_ack(now + 2 + RTT, &rtt);
+            assert!(congestion.window >= 10 * MTU);
+        }
+    }
+}
+
+fn send(congestion: &mut Congestion, now: u64) -> Sent<u64> {
+    Sent { pn: now, time: now, bytes: MTU, eliciting: true, stamp: congestion.on_sent(MTU, now), payload: 0 }
+}
+
+// Section 5.3.4.3: the round trip is that of the newest packet of the ACK. The last sample of the engine may be older,
+// because it only takes one when the largest number is new, and a low one would keep ProbeRTT away.
+fn test_old_sample() {
+    for algorithm in BOTH {
+        let mut congestion = Congestion::new(algorithm, MTU);
+        let mut rtt = Rtt::new(100_000);
+        rtt.update(RTT / 2, 0);
+        let mut now = SECOND;
+        while model(&congestion).state != State::ProbeRtt {
+            assert!(now < 13 * SECOND);
+            let packet = send(&mut congestion, now);
+            now += RTT;
+            congestion.on_acked(&packet, true);
+            congestion.on_ack(now, &rtt);
+            assert!(model(&congestion).min_rtt == RTT);
+        }
+    }
+}
+
 // An ACK that only repeats what is known changes nothing, in no state and at no time.
 fn test_repeated_ack() {
     for algorithm in BOTH {
@@ -451,6 +518,8 @@ fn main() {
     test_idle();
     test_gathered_acks();
     test_recovery();
+    test_persistent_congestion();
+    test_old_sample();
     test_repeated_ack();
     test_extremes();
     println!("bbr ok");
