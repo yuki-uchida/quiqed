@@ -535,7 +535,7 @@ def compare_output(stdout: str, expected: list[str]) -> None:
 
 
 def mutate_lost_not_resent(text: str) -> str:
-    old = "            self.lost.insert(start, stop);\n"
+    old = "            self.lost_bytes += self.lost.insert(start, stop);\n"
     new = "            let _ = (start, stop);\n"
     if text.count(old) != 1:
         raise SetupError("mutation target (lost insert) not found exactly once in buffers.rt")
@@ -544,9 +544,9 @@ def mutate_lost_not_resent(text: str) -> str:
 
 def mutate_acked_resent(text: str) -> str:
     old = ("            self.acked.insert(start, stop);\n"
-           "            self.lost.remove(start, stop);\n")
+           "            self.lost_bytes -= self.lost.remove(start, stop);\n")
     new = ("            self.acked.insert(start, stop);\n"
-           "            self.lost.insert(start, stop);\n")
+           "            self.lost_bytes += self.lost.insert(start, stop);\n")
     if text.count(old) != 1:
         raise SetupError("mutation target (acked remove lost) not found exactly once in buffers.rt")
     return text.replace(old, new)

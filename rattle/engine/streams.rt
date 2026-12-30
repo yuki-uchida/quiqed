@@ -462,18 +462,32 @@ impl Streams {
             return;
         }
         while let Some(id) = self.writers.pop_front() {
-            let wake = self.send_mut(id).map_or(false, |s| {
-                if s.blocked {
-                    s.blocked = false;
-                    true
-                } else {
-                    false
-                }
-            });
-            if wake {
+            if let Some(send) = self.send_mut(id) {
+                send.blocked = false;
                 self.events.push_back(StreamEvent::Writable(id));
             }
         }
+    }
+
+    // A stream that is reset or dropped no longer waits for the peer or for room.
+    fn stop_waiting(&mut self, id: u64) {
+        let Some(send) = self.send_mut(id) else {
+            return;
+        };
+        let parked = std::mem::replace(&mut send.parked, false);
+        let blocked = std::mem::replace(&mut send.blocked, false);
+        if parked {
+            self.parked.retain(|x| *x != id);
+        }
+        if blocked {
+            self.writers.retain(|x| *x != id);
+        }
+    }
+
+    // Streams that wait for the limit of the connection and for room in the send window, for the
+    // check that nothing stays behind.
+    pub fn waiting_streams(&self) -> [usize; 2] {
+        [self.parked.len(), self.writers.len()]
     }
 
     // Opens all peer streams up to `seq`. False means the stream was finished
@@ -687,7 +701,6 @@ impl Streams {
         let buffer = std::mem::replace(&mut send.buffer, SendBuffer::new());
         let place = std::mem::replace(&mut send.place, Place::Idle);
         let priority = send.priority;
-        send.blocked = false;
         send.limited = false;
         send.reset = Some(Reset {
             code,
@@ -700,6 +713,7 @@ impl Streams {
         self.buffered -= buffer.buffered() as u64;
         self.waiting -= buffer.unsent();
         self.control.insert(Control::Reset(id));
+        self.stop_waiting(id);
         self.wake_writers();
         true
     }
@@ -1317,6 +1331,7 @@ impl Streams {
         if ready {
             self.ready_remove(id, priority);
         }
+        self.stop_waiting(id);
         self.streams.remove(&id);
         self.control.remove(&Control::Reset(id));
         self.control.remove(&Control::Stop(id));

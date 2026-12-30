@@ -1089,6 +1089,74 @@ fn drop_directed() {
     assert!(recs.len() == 1 && recs[0] == StreamRecord::MaxStreams(Dir::Uni));
 }
 
+// Streams that wait, for credit or for room, and are then reset or dropped.
+fn nothing_waits_behind() {
+    let mut local = client_params();
+    local.initial_max_streams_bidi = 1000;
+    let mut peer = server_params();
+    peer.initial_max_data = 100;
+    let mut s = Streams::new(Side::Server, &peer, 100);
+    s.set_peer(&local);
+    let mut out: Vec<u8> = Vec::new();
+    let mut records: Vec<StreamRecord> = Vec::new();
+    // The first fills the credit of the connection, and the send window as nothing is acknowledged.
+    local.initial_max_data = 50;
+    s.set_peer(&local);
+    let first = s.open(Dir::Bi).unwrap();
+    assert!(s.write(first, &[1; 90]).unwrap() == 90);
+    s.fill(&mut out, 1000, &mut records);
+    assert!(s.waiting() == 40);
+    // Each of these is parked with a byte, and the ones after them find no room.
+    let parked: Vec<u64> = (0..10).map(|_| s.open(Dir::Bi).unwrap()).collect();
+    for id in &parked {
+        assert!(s.write(*id, &[2]).unwrap() == 1);
+    }
+    s.fill(&mut out, 1000, &mut records);
+    assert!(s.waiting_streams() == [11, 0]);
+    let blocked: Vec<u64> = (0..10).map(|_| s.open(Dir::Bi).unwrap()).collect();
+    for id in &blocked {
+        assert!(s.write(*id, &[3]).unwrap() == 0);
+    }
+    assert!(s.waiting_streams() == [11, 10] && s.waiting() == 100);
+    // The peer stops one of them, and we reset the others.
+    assert!(s.on_frame(&Frame::StopSending { id: blocked[0], code: 1 }).unwrap());
+    for id in &blocked[1..8] {
+        assert!(s.reset(*id, 1).is_ok());
+    }
+    assert!(s.waiting_streams() == [11, 2]);
+    // One ends without the byte that found no room.
+    assert!(s.finish(blocked[8]).is_ok());
+    assert!(s.stop(blocked[8], 1).is_ok());
+    let mut last: Vec<StreamRecord> = Vec::new();
+    s.fill(&mut out, 1000, &mut last);
+    for record in &last {
+        s.acked(record);
+    }
+    assert!(s.on_frame(&stream(blocked[8], 0, b"", true)).unwrap());
+    assert!(s.waiting_streams() == [11, 1] && s.waiting() == 100);
+    assert!(s.active() == 20);
+    while s.event().is_some() {}
+    // Room for the one that still waits.
+    assert!(s.reset(parked[3], 1).is_ok());
+    assert!(s.waiting_streams() == [10, 0]);
+    assert!(s.event() == Some(StreamEvent::Writable(blocked[9])) && s.event().is_none());
+    // The others go on in the order in which they came to wait.
+    assert!(s.on_frame(&Frame::MaxData(1000)).unwrap());
+    assert!(s.waiting_streams() == [0, 0]);
+    records.clear();
+    s.fill(&mut out, 5000, &mut records);
+    let order: Vec<u64> = records
+        .iter()
+        .filter_map(|r| match r {
+            StreamRecord::Stream { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let mut expected = vec![first];
+    expected.extend(parked.iter().filter(|id| **id != parked[3]));
+    assert!(order == expected);
+}
+
 fn perf_blocked() {
     let mut lp = Params::new();
     lp.initial_max_data = 1_000_000;
@@ -2049,6 +2117,7 @@ fn main() {
     unread_bytes_are_freed();
     read_buffers_give_memory_back();
     drop_directed();
+    nothing_waits_behind();
     perf_blocked();
     random_network();
     println!("streams ok");
