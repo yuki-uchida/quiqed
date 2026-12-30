@@ -40,7 +40,7 @@ git push
 |---|---|
 | `pr`、`from`、`until` | PRの番号と、数字が表す期間 |
 | `sessions` | 作業したT3 Codeのスレッドと、それぞれの記録した期間（始まりと終わり）。次の記録は、最後の期間の後から始まる |
-| `usage[].provider`、`usage[].model` | プロバイダとモデルの組ごとに1行 |
+| `usage[].provider`、`usage[].model` | プロバイダとモデルの組ごとに1行。OpenCodeを通した分は、`opendesign`や`opencode-go`など、その先のプロバイダにする |
 | `usage[].input` | 読んだもの全部。キャッシュから来た分を含む |
 | `usage[].cache_read` | `input`のうち、キャッシュから来た分。ヒット率は`cache_read / input` |
 | `usage[].cache_write` | `input`のうち、キャッシュに書いた分。プロバイダが数字を出さないときも0 |
@@ -48,6 +48,6 @@ git push
 | `usage[].reasoning` | `output`のうち、推論の分 |
 | `usage[].incomplete_turns` | プロバイダが数字を全部は出さなかったターンの数。実際の使用量はもっと多い |
 
-文章をトークンに分ける方法は、プロバイダごとに違う。ヒット率は比べてよいが、トークン数はプロバイダの間で比べない。
+文章をトークンに分ける方法は、プロバイダごとに違う。ヒット率は比べてよいが、トークン数はプロバイダの間で比べない。数字を報告するときもグラフにするときも、プロバイダを分け、全部を足した数だけを出さない。
 
 `usage/usage.py`を変えたら、`python usage/check.py`を通す。T3 Codeの更新でデータベースの形が変わったら、`usage/usage.py`の読み取りを直す。データベースには手を加えない。

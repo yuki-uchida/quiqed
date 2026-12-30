@@ -77,19 +77,28 @@ def turns(db, provider_thread):
             yield finished, ", ".join(models), (*counts, int(usage["usageStatus"] != "complete"))
 
 
+def served_by(driver, instance, model):
+    """Provider and model. OpenCode and the ACP registry are only the way to a provider: OpenCode names it before the first slash of
+    the model, and for the ACP registry it is the instance in T3 Code."""
+    if driver == "opencode" and "/" in model:
+        return tuple(model.split("/", 1))
+    return {"claudeAgent": "claude", "acpRegistry": instance}.get(driver, driver), model
+
+
 def requests_of(db, thread, known, recorded, seen):
     """(time, provider, model, counts) of everything that the thread and its sub-agents used outside of the known times.
     A record of a thread holds its sub-agents too, so the times of a thread are known for them as well."""
     known = known + recorded.get(thread, [])
-    for provider_thread, driver, text in db.execute(
-            "select provider_thread_id, driver, payload_json from orchestration_v2_projection_provider_threads where thread_id = ?", (thread,)).fetchall():
+    for provider_thread, driver, instance, text in db.execute(
+            "select provider_thread_id, driver, provider_instance_id, payload_json from orchestration_v2_projection_provider_threads "
+            "where thread_id = ?", (thread,)).fetchall():
         session = (json.loads(text).get("nativeThreadRef") or {}).get("nativeId") or provider_thread
         read = {"claudeAgent": claude, "codex": codex}.get(driver)
         found = list(read(session)) if read and session not in seen else []
         if session not in seen:
             for time, model, counts in found or turns(db, provider_thread):
                 if not any(start <= time <= end for start, end in known):
-                    yield time, driver.replace("claudeAgent", "claude"), model, counts
+                    yield time, *served_by(driver, instance, model), counts
         if found:
             seen.add(session)
     for (child,) in db.execute("select distinct child_thread_id from orchestration_v2_projection_subagents "
@@ -133,19 +142,23 @@ def records():
 
 
 def table(entry):
-    rows = entry["usage"]
-    if len(rows) > 1:
-        rows = [*rows, {"provider": "**All**", "model": "", **{name: sum(row[name] for row in rows) for name in COUNTS}}]
+    """A sum for each provider, but none over all of them: each cuts text into tokens in its own way."""
+    providers = {}
+    for row in entry["usage"]:
+        providers.setdefault(row["provider"], []).append(row)
+    sums = {name: {count: sum(row[count] for row in rows) for count in COUNTS} for name, rows in providers.items()}
+    rows = []
+    for name in sorted(providers, key=lambda name: -sums[name]["input"]):
+        used = [row for row in providers[name] if row["input"] + row["output"]]
+        rows += used if len(used) < 2 else [*used, {"provider": f"**{name}**", "model": "**all models**", **sums[name]}]
     text = [MARK, "**Tokens used for this PR**", "", "| Provider | Model | Input | From the cache | Hit rate | Output |", "|---|---|--:|--:|--:|--:|"]
     for row in rows:
-        if not row["input"] + row["output"]:
-            continue
         rate = f"{row['cache_read'] / row['input']:.1%}" if row["input"] else ""
         text.append(f"| {row['provider']} | {row['model']} | {row['input']:,} | {row['cache_read']:,} | {rate} | {row['output']:,} |")
     start, end = (entry[name][:16].replace("T", " ") for name in ("from", "until"))
     text += ["", f"What the sessions working on this PR and their sub-agents used between {start} and {end} UTC. "
                  f"The hit rate is the part of the input that came from the cache. Kept in `usage/{entry['pr']}.json`."]
-    if missing := rows[-1]["incomplete_turns"]:
+    if missing := ", ".join(f"{name} {counts['incomplete_turns']}" for name, counts in sums.items() if counts["incomplete_turns"]):
         text.append(f"Turns for which the provider did not give all numbers: {missing}. The real use is higher.")
     return "\n".join(text)
 

@@ -30,19 +30,19 @@ def codex(minute, total, new, read, output):
 def turn(status, numbers=None, state="complete"):
     return {"status": status, "startedAt": T(1), "turnTokenUsage": numbers and {
         **dict(zip(("inputTokens", "cachedInputTokens", "cacheCreationTokens", "outputTokens", "reasoningTokens"), numbers)),
-        "models": ["seek"], "usageStatus": state}}
+        "models": ["opendesign/seek"], "usageStatus": state}}
 
 
 def database():
     """main (Claude) started a Codex and an OpenCode thread, and a sub-agent inside Claude Code."""
     db = sqlite3.connect(":memory:")
     db.executescript("""
-        create table orchestration_v2_projection_provider_threads (provider_thread_id, thread_id, driver, payload_json);
+        create table orchestration_v2_projection_provider_threads (provider_thread_id, thread_id, driver, provider_instance_id, payload_json);
         create table orchestration_v2_projection_provider_turns (provider_thread_id, completed_at, payload_json);
         create table orchestration_v2_projection_subagents (thread_id, child_thread_id);""")
     for thread, driver in (("main", "claudeAgent"), ("helper", "codex"), ("other", "opencode")):
-        db.execute("insert into orchestration_v2_projection_provider_threads values (?, ?, ?, ?)",
-                   ("p-" + thread, thread, driver, json.dumps({"nativeThreadRef": {"nativeId": "n-" + thread}})))
+        db.execute("insert into orchestration_v2_projection_provider_threads values (?, ?, ?, ?, ?)",
+                   ("p-" + thread, thread, driver, driver, json.dumps({"nativeThreadRef": {"nativeId": "n-" + thread}})))
     # T3 Code also counts the turns of Claude Code. They must not come on top of its own files.
     for thread, finished, payload in (("main", T(5), turn("completed", (999, 0, 0, 999, 0))), ("other", T(4), turn("completed", (50, 40, 0, 5, 1))),
                                       ("other", T(6), turn("failed", (10, 0, 0, 1, 0), "partial")), ("other", None, turn("running"))):
@@ -100,8 +100,12 @@ def main():
         assert usage.add(sixth, db, "helper", None, T(9), {"main": [[T(4), T(6)]]})
         assert rows(sixth) == {"astra": (220, 190, 0, 11, 4, 0)}, rows(sixth)
 
-        assert "| **All** |  | 328 | 255 | 77.7% | 31 |" in usage.table(first), usage.table(first)
-        assert "all numbers: 1." in usage.table(first)
+        assert "| **claude** | **all models** | 48 | 25 | 52.1% | 14 |" in usage.table(first), usage.table(first)
+        assert "| opendesign | seek | 60 | 40 | 66.7% | 6 |" in usage.table(first) and "all numbers: opendesign 1." in usage.table(first)
+        assert usage.table(first).count("**all models**") == 1
+    assert usage.served_by("opencode", "opencode", "fireworks/a/b") == ("fireworks", "a/b")
+    assert usage.served_by("opencode", "opencode", "unknown") == ("opencode", "unknown")
+    assert usage.served_by("acpRegistry", "harness", "unknown") == ("harness", "unknown")
     assert usage.moment("2026-01-01T09:01+09:00") == usage.moment("2026-01-01T00:01Z") == T(1)
     print("usage.py counts the made-up session right")
 
