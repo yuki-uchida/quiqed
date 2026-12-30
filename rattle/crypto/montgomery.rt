@@ -12,6 +12,17 @@ pub struct Modulus<const N: usize> {
     pub one: [u64; N],
     /// R^2.
     square: [u64; N],
+    /// Whether m is the prime of P-256, by which `mul` divides faster.
+    p256: bool,
+}
+
+/// The lowest limb of `a + b + carry`, and the carry into the next one. Compilers make the add-with-carry of the
+/// processor from this, but not from a sum in 128 bits.
+#[inline(always)]
+fn plus(a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let (sum, first) = a.overflowing_add(b);
+    let (sum, second) = sum.overflowing_add(carry);
+    (sum, (first | second) as u64)
 }
 
 /// `a - b`, and 1 if that is negative.
@@ -19,9 +30,10 @@ pub fn minus<const N: usize>(a: &[u64; N], b: &[u64; N]) -> ([u64; N], u64) {
     let mut out = [0; N];
     let mut borrow = 0;
     for i in 0..N {
-        let difference = (a[i] as u128).wrapping_sub(b[i] as u128 + borrow as u128);
-        out[i] = difference as u64;
-        borrow = (difference >> 127) as u64;
+        let (difference, first) = a[i].overflowing_sub(b[i]);
+        let (difference, second) = difference.overflowing_sub(borrow);
+        out[i] = difference;
+        borrow = (first | second) as u64;
     }
     (out, borrow)
 }
@@ -97,6 +109,49 @@ pub fn to_bytes(x: &[u64], len: usize) -> Vec<u8> {
     out
 }
 
+/// The prime of P-256.
+const P256: [u64; 4] = [0xffffffffffffffff, 0x00000000ffffffff, 0, 0xffffffff00000001];
+
+/// `t / 2^256` modulo P-256's prime p, below it, for `t` below 2^256 p.
+#[inline(always)]
+fn reduce_p256(mut t: [u64; 8]) -> [u64; 4] {
+    // -1 / p is 1 modulo 2^64, so each step adds t[i] p, which makes that limb 0. And p is 2^256 - 2^224 + 2^192 +
+    // 2^96 - 1: only its highest limb takes a multiplication.
+    let mut high = 0;
+    for i in 0..4 {
+        let times = t[i];
+        let product = times as u128 * P256[3] as u128;
+        let mut carry = 0;
+        (t[i + 1], carry) = plus(t[i + 1], times << 32, carry);
+        (t[i + 2], carry) = plus(t[i + 2], times >> 32, carry);
+        (t[i + 3], carry) = plus(t[i + 3], product as u64, carry);
+        // The upper half of a product is below 2^64 - 1.
+        (t[i + 4], high) = plus(t[i + 4], (product >> 64) as u64 + carry, high);
+    }
+    once(&[t[4], t[5], t[6], t[7]], high, &P256)
+}
+
+/// `a b / 2^256` modulo P-256's prime.
+fn mul_p256(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
+    let mut t = [0; 8];
+    for i in 0..4 {
+        // First the low halves of the products, then the high halves, each in one chain of carries.
+        let mut upper = [0; 4];
+        let mut carry = 0;
+        for j in 0..4 {
+            let product = a[i] as u128 * b[j] as u128;
+            upper[j] = (product >> 64) as u64;
+            (t[i + j], carry) = plus(t[i + j], product as u64, carry);
+        }
+        t[i + 4] = carry;
+        carry = 0;
+        for j in 0..4 {
+            (t[i + j + 1], carry) = plus(t[i + j + 1], upper[j], carry);
+        }
+    }
+    reduce_p256(t)
+}
+
 impl<const N: usize> Modulus<N> {
     /// `None` when `m` is even or 1.
     pub fn new(m: [u64; N]) -> Option<Modulus<N>> {
@@ -112,7 +167,7 @@ impl<const N: usize> Modulus<N> {
         for _ in 0..5 {
             inverse = inverse.wrapping_mul(2u64.wrapping_sub(m[0].wrapping_mul(inverse)));
         }
-        let mut out = Modulus { m, bits, inverse: inverse.wrapping_neg(), one: [0; N], square: [0; N] };
+        let mut out = Modulus { m, bits, inverse: inverse.wrapping_neg(), one: [0; N], square: [0; N], p256: m[..] == P256[..] };
         // The highest power of 2 below m, doubled up to R.
         out.one[(bits - 1) / 64] = 1 << ((bits - 1) % 64);
         for _ in bits - 1..64 * N {
@@ -134,9 +189,7 @@ impl<const N: usize> Modulus<N> {
         let mut sum = [0; N];
         let mut carry = 0;
         for i in 0..N {
-            let limb = a[i] as u128 + b[i] as u128 + carry as u128;
-            sum[i] = limb as u64;
-            carry = (limb >> 64) as u64;
+            (sum[i], carry) = plus(a[i], b[i], carry);
         }
         once(&sum, carry, &self.m)
     }
@@ -146,15 +199,20 @@ impl<const N: usize> Modulus<N> {
         let negative = mask(borrow);
         let mut carry = 0;
         for i in 0..N {
-            let limb = out[i] as u128 + (self.m[i] & negative) as u128 + carry;
-            out[i] = limb as u64;
-            carry = limb >> 64;
+            (out[i], carry) = plus(out[i], self.m[i] & negative, carry);
         }
         out
     }
 
     /// `a b / R` below m, for one factor below m and the other below R.
     pub fn mul(&self, a: &[u64; N], b: &[u64; N]) -> [u64; N] {
+        if self.p256 {
+            let (mut x, mut y, mut out) = ([0; 4], [0; 4], [0; N]);
+            x.copy_from_slice(a);
+            y.copy_from_slice(b);
+            out.copy_from_slice(&mul_p256(&x, &y));
+            return out;
+        }
         // Each step adds a[i] b and the multiple of m that makes the lowest limb 0, then drops
         // that limb. The sum stays below 2 m if b is below m, below m + b otherwise.
         let mut t = [0u64; N];
