@@ -3,7 +3,10 @@ use super::buffers::{Chunk, RecvBuffer, SendBuffer};
 use super::cids::{LocalIds, RemoteIds};
 use super::core::MAX_VARINT;
 use super::mtu::Mtu;
-use super::recovery::{persistent_congestion, Algorithm, Congestion, Pacer, Rtt, Sent, SentPackets, Stamp};
+use super::bottleneck::Bottleneck;
+use super::recovery::{
+    persistent_congestion, Algorithm, Bbr, Congestion, Control, Pacer, Rtt, Sent, SentPackets, Stamp, State,
+};
 use super::ranges::RangeSet;
 use super::stream::StreamError;
 use super::{put_bool, put_hex, put_opt_u64, put_set, put_u64, Lcg};
@@ -280,7 +283,85 @@ fn put_recovery_state(
     put_u64(out, cc.available());
     out.push(',');
     put_u64(out, cc.delivery_rate);
+    if let Control::Bbr(bbr) = &cc.control {
+        put_bbr_state(out, bbr);
+        out.push_str(" pace=");
+        put_u64(out, cc.pace(rtt.smoothed));
+    }
     out.push('\n');
+}
+
+fn put_bbr_state(out: &mut String, bbr: &Bbr) {
+    out.push_str(" bbr=");
+    out.push_str(match bbr.state {
+        State::Startup => "startup",
+        State::Drain => "drain",
+        State::Down => "down",
+        State::Cruise => "cruise",
+        State::Refill => "refill",
+        State::Up => "up",
+        State::ProbeRtt => "probe-rtt",
+    });
+    let numbers = [
+        bbr.round_count,
+        bbr.bw,
+        bbr.pacing_rate,
+        bbr.min_rtt,
+        bbr.bw_shortterm,
+        bbr.inflight_shortterm,
+        bbr.inflight_longterm,
+    ];
+    for number in numbers {
+        out.push(',');
+        put_u64(out, number);
+    }
+    out.push(',');
+    put_bool(out, bbr.full_bw_reached);
+}
+
+// One line for each round and each new state, over a link that changes: at rest, with a pause of the application,
+// slower, faster with a shallow queue, and with random losses.
+fn trace_bbr(out: &mut String, algorithm: Algorithm) {
+    let mut link = Bottleneck::new(algorithm, 1_250_000, 40_000, 30_000);
+    let mut last = None;
+    for (part, rate, queue, lose_one_in, busy, time) in [
+        (0, 1_250_000, 40_000, 0, true, 4_000_000),
+        (1, 1_250_000, 40_000, 0, false, 500_000),
+        (2, 1_250_000, 40_000, 0, true, 1_000_000),
+        (3, 1_250_000, 40_000, 0, false, 700_000),
+        (4, 600_000, 40_000, 0, true, 6_000_000),
+        (5, 2_500_000, 10_000, 0, true, 8_000_000),
+        (6, 2_500_000, 80_000, 60, true, 8_000_000),
+    ] {
+        link.rate = rate;
+        link.queue = queue;
+        link.lose_one_in = lose_one_in;
+        link.busy = busy;
+        let end = link.now + time;
+        while link.now < end {
+            link.step(end);
+            if let Control::Bbr(bbr) = &link.congestion.control {
+                if last == Some((bbr.state, bbr.round_count)) {
+                    continue;
+                }
+                last = Some((bbr.state, bbr.round_count));
+                out.push_str("recovery ");
+                out.push_str(algorithm.name());
+                out.push_str(" part=");
+                put_u64(out, part);
+                out.push_str(" t=");
+                put_u64(out, link.now);
+                out.push_str(" window=");
+                put_u64(out, link.congestion.window);
+                out.push_str(" in_flight=");
+                put_u64(out, link.congestion.in_flight);
+                out.push_str(" lost=");
+                put_u64(out, link.lost);
+                put_bbr_state(out, bbr);
+                out.push('\n');
+            }
+        }
+    }
 }
 
 fn trace_recovery(out: &mut String, lcg: &mut Lcg, algorithm: Algorithm) {
@@ -389,7 +470,7 @@ fn trace_recovery(out: &mut String, lcg: &mut Lcg, algorithm: Algorithm) {
                     put_u64(out, lost[i].pn);
                     out.push('@');
                     put_u64(out, lost[i].time);
-                    cc.on_lost(&lost[i]);
+                    cc.on_lost(&lost[i], now);
                     i += 1;
                 }
             } else if op == 8 {
@@ -700,9 +781,15 @@ fn trace_pacer(out: &mut String) {
 }
 
 fn trace_recovery_group(out: &mut String, lcg: &mut Lcg) {
-    for algorithm in Algorithm::ALL {
+    trace_recovery(out, lcg, Algorithm::NewReno);
+    // The others leave the random numbers of what follows as they are.
+    let seed = lcg.seed;
+    for algorithm in Algorithm::ALL.iter().filter(|a| **a != Algorithm::NewReno) {
         trace_recovery(out, lcg, *algorithm);
+        lcg.seed = seed;
     }
+    trace_bbr(out, Algorithm::Bbr3);
+    trace_bbr(out, Algorithm::Bbr2);
     trace_persistent(out, lcg);
     trace_first_loss(out);
     trace_restart(out);

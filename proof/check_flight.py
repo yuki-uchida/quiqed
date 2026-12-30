@@ -220,7 +220,7 @@ fn main() {
             for pkt in lost {
                 ret.push(pkt.pn);
                 if pkt.bytes > 0 {
-                    cc.on_lost(&pkt);
+                    cc.on_lost(&pkt, now);
                     cc.on_congestion(pkt.time, now);
                 }
             }

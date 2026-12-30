@@ -1,0 +1,127 @@
+namespace quiqed.engine.bottleneck
+
+// A path in memory, to try out and to trace the congestion control: a link that lets `rate` bytes per second through,
+// a queue of `queue` bytes before it, and a round trip of `rtt` besides. Every packet is acknowledged on its own.
+
+const MTU: u64 = 1_200
+
+pub struct Bottleneck {
+    pub rate: u64
+    pub queue: u64
+    pub rtt: u64
+    // One packet in so many is lost besides those that find the queue full, 0 for none.
+    pub lose_one_in: u64
+    // The application has something to send.
+    pub busy: bool
+    pub now: u64
+    pub congestion: quiqed.engine.congestion.Congestion
+    pub delivered: u64
+    pub lost: u64
+    // The longest wait in the queue since it was last set to 0.
+    pub waited: u64
+    estimate: quiqed.engine.recovery.Rtt
+    pacer: quiqed.engine.recovery.Pacer
+    sent: quiqed.engine.recovery.SentPackets<u64>
+    // When the link is free again, and which packets are acknowledged when.
+    free_at: u64
+    answers: std.VecDeque<(u64, u64)>
+}
+
+pub fn Bottleneck.new(algorithm: quiqed.engine.congestion.Algorithm, rate: u64, queue: u64, rtt: u64) -> Bottleneck {
+    Bottleneck {
+        rate,
+        queue,
+        rtt,
+        lose_one_in: 0,
+        busy: true,
+        now: 1_000_000,
+        congestion: quiqed.engine.congestion.Congestion.new(algorithm, MTU),
+        delivered: 0,
+        lost: 0,
+        waited: 0,
+        estimate: quiqed.engine.recovery.Rtt.new(100_000),
+        pacer: quiqed.engine.recovery.Pacer.new(MTU),
+        sent: quiqed.engine.recovery.SentPackets.new(3),
+        free_at: 0,
+        answers: std.VecDeque.new(),
+    }
+}
+
+// Until the next ACK or `end`, whichever comes first.
+pub fn Bottleneck.step(mut b: Bottleneck, end: u64) {
+    let next = end
+    while true {
+        let smoothed = b.estimate.smoothed
+        let pace = b.congestion.pace(smoothed)
+        if b.congestion.available() < MTU {
+            break
+        }
+        if !b.busy {
+            b.congestion.idle()
+            break
+        }
+        if b.pacer.credit(b.now, pace, smoothed) < MTU {
+            next = std.num.min(next, std.num.max(b.pacer.ready_at(pace, smoothed), b.now + 1))
+            break
+        }
+        b.send()
+    }
+    if b.answers.front() is .Some(answer) {
+        next = std.num.min(next, answer.0)
+    } else if b.busy && b.congestion.available() < MTU {
+        // Everything was lost: a probe.
+        b.now += b.estimate.pto(0)
+        b.send()
+        return
+    }
+    if b.sent.loss_time() is .Some(at) {
+        next = std.num.min(next, std.num.max(at, b.now))
+    }
+    b.now = next
+    let ranges = quiqed.engine.ranges.RangeSet.new()
+    if b.answers.front() is .Some(answer) && answer.0 <= b.now {
+        ranges.insert(answer.1, answer.1 + 1)
+        let _ = b.answers.pop_front()
+    }
+    let acked: Vec<quiqed.engine.recovery.Sent<u64>> = try {
+        b.sent.ack(ranges)?
+    } catch {
+        _ => []
+    }
+    for packet in acked {
+        b.estimate.update(b.now - packet.time, 0)
+        b.delivered += packet.bytes
+        b.congestion.on_acked(packet, true)
+    }
+    for packet in b.sent.detect_lost(b.now, b.estimate) {
+        b.lost += packet.bytes
+        b.congestion.on_lost(packet, b.now)
+        b.congestion.on_congestion(packet.time, b.now)
+    }
+    if acked.len() > 0 {
+        b.congestion.on_ack(b.now, b.estimate)
+    }
+}
+
+pub fn Bottleneck.run(mut b: Bottleneck, time: u64) {
+    let end = b.now + time
+    while b.now < end {
+        b.step(end)
+    }
+}
+
+priv fn Bottleneck.send(mut b: Bottleneck) {
+    let pn = b.sent.next_pn() ?? 0
+    let smoothed = b.estimate.smoothed
+    let stamp = b.congestion.on_sent(MTU, b.now)
+    b.pacer.on_sent(MTU, b.now, b.congestion.pace(smoothed), smoothed)
+    b.sent.record(quiqed.engine.recovery.Sent { pn, time: b.now, bytes: MTU, eliciting: true, stamp, payload: 0 })
+    let wait = b.free_at.saturating_sub(b.now)
+    let dropped = b.lose_one_in > 0 && pn % b.lose_one_in == b.lose_one_in - 1
+    if dropped || wait * b.rate / 1_000_000 > b.queue {
+        return
+    }
+    b.waited = std.num.max(b.waited, wait)
+    b.free_at = b.now + wait + MTU * 1_000_000 / b.rate
+    b.answers.push_back((b.free_at + b.rtt, pn))
+}

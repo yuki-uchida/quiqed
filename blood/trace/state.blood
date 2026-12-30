@@ -274,7 +274,86 @@ priv fn Trace.put_recovery_state(
     t.num(cc.available())
     t.ch(',')
     t.num(cc.delivery_rate)
+    if cc.control is .Bbr(bbr) {
+        t.put_bbr_state(bbr)
+        t.text(" pace=")
+        t.num(cc.pace(rtt.smoothed))
+    }
     t.nl()
+}
+
+priv fn Trace.put_bbr_state(mut t: Trace, bbr: quiqed.engine.bbr.Bbr) {
+    t.text(" bbr=")
+    t.text(match bbr.state {
+        .Startup => "startup",
+        .Drain => "drain",
+        .Down => "down",
+        .Cruise => "cruise",
+        .Refill => "refill",
+        .Up => "up",
+        .ProbeRtt => "probe-rtt",
+    })
+    let numbers: [u64; 7] = [
+        bbr.round_count,
+        bbr.bw,
+        bbr.pacing_rate,
+        bbr.min_rtt,
+        bbr.bw_shortterm,
+        bbr.inflight_shortterm,
+        bbr.inflight_longterm,
+    ]
+    for number in numbers {
+        t.ch(',')
+        t.num(number)
+    }
+    t.ch(',')
+    t.boolean(bbr.full_bw_reached)
+}
+
+// One line for each round and each new state, over a link that changes: at rest, with a pause of the application,
+// slower, faster with a shallow queue, and with random losses.
+priv fn Trace.trace_bbr(mut t: Trace, algorithm: quiqed.engine.congestion.Algorithm) {
+    let link = quiqed.engine.bottleneck.Bottleneck.new(algorithm, 1_250_000, 40_000, 30_000)
+    let last: Option<(quiqed.engine.bbr.State, u64)> = .None
+    let parts: [(u64, u64, u64, u64, bool, u64); 7] = [
+        (0, 1_250_000, 40_000, 0, true, 4_000_000),
+        (1, 1_250_000, 40_000, 0, false, 500_000),
+        (2, 1_250_000, 40_000, 0, true, 1_000_000),
+        (3, 1_250_000, 40_000, 0, false, 700_000),
+        (4, 600_000, 40_000, 0, true, 6_000_000),
+        (5, 2_500_000, 10_000, 0, true, 8_000_000),
+        (6, 2_500_000, 80_000, 60, true, 8_000_000),
+    ]
+    for (part, rate, queue, lose_one_in, busy, time) in parts {
+        link.rate = rate
+        link.queue = queue
+        link.lose_one_in = lose_one_in
+        link.busy = busy
+        let end = link.now + time
+        while link.now < end {
+            link.step(end)
+            if link.congestion.control is .Bbr(bbr) {
+                if last == .Some((bbr.state, bbr.round_count)) {
+                    continue
+                }
+                last = .Some((bbr.state, bbr.round_count))
+                t.text("recovery ")
+                t.text(algorithm.name())
+                t.text(" part=")
+                t.num(part)
+                t.text(" t=")
+                t.num(link.now)
+                t.text(" window=")
+                t.num(link.congestion.window)
+                t.text(" in_flight=")
+                t.num(link.congestion.in_flight)
+                t.text(" lost=")
+                t.num(link.lost)
+                t.put_bbr_state(bbr)
+                t.nl()
+            }
+        }
+    }
 }
 
 priv fn Trace.trace_recovery(mut t: Trace, algorithm: quiqed.engine.congestion.Algorithm) {
@@ -381,7 +460,7 @@ priv fn Trace.trace_recovery(mut t: Trace, algorithm: quiqed.engine.congestion.A
                     t.num(p.pn)
                     t.ch('@')
                     t.num(p.time)
-                    cc.on_lost(p)
+                    cc.on_lost(p, now)
                 }
             } else if op == 8 {
                 clock += 1 + t.lcg.next(900)
@@ -485,9 +564,17 @@ priv fn Trace.trace_persistent(mut t: Trace) {
 }
 
 priv fn Trace.trace_recovery_group(mut t: Trace) {
+    t.trace_recovery(.NewReno)
+    // The others leave the random numbers of what follows as they are.
+    let seed = t.lcg.seed
     for algorithm in quiqed.engine.congestion.ALGORITHMS {
-        t.trace_recovery(algorithm)
+        if algorithm != .NewReno {
+            t.trace_recovery(algorithm)
+            t.lcg.seed = seed
+        }
     }
+    t.trace_bbr(.Bbr3)
+    t.trace_bbr(.Bbr2)
     t.trace_persistent()
     t.trace_first_loss()
     t.trace_restart()

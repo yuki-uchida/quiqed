@@ -9,13 +9,18 @@ const INITIAL_WINDOW_FLOOR: u64 = 14_720
 pub enum Algorithm {
     // RFC 9002 section 7.
     NewReno
+    // draft-ietf-ccwg-bbr-07 and draft-cardwell-iccrg-bbr-congestion-control-02.
+    Bbr3
+    Bbr2
 }
 
-pub const ALGORITHMS: [Algorithm; 1] = [Algorithm.NewReno]
+pub const ALGORITHMS: [Algorithm; 3] = [Algorithm.NewReno, Algorithm.Bbr3, Algorithm.Bbr2]
 
 pub fn Algorithm.name(a: Algorithm) -> str {
     match a {
-        .NewReno => "newreno"
+        .NewReno => "newreno",
+        .Bbr3 => "bbr3",
+        .Bbr2 => "bbr2",
     }
 }
 
@@ -30,9 +35,10 @@ pub fn Algorithm.from_name(name: str) -> Option<Algorithm> {
 
 // What an algorithm keeps for itself.
 @derive(Copy, Eq, Show)
-priv enum Control {
+pub enum Control {
     // Bytes acknowledged that have not yet widened the window.
     NewReno(u64)
+    Bbr(quiqed.engine.bbr.Bbr)
 }
 
 @derive(Copy, Eq, Show)
@@ -46,7 +52,7 @@ pub struct Congestion {
     pub delivery_rate: u64
     recovery_start: Option<u64>
     rate: quiqed.engine.rate.Rate
-    control: Control
+    pub control: Control
 }
 
 pub fn Congestion.new(algorithm: Algorithm, mtu: u64) -> Congestion {
@@ -61,6 +67,8 @@ pub fn Congestion.new(algorithm: Algorithm, mtu: u64) -> Congestion {
         rate: quiqed.engine.rate.Rate.new(),
         control: match algorithm {
             .NewReno => Control.NewReno(0),
+            .Bbr3 => Control.Bbr(quiqed.engine.bbr.Bbr.new(.Three, initial_window(mtu))),
+            .Bbr2 => Control.Bbr(quiqed.engine.bbr.Bbr.new(.Two, initial_window(mtu))),
         },
     }
 }
@@ -69,14 +77,39 @@ pub fn Congestion.new(algorithm: Algorithm, mtu: u64) -> Congestion {
 pub fn Congestion.on_sent(mut cc: Congestion, bytes: u64, now: u64) -> quiqed.engine.rate.Stamp {
     let stamp = cc.rate.on_sent(bytes, now, cc.in_flight)
     cc.in_flight = cc.in_flight.saturating_add(bytes)
+    if bytes > 0 && cc.control is .Bbr(old) {
+        let path = cc.path(now)
+        let bbr = old
+        bbr.on_sent(bytes, stamp, mut path, cc.rate)
+        cc.window = path.window
+        cc.control = .Bbr(bbr)
+    }
     stamp
+}
+
+// What the pacer spreads over a round trip.
+pub fn Congestion.pace(cc: Congestion, rtt: u64) -> u64 {
+    match cc.control {
+        .NewReno(_) => cc.window,
+        .Bbr(bbr) => bbr.pace(rtt, cc.mtu),
+    }
+}
+
+priv fn Congestion.path(cc: Congestion, now: u64) -> quiqed.engine.bbr.Path {
+    quiqed.engine.bbr.Path {
+        now,
+        window: cc.window,
+        in_flight: cc.in_flight,
+        mtu: cc.mtu,
+        initial_window: initial_window(cc.mtu),
+    }
 }
 
 // `limited`: the window, not the application, limits what is sent.
 pub fn Congestion.on_acked<T>(mut cc: Congestion, packet: quiqed.engine.recovery.Sent<T>, limited: bool) {
     cc.in_flight = cc.in_flight.saturating_sub(packet.bytes)
     cc.rate.on_acked(packet.bytes, packet.time, packet.stamp)
-    if !limited || cc.recovers(packet.time) {
+    if cc.control is .Bbr(_) || !limited || cc.recovers(packet.time) {
         return
     }
     if cc.slow_start() {
@@ -93,19 +126,40 @@ pub fn Congestion.on_acked<T>(mut cc: Congestion, packet: quiqed.engine.recovery
                 cc.control = .NewReno(credit)
             }
         }
+        .Bbr(_) => {}
     }
 }
 
 // After `on_acked` for all packets of an ACK.
 pub fn Congestion.on_ack(mut cc: Congestion, now: u64, rtt: quiqed.engine.recovery.Rtt) {
+    let newest = cc.rate.newest
+    let rate: u64 = 0
     if cc.rate.sample(now, rtt.min) is .Some(sample) {
         cc.delivery_rate = sample.rate()
+        rate = cc.delivery_rate
+    }
+    if newest is .Some(packet) && cc.control is .Bbr(old) {
+        let (stamp, sent_at) = packet
+        let rtt = now.saturating_sub(sent_at)
+        let ack = quiqed.engine.bbr.Ack { stamp, rtt, recovers: cc.recovers(sent_at), rate }
+        let path = cc.path(now)
+        let bbr = old
+        bbr.on_ack(ack, mut path, mut cc.rate)
+        cc.window = path.window
+        cc.control = .Bbr(bbr)
     }
 }
 
-pub fn Congestion.on_lost<T>(mut cc: Congestion, packet: quiqed.engine.recovery.Sent<T>) {
+pub fn Congestion.on_lost<T>(mut cc: Congestion, packet: quiqed.engine.recovery.Sent<T>, now: u64) {
     cc.in_flight = cc.in_flight.saturating_sub(packet.bytes)
     cc.rate.lost = cc.rate.lost.saturating_add(packet.bytes)
+    if cc.control is .Bbr(old) {
+        let path = cc.path(now)
+        let bbr = old
+        bbr.on_lost(packet, mut path, cc.rate)
+        cc.window = path.window
+        cc.control = .Bbr(bbr)
+    }
 }
 
 // At most once for all packets that were sent before the last time.
@@ -113,26 +167,43 @@ pub fn Congestion.on_congestion(mut cc: Congestion, sent_at: u64, now: u64) {
     if cc.recovers(sent_at) {
         return
     }
+    cc.recovery_start = .Some(now)
+    cc.events = cc.events.saturating_add(1)
     let reduced = match cc.control {
         .NewReno(_) => {
             cc.control = .NewReno(0)
             cc.window / 2
         }
+        .Bbr(old) => {
+            let path = cc.path(now)
+            let bbr = old
+            bbr.on_congestion(mut path, cc.rate)
+            cc.window = path.window
+            cc.control = .Bbr(bbr)
+            return
+        }
     }
     cc.threshold = .Some(reduced)
     cc.window = std.num.max(reduced, least_window(cc.mtu))
-    cc.recovery_start = .Some(now)
-    cc.events = cc.events.saturating_add(1)
 }
 
 // Keeps the threshold of the preceding congestion event, so slow start
 // ends at half of the window that failed.
 pub fn Congestion.on_persistent(mut cc: Congestion) {
-    cc.window = least_window(cc.mtu)
-    cc.recovery_start = .None
     match cc.control {
         .NewReno(_) => { cc.control = .NewReno(0) }
+        .Bbr(old) => {
+            // The time plays no part.
+            let path = cc.path(0)
+            let bbr = old
+            bbr.on_persistent(mut path)
+            cc.window = path.window
+            cc.control = .Bbr(bbr)
+            return
+        }
     }
+    cc.window = least_window(cc.mtu)
+    cc.recovery_start = .None
 }
 
 pub fn Congestion.forget(mut cc: Congestion, bytes: u64) {
