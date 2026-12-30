@@ -147,13 +147,17 @@ impl Path {
         self.step()
     }
 
-    // Until it is in this state. Returns how long that took.
-    fn run_to(&mut self, state: &str, at_most: u64) -> u64 {
+    // Until something is seen. Returns how long that took.
+    fn run_until(&mut self, at_most: u64, wanted: impl Fn(&Seen) -> bool) -> u64 {
         let start = self.now;
-        while self.step().state != state {
-            assert!(self.now - start < at_most, "no {} after {}", state, at_most);
+        while !wanted(&self.step()) {
+            assert!(self.now - start < at_most, "not seen after {}", at_most);
         }
         self.now - start
+    }
+
+    fn run_to(&mut self, state: &str, at_most: u64) -> u64 {
+        self.run_until(at_most, |s| s.state == state)
     }
 }
 
@@ -161,31 +165,270 @@ fn bbr(rate: u64, delay: u64, buffer: u64) -> Path {
     Path::new(Algorithm::Bbr1, rate, delay, buffer)
 }
 
-fn main() {
+// Section 4.3.2 to 4.3.4: Startup finds the bandwidth in a few rounds, Drain empties the queue that it left, and
+// ProbeBW fills the link with a short queue.
+fn test_bulk() {
     let mut p = bbr(10_000_000, 40_000, 2_000_000);
-    let mut last = (String::new(), 0, 0);
-    let mut was = 0;
-    while p.now < 26_000_000 {
-        let s = p.step();
-        let now = (s.state.to_string(), s.gain, s.recovery);
-        if now != last && (p.now < 2_000_000 || s.state != "probe-bw" || last.0 != now.0) {
-            println!("{} {:?} bw={} pace={} w={} fl={} rtt={} arrived={} ev={}", p.now, now, s.bandwidth, s.pacing_rate, p.cc.window, p.cc.in_flight, s.min_rtt, p.arrived - was, p.cc.events);
-            was = p.arrived;
+    // Doubling from 12,000 bytes to the 400,000 that the path holds takes 5 rounds. That it is over shows after 3
+    // more, which take longer the longer the queue is.
+    assert!(p.run_to("drain", 1_000_000) < 5 * 40_000 + 4 * 116_000);
+    assert!(close(seen(&p.cc).bandwidth, 10_000_000, 2));
+    assert!(p.cc.in_flight > 2 * 400_000);
+    p.run_to("probe-bw", 200_000);
+    assert!(close(p.cc.in_flight, 400_000, 5));
+    let before = p.arrived;
+    let s = p.run(4_000_000);
+    assert!(p.arrived - before > 39_000_000 && p.cc.events == 0);
+    assert!(s.state == "probe-bw" && close(s.bandwidth, 10_000_000, 1) && close(s.min_rtt, 40_100, 1));
+    // Twice what the path holds, and three times what the link sends in a millisecond.
+    assert!(close(p.cc.window, 2 * 401_000 + 30_000, 2));
+}
+
+// Section 4.3.4.3: 5/4, 3/4 and six times 1, each for a round trip. Section 4.3.4.2: never begins with 3/4.
+fn test_cycle() {
+    let mut starts = Vec::new();
+    for extra in 0..14 {
+        let mut p = bbr(5_000_000, 30_000 + extra * TICK, 1_000_000);
+        p.run_to("probe-bw", 2_000_000);
+        let first = seen(&p.cc);
+        assert!(first.gain != 750);
+        starts.push(first.gain);
+        p.run_until(1_000_000, |s| s.gain == 1_250);
+        for (gain, rounds) in [(1_250, 1), (750, 1), (1_000, 6), (1_250, 1)] {
+            let start = p.now;
+            let s = seen(&p.cc);
+            assert!(s.gain == gain && s.pacing_rate == s.bandwidth * gain / 1_000);
+            p.run_until(1_000_000, |s| s.gain != gain);
+            // The first waits until enough is in flight, and the second ends early when little is.
+            let took = p.now - start;
+            let whole = rounds * s.min_rtt;
+            let most = if gain == 1_250 { whole * 3 / 2 } else { whole + rounds * 1_000 };
+            assert!(took <= most && (gain == 750 || took >= whole), "{} for {}", gain, took);
         }
-        last = now;
     }
-    println!("total {} of {}", p.arrived, 260_000_000);
-    for (b, l) in [(400_000, 0), (100_000, 0), (20_000, 0), (400_000, 100), (400_000, 20)] {
-        for a in Algorithm::ALL {
-            let mut p = Path::new(*a, 10_000_000, 40_000, b);
-            p.loses = l;
-            while p.now < 9_000_000 {
-                p.now += TICK;
-                p.receive();
-                p.send();
+    assert!(starts.contains(&1_250) && starts.contains(&1_000));
+}
+
+// Section 4.3.5: after 10 s without a lower round trip, 4 packets for 200 ms and a round trip. Then the window is back.
+fn test_probe_rtt() {
+    let mut p = bbr(5_000_000, 40_000, 1_000_000);
+    p.run_to("probe-bw", 2_000_000);
+    assert!(p.run_to("probe-rtt", 11_000_000) > 9_000_000);
+    let window = seen(&p.cc).prior_window;
+    assert!(window > 400_000 && p.cc.window == 4 * MTU);
+    // The way got longer. Only now that shows, without the queue.
+    p.delay = 60_000;
+    let took = p.run_to("probe-bw", 1_000_000);
+    assert!(took > 240_000 && took < 400_000, "{}", took);
+    let s = seen(&p.cc);
+    // With so little in flight the bandwidth is not taken for lower.
+    assert!(close(s.bandwidth, 5_000_000, 2) && p.cc.window >= window * 9 / 10);
+    assert!(p.run_to("probe-rtt", 11_000_000) > 9_900_000);
+    p.run_to("probe-bw", 1_000_000);
+    assert!(close(seen(&p.cc).min_rtt, 60_200, 1));
+
+    // Many round trips with little in flight are not taken for a lower bandwidth, and one takes longer than 200 ms.
+    for (rate, delay, least, most) in [(2_000_000, 5_000, 205_000, 220_000), (20_000, 300_000, 780_000, 900_000)] {
+        let mut p = bbr(rate, delay, 2_000_000);
+        p.run_to("probe-rtt", 20_000_000);
+        let took = p.run_to("probe-bw", 2_000_000);
+        assert!(took >= least && took <= most, "{}", took);
+        assert!(close(seen(&p.cc).bandwidth, rate, 2));
+    }
+}
+
+// Section 4.1.1.2: a lower bandwidth counts once the higher one is 10 rounds old.
+fn test_bandwidth_filter() {
+    let mut p = bbr(4_000_000, 50_000, 4_000_000);
+    p.run(3_000_000);
+    p.rate = 2_000_000;
+    let start = p.cc.numbers().1[5];
+    p.run_until(5_000_000, |s| s.bandwidth <= 3_900_000);
+    let rounds = p.cc.numbers().1[5] - start;
+    assert!(rounds >= 9 && rounds <= 12, "{}", rounds);
+    p.run(5_000_000);
+    assert!(close(seen(&p.cc).bandwidth, 2_000_000, 5));
+    // More is found within a few cycles, each of which adds a quarter.
+    p.rate = 4_000_000;
+    p.run(3_000_000);
+    assert!(close(seen(&p.cc).bandwidth, 4_000_000, 5));
+}
+
+// Loss is no sign of a full link by itself.
+fn test_random_loss() {
+    let arrived = |algorithm| {
+        let mut p = Path::new(algorithm, 5_000_000, 40_000, 200_000);
+        p.loses = 50;
+        while p.now < 5_000_000 {
+            p.now += TICK;
+            p.receive();
+            p.send();
+        }
+        p.arrived
+    };
+    assert!(arrived(Algorithm::Bbr1) > 25_000_000 * 80 / 100);
+    assert!(arrived(Algorithm::NewReno) < 25_000_000 * 20 / 100);
+}
+
+// Section 4.1.1.4: what the application holds back says nothing about the path. Section 4.3.4.4: after a pause it goes
+// on at the bandwidth, and the pause counts as an attempt to empty the queue.
+fn test_application() {
+    let mut p = bbr(5_000_000, 40_000, 1_000_000);
+    p.data = 0;
+    for _ in 0..40 {
+        p.data += 6_000;
+        assert!(p.run(100_000).state == "startup");
+    }
+    p.data = u64::MAX;
+    p.run_to("probe-bw", 2_000_000);
+    p.run(500_000);
+    let known = seen(&p.cc).bandwidth;
+    p.data = 0;
+    for _ in 0..40 {
+        p.data += 6_000;
+        p.run(100_000);
+    }
+    assert!(seen(&p.cc).bandwidth == known);
+    // It pauses in the phase that sends faster, until the lowest round trip is too old.
+    p.data = u64::MAX;
+    p.run_until(1_000_000, |s| s.gain == 1_250);
+    p.data = 0;
+    let s = p.run(11_000_000);
+    assert!(p.cc.in_flight == 0 && s.pacing_rate > s.bandwidth);
+    p.data = MTU;
+    let s = p.step();
+    assert!(p.cc.in_flight == MTU && s.pacing_rate == s.bandwidth);
+    assert!(p.run(100_000).state == "probe-bw");
+}
+
+fn packet(time: u64, stamp: Stamp) -> Sent<u64> {
+    Sent { pn: 0, time, bytes: MTU, eliciting: true, stamp, payload: 0 }
+}
+
+// Section 4.2.3.4, call by call.
+fn test_recovery() {
+    let mut p = bbr(5_000_000, 40_000, 1_000_000);
+    p.run_to("probe-bw", 2_000_000);
+    p.run(500_000);
+    let (mut cc, rtt, now) = (p.cc, p.rtt, p.now);
+    let (window, flight, model) = (cc.window, cc.in_flight, seen(&cc).bandwidth);
+    // Two packets arrive, and three are lost with them.
+    let stamp = cc.on_sent(0, now);
+    for _ in 0..2 {
+        cc.on_acked(&packet(now - 41_000, stamp), true);
+    }
+    for _ in 0..3 {
+        cc.on_lost(&packet(now - 42_000, stamp));
+        cc.on_congestion(now - 42_000, now);
+    }
+    cc.on_ack(now, &rtt);
+    // As much as arrived may go.
+    assert!(cc.events == 1 && cc.in_flight == flight - 5 * MTU && cc.window == cc.in_flight + 2 * MTU);
+    assert!(seen(&cc).recovery == 1 && seen(&cc).prior_window == window);
+    // What was sent before the loss does not end the first round, and nor does it open the window further.
+    let sent = [cc.on_sent(MTU, now + 1), cc.on_sent(MTU, now + 2), cc.on_sent(MTU, now + 3)];
+    cc.on_acked(&packet(now - 31_000, stamp), true);
+    cc.on_ack(now + 10_000, &rtt);
+    assert!(seen(&cc).recovery == 1 && cc.available() == MTU);
+    // One sent since is lost: the window grows by what arrives, less what is lost.
+    let before = cc.window;
+    cc.on_lost(&packet(now + 1, sent[0]));
+    cc.on_congestion(now + 1, now + 41_000);
+    assert!(seen(&cc).recovery == 2 && cc.window == before - MTU && cc.events == 2);
+    cc.on_acked(&packet(now + 2, sent[1]), true);
+    cc.on_ack(now + 41_000, &rtt);
+    assert!(seen(&cc).recovery == 2 && cc.window == before);
+    // One sent after that arrives: all is as before.
+    let stamp = cc.on_sent(MTU, now + 41_001);
+    cc.on_acked(&packet(now + 41_001, stamp), true);
+    cc.on_ack(now + 82_100, &rtt);
+    assert!(seen(&cc).recovery == 0 && close(cc.window, window, 2));
+
+    // A timer finds a loss: one packet may go to repair it.
+    let stamp = cc.on_sent(MTU, now + 82_101);
+    cc.on_lost(&packet(now + 82_101, stamp));
+    cc.on_congestion(now + 82_101, now + 82_102);
+    assert!(seen(&cc).recovery == 1 && cc.available() == MTU);
+
+    // Persistent congestion: from the smallest window on by what arrives, with the bandwidth that is known.
+    cc.on_persistent();
+    assert!(cc.window == 2 * MTU && seen(&cc).recovery == 0);
+    let stamp = cc.on_sent(MTU, now + 82_103);
+    cc.on_acked(&packet(now + 82_103, stamp), true);
+    cc.on_ack(now + 123_200, &rtt);
+    assert!(cc.window == 4 * MTU && close(seen(&cc).bandwidth, model, 2));
+    let stamp = cc.on_sent(MTU, now + 123_201);
+    cc.on_acked(&packet(now + 123_201, stamp), true);
+    cc.on_ack(now + 164_300, &rtt);
+    assert!(cc.window == 5 * MTU);
+}
+
+// Section 4.2.1: as if the round trip took a millisecond, and from the first measurement on with that.
+fn test_first_rate() {
+    let mut cc = Congestion::new(Algorithm::Bbr1, MTU);
+    assert!(cc.window == 12_000 && seen(&cc).pacing_rate == 34_632_000);
+    // The pacer sends 5/4 of the window in a round trip.
+    assert!(cc.pace(100_000) == 34_632_000 / 10 * 4 / 5);
+    let stamp = cc.on_sent(MTU, 0);
+    let mut rtt = Rtt::new(333_000);
+    rtt.update(50_000, 0);
+    cc.on_acked(&packet(0, stamp), true);
+    cc.on_ack(50_000, &rtt);
+    // A single packet in a round trip does not make it slower.
+    assert!(seen(&cc).pacing_rate == 12_000 * 20 * 2_886 / 1_000);
+    assert!(Congestion::new(Algorithm::NewReno, MTU).pace(100_000) == 12_000);
+}
+
+// No time and no size makes it stop or overflow, and there is always room for a packet.
+fn test_extremes() {
+    let mut seed = 5u64;
+    let mut random = |limit: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % limit
+    };
+    for _ in 0..200 {
+        let mtu = [1, 1_200, 65_527, u64::MAX][random(4) as usize];
+        let mut cc = Congestion::new(Algorithm::Bbr1, mtu);
+        let mut rtt = Rtt::new(333_000);
+        let mut sent = Vec::new();
+        for _ in 0..200 {
+            let now = [0, random(1_000_000), 20_000_000 + random(100), u64::MAX][random(4) as usize];
+            let bytes = [0, 1, 1_200, u64::MAX / 4][random(4) as usize];
+            match random(7) {
+                0 | 1 => {
+                    let stamp = cc.on_sent(bytes, now);
+                    sent.push(Sent { bytes, ..packet(now, stamp) });
+                }
+                2 | 3 => {
+                    if let Some(packet) = sent.pop() {
+                        cc.on_acked(&packet, true);
+                    }
+                    rtt.update([0, 1, 50_000, u64::MAX][random(4) as usize], 0);
+                    cc.on_ack(now, &rtt);
+                }
+                4 => {
+                    if let Some(packet) = sent.pop() {
+                        cc.on_lost(&packet);
+                        cc.on_congestion(packet.time, now);
+                    }
+                }
+                5 => cc.on_persistent(),
+                _ => cc.idle(),
             }
-            println!("{} buffer {} loses {} -> {}% events {}", a.name(), b, l, p.arrived * 100 / 90_000_000, p.cc.events);
+            assert!(cc.window >= mtu && cc.pace(rtt.smoothed) > 0);
         }
     }
+}
+
+fn main() {
+    test_first_rate();
+    test_recovery();
+    test_bulk();
+    test_cycle();
+    test_probe_rtt();
+    test_bandwidth_filter();
+    test_random_loss();
+    test_application();
+    test_extremes();
     println!("bbr1 ok");
 }

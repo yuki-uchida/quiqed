@@ -270,6 +270,7 @@ These are the rules where RFC 9001 and 9002 leave the choice to the implementati
 | Name | Specification | How it works |
 |---|---|---|
 | `newreno` (default) | RFC 9002 section 7 | Halves the window after a loss, then widens it by one datagram per round trip |
+| `bbr1` | [draft-cardwell-iccrg-bbr-congestion-control-00](https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control-00) | Sends at the rate that the path was seen to deliver, and keeps at most about twice as much in flight as fills it. A loss alone does not make it slower |
 
 `Congestion` keeps what all algorithms need: the bytes in flight, the recovery period, the smallest window of 2 datagrams and the search for the first threshold (slow start). What an algorithm does with that is in its `Control`. The engine tells it of:
 
@@ -281,7 +282,22 @@ These are the rules where RFC 9001 and 9002 leave the choice to the implementati
 | `on_persistent` | Persistent congestion (RFC 9002 7.6) |
 | `idle` | The window is open, but the application gives nothing to send. Data that the peer's flow control holds back does not count as that |
 
+The pacer sends 5/4 of the window per round trip. An algorithm with a rate of its own gives it another window, `Congestion::pace`, with which that rate comes out.
+
 The stamps give the delivery rate of each path (draft-ietf-ccwg-bbr-07 section 4.1), which `PathStats::delivery_rate` shows: the bytes that arrived, over the time that sending or acknowledging them took, whichever is longer. A measurement shorter than the lowest RTT is dropped.
+
+### BBR version 1
+
+The module `bbr1` follows the draft with all four states. These are the rules where the draft leaves the choice, does not fit QUIC, or is not followed.
+
+- The delivery rate comes from the newer draft-ietf-ccwg-bbr-07 (section 4.1), as for all algorithms.
+- The bandwidth is the highest rate of the last 10 rounds, kept exactly with one number for each round. The gains are in thousandths. For 2/ln 2, 2.886 is used, rounded up so that the rate still doubles in each round.
+- The phase in which ProbeBW begins comes from the time in microseconds, not from a random number. So both versions choose alike.
+- A recovery begins with the first loss and ends when a packet arrives that was sent after it. QUIC sends lost data in new packets, so there is no moment at which all is repaired. During the first round trip only as much is sent as arrives. If something sent since then is lost as well, the window grows again by what arrives, less what is lost.
+- Persistent congestion takes the place of the retransmission timeout. The window falls to 2 datagrams, the smallest of RFC 9002, where the draft says 1. It then grows by what arrives, and the window from before does not come back at once. As soon as something arrives it has 4 datagrams, the smallest window outside a recovery. The bandwidth and the lowest round trip stay known.
+- The lowest round trip is measured without taking off the delay that the peer reports for its ACK. A peer could report anything, and the lowest of many has hardly any.
+- The send quantum of the draft counts only in the size of the window. What may go at once is decided by the pacer that all algorithms share, up to 20 ms' worth, while the draft has 1 ms on fast paths. After ProbeRTT, a burst can therefore leave a queue that stays until the next ProbeRTT. With a small buffer and several transfers, more is lost.
+- Known weaknesses of version 1 are left as they are. It takes far more than its share beside NewReno when the buffer is small, and it loses many packets when several transfers share a small buffer. So it is not the default.
 
 To add an algorithm, extend `Algorithm` and `Control` in both languages. The comparison of the two versions and `--congestion` of the test programs then cover it as well.
 

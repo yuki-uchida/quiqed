@@ -177,6 +177,16 @@ MISTAKES = [
      "        ids.unsent.push_back(ids.before[0].sequence)\n", ""),
     ("early streams counted one too many", "engine/connection.blood",
      "(id >> 2) < c.early_streams", "(id >> 2) <= c.early_streams"),
+    ("BBRv1 keeps every bandwidth", "engine/bbr1.blood", "        b.rates[(b.round - back) % BANDWIDTH_ROUNDS] = 0\n", "        let _ = back\n"),
+    ("BBRv1 takes the pauses of the application for a slow path", "engine/bbr1.blood",
+     "if rate < b.bandwidth && sample.stamp.limited {", "if false {"),
+    ("BBRv1 starts the cycle anywhere", "engine/bbr1.blood", "now % 7", "now % 8"),
+    ("BBRv1 pauses and measures the round trip all the same", "engine/bbr1.blood", "        b.idle_restart = true\n", ""),
+    ("BBRv1 does not hold back after a loss", "engine/bbr1.blood", "    b.recovery = .Conserve\n", ""),
+    ("BBRv1 stays with a small window after ProbeRTT", "engine/bbr1.blood",
+     "            window = std.num.max(window, b.prior_window)\n            if b.filled {", "            if b.filled {"),
+    ("BBRv1 is paced by its window", "engine/connection.blood",
+     "p.pacer.credit(now, p.congestion.pace(p.rtt.smoothed), p.rtt.smoothed)", "p.pacer.credit(now, p.congestion.window, p.rtt.smoothed)"),
 ]
 
 
@@ -241,6 +251,7 @@ def validate(lines):
             raise AssertionError(f"connection trace has no {prefix.strip()!r} lines")
     validate_choice(connection)
     validate_sizes(connection)
+    validate_bbr1(lines)
     validate_peer(lines)
     return counts
 
@@ -265,6 +276,15 @@ def validate_sizes(connection):
     sizes = {int(size) for line in connection if line.startswith("connection paths ") for size in re.findall(r"mtu:(\d+)", line)}
     if not {1200, 1452} < sizes or len(sizes) < 6:
         raise AssertionError(f"datagram sizes of the paths: {sorted(sizes)}")
+
+
+def validate_bbr1(lines):
+    """The simulated bottleneck leads it into every state, with and without a loss to recover from."""
+    link = [line for line in lines if line.startswith("recovery bottleneck ")]
+    states = {found.groups() for line in link if (found := re.search(r"control=(startup|drain|probe-bw|probe-rtt),(\d)", line))}
+    missing = {(state, recovers) for state in ("startup", "drain", "probe-bw", "probe-rtt") for recovers in "01"} - states
+    if missing or not any(" persistent " in line for line in link):
+        raise AssertionError(f"BBRv1 was never in {sorted(missing)}, or met no persistent congestion")
 
 
 def validate_peer(lines):
