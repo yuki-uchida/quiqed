@@ -15,6 +15,9 @@ pub struct Chunk {
     pub fin: bool
 }
 
+// Memory that a send buffer keeps when it empties, so that short messages need no new one each time.
+priv const KEPT: u64 = 16384
+
 // Written stream bytes retained until acknowledged from the front, plus the
 // lost ranges and FIN that still need to go back on the wire.
 pub struct SendBuffer {
@@ -27,6 +30,8 @@ pub struct SendBuffer {
     acked: quiqed.engine.ranges.RangeSet
     acked_fin: bool
     lost: quiqed.engine.ranges.RangeSet
+    // Bytes in `lost`, kept as a count.
+    lost_bytes: u64
     lost_fin: bool
     fin_sent: bool
 }
@@ -41,6 +46,7 @@ pub fn SendBuffer.new() -> SendBuffer {
         acked: quiqed.engine.ranges.RangeSet.new(),
         acked_fin: false,
         lost: quiqed.engine.ranges.RangeSet.new(),
+        lost_bytes: 0,
         lost_fin: false,
         fin_sent: false,
     }
@@ -69,7 +75,7 @@ pub fn SendBuffer.poll(mut s: SendBuffer, max: u64, limit: u64) -> Option<Chunk>
             return .None
         }
         let len = mn(end - start, max)
-        s.lost.remove(start, start + len)
+        s.lost_bytes -= s.lost.remove(start, start + len)
         let stop = start + len
         let fin = false
         if s.lost_fin && s.final_size == .Some(stop) {
@@ -116,7 +122,7 @@ pub fn SendBuffer.acked(mut s: SendBuffer, chunk: Chunk) {
     let stop = mn(chunk.offset + chunk.len, total)
     if start < stop {
         s.acked.insert(start, stop)
-        s.lost.remove(start, stop)
+        s.lost_bytes -= s.lost.remove(start, stop)
     }
     if chunk.fin && s.final_size.is_some() {
         s.acked_fin = true
@@ -146,6 +152,15 @@ pub fn SendBuffer.acked(mut s: SendBuffer, chunk: Chunk) {
     if (s.base - s.start) * 2 >= s.data.len() {
         s.data.drop_front(s.base - s.start)
         s.start = s.base
+        // A buffer that stays about as full keeps its memory: three quarters have to be unused.
+        if s.data.cap() > mx(KEPT, 4 * s.data.len()) {
+            let kept: Vec<u8> = Vec.with_capacity(2 * s.data.len())
+            kept.push_bytes(s.data.view_of())
+            s.data = kept
+            // Their copies hold no more than what is in them.
+            s.acked = s.acked.clone()
+            s.lost = s.lost.clone()
+        }
     }
 }
 
@@ -154,17 +169,16 @@ pub fn SendBuffer.lost(mut s: SendBuffer, chunk: Chunk) {
     let start = mn(mx(chunk.offset, s.base), total)
     let stop = mn(chunk.offset + chunk.len, total)
     if start < stop {
-        s.lost.insert(start, stop)
-        let i: u64 = 0
+        s.lost_bytes += s.lost.insert(start, stop)
+        // From the first acknowledged range that ends at the start of the chunk or after it.
+        let i = s.acked.at_or_after(start)
         while s.acked.get(i) is .Some(r) {
             let a = r.0
             let b = r.1
             if a >= stop {
                 break
             }
-            if b > start {
-                s.lost.remove(mx(a, start), mn(b, stop))
-            }
+            s.lost_bytes -= s.lost.remove(mx(a, start), mn(b, stop))
             i += 1
         }
     }
@@ -200,13 +214,7 @@ pub fn SendBuffer.end(s: SendBuffer) -> u64 {
 
 // Bytes that are still to be sent, for the first time or again.
 pub fn SendBuffer.unsent(s: SendBuffer) -> u64 {
-    let total = s.end() - s.sent
-    let i = 0
-    while s.lost.get(i) is .Some((start, end)) {
-        total = total + (end - start)
-        i = i + 1
-    }
-    total
+    s.end() - s.sent + s.lost_bytes
 }
 
 pub fn SendBuffer.sent(s: SendBuffer) -> u64 {
@@ -319,6 +327,27 @@ pub fn RecvBuffer.read(mut r: RecvBuffer, mut out: [u8]) -> u64 {
         r.start = r.read_pos
     }
     n
+}
+
+// Gives back room that the bytes here leave empty, but keeps `room`, so that a buffer that is
+// filled and emptied in turn need not allocate each time.
+pub fn RecvBuffer.trim(mut r: RecvBuffer, room: u64) {
+    if r.data.cap() > mx(room, 4 * r.data.len()) {
+        let data = Vec.with_capacity_u8(mx(room, r.data.len()))
+        data.push_bytes(r.data.view_of())
+        r.data = data
+        let beyond: Vec<u64> = Vec.with_capacity(r.beyond.len())
+        for word in r.beyond.view_of() { beyond.push(word) }
+        r.beyond = beyond
+    }
+}
+
+// Frees what was not read. Nobody will read it, nor what still comes.
+pub fn RecvBuffer.discard(mut r: RecvBuffer) {
+    r.data = Vec.new()
+    r.start = r.read_pos
+    r.beyond = Vec.new()
+    r.whole = r.read_pos
 }
 
 // The bytes from `start` to before `end` have arrived.

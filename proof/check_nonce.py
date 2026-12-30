@@ -227,6 +227,9 @@ impl Crypto for RecCrypto {
         self.phase += 1;
         self.inner.update_keys();
     }
+    fn forget_path(&mut self, path: u32) {
+        self.inner.forget_path(path);
+    }
     fn seal(
         &mut self,
         level: Level,
