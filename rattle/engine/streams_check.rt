@@ -897,6 +897,85 @@ fn recv_windows_directed() {
     assert!(!c.pending());
 }
 
+// A server that takes WINDOW bytes on the connection and on each of 32 streams of the client. The
+// stream with number `n` is 4 * n.
+const WINDOW: usize = 1 << 16;
+
+fn one_window() -> Streams {
+    let mut p = Params::new();
+    p.initial_max_data = WINDOW as u64;
+    p.initial_max_stream_data_bidi_remote = WINDOW as u64;
+    p.initial_max_streams_bidi = 32;
+    let mut s = Streams::new(Side::Server, &p, 1000);
+    s.set_peer(&client_params());
+    s
+}
+
+// Sends what is due, and with it the new limits.
+fn flush(s: &mut Streams) {
+    while s.pending() {
+        s.fill(&mut Vec::new(), 1000, &mut Vec::new());
+    }
+}
+
+// Whoever gets the window back for bytes that nobody will read must not leave them in memory.
+fn unread_bytes_are_freed() {
+    let last = WINDOW as u64 - 1;
+    for stopped in [false, true] {
+        let mut s = one_window();
+        for id in (0..32).map(|n| 4 * n) {
+            assert!(s.on_frame(&stream(id, last - 1, b"x", false)).unwrap());
+            assert!(s.allocated() >= WINDOW - 1);
+            if stopped {
+                assert!(s.stop(id, 1).is_ok());
+            } else {
+                let reset = Frame::ResetStream { id, code: 1, final_size: last + 1 };
+                assert!(s.on_frame(&reset).unwrap());
+                assert!(s.readable(id) == 0);
+            }
+            assert!(s.allocated() == 0, "{} bytes kept", s.allocated());
+            flush(&mut s);
+            // What still comes is counted, but not kept.
+            assert!(s.on_frame(&stream(id, 5, b"late", false)).unwrap());
+            assert!(s.on_frame(&stream(id, last, b"x", stopped)).unwrap());
+            assert!(s.allocated() == 0, "{} bytes kept", s.allocated());
+            // The end holds as on any other stream.
+            assert!(s.on_frame(&stream(id, 0, b"x", true)).err() == Some(0x06));
+            assert!(s.on_frame(&stream(id, last + 1, b"x", false)).err() == Some(0x06));
+            flush(&mut s);
+        }
+    }
+    let mut s = one_window();
+    assert!(s.on_frame(&stream(0, 0, b"x", false)).unwrap() && s.stop(0, 1).is_ok());
+    assert!(s.on_frame(&stream(0, last + 1, b"x", false)).err() == Some(0x03));
+}
+
+fn read_buffers_give_memory_back() {
+    let mut s = one_window();
+    let data = vec![7u8; WINDOW];
+    let mut out = vec![0u8; WINDOW];
+    for id in (0..32).map(|n| 4 * n) {
+        assert!(s.on_frame(&stream(id, 0, &data, false)).unwrap());
+        assert!(s.read(id, &mut out) == Ok(Read::Data(WINDOW)));
+        flush(&mut s);
+        // A stream alone keeps its room for the next bytes.
+        assert!(id > 0 || s.allocated() >= WINDOW);
+    }
+    // The nth stream keeps an nth of the window.
+    let kept = s.allocated();
+    assert!(kept > 4 * WINDOW && kept < 5 * WINDOW, "{} bytes kept", kept);
+
+    // One byte behind a gap does not hold the room of all that was read before it.
+    let mut s = one_window();
+    for id in (0..32).map(|n| 4 * n) {
+        assert!(s.on_frame(&stream(id, 0, &data[..WINDOW - 1000], false)).unwrap());
+        assert!(s.on_frame(&stream(id, WINDOW as u64 - 999, b"x", false)).unwrap());
+        assert!(s.read(id, &mut out) == Ok(Read::Data(WINDOW - 1000)));
+        flush(&mut s);
+    }
+    assert!(s.allocated() < 6 * WINDOW, "{} bytes kept", s.allocated());
+}
+
 fn drop_directed() {
     let local = client_params();
     let peer = server_params();
@@ -1957,6 +2036,8 @@ fn main() {
     flow_directed();
     stop_reset_directed();
     recv_windows_directed();
+    unread_bytes_are_freed();
+    read_buffers_give_memory_back();
     drop_directed();
     perf_blocked();
     random_network();

@@ -529,8 +529,15 @@ impl Streams {
         }
     }
 
+    // Bytes of memory that all receive buffers hold.
+    pub fn allocated(&self) -> usize {
+        self.streams.values().filter_map(|s| s.recv.as_ref()).map(|r| r.buffer.allocated()).sum()
+    }
+
     pub fn read(&mut self, id: u64, out: &mut [u8]) -> Result<Read, ReadError> {
         let window = self.recv_window(id);
+        // What an emptied buffer may keep: the more streams there are, the less.
+        let room = (self.conn_window / self.streams.len().max(1) as u64) as usize;
         let mut consumed = 0u64;
         let mut need_max = false;
         let mut ended_now = false;
@@ -547,6 +554,7 @@ impl Streams {
                 Err(ReadError::Reset(code))
             } else if recv.buffer.readable() > 0 {
                 let n = recv.buffer.read(out);
+                recv.buffer.trim(room);
                 consumed = n as u64;
                 if recv.final_size.is_none() && window > 0 {
                     let gap = recv.limit.saturating_sub(recv.buffer.offset());
@@ -590,6 +598,7 @@ impl Streams {
             recv.ended = true;
             if recv.reset.is_none() {
                 release = recv.buffer.highest().saturating_sub(recv.buffer.offset());
+                recv.buffer.discard();
             }
             if recv.reset.is_none() && recv.final_size.is_none() {
                 recv.stopped = Some(code);
@@ -744,8 +753,10 @@ impl Streams {
             }
             let old_readable = recv.buffer.readable();
             let was_final = recv.final_size.is_some();
-            let had_reset = recv.reset.is_some();
-            growth = match recv.buffer.insert(s.offset, s.data, s.fin) {
+            let unread = recv.ended || recv.reset.is_some();
+            // Of what nobody will read, only the end counts.
+            let (offset, data) = if unread { (end, &[][..]) } else { (s.offset, s.data) };
+            growth = match recv.buffer.insert(offset, data, s.fin) {
                 Ok(g) => g,
                 Err(e) => {
                     return Err(if e == super::stream::StreamError::FinalSize {
@@ -763,11 +774,10 @@ impl Streams {
                 }
             }
             let now_readable = recv.buffer.readable();
-            readable = !recv.ended
-                && recv.reset.is_none()
+            readable = !unread
                 && ((old_readable == 0 && now_readable > 0)
                     || (s.fin && !was_final && old_readable == 0 && now_readable == 0));
-            release = if recv.ended || had_reset { growth } else { 0 };
+            release = if unread { growth } else { 0 };
         }
         self.conn_received += growth;
         self.consume(release);
@@ -828,6 +838,7 @@ impl Streams {
             } else {
                 recv.buffer.highest().saturating_sub(recv.buffer.offset())
             };
+            recv.buffer.discard();
         }
         self.conn_received += growth;
         self.consume(release);

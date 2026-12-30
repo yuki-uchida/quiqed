@@ -368,7 +368,7 @@ impl<C: Crypto> Connection<C> {
         let waiting = self
             .streams
             .waiting()
-            .saturating_add(self.datagram_bytes_out as u64);
+            .saturating_add((self.datagram_bytes_out - self.datagrams_out.len() * DATAGRAM_COST) as u64);
         let first = self.datagrams_out.front().map_or(0, |d| ROOM_DATAGRAM + d.len());
         let mut faster = 0u64;
         for (id, p) in &self.paths {
@@ -993,7 +993,7 @@ impl<C: Crypto> Connection<C> {
             } else if !whole || wrote {
                 break;
             }
-            self.datagram_bytes_out = self.datagram_bytes_out.saturating_sub(d.len());
+            self.datagram_bytes_out = self.datagram_bytes_out.saturating_sub(queued_size(d));
             self.datagrams_out.pop_front();
             popped = true;
         }
@@ -1585,21 +1585,23 @@ impl<C: Crypto> Connection<C> {
         if data.len() > cap {
             return Err(DatagramError::TooLarge);
         }
+        let size = queued_size(&data);
         while drop_oldest
-            && self.datagram_bytes_out.saturating_add(data.len()) > self.config.datagram_buffer
+            && self.datagram_bytes_out.saturating_add(size) > self.config.datagram_buffer
         {
             match self.datagrams_out.pop_front() {
                 Some(old) => {
-                    self.datagram_bytes_out = self.datagram_bytes_out.saturating_sub(old.len())
+                    self.datagram_bytes_out =
+                        self.datagram_bytes_out.saturating_sub(queued_size(&old))
                 }
                 None => break,
             }
         }
-        if self.datagram_bytes_out.saturating_add(data.len()) > self.config.datagram_buffer {
+        if self.datagram_bytes_out.saturating_add(size) > self.config.datagram_buffer {
             self.datagrams_blocked = true;
             return Err(DatagramError::Full);
         }
-        self.datagram_bytes_out = self.datagram_bytes_out.saturating_add(data.len());
+        self.datagram_bytes_out = self.datagram_bytes_out.saturating_add(size);
         self.datagrams_out.push_back(data);
         Ok(())
     }
