@@ -76,7 +76,7 @@ impl RecvBuffer {
 
 // recovery.rt
 impl Rtt { new(initial), update(latest, ack_delay), restart(latest, ack_delay), pto(max_ack_delay) -> u64 }
-pub enum Algorithm { NewReno, Scream }  // ALL, name(), from_name(name)
+pub enum Algorithm { NewReno, Cubic, Scream }  // ALL, name(), from_name(name)
 impl Congestion { new(algorithm, mtu), resize(mtu), on_sent(bytes, now) -> Stamp, on_acked, on_ack(now, rtt), on_lost, on_congestion(sent_at, now), on_persistent, forget, idle, slow_start() -> bool, limit() -> u64, available() -> u64, pace(rtt) -> u64 }
 impl Pacer { new(mtu), resize(mtu), on_sent, credit(now, window, rtt) -> u64, ready_at(window, rtt) -> u64 }
 pub struct Sent<T> { pub pn: u64, pub time: u64, pub bytes: u64, pub eliciting: bool, pub stamp: Stamp, pub payload: T }
@@ -270,6 +270,7 @@ These are the rules where RFC 9001 and 9002 leave the choice to the implementati
 | Name | Specification | How it works |
 |---|---|---|
 | `newreno` (default) | RFC 9002 section 7 | Halves the window after a loss, then widens it by one datagram per round trip |
+| `cubic` | RFC 9438 | Reduces the window to 7/10 after a loss, returns along a cubic curve of time to where it was, stays near it and then looks for more. On short paths it is as fast as Reno |
 | `scream` | draft-ietf-ccwg-rfc8298bis-screamv2-03 | Narrows the window by up to half when the queue delay gets above 30 ms, and to 70% after a loss ([SCReAM](#scream)) |
 
 `Congestion` keeps what all algorithms need: the bytes in flight, the recovery period, the smallest window of 2 datagrams and the search for the first threshold (slow start). What an algorithm does with that is in its `Control`. `available` says how much may go, and `pace` which window the pacer spreads over a round trip. The engine tells it of:
@@ -283,6 +284,15 @@ These are the rules where RFC 9001 and 9002 leave the choice to the implementati
 | `idle` | The window is open, but the application gives nothing to send. Data that the peer's flow control holds back does not count as that |
 
 The stamps give the delivery rate of each path (draft-ietf-ccwg-bbr-07 section 4.1), which `PathStats::delivery_rate` shows: the bytes that arrived, over the time that sending or acknowledging them took, whichever is longer. A measurement shorter than the lowest RTT is dropped.
+
+What CUBIC does where RFC 9438 leaves a choice or needs one in integers:
+
+- The curve counts in microseconds and bytes. The time K to its plateau is found by halving an interval over the curve itself, once after each loss, so K and the curve never disagree. After 260 seconds the curve ends, 7 million datagrams above its plateau.
+- The window follows once per ACK, not once per packet, and an ACK that shows a loss does not widen it. It never shrinks because the estimate for Reno is below it.
+- Time counts only up to an ACK that finds the window in use, and not while nothing is in flight (section 5.8). For the same reason the reduction starts from the window and not from the bytes in flight (section 4.6).
+- Fast convergence is always on, because an endpoint cannot know whether it is alone on the path (section 4.7).
+- After persistent congestion the threshold of the last loss stays. The curve then starts at its plateau (section 4.8).
+- Left out: HyStart++ (RFC 9406), which section 4.10 recommends, so slow start ends only with a loss, as with NewReno. It would have to follow the rounds and the lowest RTT of each, and all algorithms could use it. Also left out are restoring the window after a loss that was none (section 4.9, optional) and ECN, which quiqed does not have.
 
 To add an algorithm, extend `Algorithm` and `Control` in both languages. The comparison of the two versions and `--congestion` of the test programs then cover it as well.
 

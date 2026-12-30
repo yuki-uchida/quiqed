@@ -3,8 +3,9 @@
 // Usage: congestion_times algorithms                      their names
 //        congestion_times check                           checks the simulation itself
 //        congestion_times check ALGORITHM                 checks short runs of an algorithm
-//        congestion_times ALGORITHM KIND RATE RTT BUFFER LOSS FROM UNTIL SEEDS
+//        congestion_times ALGORITHM KIND RATE RTT BUFFER LOSS FROM UNTIL SEED SEEDS
 // RATE is in bytes per second, RTT and BUFFER are in ms, LOSS is per thousand, FROM and UNTIL are the seconds measured.
+// SEED is the first of so many SEEDS.
 mod acks;
 mod buffers;
 mod cids;
@@ -51,6 +52,9 @@ const PIECE: usize = 1 << 16;
 // A server that sends to its client. Its engines count the time from its start.
 struct Flow {
     pair: Pair,
+    // Whether something happened to the client and to the server since they were last asked to send. As with
+    // net/endpoint.rt, no other event may wake them: asked more often, a pacer lets smaller bursts go.
+    woke: [bool; 2],
     start: u64,
     // How much the application has to send so far.
     wanted: u64,
@@ -76,6 +80,7 @@ impl Flow {
         config.params.initial_max_stream_data_bidi_remote = RECEIVE_WINDOW;
         Self {
             pair: pair_with(config.clone(), config, seed),
+            woke: [true; 2],
             start,
             wanted: u64::MAX,
             written: 0,
@@ -215,11 +220,13 @@ impl Link {
                 let mut packet = self.to_clients.pop_front().unwrap();
                 let flow = &mut self.flows[packet.flow];
                 flow.pair.client.receive(self.now - flow.start, 0, &mut packet.data);
+                flow.woke[0] = true;
             }
             while self.to_servers.front().map_or(false, |p| p.at <= self.now) {
                 let mut packet = self.to_servers.pop_front().unwrap();
                 let flow = &mut self.flows[packet.flow];
                 flow.pair.server.receive(self.now - flow.start, 0, &mut packet.data);
+                flow.woke[1] = true;
             }
             let mut next = until.min(self.done);
             for number in 0..self.flows.len() {
@@ -229,16 +236,20 @@ impl Link {
                     continue;
                 }
                 let now = self.now - flow.start;
-                for side in [&mut flow.pair.client, &mut flow.pair.server] {
+                for (side, woke) in [&mut flow.pair.client, &mut flow.pair.server].into_iter().zip(&mut flow.woke) {
                     if side.timeout().map_or(false, |at| at <= now) {
                         side.on_timeout(now);
+                        *woke = true;
                     }
                 }
-                flow.pump(now, &self.bytes);
-                while flow.pair.client.transmit(now, &mut out).is_some() {
+                let [client, server] = std::mem::replace(&mut flow.woke, [false; 2]);
+                if client || server {
+                    flow.pump(now, &self.bytes);
+                }
+                while client && flow.pair.client.transmit(now, &mut out).is_some() {
                     self.to_servers.push_back(Packet { flow: number, at: self.now + self.delay, data: out.clone() });
                 }
-                while self.flows[number].pair.server.transmit(now, &mut out).is_some() {
+                while server && self.flows[number].pair.server.transmit(now, &mut out).is_some() {
                     self.send(Packet { flow: number, at: self.now, data: out.clone() });
                 }
                 let flow = &mut self.flows[number];
@@ -303,7 +314,7 @@ struct Scenario {
 }
 
 // What the seeds of a scenario add up to.
-#[derive(PartialEq)]
+#[derive(Default, PartialEq)]
 struct Total {
     got: u64,
     capacity: u64,
@@ -314,22 +325,6 @@ struct Total {
     fair_after: Vec<u64>,
     share: Vec<u64>,
     frames: Vec<u64>,
-}
-
-impl Total {
-    fn new() -> Self {
-        Self {
-            got: 0,
-            capacity: 0,
-            waits: Vec::new(),
-            sent: 0,
-            dropped: 0,
-            fairness: Vec::new(),
-            fair_after: Vec::new(),
-            share: Vec::new(),
-            frames: Vec::new(),
-        }
-    }
 }
 
 impl Scenario {
@@ -362,6 +357,7 @@ impl Scenario {
             }
             if kind == "frames" {
                 link.flows[0].wanted += link.flows[0].frame;
+                link.flows[0].woke[1] = true;
             }
             if before.is_none() && link.now >= self.from {
                 before = Some((history.len() - 1, link.waits.len(), link.sent, link.dropped));
@@ -427,6 +423,33 @@ fn check_fixed_window() {
     }
 }
 
+// Neither of two flows gains from the order in which the simulation asks them. Where both send in the same
+// microsecond the first one goes first, so one of three starts without that is enough.
+fn check_order() {
+    let same = |start: u64| {
+        let runs = [[0, start], [start, 0]].map(|starts| {
+            let mut link = Link::new(3_125_000, 40_000, 40_000, 0, 1);
+            for start in starts {
+                link.flows.push(Flow::new(Algorithm::NewReno, SEND_WINDOW, start, 1));
+            }
+            link.run(30 * SECOND);
+            [link.flows[0].got, link.flows[1].got]
+        });
+        runs[0][0] == runs[1][1] && runs[0][1] == runs[1][0]
+    };
+    assert!((0..3).any(|more| same(5 * SECOND + more * 12_347)), "the order matters");
+}
+
+// A frame leaves at once: it takes one way, and the time that its 11 packets need on the link.
+fn check_frames() {
+    let kind = "frames".to_string();
+    let scenario = Scenario { kind, rate: 625_000, rtt: 40_000, buffer: 100_000, loss: 0, from: SECOND, until: 5 * SECOND };
+    let mut total = Total::default();
+    scenario.run(Algorithm::NewReno, 1, &mut total);
+    let slowest = percentile(&mut total.frames, 100);
+    assert!(slowest > 20_000 + 19_800 && slowest < 20_000 + 11 * 1_920, "a frame took {} us", slowest);
+}
+
 // A short run of every kind, with what each run asserts, gives the same twice.
 fn check_repeats(algorithm: Algorithm) {
     for kind in ["one", "drop", "same", "other", "frames"] {
@@ -440,7 +463,7 @@ fn check_repeats(algorithm: Algorithm) {
                 from: 2 * SECOND,
                 until: 10 * SECOND,
             };
-            let mut total = Total::new();
+            let mut total = Total::default();
             scenario.run(algorithm, 1, &mut total);
             total
         });
@@ -459,7 +482,11 @@ fn main() {
     if args[0] == "check" {
         match args.get(1) {
             Some(name) => check_repeats(Algorithm::from_name(name).unwrap()),
-            None => check_fixed_window(),
+            None => {
+                check_fixed_window();
+                check_order();
+                check_frames();
+            }
         }
         return;
     }
@@ -474,8 +501,8 @@ fn main() {
         from: number[4] * SECOND,
         until: number[5] * SECOND,
     };
-    let mut total = Total::new();
-    for seed in 0..number[6] {
+    let mut total = Total::default();
+    for seed in number[6]..number[6] + number[7] {
         scenario.run(algorithm, seed, &mut total);
     }
     // Shares in hundredths of a percent, times in microseconds.

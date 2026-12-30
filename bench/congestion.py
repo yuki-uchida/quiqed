@@ -1,7 +1,7 @@
 """Compares the algorithms of congestion control on simulated networks. The same commit gives the same numbers everywhere.
 
-python bench/congestion.py [--only NAME,...] [--json FILE]    prints tables, or writes FILE instead
-python bench/congestion.py --check                            checks the simulation itself
+python bench/congestion.py [--only NAME,...] [--seed FIRST] [--json FILE]    prints tables, or writes FILE instead
+python bench/congestion.py --check                                           checks the simulation itself
 """
 import argparse
 import concurrent.futures
@@ -18,17 +18,17 @@ from toolchain import RATTLE_BUILD, ROOT, WORK
 HOME, SLOW, FAST, CALL = 3_125_000, 1_250_000, 12_500_000, 625_000
 # For the program: the kind of the scenario, the seconds measured, from and until, and how many seeds.
 RUNS = {
-    "startup": ("one", 0, 2, 1),
-    "broadband": ("one", 10, 60, 1),
-    "bloated": ("one", 20, 200, 1),
-    "shallow": ("one", 10, 60, 1),
-    "long_fat": ("one", 5, 60, 1),
-    "loss_1": ("one", 5, 40, 3),
-    "loss_3": ("one", 5, 40, 3),
-    "rate_drop": ("drop", 5, 60, 1),
-    "two_flows": ("same", 20, 80, 4),
-    "beside_newreno": ("other", 20, 80, 4),
-    "real_time": ("frames", 5, 60, 1),
+    "startup": ("one", 0, 2, 4),
+    "broadband": ("one", 10, 40, 4),
+    "bloated": ("one", 20, 120, 4),
+    "shallow": ("one", 10, 40, 4),
+    "long_fat": ("one", 5, 40, 4),
+    "loss_1": ("one", 5, 40, 4),
+    "loss_3": ("one", 5, 40, 4),
+    "rate_drop": ("drop", 5, 60, 4),
+    "two_flows": ("same", 20, 50, 12),
+    "beside_newreno": ("other", 20, 50, 12),
+    "real_time": ("frames", 5, 40, 4),
 }
 
 
@@ -94,10 +94,10 @@ def done(*command):
     return result.stdout
 
 
-def measure(exe, algorithm, scenario):
+def measure(exe, seed, algorithm, scenario):
     kind, start, end, seeds = RUNS[scenario["id"]]
     network = [scenario[key] for key in ("rate", "rtt_ms", "buffer_ms", "loss_permille")]
-    lines = dict(line.split() for line in done(exe, algorithm, kind, *network, start, end, seeds).splitlines())
+    lines = dict(line.split() for line in done(exe, algorithm, kind, *network, start, end, seed, seeds).splitlines())
     if kind == "frames":
         # It is what the frames need.
         del lines["goodput"]
@@ -116,6 +116,7 @@ def table(scenario, results):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--only", metavar="NAME,...")
+    parser.add_argument("--seed", metavar="FIRST", type=int, default=0, help="other seeds show how far chance moves the numbers")
     parser.add_argument("--json", metavar="FILE", type=Path)
     parser.add_argument("--check", action="store_true")
     options = parser.parse_args()
@@ -134,7 +135,7 @@ def main():
     jobs = sorted(((name, one) for name in algorithms for one in SCENARIOS),
                   key=lambda job: -job[1]["rate"] * RUNS[job[1]["id"]][2] * RUNS[job[1]["id"]][3])
     results = {name: {} for name in algorithms}
-    for (name, one), found in zip(jobs, pool.map(lambda job: measure(exe, *job), jobs)):
+    for (name, one), found in zip(jobs, pool.map(lambda job: measure(exe, options.seed, *job), jobs)):
         results[name][one["id"]] = found
     if not options.json:
         for one in SCENARIOS:

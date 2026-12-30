@@ -208,6 +208,174 @@ fn test_resize() {
     }
 }
 
+// CUBIC with datagrams of 1,000 bytes and so many of them in window and in flight.
+fn cubic(window: u64) -> Congestion {
+    let mut cc = Congestion::new(Algorithm::Cubic, 1_000);
+    cc.on_acked(&packet(0, 0, window * 1_000 - cc.window, true, 0), true);
+    cc.on_sent(cc.window, 0);
+    cc
+}
+
+// Acknowledges a window per round trip in so many parts, and sends as much again, for some time.
+fn go_on(cc: &mut Congestion, now: &mut u64, time: u64, rtt: u64, parts: u64, limited: bool) {
+    let rtt = Rtt::new(rtt);
+    let end = *now + time;
+    while *now < end {
+        *now += rtt.smoothed / parts;
+        let bytes = cc.window / parts;
+        cc.on_acked(&packet(0, *now, bytes, true, 0), limited);
+        cc.on_ack(*now, &rtt);
+        cc.on_sent(bytes, *now);
+    }
+}
+
+fn near(window: u64, right: u64) -> bool {
+    window.abs_diff(right) <= right / 250
+}
+
+// RFC 9438 sections 4.2 and 4.6: 1000 + 0.4 * (t - K)^3 datagrams, where K is the cube root of 300 / 0.4, 9.09 seconds.
+fn test_cubic_curve() {
+    for parts in [10, 2_000] {
+        let mut cc = cubic(1_000);
+        cc.on_congestion(1, 1);
+        assert!(cc.window == 700_000 && cc.threshold == Some(700_000));
+        // An ACK that shows a loss does not widen the window as well.
+        let mut again = cc.clone();
+        again.on_acked(&packet(0, 2, 100_000, true, 0), true);
+        again.on_congestion(2, 2);
+        again.on_ack(2, &Rtt::new(100_000));
+        assert!(again.window == 490_000);
+        let mut now = 1;
+        let mut from = 0;
+        for (second, right) in
+            [(2, 857_705), (4, 947_388), (6, 988_249), (9, 1_000_000), (12, 1_009_902), (15, 1_082_754)]
+        {
+            go_on(&mut cc, &mut now, (second - from) * 1_000_000, 100_000, parts, true);
+            from = second;
+            assert!(near(cc.window, right));
+        }
+    }
+}
+
+// ACKs that repeat old ranges take no time away: the application had enough to send.
+fn test_cubic_repeated_acks() {
+    let rtt = Rtt::new(100_000);
+    let mut cc = cubic(1_000);
+    cc.on_congestion(1, 1);
+    let mut now = 1;
+    for _ in 0..1_500 {
+        for part in 1..5 {
+            cc.on_ack(now + part * 2_000, &rtt);
+        }
+        go_on(&mut cc, &mut now, 10_000, 100_000, 10, true);
+    }
+    assert!(near(cc.window, 1_082_754));
+}
+
+// Section 4.3: on a short path 9/17 of a datagram more per round trip, and a whole one from the old window on.
+fn test_cubic_as_fast_as_reno() {
+    let mut cc = cubic(100);
+    cc.on_congestion(1, 1);
+    let mut now = 1;
+    go_on(&mut cc, &mut now, 340_000, 10_000, 10, true);
+    assert!(cc.window >= 87_000 && cc.window <= 88_000);
+    go_on(&mut cc, &mut now, 230_000, 10_000, 10, true);
+    assert!(cc.window >= 99_000 && cc.window <= 101_000);
+    go_on(&mut cc, &mut now, 200_000, 10_000, 10, true);
+    assert!(cc.window >= 118_000 && cc.window <= 121_000);
+}
+
+// Section 4.7: the second loss comes before the window is back, so the curve levels off at 0.85 * 700 datagrams, after
+// 6.4 seconds. A loss above the old window changes nothing.
+fn test_cubic_makes_room() {
+    let mut cc = cubic(1_000);
+    cc.on_congestion(1, 1);
+    cc.on_congestion(2, 2);
+    assert!(cc.window == 490_000);
+    let mut now = 2;
+    go_on(&mut cc, &mut now, 6_400_000, 100_000, 10, true);
+    assert!(near(cc.window, 595_000));
+    go_on(&mut cc, &mut now, 5_000_000, 100_000, 10, true);
+    let before = cc.window;
+    assert!(before > 640_000);
+    cc.on_congestion(now, now);
+    go_on(&mut cc, &mut now, 8_000_000, 100_000, 10, true);
+    assert!(near(cc.window, before));
+}
+
+// Sections 4.2 and 5.8: time in which the application does not fill the window moves nothing along the curve.
+fn test_cubic_pauses() {
+    let mut now = 1;
+    let mut start = cubic(1_000);
+    start.on_congestion(1, 1);
+    go_on(&mut start, &mut now, 9_000_000, 100_000, 10, true);
+
+    let (mut cc, mut time) = (start.clone(), now);
+    go_on(&mut cc, &mut time, 60_000_000, 100_000, 10, false);
+    assert!(cc.window == start.window);
+    go_on(&mut cc, &mut time, 100_000, 100_000, 10, true);
+    assert!(near(cc.window, start.window));
+
+    let (mut cc, mut time) = (start.clone(), now + 60_000_000);
+    cc.forget(cc.in_flight);
+    cc.on_sent(cc.window, time);
+    go_on(&mut cc, &mut time, 100_000, 100_000, 10, true);
+    assert!(near(cc.window, start.window));
+
+    // The path itself was silent for a minute. The window goes for the curve, by half of itself for each window
+    // acknowledged: 1.05^10.
+    let (mut cc, mut time) = (start.clone(), now + 60_000_000);
+    go_on(&mut cc, &mut time, 100_000, 100_000, 10, true);
+    assert!(near(cc.window, start.window * 163 / 100));
+}
+
+// Section 4.8: slow start up to the threshold, and from there the curve without its first half.
+fn test_cubic_after_persistent() {
+    let mut cc = cubic(1_000);
+    cc.on_congestion(1, 1);
+    cc.on_acked(&packet(0, 2, 100_000, true, 0), true);
+    cc.on_persistent();
+    cc.on_ack(2, &Rtt::new(100_000));
+    assert!(cc.window == 2_000 && cc.slow_start());
+    cc.on_acked(&packet(0, 2, 698_000, true, 0), true);
+    assert!(cc.window == 700_000 && !cc.slow_start());
+    let mut now = 2;
+    go_on(&mut cc, &mut now, 5_000_000, 100_000, 10, true);
+    assert!(near(cc.window, 750_000));
+}
+
+// Whatever the times and sizes, nothing overflows and the window keeps its floor.
+fn test_extremes() {
+    let mut rng = Rng { seed: 9438 };
+    let any = |rng: &mut Rng| {
+        let bits = rng.next(65);
+        let value = (rng.next(1 << 31) << 33) ^ (rng.next(1 << 31) << 11) ^ rng.next(1 << 11);
+        if bits == 64 { u64::MAX } else { value >> bits }
+    };
+    for _ in 0..300 {
+        let mtu = 1_200 + rng.next(64_000);
+        let mut cc = Congestion::new(Algorithm::Cubic, mtu);
+        for _ in 0..200 {
+            let now = any(&mut rng);
+            let bytes = any(&mut rng);
+            let kind = rng.next(16);
+            let before = cc.window;
+            if kind == 0 {
+                cc.on_congestion(any(&mut rng), now);
+            } else if kind == 1 {
+                cc.on_persistent();
+            } else if kind < 6 {
+                cc.on_sent(bytes, now);
+            } else {
+                cc.on_acked(&packet(0, now, bytes, true, 0), rng.next(8) != 0);
+                cc.on_ack(any(&mut rng), &Rtt::new(any(&mut rng)));
+                assert!(cc.window >= before);
+            }
+            assert!(cc.window >= 2 * mtu);
+        }
+    }
+}
+
 // Sends `count` packets of 1,000 bytes, one every `gap`, and acknowledges each `answer` after the one before,
 // the first one 50 ms after it was sent. Returns the rate that the last one gives.
 fn delivery_rate(count: u64, gap: u64, answer: u64) -> u64 {
@@ -1401,6 +1569,13 @@ fn main() {
     test_newreno();
     test_avoidance_keeps_the_rest();
     test_resize();
+    test_cubic_curve();
+    test_cubic_repeated_acks();
+    test_cubic_as_fast_as_reno();
+    test_cubic_makes_room();
+    test_cubic_pauses();
+    test_cubic_after_persistent();
+    test_extremes();
     test_delivery_rate();
     test_idle();
     test_loss_thresholds();
