@@ -19,6 +19,8 @@ For models written in AnTT, we proved that these properties hold whatever happen
 
 The proofs in this table are about models and not about the Rattle code itself. `proof/check_*.py` gives the same input to a copy of the model's rules, written by hand in Python, and to that part of the Rattle code, and checks that the results are the same. This does not find mistakes in copying, or differences in parts that are not compared. We confirm each time that it tells code with planted mistakes apart. Reading and writing packets, timers and TLS are not covered by the proofs in this table.
 
+Flight describes the window of NewReno. It does not cover that of [SCReAM](design.md#scream), which can also shrink on an ACK and lets more than one window be in flight. Tests cover these rules. The counting of the bytes in flight is the same code for all algorithms.
+
 ### Contracts on the code
 
 For the following modules, contracts are written on the running code itself and proved by the Rattle compiler. This includes that the code finishes without a panic on any input. The sources with contracts are in [rattle/proved/](../rattle/proved/), and the files in `rattle/engine/`, `rattle/tls/` and `rattle/crypto/` are made from them by removing only the contracts. The parts that walk through the frames of a packet and through the contents of a certificate are not proved. The acknowledged and lost ranges of a send buffer are not in one of the range sets proved here but in a map of their own, which only tests and the comparison with the model Send check.
