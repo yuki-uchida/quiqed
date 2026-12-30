@@ -51,7 +51,6 @@ RESET, POLL, ARRIVE, ACK, LOSS, ABANDON = range(6)
 DRIVER_TEMPLATE = """#![dialect(Rust)]
 mod buffers;
 mod core;
-mod ranges;
 mod stream;
 
 use crate::buffers::{Chunk, RecvBuffer, SendBuffer};
@@ -565,7 +564,7 @@ def run_check(mutate: int = 0) -> Counter:
     with tempfile.TemporaryDirectory(prefix="send-check-", dir=WORK) as temp:
         root = Path(temp)
         (root / "buffers.rt").write_text(source, encoding="utf-8")
-        for name in ("core.rt", "ranges.rt", "stream.rt"):
+        for name in ("core.rt", "stream.rt"):
             (root / name).write_text((ROOT / "rattle/engine" / name).read_text(encoding="utf-8"),
                                      encoding="utf-8")
         (root / "driver.rt").write_text(driver_source(ops), encoding="utf-8")
