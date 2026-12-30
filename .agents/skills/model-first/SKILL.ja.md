@@ -27,7 +27,7 @@ description: 正しさが出来事の順番で決まる機能を、quiqedに足�
 4. **両方の版のコードを書く。** 移植してよいものと、仕様書から別々に書くものは、[計画](../../../docs/plan.ja.md#役割)のとおり。
 5. **コードをモデルと比べる。** モデルが正しくても、コードについては何も言えない。
    - Blood: `blood/model/<name>_conform_tests.blood`で、モデルの操作を実際のコードにも通し、1つごとに状態を比べる。[handshake_conform_tests.blood](../../../blood/model/handshake_conform_tests.blood)は`try_conform`で行っている。
-   - Rattleの接続の処理: `rattle/engine/trace_connection.rt`か`trace_peer.rt`と、`blood/trace/`の同じファイルで、新しい手順が起きるようにする。`interop/compare_engines.py`が2つを比べる。その`MISTAKES`に、Bloodのコードに入れる誤りを足す。
+   - Rattleの接続の処理: `rattle/engine/trace_connection.rt`と`blood/trace/connection.blood`、または同じ場所の`trace_peer.rt`と`peer.blood`で、新しい手順が起きるようにする。`interop/compare_engines.py`が2つを比べる。その`MISTAKES`に、Bloodのコードに入れる誤りを足す。
    - RattleのTLS: 両方の版が答える`spec/handshake.py`に問題を足す。
    - Rattleのエンドポイント: `rattle/net_endpoint_check.rt`と`blood/net/endpoint_tests.blood`に同じ場面を足す。
 6. **AnTTでは、必要なものだけを証明する。** 破れるとセキュリティの穴かデータの欠落になり、しかも探索の範囲だけでは足りない性質に限る。1つもないことも多い。モデルを`proof/src/`に置き、`proof/src/Lib.antt`にも書く。`proof/check_<name>.py`でRattleのコードと比べ、そのスクリプトを、`--mutate`なしとありの2通りで`verify.py`に足す。

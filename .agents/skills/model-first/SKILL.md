@@ -27,7 +27,7 @@ A hole in the design is cheapest to fix before there is code in two languages. T
 4. **Write the code of both versions.** The [plan](../../../docs/plan.md#roles) says what may be ported and what is written twice from the specifications.
 5. **Compare the code with the model.** A model that is right says nothing about the code.
    - Blood: run the steps of the model through the real code in `blood/model/<name>_conform_tests.blood`, and compare the state after each one. [handshake_conform_tests.blood](../../../blood/model/handshake_conform_tests.blood) does it with `try_conform`.
-   - Rattle, connection engine: let the new procedure occur in `rattle/engine/trace_connection.rt` or `trace_peer.rt` and in the same file of `blood/trace/`. `interop/compare_engines.py` compares the two. Add a mistake in the Blood code to its `MISTAKES`.
+   - Rattle, connection engine: let the new procedure occur in `rattle/engine/trace_connection.rt` and `blood/trace/connection.blood`, or in `trace_peer.rt` and `peer.blood` there. `interop/compare_engines.py` compares the two. Add a mistake in the Blood code to its `MISTAKES`.
    - Rattle, TLS: add questions to `spec/handshake.py`, which both versions answer.
    - Rattle, endpoint: add the same case to `rattle/net_endpoint_check.rt` and `blood/net/endpoint_tests.blood`.
 6. **Prove in AnTT only what needs it**: a property whose failure is a security hole or loses data, and for which the bounds of the search are not enough. Often there is none. Put the model into `proof/src/` and list it in `proof/src/Lib.antt`. Compare it with the Rattle code in a `proof/check_<name>.py`, and add that script to `verify.py`, once without and once with `--mutate`.
