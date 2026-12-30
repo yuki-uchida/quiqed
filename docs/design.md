@@ -288,6 +288,8 @@ These are the rules where RFC 9001 and 9002 leave the choice to the implementati
 
 The pacer sends 5/4 of the window per round trip. An algorithm with a rate of its own gives it another window, `Congestion::pace`, with which that rate comes out.
 
+NewReno and CUBIC widen the window only while it is in use. An ACK does so when what is in flight, plus 3 datagrams, reaches the window, or half of it in slow start. While the pacer holds a path back, what waits for it counts as in flight (RFC 9002 7.8): the stream data that the peer's flow control allows, and datagrams. So behind a receive window that is smaller than the path, the congestion window grows to about that size, and in slow start to twice that. With such a receive window and random losses together, transfers in simulations were up to 4% slower on average than when every wait for the pacer counted.
+
 An ACK that only repeats what is known changes nothing.
 
 The stamps give the delivery rate of each path (draft-ietf-ccwg-bbr-07 section 4.1), which `PathStats::delivery_rate` shows: the bytes that arrived, over the time that sending or acknowledging them took, whichever is longer. A measurement shorter than the lowest RTT is dropped.
@@ -385,6 +387,7 @@ What follows from the rules of the drafts:
 - Only in Startup and during a search does BBR wait until more than 2% are lost. At other times a single lost packet lowers the rate and the window for a while, to what arrived in that round and by at most 30%. The next search lifts that again.
 - On a path that holds fewer than 50 datagrams, one lost packet is already more than 2%, so random losses slow BBR down more there.
 - On a very short path, version 2 can stay in its search until the next time that it looks for a lower round trip, up to 5 seconds. The search ends only with more than 6 datagrams in flight, the smallest window and 2 more, and the window there is hardly larger.
+- Version 2 has no time limit for Drain. When the route has become longer, it sends at about 40 to 45% of the link there until it measures the round trip anew. That took 0.9 to 2.4 seconds in simulations, and 0.4 seconds with version 3.
 - Low rates do not count while the application limits what is sent. An application that sends more in DATAGRAM frames than the path carries, but less than the path once carried, therefore keeps losing much of it: BBR goes on believing the old rate.
 
 ## Cryptography

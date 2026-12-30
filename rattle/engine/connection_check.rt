@@ -2122,18 +2122,26 @@ fn a_window_is_spread_over_a_round_trip() {
 
 // RFC 9002 section 7.8: waiting for the pacer is no lack of data, so the window grows.
 fn the_window_grows_under_the_pacer() {
-    let mut p = pair(551);
-    let mut net = Net::new(552);
-    net.delay = 50_000;
-    net.bandwidth = 20_000_000;
-    let mut now = 0u64;
-    let mut app = BulkApp::new(0, 500_000, 553);
-    run_net(&mut p, &mut net, &mut now, 3_000_000, &mut app);
-    let before = p.server.stats().cwnd;
-    let id = p.server.streams().open(streams::Dir::Uni).unwrap();
-    let mut buf: Vec<u8> = Vec::new();
-    for (data, grows) in [(5_000, false), (before as usize, true)] {
-        assert!(p.server.streams().write(id, &vec![1; data]) == Ok(data));
+    for (in_datagrams, all, grows) in [(false, false, false), (false, true, true), (true, false, false), (true, true, true)] {
+        let config = datagram_config(1 << 20);
+        let mut p = pair_with(config.clone(), config, 551);
+        let mut net = Net::new(552);
+        net.delay = 50_000;
+        net.bandwidth = 20_000_000;
+        let mut now = 0u64;
+        let mut app = BulkApp::new(0, 500_000, 553);
+        run_net(&mut p, &mut net, &mut now, 3_000_000, &mut app);
+        let before = p.server.stats().cwnd;
+        let data = if all { before as usize } else { 5_000 };
+        if in_datagrams {
+            for _ in 0..data / 1_000 {
+                assert!(p.server.send_datagram(vec![1; 1_000], false).is_ok());
+            }
+        } else {
+            let id = p.server.streams().open(streams::Dir::Uni).unwrap();
+            assert!(p.server.streams().write(id, &vec![1; data]) == Ok(data));
+        }
+        let mut buf: Vec<u8> = Vec::new();
         while p.server.transmit(now, &mut buf).is_some() {
             p.client.receive(now, 0, &mut buf);
         }
@@ -2143,7 +2151,7 @@ fn the_window_grows_under_the_pacer() {
             p.server.receive(now, 0, &mut buf);
         }
         let grown = p.server.stats().cwnd > before;
-        assert!(grown == grows, "{} bytes of {}", sent, before);
+        assert!(grown == grows, "{} bytes of {}, in_datagrams {}", sent, before, in_datagrams);
     }
 }
 
@@ -2173,6 +2181,64 @@ fn a_path_that_could_send_more_marks_the_rate() {
     }
 }
 
+// Always has more to write, and reads all that arrives.
+struct EndlessApp(u64);
+
+impl App for EndlessApp {
+    fn pump(&mut self, p: &mut Pair, _now: u64) {
+        let mut buf = [0u8; 1 << 14];
+        while let Ok(streams::Read::Data(_)) = p.server.streams().read(self.0, &mut buf) {}
+        // The write that finds no room is the one that says so.
+        while p.client.streams().waiting() < 1 << 21 && p.client.streams().write(self.0, &buf).unwrap() > 0 {}
+    }
+}
+
+// RFC 9002 section 7.8: a window that the peer's flow control keeps from being used does not grow. The pacer holds each
+// new credit for a moment, which is no use of the window. The application writes before the answer to what arrived, or
+// after it, like a program with `step` of net/udp.
+fn the_window_stays_near_the_receive_window() {
+    const LIMIT: u64 = 300_000;
+    for congestion in [Algorithm::NewReno, Algorithm::Cubic] {
+        for (of_stream, app_first, slow_start) in
+            [(false, false, true), (false, true, true), (true, false, true), (false, false, false), (false, true, false)]
+        {
+            let mut config = Config::new();
+            config.congestion = congestion;
+            if of_stream {
+                config.params.initial_max_stream_data_uni = LIMIT;
+            } else {
+                config.params.initial_max_data = LIMIT;
+            }
+            let mut p = pair_with(config.clone(), config, 567);
+            let mut net = Net::new(568);
+            net.links.insert(0, Link::new(50_000, 10_000_000));
+            let mut now = 0u64;
+            settle(&mut p, &mut net, &mut now, 500_000);
+            if !slow_start {
+                p.client.paths.get_mut(&0).unwrap().congestion.threshold = Some(LIMIT);
+            }
+            let mut app = EndlessApp(p.client.streams().open(streams::Dir::Uni).unwrap());
+            if app_first {
+                let until = now + 4_000_000;
+                run_net(&mut p, &mut net, &mut now, until, &mut app);
+            } else {
+                for _ in 0..4_000 {
+                    app.pump(&mut p, now);
+                    settle(&mut p, &mut net, &mut now, 1_000);
+                }
+            }
+            let window = p.client.stats().cwnd;
+            // Slow start goes on until half of the window is in use.
+            let most = if slow_start { LIMIT * 5 / 2 } else { LIMIT * 26 / 25 };
+            assert!(
+                window > LIMIT * 9 / 10 && window < most,
+                "{} of_stream {} app_first {} slow_start {}: {}",
+                congestion.name(), of_stream, app_first, slow_start, window
+            );
+        }
+    }
+}
+
 // Each of the windows holds more than the path and its buffer, but less than BBR would send in Startup. So its data is
 // always on its way, and BBR has nothing more to look for. Like a program with `step` of net/udp, this one writes
 // after what arrived was answered.
@@ -2191,15 +2257,10 @@ fn bbr_finds_the_bandwidth_behind_a_window() {
         net.links.insert(0, link);
         let mut now = 0u64;
         settle(&mut p, &mut net, &mut now, 500_000);
-        let id = p.client.streams().open(streams::Dir::Uni).unwrap();
-        let mut buf = vec![0u8; 1 << 16];
+        let mut app = EndlessApp(p.client.streams().open(streams::Dir::Uni).unwrap());
         for _ in 0..2_500 {
-            // The write that finds no room is the one that says so.
-            while p.client.streams().waiting() < 1 << 21 && p.client.streams().write(id, &buf).unwrap() > 0 {}
-            wake(&mut net, false, now);
+            app.pump(&mut p, now);
             settle(&mut p, &mut net, &mut now, 1_000);
-            while let Ok(streams::Read::Data(_)) = p.server.streams().read(id, &mut buf) {}
-            wake(&mut net, true, now);
         }
         let (state, numbers) = p.client.paths[&0].congestion.numbers();
         assert!(state == "probe-bw" && numbers[3] > 4_500_000, "{}: {} at {}", which, state, numbers[3]);
@@ -3163,6 +3224,7 @@ fn main() {
     route_change_ignores_old_rtt();
     a_window_is_spread_over_a_round_trip();
     the_window_grows_under_the_pacer();
+    the_window_stays_near_the_receive_window();
     a_path_that_could_send_more_marks_the_rate();
     bbr_finds_the_bandwidth_behind_a_window();
     bbr_keeps_the_bandwidth_while_flow_control_blocks();

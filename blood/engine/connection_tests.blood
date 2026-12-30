@@ -502,32 +502,98 @@ fn wrote(mut client: Connection<quiqed.engine.fake_crypto.FakeCrypto>, stream: u
     try { client.streams.write(stream, data.view_of())? } catch { _ => std.u64.MAX }
 }
 
-// A second of a transfer that only a window stops, over a link of 5 MB/s and 10 ms each way. Like a program with `step`
-// of net/udp, this one reads and writes after what arrived was answered. A second path gets a PING now and then.
-fn transfer(mut client: Connection<quiqed.engine.fake_crypto.FakeCrypto>, mut server: Connection<quiqed.engine.fake_crypto.FakeCrypto>, stream: u64, mut now: u64) {
+// A link that takes `delay` each way and carries `speed` bytes in a microsecond.
+struct Link { delay: u64, speed: u64 }
+
+// A transfer that only a window stops, for so many milliseconds. Like a program with `step` of net/udp, this one reads
+// and writes after what arrived was answered, or with `app_first` before. A second path gets a PING now and then.
+fn transfer(mut client: Connection<quiqed.engine.fake_crypto.FakeCrypto>, mut server: Connection<quiqed.engine.fake_crypto.FakeCrypto>, stream: u64, mut now: u64, link: Link, time: u64, app_first: bool) {
     let up: std.VecDeque<Flight> = std.VecDeque.new()
     let down: std.VecDeque<Flight> = std.VecDeque.new()
     let free: u64 = 0
     let place: [u8; 4096] = [0; 4096]
-    for step in 0..1_000 {
+    for step in 0..time {
         now += 1_000
         arrive(mut client, mut server, now, 0, mut up)
         arrive(mut client, mut server, now, 0, mut down)
         for written in [false, true] {
+            if !written && app_first { continue }
             if written {
                 while server.streams.readable(stream) > 0 {
                     try { let _ = server.streams.read(stream, mut place)? } catch { _ => assert false }
                 }
                 // The write that finds no room is the one that says so.
-                while client.streams.waiting() < 300_000 && wrote(mut client, stream, 10_000) > 0 {}
+                while client.streams.waiting() < 600_000 && wrote(mut client, stream, 10_000) > 0 {}
                 if step % 100 == 0 && client.paths.len() == 2 { client.paths[1].ping_due = true }
             }
             let out: Vec<u8> = Vec.new()
             while client.transmit(now, mut out) is .Some(_) {
-                free = std.num.max(free, now) + out.len() / 5
-                up.push_back(Flight { due: free + 10_000, to_server: true, datagram: out.clone() })
+                free = std.num.max(free, now) + out.len() / link.speed
+                up.push_back(Flight { due: free + link.delay, to_server: true, datagram: out.clone() })
             }
-            launch(mut server, now, now + 10_000, false, mut down)
+            launch(mut server, now, now + link.delay, false, mut down)
+        }
+    }
+}
+
+// RFC 9002 section 7.8: waiting for the pacer is no lack of data.
+test "the congestion window grows while the pacer holds enough for it" {
+    let cases: [(bool, u64, bool); 4] = [(false, 5, false), (false, 300, true), (true, 5, false), (true, 300, true)]
+    for (in_datagrams, thousands, grows) in cases {
+        let config = Config.new()
+        config.params.max_datagram_frame_size = 1_500
+        config.datagram_buffer = 1_000_000
+        let (client, server) = pair(config, config, 0)
+        let now: u64 = 0
+        exchange(mut client, mut server, mut now, 500_000, 5_000, 5_000, 0)
+        client.paths[0].rtt.smoothed = 100_000
+        client.paths[0].congestion.window = 300_000
+        if in_datagrams {
+            for _ in 0..thousands {
+                let data: Vec<u8> = Vec.new()
+                data.resize_u8(1_000, 7)
+                try { client.send_datagram(move data, false)? } catch { _ => assert false }
+            }
+        } else {
+            write_stream(mut client, thousands * 1_000)
+        }
+        let line: std.VecDeque<Flight> = std.VecDeque.new()
+        launch(mut client, now, now, true, mut line)
+        let sent = client.paths[0].congestion.in_flight
+        assert sent > 4_000 && sent < 100_000
+        arrive(mut client, mut server, now, 0, mut line)
+        launch(mut server, now, now, false, mut line)
+        arrive(mut client, mut server, now, 0, mut line)
+        assert (client.paths[0].congestion.window > 300_000) == grows
+    }
+}
+
+// RFC 9002 section 7.8: a window that the peer's flow control keeps from being used does not grow. The pacer holds each
+// new credit for a moment, which is no use of the window.
+test "the congestion window stays near the receive window" {
+    let limit: u64 = 300_000
+    let cases: [(bool, bool, bool); 5] = [
+        (false, false, true), (false, true, true), (true, false, true), (false, false, false), (false, true, false),
+    ]
+    for cubic in [false, true] {
+        for (of_stream, app_first, slow_start) in cases {
+            let config = Config.new()
+            config.congestion = if cubic { .Cubic } else { .NewReno }
+            if of_stream {
+                config.params.initial_max_stream_data_uni = limit
+            } else {
+                config.params.initial_max_data = limit
+            }
+            let (client, server) = pair(config, config, 0)
+            let now: u64 = 0
+            exchange(mut client, mut server, mut now, 500_000, 5_000, 5_000, 0)
+            if !slow_start { client.paths[0].congestion.threshold = .Some(limit) }
+            let .Some(stream) = client.streams.open(.Uni) else { assert false; return }
+            transfer(mut client, mut server, stream, mut now, Link { delay: 50_000, speed: 10 }, 4_000, app_first)
+            let window = client.paths[0].congestion.window
+            // Slow start goes on until half of the window is in use.
+            let most = if slow_start { limit * 5 / 2 } else { limit * 26 / 25 }
+            assert window > limit * 9 / 10 && window < most
         }
     }
 }
@@ -545,7 +611,7 @@ test "BBR finds the bandwidth behind a window" {
         let now: u64 = 0
         exchange(mut client, mut server, mut now, 500_000, 5_000, 5_000, 0)
         let .Some(stream) = client.streams.open(.Uni) else { assert false; return }
-        transfer(mut client, mut server, stream, mut now)
+        transfer(mut client, mut server, stream, mut now, Link { delay: 10_000, speed: 5 }, 1_000, false)
         let (state, numbers) = client.paths[0].congestion.numbers()
         assert state == "probe-bw" && numbers[3] > 4_500_000
     }
@@ -564,7 +630,7 @@ test "only the path with data is full" {
     exchange(mut client, mut server, mut now, 500_000, 5_000, 5_000, 0)
     try { client.set_path_status(1, true)? } catch { _ => assert false }
     let .Some(stream) = client.streams.open(.Uni) else { assert false; return }
-    transfer(mut client, mut server, stream, mut now)
+    transfer(mut client, mut server, stream, mut now, Link { delay: 10_000, speed: 5 }, 1_000, false)
     for (path, limited) in [(0u64, false), (1, true)] {
         let congestion = client.paths[path].congestion
         assert congestion.on_sent(1_200, now).limited == limited
