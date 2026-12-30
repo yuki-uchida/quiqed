@@ -58,7 +58,7 @@ Measured on 2026-12-30, Apple M6. In three quarters of the samples other program
 
 What is the same:
 
-- **Small requests.** Rattle and Blood handle about five times as many as Quinn or more, and s2n-quic about twice as many.
+- **Small requests.** Rattle and Blood handle four to six times as many as Quinn, and s2n-quic about twice as many.
 - **Efficiency.** Rattle and Blood need the least processor time for a large transfer.
 
 What is not:
@@ -70,6 +70,7 @@ What to keep in mind:
 
 - On the Mac, rustc builds the Rattle version, without the vectors that stable Rust does not have. With them the large transfer went from 345 to 376 MiB/s, still behind Quinn. New connections stayed the same.
 - The Mac did more work in each run, because the amount follows the time. Before the four changes, with exactly the amounts of the Windows run, Rattle / Blood came to 106% / 108% in the large transfer, 543% / 514% in small requests and 82% / 57% in new connections. The numbers move, but the picture is the same: near Quinn, far ahead, behind.
+- Windows was busier than usual in the measurements of 2026-12-30 (numbers 11 to 14 in the log). In the newest one Quinn made only 309 new connections per second, but 389 to 412 in the three before it. So the 236% and 162% of Rattle and Blood are too high. In number 11, the calmest of the four, they had 159% and 119%, with only the first of the four changes. Of the changes, only that one is clearly outside the noise there (Blood +18%). On GitHub's quieter windows-2022 all four together gave Rattle +25% and Blood +43% in new connections (these numbers are not in the log).
 - The two computers differ in more than the system. The ratios contain the processors too.
 
 So a change for speed has to be measured on both systems. The trials with other builds and amounts are not in the log.
