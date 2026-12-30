@@ -445,6 +445,48 @@ fn ack_path_0(mut client: Connection<quiqed.engine.fake_crypto.FakeCrypto>, mut 
     client.receive(now, 0, mut packet)
 }
 
+// RFC 9000 section 21.4: now and then a number stays unused.
+test "an ACK that names a number left unused ends the connection" {
+    let config = Config.new()
+    config.max_paths = 2
+    for path: u64 in 0..2u64 {
+        let (client, server) = pair(config, config, 0)
+        let now: u64 = 0
+        exchange(mut client, mut server, mut now, 200_000, 5_000, 5_000, 0)
+        try { let _ = client.open_path(now, 1)? } catch { _ => assert false }
+        exchange(mut client, mut server, mut now, 500_000, 5_000, 5_000, 0)
+        assert client.paths.len() == 2 && client.paths[path].id.to_u64() == path
+        let out: Vec<u8> = Vec.new()
+        let unused: u64 = 0
+        while unused == 0 {
+            now += 1_000
+            let next = client.paths[path].space.sent.next_pn() ?? 0
+            assert next < 1_000
+            client.paths[path].ping_due = true
+            while client.transmit(now, mut out) is .Some(route) { server.receive(now, route, mut out) }
+            // The one packet with the PING, and perhaps a number before it.
+            let used = (client.paths[path].space.sent.next_pn() ?? 0) - next
+            assert used == 1 || used == 2
+            if used == 2 {
+                unused = next
+            } else {
+                while server.transmit(now, mut out) is .Some(route) { client.receive(now, route, mut out) }
+            }
+        }
+        // All but that number, then that one too.
+        let honest: Vec<u8> = Vec.new()
+        assert quiqed.engine.encode.numbers(mut honest, 100, [0x3eu64, path, unused + 1, 0, 1, 0, 0, unused - 1])
+        let packet = from_server(mut server, honest.view_of())
+        client.receive(now, 0, mut packet)
+        assert client.state is .Connected
+        let wrong: Vec<u8> = Vec.new()
+        assert quiqed.engine.encode.numbers(mut wrong, 100, [0x3eu64, path, unused + 1, 0, 0, unused + 1])
+        packet = from_server(mut server, wrong.view_of())
+        client.receive(now, 0, mut packet)
+        assert closed_with(mut client) == .Some(0xa)
+    }
+}
+
 test "a free fast path takes over what a slow one brings later" {
     let (client, server, now) = one_slow_transfer()
     let window = client.paths[0].congestion.window

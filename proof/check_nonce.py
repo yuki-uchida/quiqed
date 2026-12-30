@@ -20,6 +20,9 @@ only 1-RTT seals of the client end are compared. The model adds the condition
 that a start needs p <= prepared (the real client is never notified of a
 pending ID above prepared, and the server has no local CID for one), and it
 does not model the u32::MAX saturation of local_max_path_id or packet numbers.
+A number that the engine leaves unused counts as sealed in the model. So the model
+seals all that the code seals and these numbers, and what is proved for the
+larger set holds for the smaller one.
 
 The driver builds two Connections (client max_paths = 4, server max_paths = 2)
 with a small network of four lossy, jittering, duplicating links.
@@ -906,7 +909,7 @@ class SetupError(Exception):
 
 
 def instrument_sources(files: dict[str, str]) -> None:
-    """Add counters for non-eliciting (ACK-only) seals and off-route responses."""
+    """Add counters for non-eliciting (ACK-only) seals and off-route responses, and the numbers left unused."""
     cs = files["connection_send.rt"]
     old = "            } else {\n                s.sent.skip();\n                s.non_eliciting = s.non_eliciting.saturating_add(1);\n            }\n"
     new = "            } else {\n                println!(\"A {}\", pn);\n                s.sent.skip();\n                s.non_eliciting = s.non_eliciting.saturating_add(1);\n            }\n"
@@ -918,6 +921,13 @@ def instrument_sources(files: dict[str, str]) -> None:
     if cs.count(old2) != 1:
         raise SetupError("instrumentation target (transmit_off_route) not found once")
     cs = cs.replace(old2, new2)
+    old3 = "            self.space_mut(id)?.sent.omit(u64::from_be_bytes(random));\n"
+    new3 = ("            let unused = self.space(id)?.sent.next_pn()?;\n" + old3 +
+            "            if self.side == Side::Client && self.space(id)?.sent.next_pn()? > unused {\n"
+            "                println!(\"O {} {}\", Self::path_id(id), unused);\n            }\n")
+    if cs.count(old3) != 1:
+        raise SetupError("instrumentation target (start_packet omit) not found once")
+    cs = cs.replace(old3, new3)
     files["connection_send.rt"] = cs
 
 
@@ -1101,6 +1111,15 @@ def parse_snapshot(line: str):
         "peer_max": pmax, "pending": set(pending), "open": open_map,
         "seals": seals,
     }
+
+
+def add_unused(seals, unused, phase: int) -> None:
+    """Put the numbers left unused among the seals, each before the packet that got the next number."""
+    for path, pn in unused:
+        after = [i for i, (_, p, n, _) in enumerate(seals) if p == path and n > pn]
+        at = after[0] if after else len(seals)
+        near = seals[at] if after else seals[-1] if seals else (phase, 0, 0, False)
+        seals.insert(at, (near[0], path, pn, near[3]))
 
 
 def explain(old: Model, snap, check_phase: bool = True):
@@ -1299,6 +1318,7 @@ def check_output(stdout: str, strict: bool = True):
     histories = 0
     ack_only = 0
     off_route = 0
+    unused: list[tuple[int, int]] = []
 
     current_run = -1
     initial: Model | None = None
@@ -1388,6 +1408,10 @@ def check_output(stdout: str, strict: bool = True):
         if line.startswith("P "):
             off_route += 1
             continue
+        if line.startswith("O "):
+            path, pn = map(int, line.split()[1:])
+            unused.append((path, pn))
+            continue
         if not line.startswith("S "):
             raise CheckError(f"unexpected driver line: {line[:80]!r}")
         snap = parse_snapshot(line)
@@ -1396,6 +1420,9 @@ def check_output(stdout: str, strict: bool = True):
             if model is not None:
                 histories += 1
             start_run(run)
+        add_unused(snap["seals"], unused, model.phase)
+        situations["number_left_unused"] += len(unused)
+        unused = []
         tag = snap["tag"]
         if tag == TAG_HANDSHAKE:
             if model.summary() != Model(INITIAL_LIMIT, PEER_INITIAL_LIMIT).summary():
@@ -1448,7 +1475,7 @@ def check_output(stdout: str, strict: bool = True):
                 "local_abandon_call", "peer_abandon_frame", "peer_abandon_abandon_event",
                 "close_on_several_paths", "ack_only_packets",
                 "path_response_other_route", "key_update_several_open_paths",
-                "run_used_four_paths")
+                "run_used_four_paths", "number_left_unused")
     if strict:
         missing = [k for k in required if situations[k] == 0]
         if missing:
@@ -1471,7 +1498,7 @@ def print_counts(events_count: Counter, situations: Counter) -> None:
                 "local_abandon_call", "peer_abandon_frame",
                 "peer_abandon_abandon_event", "close_on_several_paths",
                 "ack_only_packets", "path_response_other_route",
-                "key_update_several_open_paths", "run_used_four_paths"):
+                "key_update_several_open_paths", "run_used_four_paths", "number_left_unused"):
         print(f"  {key}: {situations[key]}")
 
 

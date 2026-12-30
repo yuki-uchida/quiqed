@@ -79,7 +79,9 @@ impl SentPackets<T> {
     pub fn new(packet_threshold: u64) -> Self;
     pub fn next_pn(&self) -> Option<u64>;
     pub fn record(&mut self, packet: Sent<T>);
-    pub fn ack(&mut self, ranges: &RangeSet) -> Result<Vec<Sent<T>>, Unsent>;
+    pub fn omit_due(&self) -> bool;
+    pub fn omit(&mut self, random: u64);            // leaves the next number unused and chooses another one
+    pub fn ack(&mut self, ranges: &RangeSet) -> Result<Vec<Sent<T>>, Unsent>; // an ACK of a number left unused is refused
     pub fn detect_lost(&mut self, now: u64, rtt: &Rtt) -> Vec<Sent<T>>;
     pub fn loss_time(&self) -> Option<u64>;
     pub fn take_all(&mut self) -> Vec<Sent<T>>;
@@ -244,6 +246,7 @@ These are the rules where RFC 9001 and 9002 leave the choice to the implementati
 - When the Initial or Handshake space has no packet that waits for an answer, one packet may go even if the congestion window is full. If the first answers of the server are lost one after another, the window fills with packets that the peer cannot read, and the one that is needed could not be sent.
 - Packets that fail to decrypt are counted over the whole connection. After more than 2 to the power of 36 of them it closes with `AEAD_LIMIT_REACHED`. The lowest limit among the ciphers of TLS 1.3 is used for every cipher.
 - A packet with padding but nothing that asks for an ACK, such as an answer to a `PATH_CHALLENGE`, does not count as in flight. RFC 9002 2 counts it. The peer need not acknowledge it, so it would later count as lost and shrink the window although nothing was lost.
+- Now and then a packet number of a path stays unused, and an ACK that contains one closes the connection with `PROTOCOL_VIOLATION` (RFC 9000 21.4). A random number from TLS chooses the next one. The distance is on average as many packets as are in flight, and at least 64, so that a flight has about one and the ACK that a peer sends at once when it sees a gap stays rare. The last 16 are remembered. If all 16 lie among packets that are still tracked, no other is left out until some are settled, so none is forgotten while an ACK of it could still count for something. Loss detection does not count them as packets. There is no upper limit for the congestion window: a limit would also slow down honest peers on fast, long networks.
 - After a key update, the previous keys are kept until the next update. RFC 9001 recommends dropping them after about 3 PTOs. A packet is accepted with the new keys only if its number is higher than any seen so far. If a packet with the previous keys has a number above one that already had the current keys, the connection closes with `KEY_UPDATE_ERROR` (RFC 9001 6.4).
 - The next update may start once an ACK for a packet sent with the current keys has arrived on any one path. The ACK of a path that is being closed counts too, that of a path whose record is gone does not. The specification recommends waiting 3 times the largest PTO after that ACK (Multipath extension 2.5, SHOULD). There is no wait because an update comes by default about every 8.4 million packets, and 3 PTOs pass in that time. With a small `key_update_after`, old packets of a slow path may be dropped unopened. They count as lost and are sent again.
 
