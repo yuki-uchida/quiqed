@@ -255,7 +255,7 @@ impl Net {
     }
 
     // Keeps flights sorted by arrival time, latest first, so the next due is at the end.
-    pub fn push_flight_sorted(&mut self, flight: Flight) {
+    fn push_flight_sorted(&mut self, flight: Flight) {
         let mut lo = 0usize;
         let mut hi = self.flights.len();
         while lo < hi {
@@ -269,7 +269,7 @@ impl Net {
         self.flights.insert(lo, flight);
     }
 
-    pub fn emit_linked(&mut self, now: u64, from_server: bool, route: u32, data: &[u8]) {
+    fn emit_linked(&mut self, now: u64, from_server: bool, route: u32, data: &[u8]) {
         let mut wire_route = route;
         if !from_server {
             if let Some((when, old, new)) = self.remap_at {
@@ -283,24 +283,9 @@ impl Net {
             None => return,
         };
         self.sent_count += 1;
-        let mut drop = false;
-        if !from_server && self.block_client && self.sent_count > 1 {
-            drop = true;
-        }
-        if !from_server && self.block_all {
-            drop = true;
-        }
-        if from_server && self.block_all {
-            drop = true;
-        }
-        let dir_ok = if from_server {
-            link.to_client
-        } else {
-            link.to_server
-        };
-        if !dir_ok {
-            drop = true;
-        }
+        let dir_ok = if from_server { link.to_client } else { link.to_server };
+        let mut drop = self.block_all || !dir_ok
+            || (!from_server && self.block_client && self.sent_count > 1);
         if !drop && link.loss > 0 && self.rng.range(1000) < link.loss {
             drop = true;
         }
@@ -343,70 +328,7 @@ impl Net {
             0
         };
         let at = depart.saturating_add(link.delay).saturating_add(extra);
-        let to_server = !from_server;
-        if self.inject_permille > 0 {
-            self.captured.push(data.to_vec());
-            if self.captured.len() > 12 {
-                self.captured.remove(0);
-            }
-        }
-        self.push_flight_sorted(Flight {
-            at,
-            to_server,
-            route: wire_route,
-            data: data.to_vec(),
-        });
-        if link.dup > 0 && self.rng.range(1000) < link.dup {
-            let late = 1 + self.rng.range(20_000);
-            self.push_flight_sorted(Flight {
-                at: at.saturating_add(late),
-                to_server,
-                route: wire_route,
-                data: data.to_vec(),
-            });
-        }
-        if self.inject_permille > 0
-            && !self.captured.is_empty()
-            && self.rng.range(1000) < self.inject_permille
-        {
-            let pick = self.rng.range(self.captured.len() as u64) as usize;
-            let mut bad = self.captured[pick].clone();
-            let to_bad_server = self.rng.range(2) == 0;
-            let kind = self.rng.range(3);
-            if bad.is_empty() {
-                bad.push(self.rng.next() as u8);
-            }
-            match kind {
-                0 => {
-                    let flips = 1 + self.rng.range(4);
-                    for _ in 0..flips {
-                        let pos = self.rng.range(bad.len() as u64) as usize;
-                        let bit = self.rng.range(8);
-                        bad[pos] ^= 1u8 << bit;
-                    }
-                }
-                1 => {
-                    let keep = self.rng.range(bad.len() as u64 + 1) as usize;
-                    bad.truncate(keep);
-                }
-                _ => {
-                    let len = 1 + self.rng.range(1200) as usize;
-                    bad = vec![0u8; len];
-                    for i in 0..len {
-                        bad[i] = (self.rng.next() & 0xff) as u8;
-                    }
-                }
-            }
-            let late = 1 + self.rng.range(30_000);
-            let bad_route = if to_bad_server { wire_route } else { 0 };
-            self.injected += 1;
-            self.push_flight_sorted(Flight {
-                at: at.saturating_add(late),
-                to_server: to_bad_server,
-                route: bad_route,
-                data: bad,
-            });
-        }
+        self.schedule(at, !from_server, wire_route, wire_route, data, link.dup);
     }
 
     pub fn emit(&mut self, now: u64, from_server: bool, route: u32, data: &[u8], serial: u64) {
@@ -449,31 +371,25 @@ impl Net {
             0
         };
         let at = base.saturating_add(extra);
-        let to_server = !from_server;
-        let recv_route = if to_server { self.client_route } else { 0 };
+        let recv_route = if from_server { 0 } else { self.client_route };
+        self.schedule(at, !from_server, recv_route, self.client_route, data, self.dup);
+    }
+
+    // A corrupted copy can travel in either direction, regardless of the original.
+    fn schedule(&mut self, at: u64, to_server: bool, route: u32, client_route: u32, data: &[u8], dup: u64) {
+        self.inject(at, to_server, route, data.to_vec());
+        if dup > 0 && self.rng.range(1000) < dup {
+            let late = 1 + self.rng.range(20_000);
+            self.inject(at.saturating_add(late), to_server, route, data.to_vec());
+        }
+        if self.inject_permille == 0 {
+            return;
+        }
         self.captured.push(data.to_vec());
         if self.captured.len() > 12 {
             self.captured.remove(0);
         }
-        self.flights.push(Flight {
-            at,
-            to_server,
-            route: recv_route,
-            data: data.to_vec(),
-        });
-        if self.dup > 0 && self.rng.range(1000) < self.dup {
-            let late = 1 + self.rng.range(20_000);
-            self.flights.push(Flight {
-                at: at.saturating_add(late),
-                to_server,
-                route: recv_route,
-                data: data.to_vec(),
-            });
-        }
-        if self.inject_permille > 0
-            && !self.captured.is_empty()
-            && self.rng.range(1000) < self.inject_permille
-        {
+        if self.rng.range(1000) < self.inject_permille {
             let pick = self.rng.range(self.captured.len() as u64) as usize;
             let mut bad = self.captured[pick].clone();
             let to_bad_server = self.rng.range(2) == 0;
@@ -503,18 +419,13 @@ impl Net {
                 }
             }
             let late = 1 + self.rng.range(30_000);
-            let bad_route = if to_bad_server { self.client_route } else { 0 };
+            let bad_route = if to_bad_server { client_route } else { 0 };
             self.injected += 1;
-            self.flights.push(Flight {
-                at: at.saturating_add(late),
-                to_server: to_bad_server,
-                route: bad_route,
-                data: bad,
-            });
+            self.inject(at.saturating_add(late), to_bad_server, bad_route, bad);
         }
     }
 
-    pub fn inject(&mut self, at: u64, to_server: bool, route: u32, data: Vec<u8>) {
+    fn inject(&mut self, at: u64, to_server: bool, route: u32, data: Vec<u8>) {
         let flight = Flight {
             at,
             to_server,
