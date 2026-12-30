@@ -58,7 +58,7 @@ python bench/bench.py check                    # グラフと表が記録と合�
 
 同じところ。
 
-- **小さな要求。** RattleとBloodの版はQuinnの4倍から6倍、s2n-quicはおよそ2倍。
+- **小さな要求。** RattleとBloodの版はQuinnの4倍から6.5倍、s2n-quicはおよそ2倍。
 - **軽さ。** 大きな転送に使うCPU時間は、RattleとBloodの版がいちばん少ない。
 
 違うところ。
