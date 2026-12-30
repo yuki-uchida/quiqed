@@ -15,6 +15,7 @@ cids.rt          接続IDの発行と交換（経路ごと）
 streams.rt       ストリームの集合、ID、フロー制御
 buffers.rt       送信データの保持と再送、受信データの並べ替え
 recovery.rt      RTT、損失検出、輻輳制御
+recovery/        輻輳制御のアルゴリズム、配送レート
 mtu.rt           経路が運べるデータグラムの大きさの探索
 params.rt        トランスポートパラメーター
 path_frames.rt   MPQUIC（RFC 10069）のフレーム

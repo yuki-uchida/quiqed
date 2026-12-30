@@ -15,6 +15,7 @@ cids.rt          issuing and replacing connection IDs (per path)
 streams.rt       the set of streams, their IDs, flow control
 buffers.rt       keeping and resending sent data, reordering received data
 recovery.rt      RTT, loss detection, congestion control
+recovery/        The algorithms of the congestion control, delivery rate
 mtu.rt           the search for the size of datagrams that a path carries
 params.rt        transport parameters
 path_frames.rt   the frames of MPQUIC (RFC 10069)
