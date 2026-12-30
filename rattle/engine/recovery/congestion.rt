@@ -2,6 +2,7 @@
 // Congestion control of one path: how many bytes may be in flight. What every algorithm needs is here, what it
 // does with that is its own (docs/design.md). Times are microseconds.
 use super::bbr1::Bbr1;
+use super::cubic::Cubic;
 use super::rate::{Rate, Stamp};
 use super::{Rtt, Sent};
 
@@ -11,16 +12,19 @@ const INITIAL_WINDOW_FLOOR: u64 = 14_720;
 pub enum Algorithm {
     // RFC 9002 section 7.
     NewReno,
+    // RFC 9438.
+    Cubic,
     // draft-cardwell-iccrg-bbr-congestion-control-00.
     Bbr1,
 }
 
 impl Algorithm {
-    pub const ALL: &'static [Algorithm] = &[Algorithm::NewReno, Algorithm::Bbr1];
+    pub const ALL: &'static [Algorithm] = &[Algorithm::NewReno, Algorithm::Cubic, Algorithm::Bbr1];
 
     pub fn name(&self) -> &'static str {
         match self {
             Algorithm::NewReno => "newreno",
+            Algorithm::Cubic => "cubic",
             Algorithm::Bbr1 => "bbr1",
         }
     }
@@ -35,6 +39,7 @@ impl Algorithm {
 enum Control {
     // Bytes acknowledged that have not yet widened the window.
     NewReno { credit: u64 },
+    Cubic(Cubic),
     Bbr1(Bbr1),
 }
 
@@ -65,6 +70,7 @@ impl Congestion {
             rate: Rate::new(),
             control: match algorithm {
                 Algorithm::NewReno => Control::NewReno { credit: 0 },
+                Algorithm::Cubic => Control::Cubic(Cubic::new()),
                 Algorithm::Bbr1 => Control::Bbr1(Bbr1::new(mtu)),
             },
         }
@@ -73,6 +79,11 @@ impl Congestion {
     // Returns what the packet has to keep until it is acknowledged or lost.
     pub fn on_sent(&mut self, bytes: u64, now: u64) -> Stamp {
         let stamp = self.rate.on_sent(bytes, now, self.in_flight);
+        if self.in_flight == 0 {
+            if let Control::Cubic(cubic) = &mut self.control {
+                cubic.wake(now);
+            }
+        }
         if let Control::Bbr1(bbr) = &mut self.control {
             bbr.on_sent(bytes, self.in_flight, stamp.limited);
         }
@@ -96,7 +107,6 @@ impl Congestion {
             return;
         }
         match &mut self.control {
-            Control::Bbr1(_) => {}
             Control::NewReno { credit } => {
                 *credit = credit.saturating_add(packet.bytes);
                 if *credit >= self.window {
@@ -104,19 +114,25 @@ impl Congestion {
                     self.window = self.window.saturating_add(self.mtu);
                 }
             }
+            Control::Cubic(cubic) => cubic.on_acked(packet.bytes),
+            Control::Bbr1(_) => {}
         }
     }
 
     // After `on_acked` for all packets of an ACK.
     pub fn on_ack(&mut self, now: u64, rtt: &Rtt) {
-        // Peers repeat what they have already acknowledged.
+        // An ACK that repeats what others said before says nothing about the path or the application.
         let Some(newest) = self.rate.newest else { return };
         let sample = self.rate.sample(now, rtt.min);
         if let Some(sample) = sample {
             self.delivery_rate = sample.rate();
         }
-        if let Control::Bbr1(bbr) = &mut self.control {
-            self.window = bbr.on_ack(now, rtt, newest, sample, &mut self.rate, self.window, self.in_flight, self.mtu);
+        match &mut self.control {
+            Control::NewReno { .. } => {}
+            Control::Cubic(cubic) => self.window = cubic.on_ack(now, rtt.smoothed, self.window, self.mtu),
+            Control::Bbr1(bbr) => {
+                self.window = bbr.on_ack(now, rtt, newest, sample, &mut self.rate, self.window, self.in_flight, self.mtu);
+            }
         }
     }
 
@@ -138,6 +154,7 @@ impl Congestion {
                 *credit = 0;
                 self.window / 2
             }
+            Control::Cubic(cubic) => cubic.on_congestion(self.window),
             Control::Bbr1(bbr) => bbr.on_congestion(now, self.window, self.in_flight, self.mtu),
         };
         self.threshold = Some(reduced);
@@ -147,12 +164,13 @@ impl Congestion {
     }
 
     // Keeps the threshold of the preceding congestion event, so slow start
-    // ends at half of the window that failed.
+    // ends well below the window that failed.
     pub fn on_persistent(&mut self) {
         self.window = least_window(self.mtu);
         self.recovery_start = None;
         match &mut self.control {
             Control::NewReno { credit } => *credit = 0,
+            Control::Cubic(cubic) => cubic.on_persistent(),
             Control::Bbr1(bbr) => bbr.on_persistent(),
         }
     }
@@ -173,7 +191,7 @@ impl Congestion {
     // The window that the pacer spreads over a round trip. It sends 5/4 of it.
     pub fn pace(&self, rtt: u64) -> u64 {
         match &self.control {
-            Control::NewReno { .. } => self.window,
+            Control::NewReno { .. } | Control::Cubic(_) => self.window,
             Control::Bbr1(bbr) => (bbr.pacing_rate.saturating_mul(rtt).saturating_mul(4) / 5_000_000).max(1),
         }
     }
@@ -181,7 +199,7 @@ impl Congestion {
     // What the algorithm keeps for itself, for the traces.
     pub fn numbers(&self) -> (&'static str, Vec<u64>) {
         match &self.control {
-            Control::NewReno { .. } => ("", Vec::new()),
+            Control::NewReno { .. } | Control::Cubic(_) => ("", Vec::new()),
             Control::Bbr1(bbr) => bbr.numbers(),
         }
     }

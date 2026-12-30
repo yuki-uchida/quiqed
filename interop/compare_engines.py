@@ -177,9 +177,19 @@ MISTAKES = [
      "        ids.unsent.push_back(ids.before[0].sequence)\n", ""),
     ("early streams counted one too many", "engine/connection.blood",
      "(id >> 2) < c.early_streams", "(id >> 2) <= c.early_streams"),
+    ("CUBIC reduces by half", "engine/cubic.blood", "window.saturating_mul(7) / 10", "window / 2"),
+    ("CUBIC makes no room for others", "engine/cubic.blood", "window.saturating_mul(17) / 20", "window"),
+    ("CUBIC never grows as fast as Reno", "engine/cubic.blood", "{ FRIENDLY } else { RENO }", "{ FRIENDLY } else { FRIENDLY }"),
+    ("CUBIC counts silent time", "engine/congestion.blood", "        cubic.wake(now)\n", ""),
+    ("CUBIC counts time with little to send", "engine/cubic.blood", "        c.wake(now)\n", ""),
+    ("CUBIC stands still at a repeated ACK", "engine/congestion.blood", "cc.rate.newest else { return }",
+     "cc.rate.newest else { if cc.control is .Cubic(old) { let cubic = old; cc.window = cubic.on_ack(now, rtt.smoothed, cc.window, cc.mtu); cc.control = .Cubic(cubic) }; return }"),
+    ("CUBIC keeps its plateau after persistent congestion", "engine/cubic.blood", "    c.plateau = 0\n", ""),
+    ("CUBIC grows as fast as slow start", "engine/cubic.blood",
+     "std.num.min(target.saturating_sub(window), window / 2)", "target.saturating_sub(window)"),
     ("BBRv1 keeps every bandwidth", "engine/bbr1.blood", "        b.rates[(b.round - back) % BANDWIDTH_ROUNDS] = 0\n", "        let _ = back\n"),
     ("BBRv1 takes the pauses of the application for a slow path", "engine/bbr1.blood",
-     "if rate < b.bandwidth && sample.stamp.limited {", "if false {"),
+     "if rate < b.bandwidth && limited {", "if false {"),
     ("BBRv1 starts the cycle anywhere", "engine/bbr1.blood", "now % 7", "now % 8"),
     ("BBRv1 pauses and measures the round trip all the same", "engine/bbr1.blood", "        b.idle_restart = true\n", ""),
     ("BBRv1 does not hold back after a loss", "engine/bbr1.blood", "    b.recovery = .Conserve\n", ""),
@@ -283,7 +293,7 @@ def validate_bbr1(lines):
     link = [line for line in lines if line.startswith("recovery bottleneck ")]
     states = {found.groups() for line in link if (found := re.search(r"control=(startup|drain|probe-bw|probe-rtt),(\d)", line))}
     missing = {(state, recovers) for state in ("startup", "drain", "probe-bw", "probe-rtt") for recovers in "01"} - states
-    if missing or not any(" persistent " in line for line in link):
+    if missing or not any(" persistent " in line and " control=" in line for line in link):
         raise AssertionError(f"BBRv1 was never in {sorted(missing)}, or met no persistent congestion")
 
 

@@ -76,7 +76,7 @@ impl RecvBuffer {
 
 // recovery.rt
 impl Rtt { new(initial), update(latest, ack_delay), restart(latest, ack_delay), pto(max_ack_delay) -> u64 }
-pub enum Algorithm { NewReno }  // ALL, name(), from_name(name)
+pub enum Algorithm { NewReno, Cubic }  // ALL, name(), from_name(name)
 impl Congestion { new(algorithm, mtu), resize(mtu), on_sent(bytes, now) -> Stamp, on_acked, on_ack(now, rtt), on_lost, on_congestion(sent_at, now), on_persistent, forget, idle, slow_start() -> bool, available() -> u64 }
 impl Pacer { new(mtu), resize(mtu), on_sent, credit(now, window, rtt) -> u64, ready_at(window, rtt) -> u64 }
 pub struct Sent<T> { pub pn: u64, pub time: u64, pub bytes: u64, pub eliciting: bool, pub stamp: Stamp, pub payload: T }
@@ -270,6 +270,7 @@ These are the rules where RFC 9001 and 9002 leave the choice to the implementati
 | Name | Specification | How it works |
 |---|---|---|
 | `newreno` (default) | RFC 9002 section 7 | Halves the window after a loss, then widens it by one datagram per round trip |
+| `cubic` | RFC 9438 | Reduces the window to 7/10 after a loss, returns along a cubic curve of time to where it was, stays near it and then looks for more. On short paths it is as fast as Reno |
 | `bbr1` | [draft-cardwell-iccrg-bbr-congestion-control-00](https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control-00) | Sends at the rate that the path was seen to deliver, and keeps at most about twice as much in flight as fills it. A loss alone does not make it slower |
 
 `Congestion` keeps what all algorithms need: the bytes in flight, the recovery period, the smallest window of 2 datagrams and the search for the first threshold (slow start). What an algorithm does with that is in its `Control`. The engine tells it of:
@@ -286,12 +287,22 @@ The pacer sends 5/4 of the window per round trip. An algorithm with a rate of it
 
 The stamps give the delivery rate of each path (draft-ietf-ccwg-bbr-07 section 4.1), which `PathStats::delivery_rate` shows: the bytes that arrived, over the time that sending or acknowledging them took, whichever is longer. A measurement shorter than the lowest RTT is dropped.
 
+What CUBIC does where RFC 9438 leaves a choice or needs one in integers:
+
+- The curve counts in microseconds and bytes. The time K to its plateau is found by halving an interval over the curve itself, once after each loss, so K and the curve never disagree. After 260 seconds the curve ends, 7 million datagrams above its plateau.
+- The window follows once per ACK, not once per packet, and an ACK that shows a loss does not widen it. It never shrinks because the estimate for Reno is below it.
+- Time counts only up to an ACK that finds the window in use, and not while nothing is in flight (section 5.8). For the same reason the reduction starts from the window and not from the bytes in flight (section 4.6).
+- Fast convergence is always on, because an endpoint cannot know whether it is alone on the path (section 4.7).
+- After persistent congestion the threshold of the last loss stays. The curve then starts at its plateau (section 4.8).
+- Left out: HyStart++ (RFC 9406), which section 4.10 recommends, so slow start ends only with a loss, as with NewReno. It would have to follow the rounds and the lowest RTT of each, and all algorithms could use it. Also left out are restoring the window after a loss that was none (section 4.9, optional) and ECN, which quiqed does not have.
+
 ### BBR version 1
 
 The module `bbr1` follows the draft with all four states. These are the rules where the draft leaves the choice, does not fit QUIC, or is not followed.
 
 - The delivery rate comes from the newer draft-ietf-ccwg-bbr-07 (section 4.1), as for all algorithms.
 - The bandwidth is the highest rate of the last 10 rounds, kept exactly with one number for each round. The gains are in thousandths. For 2/ln 2, 2.886 is used, rounded up so that the rate still doubles in each round.
+- A rate marked as limited counts all the same if more was in flight than the path holds, by the bandwidth and the lowest round trip known. A round counts for the end of Startup if one of its packets does, while the draft asks only the one that ends it. On many paths the receive window of the peer, 1 MiB by default, ends each round with a pause. Without this rule BBR would stay in Startup there and go on losing packets. When the path holds far more than that window, BBR takes what the window lets through for the bandwidth. In simulations this cost up to 7% of the speed.
 - The phase in which ProbeBW begins comes from the time in microseconds, not from a random number. So both versions choose alike.
 - A recovery begins with the first loss and ends when a packet arrives that was sent after it. QUIC sends lost data in new packets, so there is no moment at which all is repaired. During the first round trip only as much is sent as arrives. If something sent since then is lost as well, the window grows again by what arrives, less what is lost.
 - Persistent congestion takes the place of the retransmission timeout. The window falls to 2 datagrams, the smallest of RFC 9002, where the draft says 1. It then grows by what arrives, and the window from before does not come back at once. What arrived with the ACK that tells of the loss does not count. As soon as something more arrives it has 4 datagrams, the smallest window outside a recovery. The bandwidth stays known. The lowest round trip is measured anew, because the route may have changed.
