@@ -401,13 +401,15 @@ fn test_recovery() {
     assert!(cc.window == 5 * MTU);
 }
 
-// One probe arrives over a longer way after everything else was lost, first in Startup and then in ProbeBW.
+// One probe arrives over a longer way after everything else was lost. That also ends ProbeRTT, but does
+// not bring back the window from before.
 fn test_persistent() {
-    for (time, state) in [(120_000, "startup"), (2_000_000, "probe-bw")] {
+    for (state, time) in [("startup", 120_000), ("probe-bw", 1_000_000), ("probe-rtt", 150_000)] {
         let mut p = bbr(5_000_000, 40_000, 1_000_000);
+        p.run_to(state, 12_000_000);
         assert!(p.run(time).state == state);
         let (mut cc, rtt, sent, now) = (p.cc, p.rtt, p.now, p.now + 2_000_000);
-        assert!(cc.in_flight > 20 * MTU);
+        assert!(cc.in_flight >= 4 * MTU);
         let stamp = cc.on_sent(MTU, now - 150_000);
         cc.on_acked(&packet(now - 150_000, stamp), true);
         while cc.in_flight > 0 {
@@ -416,9 +418,10 @@ fn test_persistent() {
         }
         cc.on_persistent();
         cc.on_ack(now, &rtt);
-        assert!(cc.window == 2 * MTU && seen(&cc).min_rtt == 150_000);
+        assert!(cc.window == 2 * MTU && seen(&cc).min_rtt == 150_000 && seen(&cc).state != "probe-rtt");
         // The next one opens it.
         let stamp = cc.on_sent(MTU, now + 1);
+        assert!(cc.window == 2 * MTU);
         cc.on_acked(&packet(now + 1, stamp), true);
         cc.on_ack(now + 150_001, &rtt);
         assert!(cc.window == 4 * MTU);

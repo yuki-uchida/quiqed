@@ -385,15 +385,17 @@ test "in a recovery only what arrives lets more go, and after it the window is b
     assert cc.window == 5 * MTU
 }
 
+// That also ends ProbeRTT, but does not bring back the window from before.
 test "a probe that arrives over a longer way after everything else was lost does not open the window, the next one does" {
-    for (time, state) in [(120_000u64, "startup"), (2_000_000, "probe-bw")] {
+    for (state, time) in [("startup", 120_000u64), ("probe-bw", 1_000_000), ("probe-rtt", 150_000)] {
         let p = bbr(5_000_000, 40_000, 1_000_000)
+        let _ = p.run_to(state, 12_000_000)
         assert p.run(time).state == state
         let cc = p.cc
         let rtt = p.rtt
         let sent = p.now
         let now = p.now + 2_000_000
-        assert cc.in_flight > 20 * MTU
+        assert cc.in_flight >= 4 * MTU
         let stamp = cc.on_sent(MTU, now - 150_000)
         cc.on_acked(packet(now - 150_000, stamp), true)
         while cc.in_flight > 0 {
@@ -402,9 +404,10 @@ test "a probe that arrives over a longer way after everything else was lost does
         }
         cc.on_persistent()
         cc.on_ack(now, rtt)
-        assert cc.window == 2 * MTU && seen(cc).min_rtt == 150_000
+        assert cc.window == 2 * MTU && seen(cc).min_rtt == 150_000 && seen(cc).state != "probe-rtt"
         // The next one opens it.
         let stamp = cc.on_sent(MTU, now + 1)
+        assert cc.window == 2 * MTU
         cc.on_acked(packet(now + 1, stamp), true)
         cc.on_ack(now + 150_001, rtt)
         assert cc.window == 4 * MTU
