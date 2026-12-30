@@ -290,7 +290,7 @@ To add an algorithm, extend `Algorithm` and `Control` in both languages. The com
 
 SCReAM is for real-time traffic such as video in datagrams, where the delay counts more than the last bit of the rate. Only the network congestion control of the draft is here. The control of the media rate belongs to the encoder of the application. It can aim for `window * 1_000_000 / rtt * 5 / 6` bytes per second, with `window` and `rtt` from `PathStats`: that is the target of the draft (section 4.4) without the corrections for the queue and the frame sizes of the encoder. The headers of the packets are part of it.
 
-QUIC reports no arrival times, so the queue delay is the RTT less the lowest RTT. That has its price:
+QUIC reports no arrival times, so the queue delay is the RTT less the lowest RTT. Every ACK for something new counts, with the time since its newest packet was sent. The RTT of RFC 9002 5.1 would be missing for many ACKs when data goes both ways, because the newest number that they name had only an ACK in it. That has its price:
 
 - A queue on the way back counts too, and so does the time by which the peer delays its ACKs (25 ms at most by default). The first can slow the sender down although the way there is free. The second alone stays below the 30 ms from which the window shrinks, but adds to a queue.
 - A longer route looks like a queue. The window shrinks, down to the smallest if the route is much more than 30 ms longer, until the lowest RTT is measured anew.
