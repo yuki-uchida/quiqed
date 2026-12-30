@@ -387,6 +387,7 @@ What follows from the rules of the drafts:
 - Only in Startup and during a search does BBR wait until more than 2% are lost. At other times a single lost packet lowers the rate and the window for a while, to what arrived in that round and by at most 30%. The next search lifts that again.
 - On a path that holds fewer than 50 datagrams, one lost packet is already more than 2%, so random losses slow BBR down more there.
 - On a very short path, version 2 can stay in its search until the next time that it looks for a lower round trip, up to 5 seconds. The search ends only with more than 6 datagrams in flight, the smallest window and 2 more, and the window there is hardly larger.
+- Version 2 has no time limit for Drain. When the route has become longer, it sends at about 40 to 45% of the link there until it measures the round trip anew. That took 0.9 to 2.4 seconds in simulations, and 0.4 seconds with version 3.
 - Low rates do not count while the application limits what is sent. An application that sends more in DATAGRAM frames than the path carries, but less than the path once carried, therefore keeps losing much of it: BBR goes on believing the old rate.
 
 ## Cryptography
