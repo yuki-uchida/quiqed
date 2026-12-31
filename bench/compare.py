@@ -34,8 +34,8 @@ E|ecn|missing|Datagrams carry ECN marks and ACKs report them.|datagramにECNの�
 A|amplificationlimit|partial|A server with a long chain of certificates sends at most 3 times what it got.|長い証明書チェーンを持つサーバーが、受け取った量の3倍を超えて送らない。|A check of the engine; no long chain over UDP.|エンジンの検査はある。長いチェーンをUDPで送る試験はない。
 L1|handshakeloss|partial|50 connections while 30% of the datagrams are lost.|30%の損失の下で50回接続する。|The simulation loses up to 30%; over UDP only 3%.|30%までの損失はシミュレーションだけ。UDPでは3%。
 L2|transferloss|tested|A transfer while 2% are lost.|2%の損失の下での転送。|A transfer with 3% lost.|3%の損失の下での転送。
-C1|handshakecorruption|partial|50 connections while 30% of the datagrams arrive with flipped bits.|30%のdatagramのビットが壊れる中で50回接続する。|No test flips bits. Packet protection has to refuse such packets.|ビットを壊す試験はない。壊れたパケットはパケット保護で捨てられるはず。
-C2|transfercorruption|partial|A transfer while 2% arrive with flipped bits.|2%のdatagramが壊れる中での転送。|No test flips bits.|ビットを壊す試験はない。
+C1|handshakecorruption|partial|50 connections while 30% of the datagrams arrive with flipped bits.|30%のdatagramのビットが壊れる中で50回接続する。|A check on a simulated network flips bits in captured datagrams; none damages 30% of them on the way, or over UDP.|模擬ネットワークの検査で、取り込んだdatagramのビットを壊して送る。通信中の30%を壊す試験や、UDPでの試験はない。
+C2|transfercorruption|partial|A transfer while 2% arrive with flipped bits.|2%のdatagramが壊れる中での転送。|A check on a simulated network flips bits in captured datagrams; none damages 2% of them on the way, or over UDP.|模擬ネットワークの検査で、取り込んだdatagramのビットを壊して送る。通信中の2%を壊す試験や、UDPでの試験はない。
 6|ipv6|partial|A transfer over IPv6 only.|IPv6のみでの転送。|The library takes IPv6 addresses, but no transfer is tested over IPv6, and the test program's client binds 127.0.0.1.|ライブラリはIPv6のアドレスを扱えるが、IPv6での転送は未試験。試験用クライアントは127.0.0.1に固定。
 V2|v2|missing|The server chooses QUIC version 2 by compatible version negotiation.|互換バージョンネゴシエーションでQUIC v2を選ぶ。|quiqed speaks version 1 only.|quiqedはv1のみ。
 BP|rebind-port|partial|The client's port changes every few seconds; the server checks the new path.|クライアントのポートが数秒ごとに変わり、サーバーが経路を検証する。|The simulation changes addresses; no test over UDP.|アドレス変化はシミュレーションで試す。UDPの試験はない。
@@ -55,7 +55,7 @@ TEXT = {"": {
     "matrix": "All features", "only_gaps": "Show only what quiqed lacks or has in part", "feature": "Feature", "specification": "Specification",
     "y": "has it", "p": "in part", "t": "left to the TLS library or another library (not checked there)", "n": "not found in its source", "q_n": "quiqed lacks it",
     "method": "A mark links to one line of source that shows the feature. It does not say how complete or how well tested it is, and “not found” can be wrong where a library uses another name. "
-              "The list is not all there is to QUIC. Sources:",
+              "The list is not all there is to QUIC: some smaller gaps are only in the README, such as replacing one's own connection IDs, raising the limit of paths, changing windows during a connection and sending handshake data again early. Sources:",
     "interop_lead": 'The <a href="{runner}">QUIC interop runner</a> lets implementations talk to each other on a simulated network. These are its {count} test cases, where quiqed stands in each, and how {servers} servers did in the public run of {run}.',
     "cases": "test cases", "have": "quiqed has the feature", "close": "of those, with a close test here", "blocked": "need a feature that is missing", "ran": "run in the runner",
     "warning": "quiqed has not run in the runner yet. Nothing on this page says that it passes a case.",
@@ -81,7 +81,7 @@ TEXT = {"": {
     "matrix": "すべての機能", "only_gaps": "quiqedにない・一部だけの機能に絞る", "feature": "機能", "specification": "仕様",
     "y": "ある", "p": "一部だけ", "t": "TLSライブラリや別のライブラリ任せ(そちらは未確認)", "n": "ソースに見つからない", "q_n": "quiqedにない",
     "method": "印のリンク先は、その機能を示すソースの1行。どこまで完全か、どれだけ試験されているかは分からない。別の名前で実装されていると「見つからない」は誤りうる。"
-              "QUICの機能のすべてを並べたものでもない。調べたソース:",
+              "QUICの機能のすべてを並べたものでもない。細かい不足の一部はREADMEだけに書いてある(自分のconnection IDの入れ替え、経路の上限の引き上げ、接続中のウィンドウ変更、ハンドシェイクの早期再送など)。調べたソース:",
     "interop_lead": '<a href="{runner}">QUIC interop runner</a>は、模擬ネットワーク上で実装どうしを通信させる。その{count}個のテストケースと、quiqedの状況、そして{run}の公開結果で{servers}個のサーバー実装がどうだったかを示す。',
     "cases": "テストケース", "have": "quiqedに機能がある", "close": "うち、近い試験がある", "blocked": "機能が足りず通らない", "ran": "runnerで実行済み",
     "warning": "quiqedはまだrunnerで実行していない。このページは、どのケースも「通る」とは言っていない。",
