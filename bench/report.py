@@ -1,6 +1,6 @@
 """Makes the performance report, https://yuki-uchida.github.io/quiqed/, and keeps what CI measured.
 
-python bench/report.py build FOLDER [--offline]    writes index.html and index.ja.html
+python bench/report.py build FOLDER [--offline]    writes index.html and index.ja.html, and the pages of bench/compare.py
 python bench/report.py record FOLDER    adds bench.json and congestion.json of a run, or the one that is there, to the history
 python bench/report.py due    says whether something that decides the numbers of bench/congestion.py changed since the last ones
 
@@ -20,6 +20,7 @@ from pathlib import Path
 from statistics import median
 
 import chart
+import compare
 from chart import ENGLISH, JAPANESE, NAMES, OWN, PANELS, Point
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -511,7 +512,8 @@ def page(words, entries, made):
         f'<!doctype html>\n<html lang="{text["language"]}">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">',
         f"<title>{text['title']}</title>\n<style>{STYLE}</style>\n</head>\n<body>\n<h1>{text['title']}</h1>\n<p>{text['lead']}</p>",
         f'<p class="note">{text["made"].format(when=made["when"], commit=commit(made["commit"], made["changed"], words), run=by)}</p>',
-        "<nav>", *(f'<a href="#{name}">{text[name]}</a>' for name in sections), text["other"], "</nav>",
+        "<nav>", *(f'<a href="#{name}">{text[name]}</a>' for name in sections),
+        *(f'<a href="{name}{words.mark}.html">{compare.TEXT[words.mark][name]}</a>' for name in ("features", "interop")), text["other"], "</nav>",
         *(line for name, inside in sections.items() for line in [f'<section id="{name}">\n<h2>{text[name]}</h2>', *inside, "</section>"]),
         "</body>\n</html>\n"])
 
@@ -521,7 +523,8 @@ def build(folder, entries, made=None):
                     "changed": bool(git("status", "--porcelain", "bench")), "run": os.environ.get("GITHUB_RUN_ID")}
     folder.mkdir(parents=True, exist_ok=True)
     for words in ENGLISH, JAPANESE:
-        (folder / f"index{words.mark}.html").write_text(page(words, entries, made), encoding="utf-8", newline="\n")
+        for name, content in {f"index{words.mark}.html": page(words, entries, made), **compare.pages(words.mark, STYLE)}.items():
+            (folder / name).write_text(content, encoding="utf-8", newline="\n")
 
 
 def main():

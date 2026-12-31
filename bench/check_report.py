@@ -1,6 +1,7 @@
 """python bench/check_report.py [FOLDER]: the report can be made from the logs and from made-up histories of CI, and the
 history keeps every line when two runs overlap. With a FOLDER, the pages of the made-up histories stay there, to look at."""
 import copy
+import json
 import random
 import re
 import subprocess
@@ -9,6 +10,7 @@ import tempfile
 from html.parser import HTMLParser
 from pathlib import Path
 
+import compare
 import congestion
 import report
 
@@ -154,6 +156,27 @@ def check_pages(folder):
     check_page("hostile", hostile, folder)
 
 
+def check_compare(folder):
+    """The two pages beside the report: every feature and test case is complete, and both languages have the same shape."""
+    data = json.loads(compare.FEATURES.read_text(encoding="utf-8"))
+    names = [one["name"] for one in data["libraries"]]
+    for one in data["features"]:
+        assert one["quiqed"] in "ypn" and len(one["libraries"]) == len(names) and set(one["libraries"]) <= set("yptn"), one["id"]
+        # Who has a feature, fully or in part, is shown with a line of its source, and nobody else.
+        assert set(one["evidence"]) == {name for name, state in zip(names, one["libraries"]) if state in "yp"}, one["id"]
+        assert one["area"] in {area["id"] for area in data["areas"]}, one["id"]
+    results = json.loads(compare.RESULTS.read_text(encoding="utf-8"))
+    assert all(set(of) == {one["abbr"] for one in compare.TESTS} for role in ("server", "client") for of in results[role].values())
+    assert {one["quiqed"] for one in compare.TESTS} <= set(compare.BADGES)
+    matrix = {"servers": ["a", "b"], "clients": ["c"], "results": [[{"abbr": "H", "result": "succeeded"}], [{"abbr": "H", "result": "failed"}, {"abbr": "E", "result": "unsupported"}]]}
+    found = compare.counted(matrix)
+    assert found["server"]["a"]["H"] == [1, 0] and found["server"]["b"]["H"] == [0, 1] and found["client"]["c"]["H"] == [1, 1] and found["client"]["c"]["E"] == [0, 0]
+    for name in "features", "interop":
+        pages = [(folder / "no-history" / f"{name}{mark}.html").read_text(encoding="utf-8") for mark in ("", ".ja")]
+        assert Tags(pages[0]).seen == Tags(pages[1]).seen, f"{name}: the languages differ in more than words"
+        assert all("url(" not in page and "@import" not in page for page in pages)
+
+
 def check_definitions(entries, folder):
     """The scenarios and metrics that bench/congestion.py really has, with made-up numbers."""
     for at, entry in enumerate(entries):
@@ -265,7 +288,9 @@ def check_history(folder):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as own:
-        check_pages(Path(sys.argv[1]) if len(sys.argv) > 1 else Path(own, "pages"))
+        pages = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(own, "pages")
+        check_pages(pages)
+        check_compare(pages)
         check_axis()
         check_marks()
         check_history(Path(own))
