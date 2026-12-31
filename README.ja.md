@@ -51,7 +51,7 @@ Bloodの接続の処理はRattle版を移植したものなので、そこでは
 
 ### まだない機能
 
-ほかのQUICライブラリの少なくとも1つが持っていて、quiqedにはない機能です。多くは仕様にあるものですが、詳しい統計のように、ライブラリが利用者に何を提供するかだけの話もあります。Rattle版とBlood版で、ない機能は同じです。2026-12-30の時点で、24本のRFCと12本のドラフト、それに11のライブラリ（Quinn、noq、s2n-quic、quiche、msquic、ngtcp2、quic-go、picoquic、neqo、aioquic、lsquic）のソースを読んで調べました。どれも、仕様が必須としているものではありません。どのライブラリについても、全部の機能の有無を調べたわけではありません。
+ほかのQUICライブラリの少なくとも1つが持っていて、quiqedにはない機能です。多くは仕様にあるものですが、詳しい統計のように、ライブラリが利用者に何を提供するかだけの話もあります。Rattle版とBlood版で、ない機能は同じです。2026-12-30の時点で、24本のRFCと12本のドラフト、それに11のライブラリ（Quinn、noq、s2n-quic、quiche、msquic、ngtcp2、quic-go、picoquic、neqo、aioquic、lsquic）のソースを読んで調べました。どれも、仕様が必須としているものではありません。どのライブラリについても、全部の機能の有無を調べたわけではありません。[機能比較のページ](https://yuki-uchida.github.io/quiqed/features.ja.html)は、これらの大部分とquiqedにある機能をライブラリごとに並べ、ソースの1行を根拠として示します。[interopテストのページ](https://yuki-uchida.github.io/quiqed/interop.ja.html)は、QUIC interop runnerの各テストケースでのquiqedの状況を示します。quiqedはrunnerではまだ実行していません。
 
 | 機能 | 仕様 | 持っているライブラリの例 |
 |---|---|---|

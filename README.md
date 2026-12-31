@@ -51,7 +51,7 @@ What the proofs cover, and what they do not:
 
 ### Missing features
 
-At least one other QUIC library has each of these features, but quiqed does not. Most of them come from a specification. Some, such as detailed statistics, are only about what a library offers its users. Rattle and Blood lack the same ones. The list comes from reading 24 RFCs, 12 drafts and the sources of 11 libraries (Quinn, noq, s2n-quic, quiche, msquic, ngtcp2, quic-go, picoquic, neqo, aioquic and lsquic) as of 2026-12-30. The specifications require none of it. No library was checked for all of the features.
+At least one other QUIC library has each of these features, but quiqed does not. Most of them come from a specification. Some, such as detailed statistics, are only about what a library offers its users. Rattle and Blood lack the same ones. The list comes from reading 24 RFCs, 12 drafts and the sources of 11 libraries (Quinn, noq, s2n-quic, quiche, msquic, ngtcp2, quic-go, picoquic, neqo, aioquic and lsquic) as of 2026-12-30. The specifications require none of it. No library was checked for all of the features. [The feature comparison](https://yuki-uchida.github.io/quiqed/features.html) goes through most of these, and the features that quiqed has, library by library, with a line of source for each. [The interop test page](https://yuki-uchida.github.io/quiqed/interop.html) shows where quiqed stands in the test cases of the QUIC interop runner, in which it has not run yet.
 
 | Feature | Specification | For example in |
 |---|---|---|

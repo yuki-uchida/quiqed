@@ -17,6 +17,8 @@ Publishing performance reports all the time is one of the things this project is
 | `.github/workflows/report.yml` | Builds the page from the newest `main` and the history, and publishes it. Also runs alone when `bench/` changes on `main`, and by hand |
 | `bench/report.py` | `record` adds a run to the history, `build` writes the page in both languages |
 | `bench/chart.py` | Draws the panels, for the page and for the charts of the README |
+| `bench/compare.py` | Writes `features.html` and `interop.html` beside the report. Run by itself, it takes the newest public results of the QUIC interop runner into `bench/interop-runner.json` |
+| `bench/features.json` | What 11 libraries and quiqed have, judged by hand from their sources, with the commits and one line of source for each |
 | The branch `performance-data` | The history of CI. [bench/README.md](../../../bench/README.md#the-history-of-ci) has the format |
 
 - The development computers come from the logs in `bench/`. They are added by hand with the change that they are about, as [tune-performance](../tune-performance/SKILL.md) says.
@@ -40,6 +42,7 @@ After every change to the page, look at it yourself: both languages, wide and as
 - **An algorithm, a scenario or a metric of the congestion control**: `bench/congestion.py` names them in what it writes, and the page takes them from there. Give an algorithm its name and colour by adding both at the end of `ALGORITHMS` and `COLOURS` in `report.py`. Without a colour it is gray. Its changes get a verdict only when it is in `CHANCE`. Before that, measure with other seeds how far chance moves its numbers (`bench/congestion.py --seed`), put that into the table in [bench/README.md](../../../bench/README.md#congestion-control) and into `CHANCE`, where a network that differs much gets a value of its own. Do the same again after a large change to an algorithm. If the simulation uses something outside `rattle/engine/`, add it to `SIMULATED`.
 - **Another kind of measurement**: let `bench.yml` write its result as JSON into `measured/`, let `entry_of` in `report.py` put it into the line under a key of its own, and show it in a section of its own. The page must still build when older lines do not have the key. Add that case to `check_report.py`.
 - Every text of the page stands in `TEXT` in both languages.
+- **A feature of quiqed, or a test that comes close to a case of the interop runner**: change `quiqed` in `bench/features.json` or the table `TESTS` in `bench/compare.py` in the same PR. To compare another feature or library, read its source; a mark without a line of source fails `bench/check_report.py`. Those two files are not updated by CI.
 
 ## What may be concluded
 

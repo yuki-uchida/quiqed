@@ -17,6 +17,8 @@ description: quiqedの性能レポート（https://yuki-uchida.github.io/quiqed/
 | `.github/workflows/report.yml` | 最新の`main`と履歴からページを作り、公開する。`main`で`bench/`が変わったときと、手で始めたときは、単独でも動く |
 | `bench/report.py` | `record`が実行の結果を履歴に足し、`build`が両方の言語のページを書く |
 | `bench/chart.py` | ページとREADMEのグラフを描く |
+| `bench/compare.py` | レポートの隣の`features.html`と`interop.html`を書く。単独で実行すると、QUIC interop runnerのいちばん新しい公開結果を`bench/interop-runner.json`に取り込む |
+| `bench/features.json` | 11個のライブラリとquiqedにある機能。ソースを読んで手で判定したもので、コミットと、根拠の1行を持つ |
 | ブランチ`performance-data` | CIの履歴。形式は[bench/README.ja.md](../../../bench/README.ja.md#ciの履歴) |
 
 - 開発用のPCの結果は、`bench/`の記録から取る。記録には、[tune-performance](../tune-performance/SKILL.ja.md)のとおり、対象の変更と一緒に手で足す。
@@ -40,6 +42,7 @@ gh workflow run bench.yml --ref BRANCH       # ブランチで測ってページ
 - **輻輳制御のアルゴリズム、場面、指標**：`bench/congestion.py`が書き出すものに名前があり、ページはそこから取る。アルゴリズムの表示名と色は、`report.py`の`ALGORITHMS`と`COLOURS`の最後にそれぞれ足して決める。色がなければ灰色になる。変化に判定が付くのは、`CHANCE`に入れてから。その前に、偶然で数値がどれだけ動くかを別の種で測り（`bench/congestion.py --seed`）、[bench/README.ja.md](../../../bench/README.ja.md#輻輳制御)の表と`CHANCE`に入れる。大きく違う回線には、別の値を持たせる。アルゴリズムを大きく変えた後も、測り直す。シミュレーションが`rattle/engine/`の外のものを使うようになったら、`SIMULATED`に足す。
 - **別の種類の測定**：`bench.yml`で結果をJSONとして`measured/`に書き、`report.py`の`entry_of`で専用のキーに入れ、専用の節で見せる。そのキーがない古い行があっても、ページが作れるようにする。その場合を`check_report.py`にも足す。
 - ページの文章は、すべて`TEXT`に両方の言語で置く。
+- **quiqedの機能、またはinterop runnerのケースに近い試験を足した**: 同じPRで、`bench/features.json`の`quiqed`か、`bench/compare.py`の表`TESTS`を直す。比べる機能やライブラリを足すときは、そのソースを読む。根拠の行がない印は`bench/check_report.py`で失敗する。この2つのファイルはCIでは更新されない。
 
 ## 言ってよいこと
 
