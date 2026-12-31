@@ -52,7 +52,7 @@ TEXT = {"": {
     "choice": "The table is mostly about where libraries differ. What every one of them does, such as streams and flow control, is left out, so the counts do not measure how complete quiqed is.",
     "compared": "features compared", "has": "quiqed has", "partly": "in part", "lacks": "lacks",
     "gaps": "What quiqed lacks, by how many libraries have it", "gaps_note": "Dark: in the library itself. Light: in part, or left to the TLS library or another one. The number counts the dark part only.",
-    "matrix": "All features", "only_gaps": "Show only what quiqed lacks or has in part", "feature": "Feature", "specification": "Specification",
+    "matrix": "All features", "only_gaps": "Show only what quiqed lacks or has in part", "feature": "Feature",
     "y": "has it", "p": "in part", "t": "left to the TLS library or another library (not checked there)", "n": "not found in its source", "q_n": "quiqed lacks it",
     "method": "A mark links to one line of source that shows the feature. It does not say how complete or how well tested it is, and “not found” can be wrong where a library uses another name. "
               "The list is not all there is to QUIC: some smaller gaps are only in the README, such as replacing one's own connection IDs, raising the limit of paths, changing windows during a connection and sending handshake data again early. Sources:",
@@ -78,7 +78,7 @@ TEXT = {"": {
     "choice": "主にライブラリで差が出る機能を並べた表。ストリームやフロー制御のように全部にある基本機能は入れていないので、数はquiqedの完成度を表さない。",
     "compared": "比べた機能", "has": "quiqedにある", "partly": "一部だけ", "lacks": "ない",
     "gaps": "quiqedに足りない機能(持っているライブラリが多い順)", "gaps_note": "濃い色はライブラリ自身にある。薄い色は一部だけか、TLSライブラリや別のライブラリ任せ。数字は濃い色の分だけ。",
-    "matrix": "すべての機能", "only_gaps": "quiqedにない・一部だけの機能に絞る", "feature": "機能", "specification": "仕様",
+    "matrix": "すべての機能", "only_gaps": "quiqedにない・一部だけの機能に絞る", "feature": "機能",
     "y": "ある", "p": "一部だけ", "t": "TLSライブラリや別のライブラリ任せ(そちらは未確認)", "n": "ソースに見つからない", "q_n": "quiqedにない",
     "method": "印のリンク先は、その機能を示すソースの1行。どこまで完全か、どれだけ試験されているかは分からない。別の名前で実装されていると「見つからない」は誤りうる。"
               "QUICの機能のすべてを並べたものでもない。細かい不足の一部はREADMEだけに書いてある(自分のconnection IDの入れ替え、経路の上限の引き上げ、接続中のウィンドウ変更、ハンドシェイクの早期再送など)。調べたソース:",
@@ -193,6 +193,7 @@ def interop_page(mark, results):
             f'<p class="warn">{text["warning"]}</p>',
             tiles((len(TESTS), text["cases"]), (count["tested"] + count["partial"], text["have"]), (count["tested"], text["close"]),
                   (count["missing"], text["blocked"]), (0, text["ran"])),
+            f"<h2>{text['join']}</h2>", "<ul>", *(f"<li>{item}</li>" for item in text["join_items"]), "</ul>",
             f"<h2>{text['list']}</h2>", f'<p class="note">{text["passing_note"]}</p>', '<div class="scroll"><table class="cases">',
             "<tr>" + "".join(f"<th>{text[name]}</th>" for name in ("case", "stands", "checks", "here", "passing")) + "</tr>"]
     for one in sorted(TESTS, key=lambda one: ["missing", "partial", "tested"].index(one["quiqed"])):
