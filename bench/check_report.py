@@ -175,6 +175,8 @@ def check_compare(folder):
         pages = [(folder / "no-history" / f"{name}{mark}.html").read_text(encoding="utf-8") for mark in ("", ".ja")]
         assert Tags(pages[0]).seen == Tags(pages[1]).seen, f"{name}: the languages differ in more than words"
         assert all("url(" not in page and "@import" not in page for page in pages)
+        if name == "interop":
+            assert all(item in page for page, mark in zip(pages, ("", ".ja")) for item in compare.TEXT[mark]["join_items"]), "what it takes is not on the page"
 
 
 def check_definitions(entries, folder):
