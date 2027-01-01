@@ -9,7 +9,10 @@
 quiqed (QUIC + Q.E.D.) is a pair of QUIC libraries with the same features, one in pure [Rattle](https://github.com/rattle-foundation/rattle) and one in pure [Blood](https://github.com/anomalyco/blood). Both come with Multipath QUIC and with TLS 1.3 and cryptography of their own.
 
 > [!WARNING]
-> This is a research project. Do not use it in production. The cryptography has not been audited, and the supported systems are Windows x86-64, Linux x86-64 and macOS on Apple silicon. Linux and macOS use rustc in place of Rattle.
+> This is a research project. Do not use it in production. We wrote our own TLS and cryptographic implementations.
+>
+> - No security expert outside the project has audited these implementations.
+> - Neither implementation has been validated under FIPS 140-3 or certified by JCMVP.
 
 ## Highlights
 
@@ -113,6 +116,8 @@ quiqed is not for production, so the same measurements also follow the releases 
 ![Bar charts of the speed of Quinn, noq and s2n-quic by release](bench/releases.svg)
 
 ## Try it
+
+We have tested both libraries on Windows x86-64, Linux x86-64 and macOS on Apple silicon. Linux and macOS use rustc in place of Rattle.
 
 ### Windows
 

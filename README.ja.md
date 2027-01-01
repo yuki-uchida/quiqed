@@ -9,7 +9,10 @@
 quiqed（QUIC + Q.E.D.）は、同じ機能を持つ2つのQUICライブラリです。1つは[Rattle](https://github.com/rattle-foundation/rattle)だけ、もう1つは[Blood](https://github.com/anomalyco/blood)だけで書いています。どちらもMultipath QUICに対応し、TLS 1.3と暗号も自作です。
 
 > [!WARNING]
-> 研究用のプロジェクトです。本番では使わないでください。暗号は専門家の監査を受けておらず、動作を確かめたのは、Windows x86-64、Linux x86-64、AppleシリコンのMacです。LinuxとMacではRattleの代わりにrustcを使います。
+> 研究用のプロジェクトです。本番では使わないでください。TLSと暗号は自作です。
+>
+> - プロジェクト外部の専門家によるセキュリティ監査を受けていません。
+> - FIPS 140-3およびJCMVPの認証を取得していません。
 
 ## 特徴
 
@@ -113,6 +116,8 @@ quiqedは本番には使えません。そこで、本番で使うライブラ�
 ![Quinn、noq、s2n-quicの、版ごとの速さの棒グラフ](bench/releases.ja.svg)
 
 ## 動かす
+
+動作を確かめたのは、Windows x86-64、Linux x86-64、AppleシリコンのMacです。LinuxとMacではRattleの代わりにrustcを使います。
 
 ### Windows
 
