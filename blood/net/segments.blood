@@ -1,7 +1,7 @@
 namespace quiqed.net.segments
 
-// Sends several datagrams with one call, which the system then cuts, lets a socket hold several such runs, and
-// keeps each datagram whole on its way.
+// Sends several datagrams with one call, which the system then cuts, lets a socket hold several such runs,
+// keeps each datagram whole on its way, and sends and reads ECN marks (docs/ecn.md).
 
 const IPPROTO_IP: i32 = 0
 const IPPROTO_IPV6: i32 = 41
@@ -24,6 +24,29 @@ const SO_SNDBUF: i32 = 0x1001
 const SO_RCVBUF: i32 = 0x1002
 // Bytes that may wait in a socket, in each direction. The 64 KiB that Windows gives hold one run only.
 const ROOM: u32 = 4 << 20
+const LINUX_IP_TOS: i32 = 1
+const LINUX_IP_RECVTOS: i32 = 13
+const LINUX_IPV6_RECVTCLASS: i32 = 66
+const LINUX_IPV6_TCLASS: i32 = 67
+const MACOS_IP_TOS: i32 = 3
+const MACOS_IP_RECVTOS: i32 = 27
+const MACOS_IPV6_RECVTCLASS: i32 = 35
+const MACOS_IPV6_TCLASS: i32 = 36
+// Winsock uses 50 for IP_RECVECN, IPV6_RECVECN and both ECN control messages.
+const WINDOWS_ECN: i32 = 50
+const SIO_GET_EXTENSION_FUNCTION_POINTER: u32 = 0xc800_0006
+const WSAEWOULDBLOCK: i32 = 10035
+const LINUX_EAGAIN: i32 = 11
+// EAGAIN and EWOULDBLOCK have the same number on macOS.
+const MACOS_EAGAIN: i32 = 35
+const MACOS_ENOBUFS: i32 = 55
+
+// A message is built in one array of words, which has the same places on all three systems: msghdr (WSAMSG)
+// at 0, iovec (WSABUF) at IOVEC, cmsghdr at CONTROL and the socket address at NAME.
+const WORDS: u64 = 17
+const IOVEC: u64 = 7
+const CONTROL: u64 = 9
+const NAME: u64 = 13
 
 pub service Segments default Segments.System {
     /// From now on the socket sends everything as datagrams of `size` bytes, where only the last may be
@@ -37,6 +60,36 @@ pub service Segments default Segments.System {
     /// From now on a datagram that is too large for a link on its way is lost, not cut. False if the system
     /// cannot promise that.
     fn keep_whole(fd: std.os.Fd, v4: bool) -> bool
+
+    /// Asks for the marks of what arrives, and gives what `send_marked` and `receive` need for this socket.
+    fn marks(fd: std.os.Fd, v4: bool) -> Marks
+
+    /// Sends one datagram, or one run of the socket's size, with an ECN codepoint. Some(true) if it went,
+    /// Some(false) if the send buffer was full and the datagram is lost, None if the system refuses the mark
+    /// or cannot send marks.
+    fn send_marked(fd: std.os.Fd, marks: Marks, datagrams: [u8], to: std.sys.SocketAddr, ecn: u8) -> Option<bool>
+
+    /// Takes one datagram with its ECN codepoint. None if the system cannot read marks: then it is read the
+    /// ordinary way.
+    fn receive(fd: std.os.Fd, marks: Marks, mut into: [u8]) -> Option<Datagram> fails { std.sys.IoError }
+}
+
+/// WSASendMsg and WSARecvMsg of a socket on Windows, and 1 elsewhere. 0 where the system cannot.
+@derive(Copy)
+pub struct Marks {
+    send: u64
+    receive: u64
+}
+
+pub fn Marks.none() -> Marks {
+    Marks { send: 0, receive: 0 }
+}
+
+@derive(Copy)
+pub struct Datagram {
+    len: u64
+    from: std.sys.SocketAddr
+    ecn: u8
 }
 
 @repr(C)
@@ -44,9 +97,25 @@ priv struct Number {
     value: u32
 }
 
-// On Linux and macOS the function has the same name and takes the number of the descriptor.
+// On Linux and macOS `setsockopt` has the same name and takes the number of the descriptor.
 priv extern service Winsock {
     fn setsockopt(socket: u64, level: i32, name: i32, value: Number, len: i32) -> i32 = "setsockopt"
+    fn WSAIoctl(socket: u64, code: u32, @ptr id: [u32], id_len: u32, @ptr mut out: [u64], size: u32, mut written: Number, overlapped: u64, completion: u64) -> i32 = "WSAIoctl"
+    fn WSAGetLastError() -> i32 = "WSAGetLastError"
+}
+
+// memset over no bytes gives the address of what it gets.
+priv extern service Posix {
+    fn words_at(@ptr mut words: [u64], byte: i32, len: u64) -> u64 = "memset"
+    fn bytes_at(@ptr bytes: [u8], byte: i32, len: u64) -> u64 = "memset"
+    fn sendmsg(socket: i32, @ptr message: [u64], flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+    fn recvmsg(socket: i32, @ptr mut message: [u64], flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
+}
+
+// What WSAIoctl found.
+priv extern service Extension {
+    @indirect fn send_msg(at: u64, socket: u64, @ptr message: [u64], flags: u32, mut sent: Number, overlapped: u64, completion: u64) -> i32
+    @indirect fn recv_msg(at: u64, socket: u64, @ptr mut message: [u64], mut received: Number, overlapped: u64, completion: u64) -> i32
 }
 
 priv fn set(fd: std.os.Fd, level: i32, name: i32, value: u32) -> bool needs { Winsock } {
@@ -58,8 +127,121 @@ priv fn set(fd: std.os.Fd, level: i32, name: i32, value: u32) -> bool needs { Wi
     } ?? false
 }
 
+// The function of the socket's provider with this GUID, or 0.
+priv fn extension(socket: u64, id: [u32; 4]) -> u64 needs { Winsock } {
+    let found = [0u64; 1]
+    let written = Number { value: 0 }
+    let status = Winsock.WSAIoctl(socket, SIO_GET_EXTENSION_FUNCTION_POINTER, id, 16, mut found, 8, mut written, 0, 0)
+    if status == 0 && written.value == 8 { found[0] } else { 0 }
+}
+
+// The bytes of a word in the other order.
+priv fn swapped(word: u64) -> u64 {
+    let out: u64 = 0
+    for i: u64 in 0..8 {
+        out = (out << 8) | ((word >> (8 * i)) & 0xff)
+    }
+    out
+}
+
+// Writes the address as sockaddr_in or sockaddr_in6 and gives its length.
+priv fn put_name(mut words: [u64; 17], to: std.sys.SocketAddr) -> u64 {
+    match to {
+        .V4 { ip, port } => {
+            // macOS has the length in front of the family.
+            let family: u64 = if std.os.target() is .MacOs { 0x0210 } else { 2 }
+            words[NAME] = family | (swapped(port.to_u64()) >> 32) | (swapped(ip.addr.to_u64()) >> 32 << 32)
+            16
+        }
+        .V6 { ip, port, scope_id } => {
+            let family: u64 = if std.os.target() is .Windows {
+                23
+            } else if std.os.target() is .MacOs {
+                0x1e1c
+            } else {
+                10
+            }
+            words[NAME] = family | (swapped(port.to_u64()) >> 32)
+            words[NAME + 1] = swapped(ip.hi)
+            words[NAME + 2] = swapped(ip.lo)
+            words[NAME + 3] = scope_id.to_u64()
+            28
+        }
+    }
+}
+
+priv fn name_of(words: [u64; 17], len: u64) -> std.sys.SocketAddr fails { std.sys.IoError } {
+    let port = (swapped((words[NAME] >> 16) & 0xffff) >> 48).to_u16()
+    if len == 16 {
+        return std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: (swapped(words[NAME] >> 32) >> 32).to_u32() }, port }
+    }
+    if len != 28 {
+        fail std.sys.IoError { kind: .Invalid, path: "" }
+    }
+    std.sys.SocketAddr.V6 {
+        ip: std.sys.Ipv6Addr { hi: swapped(words[NAME + 1]), lo: swapped(words[NAME + 2]) },
+        port,
+        scope_id: (words[NAME + 3] & 0xffff_ffff).to_u32(),
+    }
+}
+
+// Fills in msghdr and iovec for `len` bytes at `data`.
+priv fn message(mut words: [u64; 17], data: u64, len: u64, name_len: u64, control_len: u64) needs { Posix } {
+    let base = Posix.words_at(mut words, 0, 0)
+    words[0] = base + 8 * NAME
+    words[1] = name_len
+    words[2] = base + 8 * IOVEC
+    words[3] = 1
+    if std.os.target() is .Windows {
+        words[4] = control_len
+        words[5] = base + 8 * CONTROL
+        words[IOVEC] = len
+        words[IOVEC + 1] = data
+    } else {
+        words[4] = base + 8 * CONTROL
+        words[5] = control_len
+        words[IOVEC] = data
+        words[IOVEC + 1] = len
+    }
+}
+
+// One control message with an int.
+priv fn put_control(mut words: [u64; 17], level: i32, kind: i32, value: u8) -> u64 {
+    if std.os.target() is .MacOs {
+        words[CONTROL] = 16 | (level.to_u64() << 32)
+        words[CONTROL + 1] = kind.to_u64() | (value.to_u64() << 32)
+        return 16
+    }
+    words[CONTROL] = 20
+    words[CONTROL + 1] = level.to_u64() | (kind.to_u64() << 32)
+    words[CONTROL + 2] = value.to_u64()
+    24
+}
+
+// The ECN codepoint in what arrived. The traffic class of IPv4 comes as one byte.
+priv fn ecn_of(words: [u64; 17]) -> u8 {
+    let mac = std.os.target() is .MacOs
+    let len = words[if std.os.target() is .Windows { 4u64 } else { 5u64 }] & 0xffff_ffff
+    if len < if mac { 13u64 } else { 17u64 } {
+        return 0
+    }
+    let level = (if mac { words[CONTROL] >> 32 } else { words[CONTROL + 1] & 0xffff_ffff }).to_u32()
+    let kind = (if mac { words[CONTROL + 1] & 0xffff_ffff } else { words[CONTROL + 1] >> 32 }).to_u32()
+    let value = (if mac { words[CONTROL + 1] >> 32 } else { words[CONTROL + 2] }).to_u8()
+    let ours = if std.os.target() is .Windows {
+        kind == WINDOWS_ECN.to_u32()
+    } else if mac {
+        level == IPPROTO_IP.to_u32() && kind == MACOS_IP_RECVTOS.to_u32()
+            || level == IPPROTO_IPV6.to_u32() && kind == MACOS_IPV6_TCLASS.to_u32()
+    } else {
+        level == IPPROTO_IP.to_u32() && kind == LINUX_IP_TOS.to_u32()
+            || level == IPPROTO_IPV6.to_u32() && kind == LINUX_IPV6_TCLASS.to_u32()
+    }
+    if ours { value & 3 } else { 0 }
+}
+
 /// Only Windows uses segmentation here.
-pub layer Segments.System: Segments needs { Winsock } {
+pub layer Segments.System: Segments needs { Winsock, Posix, Extension, std.Unsafe } {
     fn cut(fd: std.os.Fd, size: u32) -> bool {
         std.os.target() is .Windows && set(fd, IPPROTO_UDP, UDP_SEND_MSG_SIZE, size)
     }
@@ -86,6 +268,123 @@ pub layer Segments.System: Segments needs { Winsock } {
         }
         set(fd, if v4 { IPPROTO_IP } else { IPPROTO_IPV6 }, name, 1)
     }
+
+    // A dual-stack socket needs the IPv4 setting for mapped addresses too.
+    fn marks(fd: std.os.Fd, v4: bool) -> Marks {
+        if !(std.os.target() is .Windows) {
+            let mac = std.os.target() is .MacOs
+            // Without either of them every datagram reads as not marked.
+            let _ = set(fd, IPPROTO_IP, if mac { MACOS_IP_RECVTOS } else { LINUX_IP_RECVTOS }, 1)
+            if !v4 {
+                let _ = set(fd, IPPROTO_IPV6, if mac { MACOS_IPV6_RECVTCLASS } else { LINUX_IPV6_RECVTCLASS }, 1)
+            }
+            return Marks { send: 1, receive: 1 }
+        }
+        // WSASendMsg and WSARecvMsg are extensions of the provider of this socket.
+        let found = std.os.with_win32_socket(fd.borrow()) { socket =>
+            Marks {
+                send: extension(socket, [0xa441e712u32, 0x43ca754f, 0xee0da784, 0x6d60cf44]),
+                receive: extension(socket, [0xf689d7c8u32, 0x436b6f1f, 0x4fe5538a, 0x22c351e3]),
+            }
+        } ?? Marks.none()
+        if found.receive != 0 {
+            let ipv4 = set(fd, IPPROTO_IP, WINDOWS_ECN, 1)
+            let ipv6 = !v4 && set(fd, IPPROTO_IPV6, WINDOWS_ECN, 1)
+            if !ipv4 && !ipv6 {
+                found.receive = 0
+            }
+        }
+        found
+    }
+
+    fn send_marked(fd: std.os.Fd, marks: Marks, datagrams: [u8], to: std.sys.SocketAddr, ecn: u8) -> Option<bool> {
+        if marks.send == 0 {
+            return .None
+        }
+        let mapped = match to {
+            .V4 { .. } => true,
+            .V6 { ip, .. } => ip.hi == 0 && ip.lo >> 32 == 0xffff,
+        }
+        let level = if mapped { IPPROTO_IP } else { IPPROTO_IPV6 }
+        let kind = if std.os.target() is .Windows {
+            WINDOWS_ECN
+        } else if std.os.target() is .MacOs {
+            if mapped { MACOS_IP_TOS } else { MACOS_IPV6_TCLASS }
+        } else if mapped {
+            LINUX_IP_TOS
+        } else {
+            LINUX_IPV6_TCLASS
+        }
+        let words = [0u64; 17]
+        let name_len = put_name(mut words, to)
+        let control_len = put_control(mut words, level, kind, ecn & 3)
+        message(mut words, Posix.bytes_at(datagrams, 0, 0), datagrams.len(), name_len, control_len)
+        if !(std.os.target() is .Windows) {
+            let sent = try {
+                Posix.sendmsg(fd.borrow().raw_fd(), words, 0)?
+            } catch {
+                std.os.Errno { code } => {
+                    let blocked = if std.os.target() is .MacOs {
+                        code == MACOS_EAGAIN || code == MACOS_ENOBUFS
+                    } else {
+                        code == LINUX_EAGAIN
+                    }
+                    return if blocked { .Some(false) } else { .None }
+                }
+            }
+            return if sent >= 0 { .Some(true) } else { .None }
+        }
+        std.os.with_win32_socket(fd.borrow()) { socket =>
+            let sent = Number { value: 0 }
+            let result: Option<bool> = if Extension.send_msg(marks.send, socket, words, 0, mut sent, 0, 0) == 0 {
+                .Some(true)
+            } else if Winsock.WSAGetLastError() == WSAEWOULDBLOCK {
+                .Some(false)
+            } else {
+                .None
+            }
+            result
+        } ?? .None
+    }
+
+    fn receive(fd: std.os.Fd, marks: Marks, mut into: [u8]) -> Option<Datagram> fails { std.sys.IoError } {
+        if marks.receive == 0 {
+            return .None
+        }
+        let words = [0u64; 17]
+        message(mut words, Posix.bytes_at(into, 0, 0), into.len(), 8 * (WORDS - NAME), 8 * (NAME - CONTROL))
+        let len: u64 = 0
+        if std.os.target() is .Windows {
+            let received = Number { value: 0 }
+            let code = std.os.with_win32_socket(fd.borrow()) { socket =>
+                if Extension.recv_msg(marks.receive, socket, mut words, mut received, 0, 0) == 0 {
+                    0
+                } else {
+                    Winsock.WSAGetLastError()
+                }
+            }
+            // Not a socket: the ordinary read says what is wrong with it.
+            let .Some(code) = code else { return .None }
+            if code != 0 {
+                let kind: std.sys.IoKind = if code == WSAEWOULDBLOCK { .WouldBlock } else { .Other { code } }
+                fail std.sys.IoError { kind, path: "" }
+            }
+            len = received.value.to_u64()
+        } else {
+            try {
+                len = Posix.recvmsg(fd.borrow().raw_fd(), mut words, 0)?.to_u64()
+            } catch {
+                std.os.Errno { code } => {
+                    // A signal came: the next step reads again.
+                    if code == std.os.EINTR {
+                        fail std.sys.IoError { kind: .WouldBlock, path: "" }
+                    }
+                    fail std.sys.io_of(code, "")
+                }
+            }
+        }
+        .Some(Datagram { len, from: name_of(words, words[1] & 0xffff_ffff)?, ecn: ecn_of(words) })
+    }
 }
 
 /// For the network of std.sim, which sends every datagram alone and never cuts one.
@@ -101,6 +400,18 @@ pub layer Segments.Simulated: Segments {
     fn keep_whole(_fd: std.os.Fd, _v4: bool) -> bool {
         true
     }
+
+    fn marks(_fd: std.os.Fd, _v4: bool) -> Marks {
+        Marks.none()
+    }
+
+    fn send_marked(_fd: std.os.Fd, _marks: Marks, _datagrams: [u8], _to: std.sys.SocketAddr, _ecn: u8) -> Option<bool> {
+        .None
+    }
+
+    fn receive(_fd: std.os.Fd, _marks: Marks, mut _into: [u8]) -> Option<Datagram> fails { std.sys.IoError } {
+        .None
+    }
 }
 
 /// The size into which the system cuts what a socket sends, 0 at first. None if it cannot.
@@ -113,14 +424,16 @@ pub fn Cut.new() -> Cut {
     Cut { size: .Some(0) }
 }
 
-/// Sends datagrams of `size` bytes, where only the last may be shorter. One that cannot be sent is a lost
-/// one. True when the system took all of them with one call.
+/// Sends datagrams of `size` bytes, where only the last may be shorter, all with the ECN codepoint `ecn`.
+/// One that cannot be sent is a lost one. True when the system took all of them with one call.
 pub fn Cut.send(
     mut c: Cut,
     fd: std.os.Fd,
     datagrams: [u8],
     size: u64,
     to: std.sys.SocketAddr,
+    marks: Marks,
+    ecn: u8,
 ) -> bool needs { std.sys.Net, Segments } {
     if c.size is .Some(now) {
         // One datagram alone must only not be cut.
@@ -130,7 +443,16 @@ pub fn Cut.send(
         }
     }
     send_run(datagrams, size, c.size.is_some()) { part =>
-        try { let _ = std.sys.Net.send_to(fd, to, part)?; true } catch { _ => false }
+        // A stack that refuses ECN can still carry ordinary QUIC. A full send buffer is a lost datagram.
+        let marked: Option<bool> = if ecn != 0 {
+            Segments.send_marked(fd, marks, part, to, ecn)
+        } else {
+            .None
+        }
+        match marked {
+            .Some(sent) => sent,
+            .None => try { let _ = std.sys.Net.send_to(fd, to, part)?; true } catch { _ => false },
+        }
     }
 }
 

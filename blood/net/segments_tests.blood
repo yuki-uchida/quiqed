@@ -17,7 +17,7 @@ priv fn send_runs(at_once: bool) needs { std.sys.Net, Segments } fails { std.sys
         for i in 0..len {
             sent.push((i % 251).to_u8())
         }
-        let taken = cut.send(from, sent.view_of(), size, address)
+        let taken = cut.send(from, sent.view_of(), size, address, Marks.none(), 0)
         assert taken == at_once || len == size
         let at: u64 = 0
         while at < len {
@@ -32,8 +32,10 @@ priv fn send_runs(at_once: bool) needs { std.sys.Net, Segments } fails { std.sys
 }
 
 test "the system cuts a run into its datagrams, where it can" {
-    provide { std.sys.Host, Segments.System } {
-        send_runs(std.os.target() is .Windows)?
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Segments.System } {
+            send_runs(std.os.target() is .Windows)?
+        }
     }
 }
 
@@ -68,36 +70,40 @@ test "a refused run goes one by one" {
 }
 
 test "datagrams stay whole" {
-    provide { std.sys.Host, Segments.System } {
-        let v4 = std.sys.bind_udp(std.sys.SocketAddr.parse("127.0.0.1:0")?)?
-        defer std.sys.Net.close_quiet(move v4)
-        let v6 = std.sys.bind_udp(std.sys.SocketAddr.parse("[::1]:0")?)?
-        defer std.sys.Net.close_quiet(move v6)
-        assert Segments.keep_whole(v4, true) && Segments.keep_whole(v6, false)
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Segments.System } {
+            let v4 = std.sys.bind_udp(std.sys.SocketAddr.parse("127.0.0.1:0")?)?
+            defer std.sys.Net.close_quiet(move v4)
+            let v6 = std.sys.bind_udp(std.sys.SocketAddr.parse("[::1]:0")?)?
+            defer std.sys.Net.close_quiet(move v6)
+            assert Segments.keep_whole(v4, true) && Segments.keep_whole(v6, false)
+        }
     }
 }
 
 test "several runs wait in a socket until someone reads them" {
-    provide { std.sys.Host, Segments.System } {
-        let from = std.sys.bind_udp(std.sys.SocketAddr.V4 { ip: LOOPBACK, port: 0 })?
-        defer std.sys.Net.close_quiet(move from)
-        let to = std.sys.bind_udp(std.sys.SocketAddr.V4 { ip: LOOPBACK, port: 0 })?
-        defer std.sys.Net.close_quiet(move to)
-        assert Segments.widen(from) && Segments.widen(to)
-        std.sys.Net.set_nonblocking(to, true)?
-        let address = std.sys.SocketAddr.V4 { ip: LOOPBACK, port: std.sys.Net.local_port(to)? }
-        let cut = Cut.new()
-        let run: Vec<u8> = Vec.filled(48_000, 7u8)
-        // Linux caps SO_RCVBUF at net.core.rmem_max, even when setsockopt succeeds.
-        let runs: u64 = if std.os.target() is .Linux { 3 } else { 20 }
-        for _ in 0..runs {
-            cut.send(from, run.view_of(), 1200, address)
-        }
-        let waited: u64 = 0
-        let got = std.bytes.Bytes.new()
-        while waited < runs * 48_000 {
-            got.clear()
-            waited += std.sys.Net.recv_from(to, mut got, 2000)?.len
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Segments.System } {
+            let from = std.sys.bind_udp(std.sys.SocketAddr.V4 { ip: LOOPBACK, port: 0 })?
+            defer std.sys.Net.close_quiet(move from)
+            let to = std.sys.bind_udp(std.sys.SocketAddr.V4 { ip: LOOPBACK, port: 0 })?
+            defer std.sys.Net.close_quiet(move to)
+            assert Segments.widen(from) && Segments.widen(to)
+            std.sys.Net.set_nonblocking(to, true)?
+            let address = std.sys.SocketAddr.V4 { ip: LOOPBACK, port: std.sys.Net.local_port(to)? }
+            let cut = Cut.new()
+            let run: Vec<u8> = Vec.filled(48_000, 7u8)
+            // Linux caps SO_RCVBUF at net.core.rmem_max, even when setsockopt succeeds.
+            let runs: u64 = if std.os.target() is .Linux { 3 } else { 20 }
+            for _ in 0..runs {
+                cut.send(from, run.view_of(), 1200, address, Marks.none(), 0)
+            }
+            let waited: u64 = 0
+            let got = std.bytes.Bytes.new()
+            while waited < runs * 48_000 {
+                got.clear()
+                waited += std.sys.Net.recv_from(to, mut got, 2000)?.len
+            }
         }
     }
 }
@@ -105,5 +111,112 @@ test "several runs wait in a socket until someone reads them" {
 test "without help from the system each datagram of a run is sent alone" {
     provide { std.sys.Host, Segments.Simulated } {
         send_runs(false)?
+    }
+}
+
+// Marks arrive as sent, on datagrams that the system cuts from a run too.
+priv fn marks_arrive(ip: str) needs { std.sys.Net, Segments } fails { std.sys.IoError, std.Malformed } {
+    let address = std.sys.SocketAddr.parse(ip)?
+    let v4 = address is .V4 { .. }
+    let from = std.sys.bind_udp(address)?
+    defer std.sys.Net.close_quiet(move from)
+    let to = std.sys.bind_udp(address)?
+    defer std.sys.Net.close_quiet(move to)
+    let sender = Segments.marks(from, v4)
+    let reader = Segments.marks(to, v4)
+    assert sender.send != 0 && reader.receive != 0
+    let port = std.sys.Net.local_port(to)?
+    let target = match address {
+        .V4 { ip, .. } => std.sys.SocketAddr.V4 { ip, port },
+        .V6 { ip, .. } => std.sys.SocketAddr.V6 { ip, port },
+    }
+    let run: Vec<u8> = Vec.filled(1300, 7u8)
+    let got: Vec<u8> = Vec.filled(2000, 0u8)
+    let cut = Cut.new()
+    for ecn in [2u8, 0, 1, 3, 0] {
+        cut.send(from, run.view_of(), 1200, target, sender, ecn)
+        // Winsock refuses to send CE, which then goes out unmarked.
+        let want: u8 = if ecn == 3 && std.os.target() is .Windows { 0 } else { ecn }
+        for len in [1200u64, 100] {
+            let datagram = Segments.receive(to, reader, mut got.items.slice_mut(0, 2000))?
+            let .Some(arrived) = datagram else { assert false; return }
+            assert arrived.len == len && arrived.ecn == want
+            assert std.sys.Net.local_port(from)? == match arrived.from {
+                .V4 { port, .. } => port,
+                .V6 { port, .. } => port,
+            }
+        }
+    }
+}
+
+test "ECN marks arrive as sent on loopback" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Segments.System } {
+            marks_arrive("127.0.0.1:0")?
+            marks_arrive("[::1]:0")?
+        }
+    }
+}
+
+// The send buffer is full, so a marked datagram does not go out.
+priv layer FullBuffer: Segments needs { Segments } {
+    fn send_marked(
+        _fd: std.os.Fd,
+        _marks: Marks,
+        _datagrams: [u8],
+        _to: std.sys.SocketAddr,
+        _ecn: u8,
+    ) -> Option<bool> {
+        .Some(false)
+    }
+    ..
+}
+
+// The system refuses the mark.
+priv layer RefusesMarks: Segments needs { Segments } {
+    fn send_marked(
+        _fd: std.os.Fd,
+        _marks: Marks,
+        _datagrams: [u8],
+        _to: std.sys.SocketAddr,
+        _ecn: u8,
+    ) -> Option<bool> {
+        .None
+    }
+    ..
+}
+
+priv fn marked_send_delivered() -> bool needs { std.sys.Net, Segments } fails { std.sys.IoError } {
+    let from = std.sys.bind_udp(std.sys.SocketAddr.V4 { ip: LOOPBACK, port: 0 })?
+    defer std.sys.Net.close_quiet(move from)
+    let to = std.sys.bind_udp(std.sys.SocketAddr.V4 { ip: LOOPBACK, port: 0 })?
+    defer std.sys.Net.close_quiet(move to)
+    std.sys.Net.set_nonblocking(to, true)?
+    let address = std.sys.SocketAddr.V4 { ip: LOOPBACK, port: std.sys.Net.local_port(to)? }
+    let cut = Cut.new()
+    let datagram: Vec<u8> = Vec.filled(40, 7u8)
+    let _ = cut.send(from, datagram.view_of(), 64, address, Marks.none(), 2)
+    let got = std.bytes.Bytes.new()
+    try {
+        let info = std.sys.Net.recv_from(to, mut got, 100)?
+        info.len == 40
+    } catch {
+        _ => false
+    }
+}
+
+test "a full send buffer loses a marked datagram" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Segments.System, FullBuffer } {
+            assert !marked_send_delivered()?
+        }
+    }
+}
+
+test "a refused mark sends a datagram the ordinary way" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Segments.System, RefusesMarks } {
+            assert marked_send_delivered()?
+        }
     }
 }

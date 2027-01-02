@@ -16,6 +16,10 @@ use super::streams::Streams;
 
 impl<C: Crypto> Connection<C> {
     pub fn receive(&mut self, now: u64, route: u32, datagram: &mut [u8]) {
+        self.receive_ecn(now, route, datagram, 0);
+    }
+
+    pub fn receive_ecn(&mut self, now: u64, route: u32, datagram: &mut [u8], ecn: u8) {
         self.answer_early(now, false);
         let n = datagram.len();
         if n == 0 {
@@ -55,7 +59,7 @@ impl<C: Crypto> Connection<C> {
         if n >= MIN_RESET_LEN {
             tail.copy_from_slice(&datagram[n - 16..]);
         }
-        self.receive_packets(now, route, datagram, 0, tail);
+        self.receive_packets(now, route, datagram, 0, tail, ecn & 3);
     }
 
     // Of a server whose `Crypto::early` is Asked: whether this ClientHello is the first of its kind. Nothing else goes
@@ -73,10 +77,10 @@ impl<C: Crypto> Connection<C> {
             self.fail(now, code, 0);
             return;
         }
-        self.receive_packets(now, rest.route, &mut rest.datagram, rest.start, rest.tail);
+        self.receive_packets(now, rest.route, &mut rest.datagram, rest.start, rest.tail, rest.ecn);
     }
 
-    fn receive_packets(&mut self, now: u64, route: u32, datagram: &mut [u8], mut start: usize, tail: [u8; 16]) {
+    fn receive_packets(&mut self, now: u64, route: u32, datagram: &mut [u8], mut start: usize, tail: [u8; 16], ecn: u8) {
         let n = datagram.len();
         let local_cid_len = self.ids.local.len();
         let mut processed = start > 0;
@@ -148,6 +152,7 @@ impl<C: Crypto> Connection<C> {
                 packet,
                 &dcid_buf[..dcid_len],
                 &scid_buf[..scid_len],
+                ecn,
             );
             match result {
                 Err(code) => {
@@ -170,7 +175,7 @@ impl<C: Crypto> Connection<C> {
                 }
             }
             if let Early::Asked(_) = self.tls.early() {
-                self.waiting = Some(Waiting { route, datagram: datagram.to_vec(), start, tail });
+                self.waiting = Some(Waiting { route, ecn, datagram: datagram.to_vec(), start, tail });
                 return;
             }
         }
@@ -316,6 +321,7 @@ impl<C: Crypto> Connection<C> {
         packet: &mut [u8],
         dcid: &[u8],
         scid: &[u8],
+        ecn: u8,
     ) -> Result<Option<PacketInfo>, u64> {
         let size = packet.len();
         let path_id = match self.header_path(level, dcid, scid) {
@@ -485,12 +491,14 @@ impl<C: Crypto> Connection<C> {
         };
         let local_ack_delay = self.local_params.max_ack_delay.saturating_mul(1000);
         if let Some(s) = self.space_mut(space_id) {
+            s.received.count(ecn);
+            // What asks for an ACK and arrived with CE is acknowledged at once. An ACK alone never is answered.
             s.received.record(
                 pn,
                 eliciting,
                 now,
                 match space_id {
-                    SpaceId::Path(_) => local_ack_delay,
+                    SpaceId::Path(_) if ecn != 3 => local_ack_delay,
                     _ => 0,
                 },
             );
@@ -869,12 +877,23 @@ impl<C: Crypto> Connection<C> {
         if space == SpaceId::Path(0) && ranges.get(0).map_or(false, |(first, _)| first < self.refused_before) {
             return Err(PROTOCOL_VIOLATION);
         }
-        let acked = self
-            .space_mut(space)
-            .ok_or(PROTOCOL_VIOLATION)?
-            .sent
-            .ack(&ranges)
-            .map_err(|_| PROTOCOL_VIOLATION)?;
+        let s = self.space_mut(space).ok_or(PROTOCOL_VIOLATION)?;
+        let acked = s.sent.ack(&ranges).map_err(|_| PROTOCOL_VIOLATION)?;
+        let marked = acked.iter().filter(|pkt| pkt.payload.marked).count() as u64;
+        if let SpaceId::Path(path) = space {
+            if let Some(p) = self.paths.get_mut(&path) {
+                // SentPackets returns newly acknowledged packets in ascending order.
+                if let Some(pkt) = acked.last() {
+                    p.newest_acked = p.newest_acked.max(pkt.time);
+                }
+                if p.ecn.feedback(ack.largest, ack.ecn, marked) {
+                    let before = p.congestion.events;
+                    p.congestion.on_ecn(p.newest_acked, now);
+                    let events = p.congestion.events - before;
+                    self.stats.congestion_events = self.stats.congestion_events.saturating_add(events);
+                }
+            }
+        }
         let any_eliciting = acked.iter().any(|pkt| pkt.eliciting);
         // A path stays suspect after a late answer to what was sent before, and keeps its probes.
         let since = match space {

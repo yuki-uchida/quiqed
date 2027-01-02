@@ -9,6 +9,7 @@ mod connection_send;
 mod core;
 mod crypto;
 mod early;
+mod ecn;
 mod encode;
 mod fake_crypto;
 mod frames;
@@ -22,9 +23,13 @@ mod retry;
 mod stream;
 mod streams;
 
+use crate::acks::Received;
 use crate::connection::{Config, Connection, DatagramError, Event};
+use crate::connection_send::reset_route;
 use crate::connection_net::*;
 use crate::crypto::Crypto;
+use crate::ecn::Ecn;
+use crate::frames::EcnCounts;
 use crate::fake_crypto::FakeCrypto;
 use crate::recovery::Algorithm;
 use std::collections::VecDeque;
@@ -3086,6 +3091,14 @@ fn no_budget_leaves_a_timer_due() {
     let mut now = 0u64;
     settle(&mut p, &mut net, &mut now, 500_000);
     p.server.paths.get_mut(&0).unwrap().validated = false;
+    // Without marks no room is kept for their counts: an ACK goes out with 55 bytes and the connection ID of 20.
+    now += 200_000;
+    let mut ping = crafted(&mut p.client, crypto::Level::OneRtt, &[], &[1, 0, 0, 0]);
+    p.server.receive(now - 200_000, 0, &mut ping);
+    let path = p.server.paths.get_mut(&0).unwrap();
+    (path.bytes_received, path.bytes_sent) = (25, 0);
+    p.server.on_timeout(now);
+    assert!(p.server.transmit(now, &mut Vec::new()).is_some());
     // The numbers, and with them the ACKs, have grown when little is left. The caller comes late,
     // which makes the delay longer, too.
     for step in 0..467 {
@@ -3188,7 +3201,174 @@ fn a_long_server_hello_costs_no_packet() {
     assert!(p.server.stats().lost_packets == 0);
 }
 
+fn ecn_feedback() {
+    let mut p = pair(31);
+    let mut now = 0;
+    let mut buf = Vec::new();
+    assert!(p.client.transmit_ecn(now, &mut buf) == Some((0, 0)));
+    p.server.receive(now, 0, &mut buf);
+    run_lossless(&mut p, &mut now, 40);
+    now += 100_000;
+    run_lossless(&mut p, &mut now, 40);
+    let window = p.client.paths[&0].congestion.window;
+    p.client.paths.get_mut(&0).unwrap().ping_due = true;
+    assert!(p.client.transmit_ecn(now, &mut buf) == Some((0, 2)));
+    let mut duplicate = buf.clone();
+    // The socket may give the whole traffic class byte: 0xbb is CE.
+    p.server.receive_ecn(now, 0, &mut buf, 0xbb);
+    p.server.receive_ecn(now, 0, &mut duplicate, 3);
+    assert!(p.server.paths[&0].space.received.deadline() == Some(now));
+    assert!(p.server.paths[&0].space.received.counts().unwrap().ce == 1);
+    assert!(p.server.transmit_ecn(now, &mut buf) == Some((0, 0)));
+    // The answer holds only an ACK. That it arrives with CE too asks for nothing.
+    p.client.receive_ecn(now + 1, 0, &mut buf, 3);
+    assert!(p.client.paths[&0].congestion.window == window / 2);
+    assert!(p.client.paths[&0].space.received.deadline() == None);
+    assert!(p.client.transmit(now + 1, &mut buf) == None);
+
+    // The next marked packet loses its mark. The unchanged counts stop further marking.
+    now += 100_000;
+    p.client.paths.get_mut(&0).unwrap().ping_due = true;
+    assert!(p.client.transmit_ecn(now, &mut buf) == Some((0, 2)));
+    p.server.receive(now, 0, &mut buf);
+    now += 100_000;
+    assert!(p.server.transmit(now, &mut buf) == Some(0));
+    p.client.receive(now, 0, &mut buf);
+    assert!(p.client.paths[&0].congestion.events == 1);
+    assert!(p.client.stats().congestion_events == 1);
+    p.client.paths.get_mut(&0).unwrap().ping_due = true;
+    assert!(p.client.transmit_ecn(now, &mut buf) == Some((0, 0)));
+}
+
+fn ecn_feedback_without_record() {
+    let mut p = pair(33);
+    let mut now = 0;
+    let mut buf = Vec::new();
+    assert!(p.client.transmit_ecn(now, &mut buf) == Some((0, 0)));
+    p.server.receive(now, 0, &mut buf);
+    run_lossless(&mut p, &mut now, 40);
+    now += 100_000;
+    run_lossless(&mut p, &mut now, 40);
+
+    // An earlier reduction, older than every packet below.
+    p.client.paths.get_mut(&0).unwrap().congestion.on_congestion(now, now);
+    now += 100;
+    let id = p.client.streams().open(streams::Dir::Uni).unwrap();
+    assert!(p.client.streams().write(id, &pattern(33, 3_000)).is_ok());
+    let earlier = p.client.paths[&0].space.sent.next_pn().unwrap();
+    assert!(p.client.transmit_ecn(now, &mut buf) == Some((0, 2)));
+    let later = p.client.paths[&0].space.sent.next_pn().unwrap();
+    assert!(later == earlier + 1);
+    assert!(p.client.transmit_ecn(now, &mut buf) == Some((0, 2)));
+    assert!(p.client.transmit_ecn(now, &mut buf) == Some((0, 2)));
+    assert!(p.client.transmit(now, &mut buf).is_none());
+    now += 100;
+
+    let mut payload = Vec::new();
+    assert!(encode::numbers(&mut payload, 100, &[0x03, later, 0, 0, 0, 1, 0, 0]));
+    let mut later_ack = crafted(&mut p.server, crypto::Level::OneRtt, &[], &payload);
+    p.client.receive(now, 0, &mut later_ack);
+    let window = p.client.paths[&0].congestion.window;
+    assert!(p.client.stats().congestion_events == 0);
+
+    let mut payload = Vec::new();
+    assert!(encode::numbers(&mut payload, 100, &[0x03, earlier, 0, 0, 0, 1, 0, 1]));
+    let mut earlier_ack = crafted(&mut p.server, crypto::Level::OneRtt, &[], &payload);
+    p.client.receive(now, 0, &mut earlier_ack);
+    assert!(p.client.paths[&0].congestion.window == window);
+    assert!(p.client.stats().congestion_events == 0);
+
+    // The server's PING makes the client send an ACK-only packet, which has no record.
+    let mut ping = crafted(&mut p.server, crypto::Level::OneRtt, &[], &[1]);
+    p.client.receive_ecn(now, 0, &mut ping, 3);
+    let ack_only = p.client.paths[&0].space.sent.next_pn().unwrap();
+    assert!(p.client.transmit(now, &mut buf) == Some(0));
+    assert!(p.client.paths[&0].space.sent.next_pn().unwrap() == ack_only + 1);
+    let mut payload = Vec::new();
+    assert!(encode::numbers(&mut payload, 100, &[0x03, ack_only, 0, 0, 0, 1, 0, 1]));
+    let mut ce_ack = crafted(&mut p.server, crypto::Level::OneRtt, &[], &payload);
+    p.client.receive(now, 0, &mut ce_ack);
+    assert!(p.client.paths[&0].congestion.window == window / 2);
+    assert!(p.client.stats().congestion_events == 1);
+
+    // One more CE, again for a packet from before the reduction, changes nothing.
+    now += 100;
+    let mut ping = crafted(&mut p.server, crypto::Level::OneRtt, &[], &[1]);
+    p.client.receive_ecn(now, 0, &mut ping, 3);
+    let next_ack_only = p.client.paths[&0].space.sent.next_pn().unwrap();
+    assert!(p.client.transmit(now, &mut buf) == Some(0));
+    let mut payload = Vec::new();
+    assert!(encode::numbers(&mut payload, 100, &[0x03, next_ack_only, 0, 0, 0, 1, 0, 2]));
+    let mut second_ce = crafted(&mut p.server, crypto::Level::OneRtt, &[], &payload);
+    p.client.receive(now, 0, &mut second_ce);
+    assert!(p.client.paths[&0].congestion.window == window / 2);
+    assert!(p.client.stats().congestion_events == 1);
+}
+
+// The rules of marking by themselves: marked packets, reports as (largest, (ECT(0), ECT(1), CE), newly
+// acknowledged marked packets, whether it is congestion), a timeout or none, and whether marking goes on.
+fn ecn_rules() {
+    type Report = (u64, Option<(u64, u64, u64)>, u64, bool);
+    let cases: [(u64, &[Report], bool, bool); 12] = [
+        (5, &[(1, Some((2, 0, 0)), 2, false)], false, true),
+        (5, &[(1, Some((1, 0, 1)), 2, true)], false, true),
+        (5, &[(1, Some((2, 1, 0)), 2, false)], false, false),
+        (5, &[(1, Some((3, 0, 0)), 3, false), (2, Some((2, 0, 1)), 0, false)], false, false),
+        (5, &[(1, Some((1, 0, 2)), 3, true), (2, Some((3, 0, 1)), 1, false)], false, false),
+        (5, &[(1, Some((6, 0, 0)), 1, false)], false, false),
+        (5, &[(1, Some((1, 0, 0)), 2, false)], false, false),
+        (5, &[(1, None, 1, false)], false, false),
+        (5, &[(1, None, 0, false)], false, true),
+        (5, &[(2, Some((2, 0, 0)), 2, false), (2, None, 1, false), (1, Some((0, 1, 0)), 1, false)], false, true),
+        (1, &[], true, false),
+        (2, &[(1, Some((1, 0, 0)), 1, false)], true, true),
+    ];
+    for (marked, reports, timeout, goes_on) in cases {
+        let mut ecn = Ecn::new();
+        for _ in 0..marked {
+            assert!(ecn.mark());
+        }
+        for &(largest, counts, newly, congestion) in reports {
+            let counts = counts.map(|(ect0, ect1, ce)| EcnCounts { ect0, ect1, ce });
+            assert!(ecn.feedback(largest, counts, newly) == congestion);
+        }
+        if timeout {
+            ecn.timeout();
+        }
+        assert!(ecn.mark() == goes_on);
+    }
+    // No more than ten until the peer reports one of them.
+    let mut ecn = Ecn::new();
+    for _ in 0..10 {
+        assert!(ecn.mark());
+    }
+    assert!(!ecn.mark());
+    ecn.feedback(1, Some(EcnCounts { ect0: 1, ect1: 0, ce: 0 }), 1);
+    assert!(ecn.mark());
+
+    // A change of the route stops marking. A Retry gives the path the route that it had.
+    let mut p = pair(32);
+    let path = p.client.paths.get_mut(&0).unwrap();
+    let route = path.route;
+    reset_route(path, route, &Config::new());
+    assert!(path.ecn.mark());
+    reset_route(path, route + 1, &Config::new());
+    assert!(!path.ecn.mark());
+
+    // An ACK whose counts do not fit waits. Without them the peer would stop marking.
+    let mut received = Received::new(true);
+    received.count(3);
+    received.record(0, true, 0, 0);
+    let mut out = Vec::new();
+    assert!(received.write(&mut out, 7, None, 0, 0) == None);
+    assert!(received.deadline() == Some(0) && out.is_empty());
+    assert!(received.write(&mut out, 8, None, 0, 0) == Some(0));
+}
+
 fn main() {
+    ecn_feedback();
+    ecn_feedback_without_record();
+    ecn_rules();
     a_long_server_hello_costs_no_packet();
     a_repeated_ack_keeps_the_loss_timer();
     a_full_window_does_not_stop_the_handshake();

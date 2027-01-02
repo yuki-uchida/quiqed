@@ -552,39 +552,66 @@ test "the application hears at once that TLS could not start" {
 // ---------------------------------------------------------------------------
 
 test "20 megabytes over 127.0.0.1" {
-    provide { std.sys.Host, quiqed.net.segments.Segments.System } {
-        let t = Transfer.start(20 * 1024 * 1024, 1, .None)?
-        errdefer Transfer.close(move t)
-        let began = std.sys.Clock.now()
-        while !t.finished && t.client.now() < 60 * SECOND {
-            t.turn()?
+    provide { std.Unsafe } {
+        provide { std.sys.Host, quiqed.net.segments.Segments.System } {
+            let t = Transfer.start(20 * 1024 * 1024, 1, .None)?
+            errdefer Transfer.close(move t)
+            let began = std.sys.Clock.now()
+            while !t.finished && t.client.now() < 60 * SECOND {
+                t.turn()?
+            }
+            let ms = (std.sys.Clock.now() - began) / 1_000_000
+            std.sys.Stdio.eprintln("20 MiB, both ends on one thread: $ms ms")
+            assert t.finished && !t.wrong && t.received == t.size
+            // As many as large datagrams need.
+            assert t.packets() < t.size / 1400 + 500
+            t.close()
         }
-        let ms = (std.sys.Clock.now() - began) / 1_000_000
-        std.sys.Stdio.eprintln("20 MiB, both ends on one thread: $ms ms")
-        assert t.finished && !t.wrong && t.received == t.size
-        // As many as large datagrams need.
-        assert t.packets() < t.size / 1400 + 500
-        t.close()
+    }
+}
+
+// The server marks its first ten packets and goes on only when the client reports them (docs/ecn.md).
+test "ECN is validated over 127.0.0.1" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, quiqed.net.segments.Segments.System } {
+            let t = Transfer.start(100_000, 1, .None)?
+            errdefer Transfer.close(move t)
+            while !t.finished && t.client.now() < 60 * SECOND {
+                t.turn()?
+            }
+            assert t.finished && !t.wrong
+            // The client has counted them, and its report lets the server mark more than ten.
+            let marked = t.client.endpoint.connection(t.connection) { (mut c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> u64 =>
+                match c.paths[0].space.received.counts() {
+                    .Some(counts) => counts.ect0,
+                    .None => 0,
+                }
+            }
+            assert (marked ?? 0) > 10
+            t.close()
+        }
     }
 }
 
 test "an idle driver waits in the operating system" {
-    provide { std.sys.Host, quiqed.net.segments.Segments.System } {
-        let t = Transfer.start(1000, 1, .None)?
-        errdefer Transfer.close(move t)
-        while !t.finished {
-            t.turn()?
+    provide { std.Unsafe } {
+        provide { std.sys.Host, quiqed.net.segments.Segments.System } {
+            let t = Transfer.start(1000, 1, .None)?
+            errdefer Transfer.close(move t)
+            while !t.finished {
+                t.turn()?
+            }
+            let began = std.sys.Clock.now()
+            let until = t.client.now() + SECOND / 2
+            let steps: u64 = 0
+            while t.client.now() < until {
+                t.client.step(until)?
+                steps += 1
+            }
+            assert std.sys.Clock.now() - began >= 400_000_000
+            assert steps <= 20
+            t.close()
         }
-        let began = std.sys.Clock.now()
-        let until = t.client.now() + SECOND / 2
-        let steps: u64 = 0
-        while t.client.now() < until {
-            t.client.step(until)?
-            steps += 1
-        }
-        assert std.sys.Clock.now() - began >= 400_000_000
-        assert steps <= 20
-        t.close()
     }
 }
 
@@ -666,13 +693,17 @@ priv fn lose_the_relay(close: bool) -> () needs { std.sys.Net, std.sys.Poll, std
 }
 
 test "a download goes on when one of two sockets is silenced" {
-    provide { std.sys.Host, quiqed.net.segments.Segments.System } {
-        lose_the_relay(false)?
+    provide { std.Unsafe } {
+        provide { std.sys.Host, quiqed.net.segments.Segments.System } {
+            lose_the_relay(false)?
+        }
     }
 }
 
 test "a download goes on when one of two sockets is closed" {
-    provide { std.sys.Host, quiqed.net.segments.Segments.System } {
-        lose_the_relay(true)?
+    provide { std.Unsafe } {
+        provide { std.sys.Host, quiqed.net.segments.Segments.System } {
+            lose_the_relay(true)?
+        }
     }
 }

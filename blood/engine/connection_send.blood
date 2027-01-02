@@ -3,8 +3,8 @@ namespace quiqed.engine.connection
 // Sending side of the connection engine: packet assembly, timers, close and
 // the public driver API. Port of rattle/connection_send.rt.
 
-// What the shortest packet with an ACK may take beside its connection IDs: a short or a long header,
-// the longest ACK of one range and the tag.
+// What the shortest packet with an ACK may take beside its connection IDs and ECN counts: a short or a
+// long header, the longest ACK of one range and the tag.
 const ROOM_SHORT: u64 = 1 + 4 + 34 + 16
 const ROOM_LONG: u64 = 1 + 4 + 1 + 1 + 1 + 4 + 4 + 26 + 16
 // What a DATAGRAM frame needs beside its data and the connection ID: a short header with the longest packet
@@ -138,12 +138,31 @@ pub fn Connection.space_largest_acked<C: quiqed.engine.crypto.Crypto>(c: Connect
 }
 
 pub fn Connection.transmit<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, now: u64, mut out: Vec<u8>) -> Option<u32> {
+    match c.transmit_packet(now, mut out, false) {
+        .Some(sent) => .Some(sent.0),
+        .None => .None,
+    }
+}
+
+pub fn Connection.transmit_ecn<C: quiqed.engine.crypto.Crypto>(
+    mut c: Connection<C>, now: u64, mut out: Vec<u8>,
+) -> Option<(u32, u8)> {
+    c.transmit_packet(now, mut out, true)
+}
+
+// For the endpoint too: `ecn` says whether the packet may be marked.
+fn Connection.transmit_packet<C: quiqed.engine.crypto.Crypto>(
+    mut c: Connection<C>, now: u64, mut out: Vec<u8>, ecn: bool,
+) -> Option<(u32, u8)> {
     out.clear()
     // A server that nobody has answered refuses the early data, so that the handshake goes on.
     c.answer_early(now, false)
     match c.state {
         .Closed | .Draining { .. } => return .None,
-        .Closing { .. } => return c.transmit_close(mut out),
+        .Closing { .. } => return match c.transmit_close(mut out) {
+            .Some(r) => .Some((r, 0)),
+            .None => .None,
+        },
         _ => {}
     }
     c.keep_alive(now)
@@ -154,17 +173,17 @@ pub fn Connection.transmit<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>,
     }
     let off_route = c.transmit_off_route(now, mut out)
     if off_route is .Some(r) {
-        return .Some(r)
+        return .Some((r, 0))
     }
     let question_route = c.transmit_question(now, mut out)
     if question_route is .Some(r) {
-        return .Some(r)
+        return .Some((r, 0))
     }
     let handshake_alive = c.has_handshake && c.tls.ready(.Handshake)
     // A client discards Initial keys when it first sends a Handshake packet.
     let skip_initial = c.side == .Client && handshake_alive && c.level_due(.Handshake, now)
     let coalesce_handshake = c.side == .Server && handshake_alive && c.level_due(.Handshake, now)
-    let route: Option<u32> = .None
+    let route: Option<(u32, u8)> = .None
     let initial_elicited = false
     // One datagram coalesces the handshake spaces and path 0 only.
     if c.has_initial || c.has_handshake {
@@ -173,7 +192,7 @@ pub fn Connection.transmit<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>,
         while n < 3 {
             let id = ids[n]
             if !(id == .Initial && skip_initial) {
-                let sent = c.try_send_space(id, now, mut out, coalesce_handshake, mut initial_elicited)
+                let sent = c.try_send_space(id, now, mut out, coalesce_handshake, mut initial_elicited, ecn)
                 if route is .None && sent is .Some(r) {
                     route = .Some(r)
                 }
@@ -205,7 +224,7 @@ pub fn Connection.transmit<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>,
         let k: u64 = 0
         while k < order.len() {
             let id = SpaceId.Path(order[k].1)
-            let sent = c.try_send_space(id, now, mut out, false, mut initial_elicited)
+            let sent = c.try_send_space(id, now, mut out, false, mut initial_elicited, ecn)
             if sent is .Some(r) {
                 route = .Some(r)
                 break
@@ -313,7 +332,7 @@ priv fn Connection.transmit_off_route<C: quiqed.engine.crypto.Crypto>(mut c: Con
         early: false,
         records,
     }
-    c.record_sent(id, now, built)
+    c.record_sent(id, now, built, false)
     .Some(route)
 }
 
@@ -359,7 +378,7 @@ priv fn Connection.transmit_question<C: quiqed.engine.crypto.Crypto>(mut c: Conn
     c.stats.sent_bytes = c.stats.sent_bytes.saturating_add(size)
     let records: Vec<Record> = Vec.new()
     let built = Built { pn: pkt.pn, len: out.len(), eliciting: true, off_route: false, asks: true, early: false, records }
-    c.record_sent(id, now, built)
+    c.record_sent(id, now, built, false)
     c.route(path)
 }
 
@@ -378,7 +397,8 @@ priv fn Connection.try_send_space<C: quiqed.engine.crypto.Crypto>(
     mut out: Vec<u8>,
     coalesce_handshake: bool,
     mut initial_elicited: bool,
-) -> Option<u32> {
+    ecn: bool,
+) -> Option<(u32, u8)> {
     let level = c.send_level(id)
     if !c.tls.ready(level) {
         return .None
@@ -430,11 +450,17 @@ priv fn Connection.try_send_space<C: quiqed.engine.crypto.Crypto>(
     if id == .Initial && built.eliciting {
         initial_elicited = true
     }
-    let route: Option<u32> = match c.path_space_index(id) {
-        .Some(i) => .Some(c.paths[i].route),
+    let marked = false
+    let route: Option<(u32, u8)> = match c.path_space_index(id) {
+        .Some(i) => {
+            if ecn && level == .OneRtt && start == 0 && built.eliciting {
+                marked = c.paths[i].ecn.mark()
+            }
+            .Some((c.paths[i].route, if marked { 2 } else { 0 }))
+        }
         .None => .None,
     }
-    c.record_sent(id, now, built)
+    c.record_sent(id, now, built, marked)
     if id == .Handshake && c.side == .Client {
         c.discard(.Initial)
     }
@@ -765,7 +791,7 @@ priv fn Connection.level_due<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, i
     c.window_open(id, 1, now) && (c.other_content(id) || c.ping_due(id))
 }
 
-priv fn Connection.record_sent<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, id: SpaceId, now: u64, move b: Built) {
+priv fn Connection.record_sent<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, id: SpaceId, now: u64, move b: Built, marked: bool) {
     let eliciting = b.eliciting
     if eliciting && !c.sent_since_recv {
         c.last_activity = now
@@ -799,7 +825,7 @@ priv fn Connection.record_sent<C: quiqed.engine.crypto.Crypto>(mut c: Connection
                         bytes,
                         eliciting: true,
                         stamp,
-                        payload: Payload { records, requeued: false, order },
+                        payload: Payload { records, requeued: false, order, marked },
                     }
                     c.initial.sent.record(move packet)
                     c.initial.tracked += 1
@@ -823,7 +849,7 @@ priv fn Connection.record_sent<C: quiqed.engine.crypto.Crypto>(mut c: Connection
                         bytes,
                         eliciting: true,
                         stamp,
-                        payload: Payload { records, requeued: false, order },
+                        payload: Payload { records, requeued: false, order, marked },
                     }
                     c.handshake.sent.record(move packet)
                     c.handshake.tracked += 1
@@ -848,7 +874,7 @@ priv fn Connection.record_sent<C: quiqed.engine.crypto.Crypto>(mut c: Connection
                         // No timer waits for the answer: silence is likely, and says nothing about the path.
                         eliciting: !asks,
                         stamp,
-                        payload: Payload { records, requeued: false, order },
+                        payload: Payload { records, requeued: false, order, marked },
                     }
                     c.paths[pi].space.sent.record(move packet)
                     c.paths[pi].space.tracked += 1
@@ -1640,9 +1666,21 @@ priv fn Connection.least_room<C: quiqed.engine.crypto.Crypto>(c: Connection<C>, 
     if c.path_space_index(id) is .Some(i) {
         if c.paths[i].remote_ids.current_len() is .Some(len) { dcid = len }
     }
+    let counted: Option<quiqed.engine.frames.EcnCounts> = match id {
+        .Initial => if c.has_initial { c.initial.received.counts() } else { .None },
+        .Handshake => if c.has_handshake { c.handshake.received.counts() } else { .None },
+        .Path(path) => match c.path_index(path) {
+            .Some(i) => c.paths[i].space.received.counts(),
+            .None => .None,
+        },
+    }
+    let counts = match counted {
+        .Some(counts) => quiqed.engine.encode.counts_len(counts),
+        .None => 0,
+    }
     match c.send_level(id) {
-        .OneRtt => ROOM_SHORT + dcid,
-        _ => ROOM_LONG + dcid + c.ids.local.len(),
+        .OneRtt => ROOM_SHORT + counts + dcid,
+        _ => ROOM_LONG + counts + dcid + c.ids.local.len(),
     }
 }
 
@@ -1681,6 +1719,7 @@ priv fn Connection.expire_pto<C: quiqed.engine.crypto.Crypto>(mut c: Connection<
         .Handshake => if c.has_handshake { c.handshake.probes = 2 },
         .Path(path) => match c.path_index(path) {
             .Some(pi) => {
+                c.paths[pi].ecn.timeout()
                 c.paths[pi].space.probes = 2
                 if c.paths[pi].pto_count >= 2 {
                     c.paths[pi].mtu.start_over()
@@ -2533,6 +2572,8 @@ priv fn copy_bytes(data: [u8]) -> Vec<u8> {
 // Moves a path to another route, whose congestion control and RTT start afresh. Packets
 // already sent on the old route no longer count (RFC 9000 section 9.4).
 fn Path.reset_route(mut p: Path, route: u32, config: Config) {
+    // A Retry starts path 0 afresh on the route that it had.
+    if p.route != route { p.ecn.retire() }
     p.route = route
     p.bytes_received = 0
     p.bytes_sent = 0

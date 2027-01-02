@@ -8,7 +8,7 @@ The common design of `rattle/net/` and `blood/net/`. It puts many connections, s
 |---|---|
 | `endpoint` | Routes arriving datagrams to connections by connection ID, and gathers what to send and the next time. It has no I/O, no clock and no random numbers |
 | `udp` | Connects sockets and the clock to `endpoint`. One thread runs all connections |
-| `segments` | Sends a run of datagrams of the same size with one call and has the OS cut it (`UDP_SEND_MSG_SIZE` of Windows). It also enlarges the buffers of the socket. On another OS they go out one by one. Blood has the options of Windows, Linux and macOS in one file, and Rattle needs another file in this place for Windows and Unix |
+| `segments` | Sends a run of datagrams of the same size with one call and has the OS cut it (`UDP_SEND_MSG_SIZE` of Windows). It also enlarges the buffers of the socket, and reads and sets the [ECN](ecn.md) marks of datagrams. On another OS they go out one by one. Blood has the options of Windows, Linux and macOS in one file, and Rattle needs another file in this place for Windows and Unix |
 | `wait` | Waits until something arrives at any of several sockets (`WSAPoll`, on Linux and macOS `poll`). Only Rattle has it. Blood uses `std.sys.Poll` of its standard library |
 | `random` | Gives random numbers of the OS, for keys and connection IDs. Only Rattle has it (`ProcessPrng`, on Linux and macOS `getentropy`). Rattle has no way to write conditions for the OS, so another OS needs another file in this place. Those for Linux and macOS are in `rattle/for_unix/`. Blood uses `std.sys.Random` of its standard library |
 
@@ -37,6 +37,8 @@ impl<C: Crypto> Endpoint<C> {
 
     pub fn receive(&mut self, now: u64, socket: u32, peer: Address, datagram: &mut [u8]);
     pub fn transmit(&mut self, now: u64, out: &mut Vec<u8>) -> Option<(u32, Address)>;  // from which socket, to where
+    pub fn receive_ecn(&mut self, now: u64, socket: u32, peer: Address, datagram: &mut [u8], ecn: u8);  // ecn: the two ECN bits
+    pub fn transmit_ecn(&mut self, now: u64, out: &mut Vec<u8>) -> Option<(u32, Address, u8)>;        // also gives the bits to send with
     pub fn timeout(&self) -> Option<u64>;
     pub fn on_timeout(&mut self, now: u64);
     pub fn event(&mut self) -> Option<(Handle, Event)>;          // Event is that of the engine
@@ -50,6 +52,7 @@ pub struct Start { pub params: Vec<u8>, pub original: Vec<u8>, /* ... */ }
 pub struct Attempt { pub params: Vec<u8>, pub original: Vec<u8>, pub peer: Address, pub validated: bool, /* ... */ }
 ```
 
+- `receive` and `transmit` are the same calls without [ECN](ecn.md): what arrives counts as not marked, and nothing is sent marked. `udp` uses `receive_ecn` and `transmit_ecn`.
 - `params` are our own transport parameters, to be given to TLS. `original` is the connection ID from which the Initial keys are made. In an attempt that comes back after a Retry, it is the connection ID that the Retry named.
 - Routing uses only the destination connection ID, never the source address. For each connection, the first `local` and, on a server, the `original` that the client chose are destinations too, because the client goes on sending to `original` until it has heard an answer. After that, `Event::CidIssued` and `CidRetired` add and remove connection IDs. `event` does not pass these two on.
 - A short header is never looked up by `original`. `original` is chosen by a peer that is not known, who could take the ID of another connection seen on the wire and append to it. Looking that up would let them take the packets of that connection.
@@ -101,7 +104,7 @@ impl<C: Crypto> Driver<C> {
 
 - One thread waits for several sockets and uses no CPU while it waits. `step` sends what it can, then reads all sockets, and has the OS wait only when nothing has arrived, because asking whether something arrived takes longer than reading.
 - On Windows a wait ends only at a tick of the clock (15.6 ms), on average 12 ms after `until` or a timer (measured, the same in both languages). Rarely it ends early (by 3.8 ms at most), and `step` then waits for the rest. Pacing allows for this and sends 20 ms' worth at a time (with less than a tick the window could not be used up). Compared with code that wakes on time by sleeping in short steps, there was no difference in speed on a link of 100 Mbps with a round trip of 20 ms. That would only add work, so this stays as it is.
-- Datagrams of the same size (1200 bytes or more) from the same socket to the same destination that `transmit` returns in a row go to `segments` together, up to 65,507 bytes. Only the last one may be shorter. The order does not change, and short datagrams with only an acknowledgement are sent without waiting.
+- Datagrams of the same size (1200 bytes or more) from the same socket to the same destination, with the same ECN bits, that `transmit_ecn` returns in a row go to `segments` together, up to 65,507 bytes. Only the last one may be shorter. The order does not change, and short datagrams with only an acknowledgement are sent without waiting.
 - Each socket requests 4 MiB for each buffer. Linux limits the requests to `net.core.wmem_max` and `net.core.rmem_max`. The 64 KiB that Windows gives by default hold only one run, and if the next arrives before that is read, it is dropped.
 - If every socket could be set not to let datagrams be cut on their way (DF), `bind` sets `max_mtu` to 1452, and connections search for the size that a path carries. 1452 is what one Ethernet frame holds over IPv6. If even one socket could not, there is no search. If a socket that is added later could not, only connections made after that do not search.
 - If the OS refuses a run, the datagrams are sent again one by one. When a datagram that asks for a size too large for the link is at the front, those behind it are refused with it.

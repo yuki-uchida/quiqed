@@ -64,6 +64,5 @@ In November 2026 the specification of multiple paths became [RFC 10069](https://
 From top to bottom.
 
 1. Speed. The method is in the [skill](../.agents/skills/tune-performance/SKILL.md), the log in [bench/](../bench/README.md).
-2. ECN, one of the [missing features](../README.md#missing-features). It waits because Blood has no way yet to read the marks of received packets on Windows. That needs `WSARecvMsg`, which can only be called through a function pointer that `WSAIoctl` returns. Both versions have the same features, so it is not added to the Rattle version alone.
-3. Checking on other systems than Windows x86-64, Linux x86-64 and macOS, and building the Rattle version for macOS with Rattle itself once it has a compiler for it. Only `random`, `segments` and `wait` in `rattle/net/` and `blood/net/segments` depend on the OS.
-4. An audit of the cryptography by experts. Until then it is not for production.
+2. Checking on other systems than Windows x86-64, Linux x86-64 and macOS, and building the Rattle version for macOS with Rattle itself once it has a compiler for it. Only `random`, `segments` and `wait` in `rattle/net/` and `blood/net/segments` depend on the OS.
+3. An audit of the cryptography by experts. Until then it is not for production.
