@@ -45,11 +45,14 @@ get "https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-$
 
 # Lyren has no release that runs on both systems. The name of the commit is the SHA-256 of all its files, so git checks them.
 lyren=c6255d93025d3e89d4e695f3a510e60c7818fce687951639a4a0dbde9137506b
-if [[ "$(git -C .tools/lyren rev-parse HEAD 2> /dev/null)" != "$lyren" || ! -f .tools/lyren/.work/boot-path ]]; then
+# After a boot that failed, the compiler from before is still there. So what counts is the commit of the last one that worked.
+if [[ "$(cat .tools/lyren/.work/built 2> /dev/null)" != "$lyren" ]]; then
+    rm -f .tools/lyren/.work/built
     git init --quiet --object-format=sha256 .tools/lyren
     git -C .tools/lyren fetch --quiet --depth 1 https://github.com/lyren-lang/lyren "$lyren"
     git -C .tools/lyren checkout --quiet --detach "$lyren"
     (cd .tools/lyren && ./x boot) > .work/lyren.log 2>&1 || { tail -20 .work/lyren.log >&2; exit 1; }
+    echo "$lyren" > .tools/lyren/.work/built
 fi
 
 rust=1.101.0

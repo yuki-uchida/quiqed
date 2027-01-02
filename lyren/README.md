@@ -26,10 +26,10 @@ It proves this each time it checks or builds the code, on the Mac and on Linux, 
 
 - Nothing is read outside of the input.
 - A variable-length integer that was read is below 2^62 and took 1 to 8 bytes.
-- The chosen length of a packet number has a window of more than twice the distance to the acknowledged one, and no shorter length has.
-- A restored packet number differs from the number first put together from the packet by nothing or by one window. It lies in the window around the expected number, except where that would leave the range from 0 to 2^62.
+- The window chosen for a distance is more than twice as large, and no window of fewer bytes is.
+- The number chosen for an expected number, a window and a number put together from the packet differs from the last one by nothing or by one window. It lies in the window around the expected number, except where that would leave the range from 0 to 2^62.
 
-Not proved: that the bytes are put together in the right order, and that reading gives back what was written. The questions from the specifications test this.
+Not proved: everything around these two choices, such as the distance and the expected number that go in, and that as many bytes are written or read as the window stands for. Also not proved: that bytes are put together in the right order, and that reading gives back what was written. The questions from the specifications test all of this.
 
 Lyren is a pre-alpha version, and mistakes in its prover are still being found. So its proofs count only together with the questions, and `setup.sh` takes one fixed commit. Lyren has no compiler that runs on Windows, so the check is skipped there.
 
