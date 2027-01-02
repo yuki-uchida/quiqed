@@ -158,10 +158,8 @@ class Relay:
         # others are longer than what fits everywhere.
         self.mtu, self.mtu_after = mtu, mtu_after
         self.too_long = self.long = 0
-        self.bytes = Counter()
-        if WINDOWS:
-            # Waits go in steps of 16 ms otherwise, and a line of 2 ms is one of up to 18.
-            ctypes.windll.winmm.timeBeginPeriod(1)
+        # What the server sent on each line, and what of it since a client sent early data for the first time.
+        self.bytes, self.since_early = Counter(), Counter()
         # Datagrams of the server with a Retry packet, and of the clients with early data.
         self.retries = self.early = 0
         self.lines = {}
@@ -172,6 +170,9 @@ class Relay:
         self.front.bind(("127.0.0.1", 0))
         self.address = "127.0.0.1:%d" % self.front.getsockname()[1]
         self.running = True
+        if WINDOWS:
+            # Waits go in steps of 16 ms otherwise, and a line of 2 ms is one of up to 18.
+            ctypes.windll.winmm.timeBeginPeriod(1)
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
 
@@ -222,6 +223,8 @@ class Relay:
             if client in (None, self.cut):
                 continue
             self.bytes[client] += len(data)
+            if self.early:
+                self.since_early[client] += len(data)
             self.after_rebind += len(data) if client == self.rebound else 0
             self.retries += "Retry" in packets(data)
             self.forward(self.front, client, data, client)
@@ -293,14 +296,14 @@ def checked(done, line, total, before):
     """Checks a finished client against what the relay counted."""
     if done.returncode == 0 and done.stdout.split()[:2] != ["ok", str(total)]:
         raise RuntimeError(f"the client printed {done.stdout!r}")
-    carried = sum(line.bytes.values()) - before
+    carried = sum(dict(line.bytes).values()) - before
     if done.returncode == 0 and carried <= total:
         raise RuntimeError(f"the client reports {total} bytes, but the server sent {carried}")
     return done
 
 
 def client(program, line, *args, streams=1, size=SMALL, times=1, name="localhost", root="root.der", limit=TIMEOUT, folder):
-    before = sum(line.bytes.values())
+    before = sum(dict(line.bytes).values())
     command, total = client_command(program, line, *args, streams=streams, size=size, times=times, name=name, root=root, folder=folder)
     try:
         done = subprocess.run(command, capture_output=True, text=True, timeout=limit)
@@ -405,8 +408,10 @@ def further_lines():
 
 
 def all_used(line, count=3):
-    if sum(amount >= 50_000 for amount in line.bytes.values()) < count:
-        raise RuntimeError(f"not all lines were used: {dict(line.bytes)}")
+    # A copy, as everywhere: the thread of the relay may add a line while this reads.
+    carried = dict(line.bytes)
+    if sum(amount >= 50_000 for amount in carried.values()) < count:
+        raise RuntimeError(f"not all lines were used: {carried}")
 
 
 def retry_sent(line):
@@ -443,6 +448,10 @@ def early_on_lines(program, line, folder):
     remark = works(client(program, line, *further_lines(), "--early", size=2_000_000, times=3, folder=folder))
     all_used(line)
     early_sent(line)
+    # The first connection has no early data and fills all lines by itself, which says nothing about the others.
+    carried = dict(line.since_early)
+    if sum(amount >= 50_000 for amount in carried.values()) < 3:
+        raise RuntimeError(f"after early data, not all lines were used: {carried}")
     return remark
 
 
@@ -450,7 +459,7 @@ def one_line_only(program, line, folder):
     """The client offers three paths to a server that has one. All comes over the first."""
     remark = works(client(program, line, *further_lines(), size=2_000_000, folder=folder))
     # Probes may go over the other lines, but not the data.
-    if sum(sorted(line.bytes.values())[:-1]) > 50_000:
+    if sum(sorted(dict(line.bytes).values())[:-1]) > 50_000:
         raise RuntimeError(f"the server used more than one path: {dict(line.bytes)}")
     return remark
 
@@ -537,6 +546,7 @@ def pretend(folder):
             ("three-lines", ["server with one path"], "used more than one path"),
             ("three-lines", ["paths and Retry"], "sent no Retry packet"),
             ("three-lines", ["paths and 0-RTT"], "datagrams of the client had early data"),
+            ("one-line-later", ["paths and 0-RTT"], "after early data, not all lines were used"),
             ("three-lines", ["path rebinding"], "came to the new port"),
             ("crash", ["wrong name", "wrong root"], "instead of refusing")]
     # These are found out by a limit. Only for them it is short: on a busy computer, the others may need

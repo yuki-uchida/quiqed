@@ -43,12 +43,11 @@ def run(*command, cwd=None):
 
 def fetch(folder, address, commit):
     """The sources at exactly this commit."""
-    if not (folder / ".git").exists():
-        run("git", "init", "--quiet", folder)
-        run("git", "remote", "add", "origin", address, cwd=folder)
+    # Again each time, which does no harm, and with no remote to add: whatever was interrupted is made up for.
+    run("git", "init", "--quiet", folder)
     if subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"], cwd=folder,
                       capture_output=True, text=True).stdout.strip() != commit:
-        run("git", "fetch", "--quiet", "--depth", "1", "origin", commit, cwd=folder)
+        run("git", "fetch", "--quiet", "--depth", "1", address, commit, cwd=folder)
         run("git", "checkout", "--quiet", commit, cwd=folder)
 
 
@@ -56,21 +55,30 @@ def openssl():
     """The folder with include/ and lib/ of OpenSSL, built with vcpkg."""
     vcpkg = VCPKG_HOME / "vcpkg"
     installed = vcpkg / "installed/x64-windows-static-md"
-    if not (installed / "lib/libcrypto.lib").exists():
-        fetch(vcpkg, *VCPKG)
-        if not (vcpkg / "vcpkg.exe").exists():
+    with alone("openssl", VCPKG_HOME):
+        # The commit of vcpkg whose OpenSSL was installed to the end.
+        stamp = VCPKG_HOME / "openssl-installed"
+        if not (installed / "lib/libcrypto.lib").exists() or not stamp.exists() or stamp.read_text() != VCPKG[1]:
+            stamp.unlink(missing_ok=True)
+            fetch(vcpkg, *VCPKG)
             run("cmd", "/c", vcpkg / "bootstrap-vcpkg.bat", "-disableMetrics")
-        run(vcpkg / "vcpkg.exe", "install", "openssl:x64-windows-static-md", f"--x-buildtrees-root={VCPKG_HOME / 'bt'}")
+            buildtrees = f"--x-buildtrees-root={VCPKG_HOME / 'bt'}"
+            run(vcpkg / "vcpkg.exe", "install", "openssl:x64-windows-static-md", buildtrees)
+            # `install` leaves what another commit installed as it is.
+            run(vcpkg / "vcpkg.exe", "upgrade", "--no-dry-run", buildtrees)
+            stamp.write_text(VCPKG[1])
     return installed
 
 
 def visual_studio():
     """The environment of the C compiler of Visual Studio."""
     where = Path(os.environ["ProgramFiles(x86)"], "Microsoft Visual Studio/Installer/vswhere.exe")
-    found = run(where, "-latest", "-products", "*", "-property", "installationPath").strip()
+    found = run(where, "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "-property", "installationPath").strip()
     script = Path(found, "VC/Auxiliary/Build/vcvars64.bat")
-    done = subprocess.run(f'"{script}" >nul && set', shell=True, capture_output=True, encoding="utf-8", errors="replace")
-    if done.returncode or not found:
+    # Without an installation the path would be one below the current folder.
+    done = found and subprocess.run(f'"{script}" >nul && set', shell=True, capture_output=True, encoding="utf-8", errors="replace")
+    if not done or done.returncode:
         raise RuntimeError("the C++ build tools of Visual Studio are missing")
     return dict(line.split("=", 1) for line in done.stdout.splitlines() if "=" in line)
 
@@ -123,7 +131,7 @@ def build():
     """The path of the program, made again only if something that decides it changed."""
     if MACOS:
         raise RuntimeError("the program on picoquic is built on Windows and Linux only")
-    with alone("picoquic-build"):
+    with alone("picoquic-build", HOME):
         key = hashlib.sha256((HERE / "peer.c").read_bytes() + Path(__file__).read_bytes()).hexdigest()
         stamp = HOME / "built"
         if PEER.exists() and stamp.exists() and stamp.read_text() == key:

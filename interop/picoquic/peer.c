@@ -59,6 +59,9 @@ static void address_of(const char* text, struct sockaddr_storage* address)
     if (picoquic_get_server_address(host, atoi(colon + 1), address, &named) != 0 || named) {
         fail("no address", 0);
     }
+    if (address->ss_family != AF_INET) {
+        fail("not an IPv4 address", 0);
+    }
 }
 
 static void set_paths(picoquic_quic_t* quic, int paths)
@@ -85,6 +88,10 @@ static int serve(picoquic_cnx_t* cnx, uint64_t stream_id, uint8_t* bytes, size_t
     switch (event) {
     case picoquic_callback_stream_data:
     case picoquic_callback_stream_fin:
+        /* Only the client's bidirectional streams carry requests. */
+        if (stream_id % 4 != 0) {
+            return -1;
+        }
         if (answer == NULL) {
             answer = calloc(1, sizeof(answer_t));
             if (answer == NULL || picoquic_set_app_stream_ctx(cnx, stream_id, answer) != 0) {
@@ -94,8 +101,10 @@ static int serve(picoquic_cnx_t* cnx, uint64_t stream_id, uint8_t* bytes, size_t
         if (answer->length + length > MAX_REQUEST) {
             return picoquic_reset_stream(cnx, stream_id, 1);
         }
-        memcpy(answer->request + answer->length, bytes, length);
-        answer->length += length;
+        if (length > 0) {
+            memcpy(answer->request + answer->length, bytes, length);
+            answer->length += length;
+        }
         if (event == picoquic_callback_stream_fin) {
             unsigned long long size;
             if (sscanf(answer->request, "GET /%llu", &size) != 1) {
@@ -124,11 +133,19 @@ static int serve(picoquic_cnx_t* cnx, uint64_t stream_id, uint8_t* bytes, size_t
         free(answer);
         break;
     case picoquic_callback_close:
-    case picoquic_callback_application_close:
-        if (picoquic_get_remote_error(cnx) != 0 || picoquic_get_application_error(cnx) != 0) {
-            fprintf(stderr, "connection closed: 0x%llx\n", (unsigned long long)picoquic_get_local_error(cnx));
+    case picoquic_callback_application_close: {
+        uint64_t error = picoquic_get_local_error(cnx);
+        if (error == 0) {
+            error = picoquic_get_remote_error(cnx);
+        }
+        if (error == 0) {
+            error = picoquic_get_application_error(cnx);
+        }
+        if (error != 0) {
+            fprintf(stderr, "connection closed: 0x%llx\n", (unsigned long long)error);
         }
         break;
+    }
     default:
         break;
     }
@@ -140,7 +157,8 @@ static picoquic_thread_return_t until_input_ends(void* unused)
     (void)unused;
     while (getchar() != EOF) {
     }
-    exit(0);
+    /* Not `exit`, which cleans up while the main thread is still inside the library. */
+    _Exit(0);
 }
 
 /* The port of `picoquic_packet_loop_port_update`. picoquic puts it into the address as the number that it is,
@@ -212,7 +230,7 @@ typedef struct {
     const char* name;
     int nb_locals, opened;
     int streams, times, resume, early, hoped;
-    int time, finished, closed;
+    int time, ready, finished, closed;
     uint64_t size, started;
     uint64_t* got;
     uint16_t port;
@@ -238,24 +256,26 @@ static void connect_once(client_t* client)
     }
     picoquic_set_callback(client->cnx, receive, client);
     client->opened = 0;
+    client->ready = 0;
     client->finished = 0;
     client->closed = 0;
     memset(client->got, 0, (size_t)client->streams * sizeof(uint64_t));
+    if (picoquic_start_client_cnx(client->cnx) != 0) {
+        fail("cannot start", 0);
+    }
+    /* Only after the start, which takes from the ticket how many streams the server allows. A request on a
+     * stream that is not allowed yet waits for 1-RTT. */
     for (int i = 0; i < client->streams; i++) {
         if (picoquic_add_to_stream(client->cnx, 4 * (uint64_t)i, (uint8_t*)request, (size_t)size, 1) != 0) {
             fail("cannot send a request", 0);
         }
-    }
-    if (picoquic_start_client_cnx(client->cnx) != 0) {
-        fail("cannot start", 0);
     }
 }
 
 /* Opens a path from each further address, as far as the server allows. */
 static void open_paths(client_t* client, picoquic_cnx_t* cnx)
 {
-    int allowed = 1;
-    while (cnx->is_multipath_enabled && client->opened < client->nb_locals && allowed) {
+    while (cnx->is_multipath_enabled && client->opened < client->nb_locals) {
         struct sockaddr_storage local = client->locals[client->opened];
         int ret;
         ((struct sockaddr_in*)&local)->sin_port = htons(client->port);
@@ -266,7 +286,8 @@ static void open_paths(client_t* client, picoquic_cnx_t* cnx)
         }
         else if (ret == PICOQUIC_ERROR_PATH_ID_BLOCKED || ret == PICOQUIC_ERROR_PATH_CID_BLOCKED ||
             ret == PICOQUIC_ERROR_PATH_NOT_READY) {
-            /* If it is allowed already, the next turn of the loop tries again. Otherwise a callback comes. */
+            /* picoquic checks the same in both calls, so it cannot say here that it is allowed: a callback comes. */
+            int allowed;
             if (picoquic_subscribe_new_path_allowed(cnx, &allowed) != 0) {
                 fail("cannot wait for a path", 0);
             }
@@ -290,7 +311,7 @@ static int receive(picoquic_cnx_t* cnx, uint64_t stream_id, uint8_t* bytes, size
     case picoquic_callback_stream_data:
     case picoquic_callback_stream_fin: {
         uint64_t i = stream_id / 4;
-        if (i >= (uint64_t)client->streams) {
+        if (stream_id % 4 != 0 || i >= (uint64_t)client->streams) {
             fail("unknown stream", stream_id);
         }
         for (size_t at = 0; at < length;) {
@@ -322,6 +343,7 @@ static int receive(picoquic_cnx_t* cnx, uint64_t stream_id, uint8_t* bytes, size
             }
         }
         open_paths(client, cnx);
+        client->ready = 1;
         break;
     case picoquic_callback_next_path_allowed:
         open_paths(client, cnx);
@@ -361,8 +383,11 @@ static int drive(picoquic_quic_t* quic, picoquic_packet_loop_cb_enum event, void
         return picoquic_get_cnx_state(client->cnx) >= picoquic_state_closing_received ?
             PICOQUIC_NO_ERROR_TERMINATE_PACKET_LOOP : 0;
     }
-    /* Resumption needs the ticket, which may arrive after the data. */
-    if (client->finished == client->streams && (!client->resume || client->quic->p_first_ticket != NULL)) {
+    /* Only after `picoquic_callback_ready`, which checks resumption and 0-RTT. The next connection resumes with
+     * the ticket of this one, which may arrive after the data. picoquic then notes it in `issued_ticket_id`,
+     * forgets the older ones and takes it for the next connection. */
+    if (client->ready && client->finished == client->streams &&
+        (!client->resume || client->time + 1 == client->times || client->cnx->issued_ticket_id != 0)) {
         if (client->time + 1 == client->times) {
             printf("ok %llu %llu\n", (unsigned long long)(client->size * client->streams * client->times),
                 (unsigned long long)((picoquic_current_time() - client->started) / 1000));
@@ -430,8 +455,9 @@ int main(int argc, char** argv)
             else if (strcmp(argv[i], "--retry") == 0) {
                 retry = 1;
             }
-            else if (strcmp(argv[i], "--early") == 0 || strcmp(argv[i], "--early-refused") == 0) {
-                /* To refuse, picoquic takes early data and then sees that the ticket is not as old as the client says. */
+            else if (strcmp(argv[i], "--early") == 0) {
+                /* Also what run.py gives it for "0-RTT refused": picoquic takes early data and then sees that the
+                 * ticket is not as old as the client says. */
                 early = 1;
             }
             else {
@@ -466,6 +492,9 @@ int main(int argc, char** argv)
             else {
                 return usage();
             }
+        }
+        if (wanted.streams < 1 || wanted.times < 1) {
+            return usage();
         }
         client(&wanted, argv[4]);
         return 0;

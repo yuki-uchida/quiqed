@@ -34,10 +34,11 @@ def blood_cache(folder):
 
 
 @contextlib.contextmanager
-def alone(name):
-    """Waits until no other process is in a block with this name. The system lets go of the file when a process dies."""
-    WORK.mkdir(exist_ok=True)
-    with open(WORK / f"{name}.lock", "a") as file:
+def alone(name, folder=WORK):
+    """Waits until no other process is in a block with this name. The system lets go of the file when a process dies.
+    The file of the lock is in `folder`: what checkouts share has to be locked where it is."""
+    folder.mkdir(parents=True, exist_ok=True)
+    with open(folder / f"{name}.lock", "a") as file:
         if not WINDOWS:
             import fcntl
             fcntl.flock(file, fcntl.LOCK_EX)

@@ -218,19 +218,24 @@ async fn client(provider: Arc<CryptoProvider>, server: SocketAddr, name: &str, r
     let start = Instant::now();
     for time in 0..times {
         let connecting = endpoint.connect_with(config.clone(), server, name)?;
-        let (connection, done) = match early {
+        let (connection, early_data) = match early {
             Some(hoped) if time > 0 => {
                 let (connection, accepted) = connecting.into_0rtt().map_err(|_| "the ticket allows no early data")?;
-                let got = fetch(&connection, streams, size, &block).await;
-                if accepted.await != hoped || got.is_ok() != hoped {
-                    return Err(format!("early data: {got:?}").into());
-                }
-                (connection, hoped)
+                (connection, Some((hoped, accepted)))
             }
-            _ => (connecting.await?, false),
+            _ => (connecting.await?, None),
         };
+        // Before the data, so that the further paths can carry some of it.
         for from in locals {
             tokio::spawn(open(connection.clone(), from.ip()));
+        }
+        let mut done = false;
+        if let Some((hoped, accepted)) = early_data {
+            let got = fetch(&connection, streams, size, &block).await;
+            if accepted.await != hoped || got.is_ok() != hoped {
+                return Err(format!("early data: {got:?}").into());
+            }
+            done = hoped;
         }
         if !done {
             fetch(&connection, streams, size, &block).await?;

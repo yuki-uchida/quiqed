@@ -28,12 +28,12 @@ The client has three addresses, and the server offers four paths. The server sen
 | unequal paths | one line has a round trip of 80 ms, one takes 8 Mbit/s | each line carried data |
 | path rebinding | after 2 MB the busiest line gets a new port, as behind a NAT | data arrives at the new port |
 | paths and Retry | the server answers the first attempt with Retry | a Retry was sent |
-| paths and 0-RTT | three connections, the second and third with 0-RTT | early data was sent |
+| paths and 0-RTT | three connections, the second and third with 0-RTT | early data was sent, and each line carried data after it |
 | server with one path | the server offers only one path | the other lines carried no data |
 
 ## Results
 
-`python interop/run.py --servers rattle,blood,noq,picoquic --clients rattle,blood,noq,picoquic` on 2027-01-02. Each cell has the cases with several paths that passed, and then the other cases of [verification.md](verification.md#interoperability) that passed. The number of other cases differs a little, because not every pair can do every one.
+`python interop/run.py --servers rattle,blood,noq,picoquic --clients rattle,blood,noq,picoquic` on 2027-01-03. Each cell has the cases with several paths that passed, and then the other cases of [verification.md](verification.md#interoperability) that passed. The number of other cases differs a little, because not every pair can do every one.
 
 | Server \ client | Rattle | Blood | noq | picoquic |
 |---|---|---|---|---|
@@ -62,13 +62,13 @@ All five failures had picoquic as the server: 0-RTT with losses and Retry with l
 | paths and losses | Blood | 8/60 |
 | paths and losses | noq | 0/60 |
 | paths and losses | picoquic | 0/12 |
-| narrower | picoquic | 10/12 |
-| a path cut | picoquic | 9/12 |
-| first path cut | picoquic | 7/12 |
+| narrower | picoquic | 14/21 |
+| a path cut | picoquic | 16/21 |
+| first path cut | picoquic | 16/21 |
 
 **With losses, the handshake stalls, and our clients have a part in it.** In the log of picoquic, the server sent its Handshake data again once, that was lost too, and then it only acknowledged the PING that our client sent about every 60 ms. By RFC 9002 (appendix A.8) a client stops that timer once the server has acknowledged one of its Handshake packets and nothing of its own is under way. Ours does not. In a trial build that stops it, Rattle failed in 2 of these 180 attempts instead of 12, and Blood in none instead of 33. In one of the two that were left, data was already flowing. Its cause is open. The correction is not in the libraries yet and is listed in [todo/medium.md](todo/medium.md). With a Rattle server instead of picoquic, the Blood client did not fail in 180 attempts.
 
-**With picoquic at both ends**, the connection ended with an idle timeout after a cut or when the line got narrower. We did not find the cause. With Rattle at either end both cuts passed 12 times out of 12.
+**With picoquic at both ends**, the connection ended with an idle timeout after a cut or when the line got narrower. This comes from how picoquic sends several packets in one batch. If the congestion window or the flow control stops a batch after its first packet, the next waking is set to the idle timeout and not to the timer for a retransmission (`picoquic_prepare_packet_ready_fast` and its caller in `sender.c`). If those packets are lost, no acknowledgement wakes the server either, and it stays silent until the connection ends. With batches switched off in the server (`do_not_use_gso`), the same three cases did not fail in 21 attempts each. We keep the default of picoquic, which has them on. With Rattle at either end both cuts passed 12 times out of 12.
 
 ## Not tested
 
@@ -91,7 +91,7 @@ What the numbers say:
 - **Three equal lines** together take 9 MB/s. Rattle, Blood and picoquic reached 8.2 to 8.4 MB/s, almost three times what they had over one line, and used the lines evenly. noq reached 5.1 MB/s and sent 56% over the first line.
 - **Unequal lines** take 7 MB/s. picoquic was the fastest with 6.3 MB/s. Rattle and Blood reached 5.3 to 5.6 MB/s. They sent a smaller share over the line with the long round trip than picoquic did.
 - **With 1% loss** the congestion control decides much. Compare NewReno with NewReno: Rattle and Blood had about 2.0 MB/s, picoquic 1.7. With CUBIC, Rattle and Blood had 2.3 to 2.4 MB/s and noq 1.1, with 77% of it over the first line.
-- **When the first line is cut**, every transfer with Rattle or Blood finished. noq failed 2 of 5 times and picoquic 4 of 5. In noq we traced such failures: almost nothing went over the other two lines at first, so its server gave them up after the 2 seconds of silence that our test program sets, and after the cut no path was left. Of picoquic we only know that it ended with an idle timeout.
+- **When the first line is cut**, every transfer with Rattle or Blood finished. noq failed 2 of 5 times and picoquic 4 of 5. In noq we traced such failures: almost nothing went over the other two lines at first, so its server gave them up after the 2 seconds of silence that our test program sets, and after the cut no path was left. picoquic ended with the idle timeout [described above](#what-failed).
 - **Processor time** was measured in short transfers, so its ranges are wide and mostly overlap. Do not rank the libraries by it.
 
 These are simulated lines on one computer and five transfers each. They do not say how fast a library is on a real network.
@@ -135,7 +135,7 @@ These are simulated lines on one computer and five transfers each. They do not s
 | Three equal lines | 34% / 33% / 33% | 34% / 33% / 33% | 56% / 22% / 22% | 33% / 33% / 33% | 33% / 33% / 33% | 33% / 33% / 33% |
 | Three unequal lines | 51% / 32% / 17% | 50% / 34% / 16% | 57% / 32% / 11% | 43% / 42% / 15% | 51% / 32% / 16% | 52% / 32% / 17% |
 | Three lines with 1% loss | 34% / 36% / 34% | 32% / 33% / 33% | 77% / 13% / 10% | 36% / 31% / 32% | 35% / 32% / 34% | 36% / 32% / 34% |
-| Three lines, the first is cut after a third | 11% / 45% / 45% | 11% / 45% / 45% | 12% / 57% / 31% | 11% / 45% / 45% | 11% / 45% / 45% | 11% / 45% / 45% |
+| Three lines, the first is cut after a third | 11% / 45% / 45% | 11% / 45% / 45% | 12% / 57% / 31%<br>✗ 2/5 | 11% / 45% / 45%<br>✗ 4/5 | 11% / 45% / 45% | 11% / 45% / 45% |
 
 Measured on 2027-01-02, Intel Core i7-10700F, commit d5c2191. noq 1.7.0, picoquic 216d1e5. In three quarters of the samples other programs used 22% of the CPU or less, and the relay at most 44% of one core.
 

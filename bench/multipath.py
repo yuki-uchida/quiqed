@@ -59,7 +59,7 @@ def sample(program, options, network, folder):
         command, total = client_command(program, relay, *(further_lines() if len(lines) > 1 else []), *options,
                                         size=size, folder=folder)
         before = times(server)
-        before_bytes = sum(relay.bytes.values())
+        before_bytes = sum(dict(relay.bytes).values())
         with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
             try:
                 out, errors = process.communicate(timeout=TIMEOUT)
@@ -71,7 +71,9 @@ def sample(program, options, network, folder):
         seconds = int(works(checked(done, relay, total, before_bytes)).split()[0]) / 1000
         cut_done(relay)
         all_used(relay, len(lines))
-        carried = [relay.bytes[address] for address in relay.lines]
+        # Copies: the thread of the relay may still add a line.
+        sent = dict(relay.bytes)
+        carried = [sent.get(address, 0) for address in list(relay.lines)]
         return {"bytes": size, "seconds": seconds, "server_cpu": used[0], "client_cpu": used[1],
                 "sent_per_line": carried, "relay_load": used[2], "others_load": used[3]}
     finally:
@@ -84,12 +86,13 @@ def times(server, before=None, process=None):
     """The processor seconds so far, or with `before` those since then: of the server and of the client, and as
     shares of the time between, of this program with its relay and of all others."""
     from on_windows import ended_time, process_time, system_time
-    now = [process_time(server.process), ended_time(process), time.process_time(), *system_time(), time.monotonic()]
+    # Not time.monotonic(), which goes in steps of 16 ms on Windows: a client that fails at once takes less.
+    now = [process_time(server.process), ended_time(process), time.process_time(), *system_time(), time.perf_counter()]
     if before is None:
         return now
     served, client_, relay, busy, total, wall = (after - at for after, at in zip(now, before))
     others = max(0.0, busy - served - client_ - relay) / total if total else 0.0
-    return [round(served, 4), round(client_, 4), round(relay / wall, 2), round(others, 2)]
+    return [round(served, 4), round(client_, 4), round(relay / wall, 2) if wall else 0.0, round(others, 2)]
 
 
 def wait_for_quiet(patience):
@@ -152,7 +155,7 @@ def measure(options):
     shares = sorted(run["others_load"] for found in samples.values() for runs in found.values() for run in runs)
     if not shares:
         sys.exit("no completed transfers")
-    load = round(quantiles(shares)[2], 2)
+    load = round(quantiles(shares)[2] if len(shares) > 1 else shares[0], 2)
     entry = {
         **{key: value for key, value in measured(load, 0).items() if key != "rounds_given_up"},
         "revision": done(["git", "rev-parse", "--short=7", "HEAD"]),

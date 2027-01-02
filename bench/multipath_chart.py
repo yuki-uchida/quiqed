@@ -32,10 +32,15 @@ def speed(run):
     return run["bytes"] / max(run["seconds"], 0.001) / 1e6
 
 
+def with_failures(text, failed, finished):
+    """The text of a cell, and under it how many of the transfers failed."""
+    return "<br>".join(filter(None, [text, f"✗ {len(failed)}/{len(failed) + finished}" if failed else ""]))
+
+
 def cell(runs, failed, value, form):
     found = sorted(value(run) for run in runs)
     text = f"{median(found):{form}}<br>{found[0]:{form}}–{found[-1]:{form}}" if found else ""
-    return "<br>".join(filter(None, [text, f"✗ {len(failed)}/{len(failed) + len(found)}" if failed else ""]))
+    return with_failures(text, failed, len(found))
 
 
 def found(entry, mark):
@@ -55,7 +60,8 @@ def found(entry, mark):
         row = [words["networks"][network]]
         for name in names:
             shares = [[carried / sum(run["sent_per_line"]) for carried in run["sent_per_line"]] for run in runs[name]]
-            row.append(" / ".join(f"{median(line):.0%}" for line in zip(*shares)) if shares else "")
+            split = " / ".join(f"{median(line):.0%}" for line in zip(*shares)) if shares else ""
+            row.append(with_failures(split, entry["failures"][network][name], len(shares)))
         rows.append(row)
     return out + ([(words["split"], head, rows)] if rows else [])
 
@@ -65,7 +71,9 @@ def where(entry, mark):
     warning = ""
     if entry["others_load"] > BUSY:
         warning = ("ほかのプログラムの負荷が高いため参考値。 " if mark else "High background load. Treat these numbers as preliminary. ")
-    return warning + WORDS[mark]["where"].format(date=entry["measured"][:10], machine=entry["machine"], revision=entry["revision"],
+    changed = (chart.JAPANESE if mark else chart.ENGLISH).changed
+    revision = changed.format(entry["revision"]) if entry["changed"] else entry["revision"]
+    return warning + WORDS[mark]["where"].format(date=entry["measured"][:10], machine=entry["machine"], revision=revision,
                                        noq=entry["versions"]["noq"]["noq"], picoquic=entry["versions"]["picoquic"],
                                        load=entry["others_load"], relay=relay)
 
