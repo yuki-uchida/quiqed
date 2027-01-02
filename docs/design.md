@@ -16,6 +16,7 @@ streams.rt       the set of streams, their IDs, flow control
 buffers.rt       keeping and resending sent data, reordering received data
 recovery.rt      RTT, loss detection, congestion control
 recovery/        The algorithms of the congestion control, delivery rate
+ecn.rt           whether the packets of a path are marked with ECN
 mtu.rt           the search for the size of datagrams that a path carries
 params.rt        transport parameters
 path_frames.rt   the frames of MPQUIC (RFC 10069)
@@ -283,7 +284,7 @@ These are the rules where RFC 9001 and 9002 leave the choice to the implementati
 | `on_sent` | A packet leaves. The packet keeps the `Stamp` that comes back until it is acknowledged or lost |
 | `on_acked`, then `on_ack` | For each packet of an ACK, then once for the whole ACK, after the losses that it shows |
 | `on_lost`, `on_congestion` | For each lost packet. A lost question for the datagram size is not reported |
-| `on_ecn` | A checked rise of the CE count that the peer reports. It works as the first `on_congestion` of a recovery, with no lost packet, and `bbr2` or `bbr3` starts or marks its loss round on every rise ([ECN](ecn.md#what-a-ce-does)) |
+| `on_ecn` | A checked rise of the CE count that the peer reports. It works as the first `on_congestion` of a recovery, with no lost packet, and `bbr2` or `bbr3` starts or marks its loss round on every rise. In Startup, Refill and Up, `bbr3` lowers nothing at the end of a round, so a CE alone does not slow it down there ([ECN](ecn.md#what-a-ce-does)) |
 | `on_persistent` | Persistent congestion (RFC 9002 7.6) |
 | `idle` | The window of the path is open, but there is nothing to send. When the peer's flow control or the send window holds data back, this counts only for a path with nothing on its way ([the reason](#bbr-version-1)) |
 
@@ -367,7 +368,7 @@ Both versions are one module, `bbr.rt` and `bbr.blood`, which follows the drafts
 
 Left out:
 
-- **A model of ECN and L4S.** A CE mark is handled like the first loss of a recovery, with no lost packet ([ECN](ecn.md)). `bbr2` then holds the window down for a while; `bbr2` and `bbr3` also start or mark a loss round, which lowers their short-term rate and limit at its end.
+- **A model of ECN and L4S.** A CE mark is handled like the first loss of a recovery, with no lost packet ([ECN](ecn.md)). `bbr2` then holds the window down for a while; `bbr2` and `bbr3` also start or mark a loss round, which lowers their short-term rate and limit at its end. `bbr3` does not do that in Startup, Refill and Up, so there a CE alone does not slow it down.
 - **The size of a burst** (`send_quantum`, `offload_budget`). The `Pacer` decides that for all algorithms. It saves up as much as 20 ms of the rate, at least 10 datagrams, because Windows wakes a program only every 15.6 ms. The drafts want about 1 ms. A buffer smaller than such a burst loses packets.
 - **Taking a reaction back after a loss that was none.** The engine forgets a lost packet, so it does not notice when that packet is acknowledged after all.
 

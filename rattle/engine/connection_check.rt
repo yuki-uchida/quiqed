@@ -9,6 +9,7 @@ mod connection_send;
 mod core;
 mod crypto;
 mod early;
+mod ecn;
 mod encode;
 mod fake_crypto;
 mod frames;
@@ -22,9 +23,13 @@ mod retry;
 mod stream;
 mod streams;
 
+use crate::acks::Received;
 use crate::connection::{Config, Connection, DatagramError, Event};
+use crate::connection_send::reset_route;
 use crate::connection_net::*;
 use crate::crypto::Crypto;
+use crate::ecn::Ecn;
+use crate::frames::EcnCounts;
 use crate::fake_crypto::FakeCrypto;
 use crate::recovery::Algorithm;
 use std::collections::VecDeque;
@@ -3201,12 +3206,17 @@ fn ecn_feedback() {
     p.client.paths.get_mut(&0).unwrap().ping_due = true;
     assert!(p.client.transmit_ecn(now, &mut buf) == Some((0, 2)));
     let mut duplicate = buf.clone();
-    p.server.receive_ecn(now, 0, &mut buf, 3);
+    // The socket may give the whole traffic class byte: 0xbb is CE.
+    p.server.receive_ecn(now, 0, &mut buf, 0xbb);
     p.server.receive_ecn(now, 0, &mut duplicate, 3);
-    assert!(p.server.paths[&0].space.ecn.counts().unwrap().ce == 1);
+    assert!(p.server.paths[&0].space.received.deadline() == Some(now));
+    assert!(p.server.paths[&0].space.received.counts().unwrap().ce == 1);
     assert!(p.server.transmit_ecn(now, &mut buf) == Some((0, 0)));
-    p.client.receive(now + 1, 0, &mut buf);
+    // The answer holds only an ACK. That it arrives with CE too asks for nothing.
+    p.client.receive_ecn(now + 1, 0, &mut buf, 3);
     assert!(p.client.paths[&0].congestion.window == window / 2);
+    assert!(p.client.paths[&0].space.received.deadline() == None);
+    assert!(p.client.transmit(now + 1, &mut buf) == None);
 
     // The next marked packet loses its mark. The unchanged counts stop further marking.
     now += 100_000;
@@ -3221,8 +3231,69 @@ fn ecn_feedback() {
     assert!(p.client.transmit_ecn(now, &mut buf) == Some((0, 0)));
 }
 
+// The rules of marking by themselves: marked packets, reports as (largest, (ECT(0), ECT(1), CE), newly
+// acknowledged marked packets, whether it is congestion), a timeout or none, and whether marking goes on.
+fn ecn_rules() {
+    type Report = (u64, Option<(u64, u64, u64)>, u64, bool);
+    let cases: [(u64, &[Report], bool, bool); 12] = [
+        (5, &[(1, Some((2, 0, 0)), 2, false)], false, true),
+        (5, &[(1, Some((1, 0, 1)), 2, true)], false, true),
+        (5, &[(1, Some((2, 1, 0)), 2, false)], false, false),
+        (5, &[(1, Some((3, 0, 0)), 3, false), (2, Some((2, 0, 1)), 0, false)], false, false),
+        (5, &[(1, Some((1, 0, 2)), 3, true), (2, Some((3, 0, 1)), 1, false)], false, false),
+        (5, &[(1, Some((6, 0, 0)), 1, false)], false, false),
+        (5, &[(1, Some((1, 0, 0)), 2, false)], false, false),
+        (5, &[(1, None, 1, false)], false, false),
+        (5, &[(1, None, 0, false)], false, true),
+        (5, &[(2, Some((2, 0, 0)), 2, false), (2, None, 1, false), (1, Some((0, 1, 0)), 1, false)], false, true),
+        (1, &[], true, false),
+        (2, &[(1, Some((1, 0, 0)), 1, false)], true, true),
+    ];
+    for (marked, reports, timeout, goes_on) in cases {
+        let mut ecn = Ecn::new();
+        for _ in 0..marked {
+            assert!(ecn.mark());
+        }
+        for &(largest, counts, newly, congestion) in reports {
+            let counts = counts.map(|(ect0, ect1, ce)| EcnCounts { ect0, ect1, ce });
+            assert!(ecn.feedback(largest, counts, newly) == congestion);
+        }
+        if timeout {
+            ecn.timeout();
+        }
+        assert!(ecn.mark() == goes_on);
+    }
+    // No more than ten until the peer reports one of them.
+    let mut ecn = Ecn::new();
+    for _ in 0..10 {
+        assert!(ecn.mark());
+    }
+    assert!(!ecn.mark());
+    ecn.feedback(1, Some(EcnCounts { ect0: 1, ect1: 0, ce: 0 }), 1);
+    assert!(ecn.mark());
+
+    // A change of the route stops marking. A Retry gives the path the route that it had.
+    let mut p = pair(32);
+    let path = p.client.paths.get_mut(&0).unwrap();
+    let route = path.route;
+    reset_route(path, route, &Config::new());
+    assert!(path.ecn.mark());
+    reset_route(path, route + 1, &Config::new());
+    assert!(!path.ecn.mark());
+
+    // An ACK whose counts do not fit waits. Without them the peer would stop marking.
+    let mut received = Received::new(true);
+    received.count(3);
+    received.record(0, true, 0, 0);
+    let mut out = Vec::new();
+    assert!(received.write(&mut out, 7, None, 0, 0) == None);
+    assert!(received.deadline() == Some(0) && out.is_empty());
+    assert!(received.write(&mut out, 8, None, 0, 0) == Some(0));
+}
+
 fn main() {
     ecn_feedback();
+    ecn_rules();
     a_long_server_hello_costs_no_packet();
     a_repeated_ack_keeps_the_loss_timer();
     a_full_window_does_not_stop_the_handshake();

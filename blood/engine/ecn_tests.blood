@@ -1,0 +1,85 @@
+namespace quiqed.engine.connection
+
+priv struct Report {
+    largest: u64
+    // ECT(0), ECT(1) and CE.
+    counts: Option<(u64, u64, u64)>
+    // Marked packets that this ACK acknowledges for the first time.
+    newly: u64
+    congestion: bool
+}
+
+priv fn report(largest: u64, counts: Option<(u64, u64, u64)>, newly: u64, congestion: bool) -> Report {
+    Report { largest, counts, newly, congestion }
+}
+
+priv fn counts(ect0: u64, ect1: u64, ce: u64) -> Option<quiqed.engine.frames.EcnCounts> {
+    .Some(quiqed.engine.frames.EcnCounts { ect0, ect1, ce })
+}
+
+priv fn check(marked: u64, reports: [Report], timeout: bool, goes_on: bool) needs { std.test.Asserts } {
+    let ecn = Ecn.new()
+    for _: u64 in 0..marked {
+        assert ecn.mark()
+    }
+    for r in reports {
+        let told: Option<quiqed.engine.frames.EcnCounts> = match r.counts {
+            .Some(c) => counts(c.0, c.1, c.2),
+            .None => .None,
+        }
+        assert ecn.feedback(r.largest, told, r.newly) == r.congestion
+    }
+    if timeout { ecn.timeout() }
+    assert ecn.mark() == goes_on
+}
+
+test "the rules that stop marking" {
+    check(5, [report(1, .Some((2, 0, 0)), 2, false)], false, true)
+    check(5, [report(1, .Some((1, 0, 1)), 2, true)], false, true)
+    // ECT(1), a count that goes down, more than were marked, fewer than are acknowledged.
+    check(5, [report(1, .Some((2, 1, 0)), 2, false)], false, false)
+    check(5, [report(1, .Some((3, 0, 0)), 3, false), report(2, .Some((2, 0, 1)), 0, false)], false, false)
+    check(5, [report(1, .Some((1, 0, 2)), 3, true), report(2, .Some((3, 0, 1)), 1, false)], false, false)
+    check(5, [report(1, .Some((6, 0, 0)), 1, false)], false, false)
+    check(5, [report(1, .Some((1, 0, 0)), 2, false)], false, false)
+    // No counts.
+    check(5, [report(1, .None, 1, false)], false, false)
+    check(5, [report(1, .None, 0, false)], false, true)
+    // An ACK that does not raise the largest says nothing.
+    check(5, [report(2, .Some((2, 0, 0)), 2, false), report(2, .None, 1, false), report(1, .Some((0, 1, 0)), 1, false)], false, true)
+    // A timeout.
+    check(1, [], true, false)
+    check(2, [report(1, .Some((1, 0, 0)), 1, false)], true, true)
+}
+
+test "no more than ten packets are marked until the peer reports one" {
+    let ecn = Ecn.new()
+    for _: u64 in 0..10 {
+        assert ecn.mark()
+    }
+    assert !ecn.mark()
+    let _ = ecn.feedback(1, counts(1, 0, 0), 1)
+    assert ecn.mark()
+}
+
+// A Retry gives the path the route that it had.
+test "a change of the route stops marking" {
+    let config = Config.new()
+    let (client, _) = pair(config, config, 0)
+    let route = client.paths[0].route
+    client.paths[0].reset_route(route, config)
+    assert client.paths[0].ecn.mark()
+    client.paths[0].reset_route(route + 1, config)
+    assert !client.paths[0].ecn.mark()
+}
+
+// Without the counts the peer would stop marking.
+test "an ACK whose counts do not fit waits" {
+    let received = quiqed.engine.acks.Received.new(true)
+    received.count(3)
+    received.record(0, true, 0, 0)
+    let out: Vec<u8> = Vec.new()
+    assert received.write(mut out, 7, .None, 0, 0) == .None
+    assert received.deadline() == .Some(0) && out.len() == 0
+    assert received.write(mut out, 8, .None, 0, 0) == .Some(0)
+}

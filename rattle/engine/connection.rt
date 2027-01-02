@@ -5,6 +5,7 @@ use super::acks::Received;
 use super::buffers::{Chunk, RecvBuffer, SendBuffer};
 use super::cids::{LocalIds, RemoteIds};
 use super::crypto::{Crypto, Early, Level, Side};
+use super::ecn::Ecn;
 use super::mtu::Mtu;
 use super::params::{self, Params};
 use super::recovery::{Algorithm, Congestion, Pacer, Rtt, SentPackets};
@@ -341,7 +342,6 @@ impl Challenge {
 pub struct PacketSpace {
     pub sent: SentPackets<Payload>,
     pub received: Received,
-    pub ecn: Ecn,
     // Probes owed after PTO expiry.
     pub probes: u8,
     pub tracked: u64,
@@ -356,7 +356,6 @@ impl PacketSpace {
         Self {
             sent: SentPackets::new(config.packet_threshold),
             received: Received::new(at_once),
-            ecn: Ecn::new(),
             probes: 0,
             tracked: 0,
             non_eliciting: 0,
@@ -381,6 +380,7 @@ pub struct Path {
     pub bytes_received: u64,
     pub bytes_sent: u64,
     pub space: PacketSpace,
+    pub ecn: Ecn,
     // PTOs in a row without an answer. Path 0 counts those of the handshake spaces too (RFC 9002
     // section 6.2.1).
     pub pto_count: u32,
@@ -433,6 +433,7 @@ impl Path {
             bytes_received: 0,
             bytes_sent: 0,
             space: PacketSpace::new(false, now, config),
+            ecn: Ecn::new(),
             pto_count: 0,
             rtt: Rtt::new(config.initial_rtt),
             congestion: Congestion::new(config.congestion, config.mtu as u64),
@@ -839,85 +840,5 @@ impl<C: Crypto> Connection<C> {
             send: SendBuffer::new(),
             recv: RecvBuffer::new(),
         };
-    }
-}
-
-// RFC 9000 section 13.4. Receive counters survive local validation failure.
-// Both directions use the packet number space, including for PATH_ACK.
-pub struct Ecn {
-    received: super::frames::EcnCounts,
-    sent: u64,
-    largest: Option<u64>,
-    ect0: u64,
-    ce: u64,
-    stopped: bool,
-}
-
-impl Ecn {
-    pub fn new() -> Self {
-        Self {
-            received: super::frames::EcnCounts { ect0: 0, ect1: 0, ce: 0 },
-            sent: 0, largest: None, ect0: 0, ce: 0, stopped: false,
-        }
-    }
-
-    pub fn record(&mut self, code: u8) {
-        match code {
-            1 => self.received.ect1 += 1,
-            2 => self.received.ect0 += 1,
-            3 => self.received.ce += 1,
-            _ => {}
-        }
-    }
-
-    pub fn counts(&self) -> Option<super::frames::EcnCounts> {
-        let c = self.received;
-        if c.ect0 | c.ect1 | c.ce == 0 { None } else { Some(c) }
-    }
-
-    pub fn mark(&mut self) -> bool {
-        if self.stopped || (self.sent >= 10 && self.ect0 + self.ce == 0) {
-            return false;
-        }
-        self.sent += 1;
-        true
-    }
-
-    pub fn retire(&mut self) {
-        self.stopped = true;
-    }
-
-    pub fn timeout(&mut self) {
-        if self.sent > 0 && self.ect0 + self.ce == 0 {
-            self.retire();
-        }
-    }
-
-    // Only a new high ACK can advance the baseline. Counts may cover packets
-    // whose ACK was lost or whose sent record has already been discarded.
-    pub fn feedback(&mut self, largest: u64, counts: Option<super::frames::EcnCounts>, marked: u64) -> bool {
-        if self.stopped || self.largest.map_or(false, |old| largest <= old) {
-            return false;
-        }
-        self.largest = Some(largest);
-        let c = match counts {
-            Some(c) => c,
-            None => {
-                if marked > 0 {
-                    self.retire();
-                }
-                return false;
-            }
-        };
-        if c.ect1 != 0 || c.ect0 < self.ect0 || c.ce < self.ce || c.ect0 + c.ce > self.sent
-            || (c.ect0 - self.ect0) + (c.ce - self.ce) < marked
-        {
-            self.retire();
-            return false;
-        }
-        let congestion = c.ce > self.ce;
-        self.ce = c.ce;
-        self.ect0 = c.ect0;
-        congestion
     }
 }

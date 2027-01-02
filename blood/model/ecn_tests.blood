@@ -2,38 +2,56 @@ namespace quiqed.model.ecn
 
 // Two ECT(0) packets. ACK 1 reports CE, ACK 2 reports the same CE and an ECT(0).
 // Explore loss, repetition and either order, a stripped mark and a timeout.
-// The model omits bytes, ACK ranges and window arithmetic. It cannot catch a bad
-// mapping of ACK ranges to newly acknowledged packets.
+// The search takes its steps with the code itself, quiqed.engine.connection.Ecn. Only the packets and the
+// ACKs are made up, and each planted mistake is in what the connection tells the code. It leaves out bytes,
+// ACK ranges and window arithmetic. It cannot catch a bad mapping of ACK ranges to newly acknowledged packets.
 @derive(Copy, Eq)
-enum Fault { None, Repeat, IgnoreMissing, KeepTesting, IgnoreCe }
+enum Mistake { Correct, Forgets, NothingNew, NoTimeout, HidesCe }
 
-priv fn search(fault: Fault) -> bool {
+priv fn search(mistake: Mistake) -> bool {
     for a in 0..5 {
         for b in 0..5 {
             for c in 0..5 {
+                let ecn = quiqed.engine.connection.Ecn.new()
+                if !ecn.mark() || !ecn.mark() { return false }
+                // The highest of the two packets that an ACK has named, and whether one with counts arrived.
                 let largest: u64 = 0
-                let ce = false
-                let enabled = true
+                let reported = false
                 let signals: u64 = 0
                 for event in [a, b, c] {
                     let before = signals
-                    let active = enabled
+                    let active = !ecn.stopped
                     if event == 0 {
-                        if !ce && fault != .KeepTesting { enabled = false }
-                        if !ce && enabled { return false }
-                    } else if event == 3 {
-                        if largest < 2 && fault != .IgnoreMissing { enabled = false }
-                        if largest < 2 && enabled { return false }
-                        largest = 2
-                    } else if event < 3 && enabled {
-                        if event > largest || fault == .Repeat {
-                            if (!ce || fault == .Repeat) && fault != .IgnoreCe { signals += 1 }
-                            ce = true
-                            largest = event
+                        if mistake != .NoTimeout { ecn.timeout() }
+                        if !reported && !ecn.stopped { return false }
+                    } else if event < 4 {
+                        // 1 and 2 are the two ACKs, 3 is ACK 2 without its counts.
+                        let named: u64 = if event == 1 { 1 } else { 2 }
+                        let newly = if named > largest { named - largest } else { 0 }
+                        if mistake == .Forgets {
+                            ecn.largest = .None
+                            ecn.ect0 = 0
+                            ecn.ce = 0
                         }
-                        if active && signals != 1 { return false }
+                        let ect0: u64 = named - 1
+                        let counts: Option<quiqed.engine.frames.EcnCounts> = if event == 3 {
+                            .None
+                        } else if mistake == .HidesCe {
+                            .Some(quiqed.engine.frames.EcnCounts { ect0: ect0 + 1, ect1: 0, ce: 0 })
+                        } else {
+                            .Some(quiqed.engine.frames.EcnCounts { ect0, ect1: 0, ce: 1 })
+                        }
+                        if ecn.feedback(named, counts, if event == 3 && mistake == .NothingNew { 0 } else { newly }) {
+                            signals += 1
+                        }
+                        if event == 3 && newly > 0 && !ecn.stopped { return false }
+                        if event < 3 && active {
+                            reported = true
+                            if signals != 1 { return false }
+                        }
+                        largest = std.num.max(largest, named)
                     }
-                    if !active && (enabled || signals != before) { return false }
+                    if !active && (!ecn.stopped || signals != before) { return false }
                 }
             }
         }
@@ -42,9 +60,9 @@ priv fn search(fault: Fault) -> bool {
 }
 
 test "ECN feedback is counted once and testing ends on failure" {
-    assert search(.None)
-    assert !search(.Repeat)
-    assert !search(.IgnoreMissing)
-    assert !search(.KeepTesting)
-    assert !search(.IgnoreCe)
+    assert search(.Correct)
+    assert !search(.Forgets)
+    assert !search(.NothingNew)
+    assert !search(.NoTimeout)
+    assert !search(.HidesCe)
 }

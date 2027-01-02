@@ -15,6 +15,8 @@ pub struct Received {
     eliciting: u64,
     at_once: bool,
     deadline: Option<u64>,
+    // The ECN codepoints of the packets that arrived.
+    ecn: EcnCounts,
 }
 
 impl Received {
@@ -27,6 +29,7 @@ impl Received {
             eliciting: 0,
             at_once,
             deadline: None,
+            ecn: EcnCounts { ect0: 0, ect1: 0, ce: 0 },
         }
     }
 
@@ -73,6 +76,22 @@ impl Received {
         }
     }
 
+    // Counts the ECN codepoint of one packet.
+    pub fn count(&mut self, ecn: u8) {
+        match ecn {
+            1 => self.ecn.ect1 += 1,
+            2 => self.ecn.ect0 += 1,
+            3 => self.ecn.ce += 1,
+            _ => {}
+        }
+    }
+
+    // None until a codepoint was counted: then an ACK has no counts.
+    pub fn counts(&self) -> Option<EcnCounts> {
+        let c = self.ecn;
+        if c.ect0 | c.ect1 | c.ce == 0 { None } else { Some(c) }
+    }
+
     pub fn pending(&self) -> bool {
         self.eliciting > 0
     }
@@ -89,18 +108,6 @@ impl Received {
         now: u64,
         exponent: u64,
     ) -> Option<u64> {
-        self.write_ecn(out, limit, path, now, exponent, None)
-    }
-
-    pub fn write_ecn(
-        &mut self,
-        out: &mut Vec<u8>,
-        limit: usize,
-        path: Option<u32>,
-        now: u64,
-        exponent: u64,
-        counts: Option<EcnCounts>,
-    ) -> Option<u64> {
         let largest = match self.seen.last() {
             Some((_, end)) => end - 1,
             None => return None,
@@ -111,9 +118,8 @@ impl Received {
         } else {
             (elapsed >> exponent).min(MAX_VARINT)
         };
-        if !encode::ack(out, limit, path, &self.seen, delay, counts)
-            && (counts.is_none() || !encode::ack(out, limit, path, &self.seen, delay, None))
-        {
+        // Never without the counts: the peer would take that as marks lost on the way.
+        if !encode::ack(out, limit, path, &self.seen, delay, self.counts()) {
             return None;
         }
         self.eliciting = 0;

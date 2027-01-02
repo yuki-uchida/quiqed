@@ -66,8 +66,8 @@ def run(command, **kwargs):
 MISTAKES = [
     ("CE ignored", "engine/ecn.blood", "let congestion = c.ce > e.ce", "let congestion = false"),
     ("BBR does not see CE", "engine/congestion.blood", "        bbr.note_loss(cc.rate)\n", ""),
-    ("ECN stopped by a Retry", "engine/connection_send.blood", "if p.route != route { p.space.ecn.retire() }",
-     "p.space.ecn.retire()"),
+    ("ECN stopped by a Retry", "engine/connection_send.blood", "if p.route != route { p.ecn.retire() }",
+     "p.ecn.retire()"),
     ("empty range", "engine/ranges.blood", "    if start >= end {\n        return 0\n    }", "    if start > end {\n        return 0\n    }"),
     ("answers kept", "engine/connection_send.blood", "        eliciting: false,\n        off_route: true,",
      "        eliciting: true,\n        off_route: true,"),

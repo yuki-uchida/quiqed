@@ -491,10 +491,11 @@ impl<C: Crypto> Connection<C> {
         };
         let local_ack_delay = self.local_params.max_ack_delay.saturating_mul(1000);
         if let Some(s) = self.space_mut(space_id) {
-            s.ecn.record(ecn);
+            s.received.count(ecn);
+            // What asks for an ACK and arrived with CE is acknowledged at once. An ACK alone never is answered.
             s.received.record(
                 pn,
-                eliciting || ecn == 3,
+                eliciting,
                 now,
                 match space_id {
                     SpaceId::Path(_) if ecn != 3 => local_ack_delay,
@@ -879,10 +880,14 @@ impl<C: Crypto> Connection<C> {
         let s = self.space_mut(space).ok_or(PROTOCOL_VIOLATION)?;
         let acked = s.sent.ack(&ranges).map_err(|_| PROTOCOL_VIOLATION)?;
         let marked = acked.iter().filter(|pkt| pkt.payload.marked).count() as u64;
-        if s.ecn.feedback(ack.largest, ack.ecn, marked) {
-            // SentPackets returns newly acknowledged packets in ascending order.
-            if let (Some(p), Some(pkt)) = (self.path_of_mut(space), acked.last()) {
-                p.congestion.on_ecn(pkt.time, now);
+        if let SpaceId::Path(path) = space {
+            if let Some(p) = self.paths.get_mut(&path) {
+                if p.ecn.feedback(ack.largest, ack.ecn, marked) {
+                    // SentPackets returns newly acknowledged packets in ascending order.
+                    if let Some(pkt) = acked.last() {
+                        p.congestion.on_ecn(pkt.time, now);
+                    }
+                }
             }
         }
         let any_eliciting = acked.iter().any(|pkt| pkt.eliciting);

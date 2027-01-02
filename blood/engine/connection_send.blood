@@ -150,7 +150,8 @@ pub fn Connection.transmit_ecn<C: quiqed.engine.crypto.Crypto>(
     c.transmit_packet(now, mut out, true)
 }
 
-priv fn Connection.transmit_packet<C: quiqed.engine.crypto.Crypto>(
+// For the endpoint too: `ecn` says whether the packet may be marked.
+fn Connection.transmit_packet<C: quiqed.engine.crypto.Crypto>(
     mut c: Connection<C>, now: u64, mut out: Vec<u8>, ecn: bool,
 ) -> Option<(u32, u8)> {
     out.clear()
@@ -453,7 +454,7 @@ priv fn Connection.try_send_space<C: quiqed.engine.crypto.Crypto>(
     let route: Option<(u32, u8)> = match c.path_space_index(id) {
         .Some(i) => {
             if ecn && level == .OneRtt && start == 0 && built.eliciting {
-                marked = c.paths[i].space.ecn.mark()
+                marked = c.paths[i].ecn.mark()
             }
             .Some((c.paths[i].route, if marked { 2 } else { 0 }))
         }
@@ -1064,13 +1065,6 @@ priv fn Connection.seal_packet<C: quiqed.engine.crypto.Crypto>(
     true
 }
 
-priv fn PacketSpace.write_ack(
-    mut space: PacketSpace, mut out: Vec<u8>, limit: u64, path: Option<u32>, now: u64, exp: u64,
-) -> Option<u64> {
-    let counts = space.ecn.counts()
-    space.received.write_ecn(mut out, limit, path, now, exp, counts)
-}
-
 // Appends one packet for `id` at the current end of `out` and seals it in place.
 priv fn Connection.build<C: quiqed.engine.crypto.Crypto>(
     mut c: Connection<C>,
@@ -1115,17 +1109,17 @@ priv fn Connection.build<C: quiqed.engine.crypto.Crypto>(
     let ack_largest: Option<u64> = if !early && c.space_ack_pending(id) && (sending_other || ack_due) {
         match id {
             .Initial => if c.has_initial {
-                c.initial.write_ack(mut out, limit, ack_path, now, exp)
+                c.initial.received.write(mut out, limit, ack_path, now, exp)
             } else {
                 .None
             },
             .Handshake => if c.has_handshake {
-                c.handshake.write_ack(mut out, limit, ack_path, now, exp)
+                c.handshake.received.write(mut out, limit, ack_path, now, exp)
             } else {
                 .None
             },
             .Path(path) => match c.path_index(path) {
-                .Some(pi) => c.paths[pi].space.write_ack(mut out, limit, ack_path, now, exp),
+                .Some(pi) => c.paths[pi].space.received.write(mut out, limit, ack_path, now, exp),
                 .None => .None,
             },
         }
@@ -1160,7 +1154,7 @@ priv fn Connection.build<C: quiqed.engine.crypto.Crypto>(
             while i < c.paths.len() {
                 let other_path = c.paths[i].id
                 if other_path != path && acks_elsewhere(c.paths[i]) {
-                    let r = c.paths[i].space.write_ack(mut out, limit, .Some(other_path), now, exp)
+                    let r = c.paths[i].space.received.write(mut out, limit, .Some(other_path), now, exp)
                     if r is .Some(largest) {
                         c.paths[i].ack_again = false
                         records.push(Record.Ack { space: SpaceId.Path(other_path), largest })
@@ -1713,7 +1707,7 @@ priv fn Connection.expire_pto<C: quiqed.engine.crypto.Crypto>(mut c: Connection<
         .Handshake => if c.has_handshake { c.handshake.probes = 2 },
         .Path(path) => match c.path_index(path) {
             .Some(pi) => {
-                c.paths[pi].space.ecn.timeout()
+                c.paths[pi].ecn.timeout()
                 c.paths[pi].space.probes = 2
                 if c.paths[pi].pto_count >= 2 {
                     c.paths[pi].mtu.start_over()
@@ -2567,7 +2561,7 @@ priv fn copy_bytes(data: [u8]) -> Vec<u8> {
 // already sent on the old route no longer count (RFC 9000 section 9.4).
 fn Path.reset_route(mut p: Path, route: u32, config: Config) {
     // A Retry starts path 0 afresh on the route that it had.
-    if p.route != route { p.space.ecn.retire() }
+    if p.route != route { p.ecn.retire() }
     p.route = route
     p.bytes_received = 0
     p.bytes_sent = 0

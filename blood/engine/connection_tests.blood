@@ -56,7 +56,7 @@ fn arrive(mut client: Connection<quiqed.engine.fake_crypto.FakeCrypto>, mut serv
     server.on_timeout(now)
 }
 
-test "ECN marks only data and CE returns immediately in ACK and PATH_ACK" {
+test "ECN marks only data, CE returns at once in ACK and PATH_ACK, and an ACK alone is not answered" {
     for paths in [1u32, 2u32] {
         let config = Config.new()
         config.max_paths = paths
@@ -70,15 +70,19 @@ test "ECN marks only data and CE returns immediately in ACK and PATH_ACK" {
         client.paths[0].ping_due = true
         assert client.transmit_ecn(now, mut out) == .Some((0, 2))
         let duplicate = out.clone()
-        server.receive_ecn(now, 0, mut out, 3)
+        // The socket may give the whole traffic class byte: 0xbb is CE.
+        server.receive_ecn(now, 0, mut out, 0xbb)
         server.receive_ecn(now, 0, mut duplicate, 3)
         assert server.space_ack_deadline(.Path(0)) == .Some(now)
-        assert server.paths[0].space.ecn.counts() == .Some(quiqed.engine.frames.EcnCounts { ect0: 0, ect1: 0, ce: 1 })
+        assert server.paths[0].space.received.counts() == .Some(quiqed.engine.frames.EcnCounts { ect0: 0, ect1: 0, ce: 1 })
         assert server.transmit_ecn(now, mut out) == .Some((0, 0))
         let before = client.paths[0].congestion.window
-        client.receive(now + 5_000, 0, mut out)
+        // The answer holds only an ACK. That it arrives with CE too asks for nothing.
+        client.receive_ecn(now + 5_000, 0, mut out, 3)
         assert client.paths[0].congestion.window == before / 2
         assert client.paths[0].congestion.events == 1
+        assert client.space_ack_deadline(.Path(0)) == .None
+        assert client.transmit(now + 5_000, mut out) == .None
     }
 }
 

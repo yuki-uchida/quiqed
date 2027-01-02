@@ -17,13 +17,13 @@ The codepoints are the two low bits of the IP traffic class: Not-ECT, ECT(0), EC
 
 - The socket gives the codepoint of each datagram, and the program passes it to `receive_ecn`. `receive` treats a datagram as not marked.
 - The engine counts ECT(0), ECT(1) and CE once for each packet that it accepts, in the packet number space of the packet. Coalesced packets count one by one. A repeated packet does not count again.
-- Once a count is above zero, the ACK and PATH_ACK frames of that space carry the counts. An ACK with counts that does not fit in the packet goes without them.
-- A packet that arrived with CE is acknowledged without delay.
+- Once a count is above zero, the ACK and PATH_ACK frames of that space carry the counts. An ACK with counts that does not fit in the packet waits for the next packet. It never goes without them.
+- A packet that asks for an ACK and arrived with CE is acknowledged without delay.
 - The engine goes on counting and reporting after it has stopped marking what it sends.
 
 ## When marking stops
 
-Marking is tried and checked for each packet number space by itself, so each path has its own state.
+Marking is tried and checked for each path by itself.
 
 - Until the peer reports an ECT(0) or CE, at most 10 packets are marked.
 - A probe timeout before any such report stops marking. A path that drops marked packets can then make progress.
@@ -37,6 +37,8 @@ Stopping does not close the connection.
 ## What a CE does
 
 A checked ACK that raises the CE count tells the congestion control of the path once for each rise. It passes the time at which the newest packet of the ACK was sent. No packet counts as lost. For `newreno`, `cubic`, `scream` and `bbr1`, the call is the same as the first loss of a recovery, and a rise for packets that were sent before the last reduction changes nothing. `bbr2` and `bbr3` also start or mark a loss round on every rise, as the first lost packet of a round does, even when the packet was sent before the last reduction.
+
+`bbr3` lowers nothing for a round that ends in Startup, Refill or Up. There a CE alone does not slow it down, as one lost packet alone does not.
 
 | Algorithm | Reaction |
 |---|---|
@@ -52,6 +54,7 @@ A checked ACK that raises the CE count tells the congestion control of the path 
 - Marking does not start again after it has stopped, also not on the new route after a change of the route.
 - There is no L4S and no use of ECT(1).
 - The algorithms have no reaction of their own to ECN. A CE is handled as above.
+- So a CE alone does not slow `bbr3` down in Startup, Refill and Up.
 
 ## Sockets
 

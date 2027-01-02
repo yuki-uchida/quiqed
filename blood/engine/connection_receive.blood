@@ -30,7 +30,7 @@ pub fn Connection.receive<C: quiqed.engine.crypto.Crypto>(mut c: Connection<C>, 
 }
 
 pub fn Connection.receive_ecn<C: quiqed.engine.crypto.Crypto>(
-    mut c: Connection<C>, now: u64, route: u32, mut datagram: [u8], code: u8,
+    mut c: Connection<C>, now: u64, route: u32, mut datagram: [u8], ecn: u8,
 ) {
     // Nothing goes on before the question about early data is answered.
     c.answer_early(now, false)
@@ -92,7 +92,7 @@ pub fn Connection.receive_ecn<C: quiqed.engine.crypto.Crypto>(
             t += 1
         }
     }
-    let processed = c.receive_packets(now, route, mut datagram, n, code)
+    let processed = c.receive_packets(now, route, mut datagram, n, ecn & 3)
     // RFC 9000 section 10.3.1: a first packet that is not ours to read may be a reset,
     // whatever its header looks like.
     if !processed && n >= MIN_RESET_LEN {
@@ -644,9 +644,10 @@ priv fn Connection.receive_packet<C: quiqed.engine.crypto.Crypto>(
     })
 }
 
-priv fn PacketSpace.accept(mut space: PacketSpace, pn: u64, eliciting: bool, now: u64, delay: u64, code: u8) {
-    space.ecn.record(code)
-    space.received.record(pn, eliciting || code == 3, now, if code == 3 { 0 } else { delay })
+priv fn PacketSpace.accept(mut space: PacketSpace, pn: u64, eliciting: bool, now: u64, delay: u64, ecn: u8) {
+    space.received.count(ecn)
+    // What asks for an ACK and arrived with CE is acknowledged at once. An ACK alone never is answered.
+    space.received.record(pn, eliciting, now, if ecn == 3 { 0 } else { delay })
     space.base = now
 }
 
@@ -1104,7 +1105,7 @@ priv fn Connection.on_ack<C: quiqed.engine.crypto.Crypto>(
         }
     }
     if space is .Path(path) && c.path_index(path) is .Some(pi) {
-        if c.paths[pi].space.ecn.feedback(ack.largest, ack.ecn, marked) {
+        if c.paths[pi].ecn.feedback(ack.largest, ack.ecn, marked) {
             // SentPackets.ack returns newly acknowledged packets in ascending order.
             if !acked.is_empty() {
                 c.paths[pi].congestion.on_ecn(acked[acked.len() - 1].time, now)
