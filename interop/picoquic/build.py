@@ -136,7 +136,6 @@ def build():
         stamp = HOME / "built"
         if PEER.exists() and stamp.exists() and stamp.read_text() == key:
             return PEER
-        HOME.mkdir(parents=True, exist_ok=True)
         for name, (address, commit) in SOURCES.items():
             fetch(HOME / name, address, commit)
         run("git", "submodule", "update", "--quiet", "--init", "--depth", "1", cwd=HOME / "picotls")
