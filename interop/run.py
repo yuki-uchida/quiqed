@@ -40,7 +40,8 @@ MULTIPLE = ["rattle", "blood", "noq", "picoquic"]
 ONE_SOCKET = ["noq", "picoquic"]
 # Those with the TLS of rustls, whose suites and groups can be set.
 RUSTLS = ["quinn", "noq"]
-# Those whose client cannot claim that its ticket is older than it is.
+# Those whose client cannot claim that its ticket is older than it is, and whose server refuses early data only when
+# the ticket is not as old as the client says.
 HONEST = [*RUSTLS, "picoquic"]
 SUITES = ["AES_128_GCM", "AES_256_GCM", "CHACHA20"]
 GROUPS = ["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"]
@@ -137,6 +138,9 @@ class Relay:
         self.server, self.loss, self.delay, self.jitter = server, loss, delay, jitter
         # What is different on the first line, the second and so on, in the order in which they appear.
         self.shapes = shapes
+        for shape in shapes:
+            if not set(shape) <= {"loss", "rate", "delay"}:
+                raise ValueError(f"unknown key in the shape of a line: {shape}")
         # Whether the line that is cut is the first one, on which the handshake ran, and not the busiest.
         self.cut_first = cut_first
         # After so many bytes, the busiest line reaches the server from another port, as behind a NAT that forgot
@@ -279,21 +283,30 @@ class Server:
             raise RuntimeError(f"the server ended with {self.process.returncode}: {errors[-500:]}")
 
 
-def client(program, line, *args, streams=1, size=SMALL, times=1, name="localhost", root="root.der", limit=TIMEOUT, folder, run_client=subprocess.run):
-    before = sum(line.bytes.values())
-    try:
-        again = ["--times", str(times)] if times > 1 else []
-        done = run_client([*program, "client", line.address, name, folder / root, str(streams), str(size), *again, *args],
-                              capture_output=True, text=True, timeout=limit)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError(f"the client is not done after {limit} s")
-    total = times * streams * size
+def client_command(program, line, *args, streams=1, size=SMALL, times=1, name="localhost", root="root.der", folder):
+    """The client's command, and how many bytes it has to receive."""
+    again = ["--times", str(times)] if times > 1 else []
+    return [*program, "client", line.address, name, folder / root, str(streams), str(size), *again, *args], times * streams * size
+
+
+def checked(done, line, total, before):
+    """Checks a finished client against what the relay counted."""
     if done.returncode == 0 and done.stdout.split()[:2] != ["ok", str(total)]:
         raise RuntimeError(f"the client printed {done.stdout!r}")
     carried = sum(line.bytes.values()) - before
     if done.returncode == 0 and carried <= total:
         raise RuntimeError(f"the client reports {total} bytes, but the server sent {carried}")
     return done
+
+
+def client(program, line, *args, streams=1, size=SMALL, times=1, name="localhost", root="root.der", limit=TIMEOUT, folder):
+    before = sum(line.bytes.values())
+    command, total = client_command(program, line, *args, streams=streams, size=size, times=times, name=name, root=root, folder=folder)
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=limit)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"the client is not done after {limit} s")
+    return checked(done, line, total, before)
 
 
 def works(done):
@@ -355,8 +368,7 @@ def narrow(again):
 def asked_back(program, line, folder):
     """The server accepts only clients that have come back with the token of its Retry packet."""
     remark = works(client(program, line, folder=folder))
-    if not line.retries:
-        raise RuntimeError("the server sent no Retry packet")
+    retry_sent(line)
     return remark
 
 
@@ -364,8 +376,8 @@ def comes_back(option):
     """Three connections, the second and the third with the ticket of the one before."""
     def run(program, line, folder):
         remark = works(client(program, line, option, times=3, folder=folder))
-        if option != "--resume" and line.early < 2:
-            raise RuntimeError(f"{line.early} datagrams of the client had early data")
+        if option != "--resume":
+            early_sent(line)
         return remark
     return run
 
@@ -392,16 +404,30 @@ def further_lines():
     return ["--local", second, "--local", third]
 
 
-def all_used(line):
-    if len(line.bytes) < 3 or min(line.bytes.values()) < 50_000:
+def all_used(line, count=3):
+    if sum(amount >= 50_000 for amount in line.bytes.values()) < count:
         raise RuntimeError(f"not all lines were used: {dict(line.bytes)}")
+
+
+def retry_sent(line):
+    if not line.retries:
+        raise RuntimeError("the server sent no Retry packet")
+
+
+def early_sent(line):
+    if line.early < 2:
+        raise RuntimeError(f"{line.early} datagrams of the client had early data")
+
+
+def cut_done(line):
+    if line.cut_after and line.cut is None:
+        raise RuntimeError("the line was never cut")
 
 
 def three_lines(program, line, folder):
     remark = works(client(program, line, *further_lines(), size=6_000_000, folder=folder))
     all_used(line)
-    if line.cut_after and line.cut is None:
-        raise RuntimeError("the line was never cut")
+    cut_done(line)
     if line.rebind_after and line.after_rebind < 100_000:
         raise RuntimeError(f"only {line.after_rebind} bytes came to the new port of a line")
     return remark
@@ -409,17 +435,14 @@ def three_lines(program, line, folder):
 
 def asked_back_on_lines(program, line, folder):
     remark = three_lines(program, line, folder)
-    if not line.retries:
-        raise RuntimeError("the server sent no Retry packet")
+    retry_sent(line)
     return remark
 
 
 def early_on_lines(program, line, folder):
     remark = works(client(program, line, *further_lines(), "--early", size=2_000_000, times=3, folder=folder))
-    if sum(count >= 50_000 for count in line.bytes.values()) < 3:
-        raise RuntimeError(f"not all lines were used: {dict(line.bytes)}")
-    if line.early < 2:
-        raise RuntimeError(f"{line.early} datagrams of the client had early data")
+    all_used(line)
+    early_sent(line)
     return remark
 
 
@@ -482,8 +505,8 @@ def cases(server, client_):
         if name == "0-RTT and losses" and server in RUSTLS:
             case = early_and_lossy(spare=True)
         yield name, case
-    # A server with rustls refuses early data only with a ticket whose age is wrong, which a client with rustls
-    # does not send.
+    # A server in HONEST refuses early data only when the ticket is not as old as the client says, and a client
+    # in HONEST cannot claim that the ticket is older than it is.
     if server not in HONEST or client_ not in HONEST:
         option = "--early" if server in HONEST else "--early-refused"
         yield "0-RTT refused", plain(comes_back("--early-refused"), server_args=[option])
@@ -511,6 +534,10 @@ def pretend(folder):
             ("one-line", ["0-RTT"], "0 datagrams of the client had early data"),
             ("one-line", ["three paths"], "not all lines were used"),
             ("one-line", ["a path cut"], "but the server sent"),
+            ("three-lines", ["server with one path"], "used more than one path"),
+            ("three-lines", ["paths and Retry"], "sent no Retry packet"),
+            ("three-lines", ["paths and 0-RTT"], "datagrams of the client had early data"),
+            ("three-lines", ["path rebinding"], "came to the new port"),
             ("crash", ["wrong name", "wrong root"], "instead of refusing")]
     # These are found out by a limit. Only for them it is short: on a busy computer, the others may need
     # longer to start.

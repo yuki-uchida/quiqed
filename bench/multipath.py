@@ -16,22 +16,20 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from statistics import median
+from statistics import quantiles
 
 BENCH = Path(__file__).resolve().parent
 sys.path[:0] = [str(BENCH.parent), str(BENCH.parent / "interop")]
 import chart
 from chart import BUSY
-from run import MULTIPLE, Relay, Server, build, certificates, client, further_lines, works
-from toolchain import ROOT, WINDOWS, WORK
+from multipath_chart import LOG, draw, pages, speed
+from picoquic.build import SOURCES
+from run import MULTIPLE, TIMEOUT, Relay, Server, all_used, build, certificates, checked, client_command, cut_done, further_lines, works
+from toolchain import WINDOWS, WORK
 
-LOG = BENCH / "multipath.jsonl"
-MARK = ("<!-- multipath: python bench/multipath.py measure -->", "<!-- /multipath -->")
 # Each library with the congestion control that it has by itself, and ours with that of noq as well.
 VARIANTS = {"rattle": ("rattle", []), "blood": ("blood", []), "noq": ("noq", []), "picoquic": ("picoquic", []),
             "rattle cubic": ("rattle", ["--congestion", "cubic"]), "blood cubic": ("blood", ["--congestion", "cubic"])}
-SHOWN = {"rattle": "Rattle", "blood": "Blood", "noq": "noq", "picoquic": "picoquic",
-         "rattle cubic": "Rattle, CUBIC", "blood cubic": "Blood, CUBIC"}
 # Seconds that a measurement waits in all for other programs to use less than BUSY of the computer.
 PATIENCE = 1800
 # A line: bytes a second in each direction, seconds of delay in each direction, and the share of datagrams that is lost.
@@ -39,46 +37,43 @@ LINE = dict(rate=3_000_000, delay=0.010, loss=0.0)
 # For each network its lines, how many bytes the server sends, and after how many the first line is cut.
 # The amounts are about 3 seconds of work.
 NETWORKS = {
-    "one line": ([LINE], 9_000_000, None),
-    "three lines": ([LINE] * 3, 27_000_000, None),
-    "unequal lines": ([LINE, dict(LINE, delay=0.050), dict(LINE, rate=1_000_000)], 20_000_000, None),
-    "lossy lines": ([dict(LINE, loss=0.01)] * 3, 15_000_000, None),
-    "a line cut": ([LINE] * 3, 27_000_000, 9_000_000),
+    "one line": {"lines": [LINE], "bytes": 9_000_000, "cut_after": None},
+    "three lines": {"lines": [LINE] * 3, "bytes": 27_000_000, "cut_after": None},
+    "unequal lines": {"lines": [LINE, dict(LINE, delay=0.050), dict(LINE, rate=1_000_000)], "bytes": 20_000_000, "cut_after": None},
+    "lossy lines": {"lines": [dict(LINE, loss=0.01)] * 3, "bytes": 15_000_000, "cut_after": None},
+    "a line cut": {"lines": [LINE] * 3, "bytes": 27_000_000, "cut_after": 9_000_000},
 }
 
 
 def sample(program, options, network, folder):
     """One transfer: the bytes, the seconds, the processor seconds of server and client, the bytes that the server
     sent on each line, and the shares of the time that the relay and other programs used the processor."""
-    lines, size, cut_after = NETWORKS[network]
+    spec = NETWORKS[network]
+    lines, size, cut_after = spec["lines"], spec["bytes"], spec["cut_after"]
     server = Server(program, folder / "p256.der", folder / "p256.key.der",
                     *(["--paths", 4] if len(lines) > 1 else []), *options)
     relay = None
     try:
         host, port = server.address.rsplit(":", 1)
         relay = Relay((host, int(port)), shapes=lines, cut_after=cut_after, cut_first=True)
-
-        def timed(command, *, capture_output, text, timeout):
-            nonlocal used
-            before = times(server)
-            with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=text) as process:
-                try:
-                    out, errors = process.communicate(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    raise
-                used = times(server, before, process)
-                return subprocess.CompletedProcess(command, process.returncode, out, errors)
-
-        used = None
-        seconds = int(works(client(program, relay, *(further_lines() if len(lines) > 1 else []), *options,
-                                   size=size, folder=folder, run_client=timed)).split()[0]) / 1000
-        if cut_after and relay.cut is None:
-            raise RuntimeError("the line was never cut")
-        if len(relay.lines) != len(lines) or len(relay.bytes) != len(lines):
-            raise RuntimeError(f"not all lines were used: {dict(relay.bytes)}")
+        command, total = client_command(program, relay, *(further_lines() if len(lines) > 1 else []), *options,
+                                        size=size, folder=folder)
+        before = times(server)
+        before_bytes = sum(relay.bytes.values())
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+            try:
+                out, errors = process.communicate(timeout=TIMEOUT)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise RuntimeError(f"the client is not done after {TIMEOUT} s")
+            used = times(server, before, process)
+            done = subprocess.CompletedProcess(command, process.returncode, out, errors)
+        seconds = int(works(checked(done, relay, total, before_bytes)).split()[0]) / 1000
+        cut_done(relay)
+        all_used(relay, len(lines))
         carried = [relay.bytes[address] for address in relay.lines]
-        return [size, seconds, *used[:2], carried, *used[2:]]
+        return {"bytes": size, "seconds": seconds, "server_cpu": used[0], "client_cpu": used[1],
+                "sent_per_line": carried, "relay_load": used[2], "others_load": used[3]}
     finally:
         if relay:
             relay.close()
@@ -122,7 +117,7 @@ def programs_of(libraries, folder):
 def measure(options):
     if not WINDOWS:
         sys.exit("measure needs Windows for CPU accounting")
-    from bench import done, measured, versions
+    from bench import done, measured, refuse_busy, versions
     names = options.only.split(",") if options.only else list(VARIANTS)
     networks = options.network.split(",") if options.network else list(NETWORKS)
     (WORK / "bench").mkdir(parents=True, exist_ok=True)
@@ -143,18 +138,23 @@ def measure(options):
                     try:
                         result = sample(programs[library], extra, network, folder)
                         samples[network][name].append(result)
-                        print(f"{network:14} {name:13} {speed(result):6.2f} MB/s  relay {result[5]:.0%}  others {result[6]:.0%}")
+                        print(f"{network:14} {name:13} {speed(result):6.2f} MB/s  relay {result['relay_load']:.0%}  "
+                              f"others {result['others_load']:.0%}")
                     except RuntimeError as error:
                         failures[network][name].append(str(error))
                         print(f"{network:14} {name:13} FAIL {error}")
+                    # Keeps what was measured if the run is stopped.
                     (WORK / "bench/multipath-progress.json").write_text(
                         json.dumps({"samples": samples, "failures": failures}), encoding="utf-8")
-    shares = sorted(run[6] for found in samples.values() for runs in found.values() for run in runs)
+    if options.only or options.network:
+        print("Partial measurement, leaving the report unchanged.")
+        return
+    shares = sorted(run["others_load"] for found in samples.values() for runs in found.values() for run in runs)
     if not shares:
         sys.exit("no completed transfers")
-    load = shares[len(shares) * 3 // 4]
+    load = round(quantiles(shares)[2], 2)
     entry = {
-        **measured(load, 0),
+        **{key: value for key, value in measured(load, 0).items() if key != "rounds_given_up"},
         "revision": done(["git", "rev-parse", "--short=7", "HEAD"]),
         "changed": bool(done(["git", "status", "--porcelain", "rattle", "blood"])),
         "versions": {**{name: found for name, found in versions().items() if name == "noq"}, "picoquic": picoquic_revision()},
@@ -162,106 +162,29 @@ def measure(options):
         "samples": samples,
         "failures": failures,
     }
-    del entry["rounds_given_up"]
-    if load > BUSY and not options.busy:
-        sys.exit(f"not kept: others used {load:.0%} of the computer or more in a quarter of the samples. Measure again, or keep it with --busy")
-    if options.only or options.network:
-        print("Partial measurement, leaving the report unchanged.")
-        return
+    refuse_busy(entry, options)
     with open(LOG, "a", encoding="utf-8", newline="\n") as file:
         file.write(json.dumps(entry) + "\n")
     draw()
 
 
 def picoquic_revision():
-    sys.path.insert(0, str(ROOT / "interop/picoquic"))
-    from build import SOURCES
     return SOURCES["picoquic"][1][:7]
 
 
-def speed(run):
-    """Millions of bytes of the content a second."""
-    return run[0] / max(run[1], 0.001) / 1e6
-
-
-def cell(runs, failed, value, form):
-    found = sorted(value(run) for run in runs)
-    text = f"{median(found):{form}}<br>{found[0]:{form}}–{found[-1]:{form}}" if found else ""
-    return "<br>".join(filter(None, [text, f"✗ {len(failed)}/{len(failed) + len(found)}" if failed else ""]))
-
-
-WORDS = {
-    "": {"networks": {"one line": "One line", "three lines": "Three equal lines", "unequal lines": "Three unequal lines",
-                      "lossy lines": "Three lines with 1% loss", "a line cut": "Three lines, the first is cut after a third"},
-         "speed": "Content a second (MB/s)", "cost": "Processor time of both ends (seconds per GB)",
-         "sent": "Sent by the server, as a multiple of the content", "split": "Share of each line in what the server sent",
-         "network": "Network", "where": "Measured on {date}, {machine}, commit {revision}. noq {noq}, picoquic {picoquic}. "
-         "In three quarters of the samples other programs used {load:.0%} of the CPU or less, and the relay at most {relay:.0%} of one core."},
-    ".ja": {"networks": {"one line": "回線1本", "three lines": "同じ回線3本", "unequal lines": "違う回線3本",
-                         "lossy lines": "損失1%の回線3本", "a line cut": "回線3本で、3分の1を送ったら1本目が切れる"},
-            "speed": "1秒あたりの内容（MB/秒）", "cost": "両端のプロセッサ時間（内容1 GBあたりの秒）",
-            "sent": "サーバーが送った量（内容の何倍か）", "split": "サーバーが送った量のうち、回線ごとの割合",
-            "network": "回線の条件", "where": "測った日 {date}、{machine}、コミット{revision}。noq {noq}、picoquic {picoquic}。"
-            "ほかのプログラムが使ったCPUは、測った回の4分の3で{load:.0%}以下、中継が使ったのは多くても1コアの{relay:.0%}だった。"},
-}
-
-
-def found(entry, mark):
-    """The tables of a measurement: for each its title, its head and its rows. A column for each program."""
-    words = WORDS[mark]
-    names = list(next(iter(entry["samples"].values())))
-    head = [words["network"], *(SHOWN[name] for name in names)]
-    measures = [("speed", speed, ".2f"), ("sent", lambda run: sum(run[4]) / run[0], ".3f")]
-    if any(run[2] for runs_of in entry["samples"].values() for runs in runs_of.values() for run in runs):
-        measures.insert(1, ("cost", lambda run: (run[2] + run[3]) / run[0] * 1e9, ".1f"))
-    out = [(words[key], head, [[words["networks"][network], *(cell(runs[name], entry["failures"][network][name], value, form) for name in names)]
-                               for network, runs in entry["samples"].items()]) for key, value, form in measures]
-    rows = []
-    for network, runs in entry["samples"].items():
-        if len(entry["networks"][network][0]) == 1:
-            continue
-        row = [words["networks"][network]]
-        for name in names:
-            shares = [[carried / sum(run[4]) for carried in run[4]] for run in runs[name]]
-            row.append(" / ".join(f"{median(line):.0%}" for line in zip(*shares)) if shares else "")
-        rows.append(row)
-    return out + ([(words["split"], head, rows)] if rows else [])
-
-
-def where(entry, mark):
-    relay = max(run[5] for runs_of in entry["samples"].values() for runs in runs_of.values() for run in runs)
-    warning = ""
-    if entry["others_load"] > BUSY:
-        warning = ("ほかのプログラムの負荷が高いため参考値。 " if mark else "High background load. Treat these numbers as preliminary. ")
-    return warning + WORDS[mark]["where"].format(date=entry["measured"][:10], machine=entry["machine"], revision=entry["revision"],
-                                       noq=entry["versions"]["noq"]["noq"], picoquic=entry["versions"]["picoquic"],
-                                       load=entry["others_load"], relay=relay)
-
-
-def tables(entry, mark):
-    out = []
-    for title, head, rows in found(entry, mark):
-        out += [f"**{title}**", "", chart.table(head, rows, range(1, len(head))), ""]
-    return "\n".join([*out, where(entry, mark)])
-
-
-def pages():
-    """Every page with tables, as it has to be."""
-    entries = chart.lines(LOG)
-    out = {}
-    for mark in WORDS:
-        page = ROOT / f"docs/multipath{mark}.md"
-        text = page.read_text(encoding="utf-8")
-        if entries:
-            start, rest = text.split(MARK[0])
-            text = f"{start}{MARK[0]}\n\n{tables(entries[-1], mark)}\n\n{MARK[1]}{rest.split(MARK[1])[1]}"
-        out[page] = text
-    return out
-
-
-def draw():
-    for page, text in pages().items():
-        page.write_text(text, encoding="utf-8", newline="\n")
+def check_log():
+    """Every record of the log says what the measurement promises."""
+    for at, entry in enumerate(chart.lines(LOG), 1):
+        for network, variants in entry["samples"].items():
+            spec = entry["networks"][network]
+            lines, size = spec["lines"], spec["bytes"]
+            for name, runs in variants.items():
+                where = f"record {at} ({entry['revision']}), network {network}, program {name}"
+                assert runs or entry["failures"][network][name], f"{where}: no sample and no failure"
+                for run in runs:
+                    assert run["bytes"] == size and run["seconds"] > 0 and len(run["sent_per_line"]) == len(lines), f"{where}: {run}"
+                    assert sum(run["sent_per_line"]) > size and min(run["sent_per_line"]) > 0, f"{where}: {run}"
+                    assert size / run["seconds"] <= sum(line["rate"] for line in lines), f"{where}: {run}"
 
 
 def main():
@@ -279,8 +202,10 @@ def main():
         measure(options)
     elif options.command == "draw":
         draw()
-    elif wrong := [page.name for page, text in pages().items() if page.read_text(encoding="utf-8") != text]:
-        sys.exit("run `python bench/multipath.py draw`: outdated " + ", ".join(wrong))
+    elif options.command == "check":
+        check_log()
+        if wrong := [page.name for page, text in pages().items() if page.read_text(encoding="utf-8") != text]:
+            sys.exit("run `python bench/multipath.py draw`: outdated " + ", ".join(wrong))
 
 
 if __name__ == "__main__":
