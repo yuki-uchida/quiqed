@@ -42,7 +42,7 @@ The connection engine in Blood is a port of the one in Rattle, so the two can sh
 | Endpoint with Retry, UDP driver | yes | yes |
 | Client certificates, sending stateless resets and `NEW_TOKEN`, and [other features](#missing-features) | no | no |
 
-Both libraries exchange data with each other and with [Quinn](https://github.com/quinn-rs/quinn) and [noq](https://github.com/n0-computer/noq) in all 16 combinations of client and server. That includes 3% packet loss and, where both ends support multiple paths, cutting the busiest network in the middle of a transfer.
+Both libraries exchange data with each other and with [Quinn](https://github.com/quinn-rs/quinn) and [noq](https://github.com/n0-computer/noq) in all 16 combinations of client and server. That includes 3% packet loss and, where both ends support multiple paths, cutting the busiest network in the middle of a transfer. See the [Multipath QUIC tests and benchmarks with noq and picoquic](docs/multipath.md).
 
 What the proofs cover, and what they do not:
 
@@ -173,7 +173,7 @@ blood/     the Blood library: the same folders, plus model/ model checking and s
 lyren/     the start of a Lyren version: only variable-length integers and packet numbers
 spec/      questions made from the specifications, asked of both
 proof/     proofs in AnTT, and their comparison with the running code
-interop/   the libraries against each other, Quinn and noq, and the two engines line by line
+interop/   the libraries against each other, Quinn, noq and picoquic, and the two engines line by line
 bench/     speed beside other QUIC libraries, congestion control on simulated networks, and the performance report
 usage/     tokens that the AI models used for each PR
 docs/      plan and design

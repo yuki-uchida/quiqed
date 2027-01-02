@@ -33,6 +33,10 @@ Every program is the `peer` of [docs/endpoint.md](../docs/endpoint.md), with the
 - If other programs used more than 30% of the CPU during a sample, the whole round is measured again, whatever its speeds were. After about 5 minutes of such rounds it goes on without that. If they still used more than 30% in more than a quarter of the samples, the result cannot be added to the log. `--busy` adds it anyway.
 - This is not the speed over a real network. `rattle/path_times.py` shows how the library does on networks with delay and loss, and [Congestion control](#congestion-control) below how its algorithms compare there.
 
+## Several paths
+
+`bench/multipath.py` measures a transfer over several simulated lines, beside noq and picoquic. [docs/multipath.md](../docs/multipath.md) says how, and has the numbers.
+
 ## Congestion control
 
 `congestion.py` compares the algorithms of congestion control that the library offers. It does not use the network of the computer. `rattle/engine/congestion_times.rt` lets real connections of the Rattle engine talk over a simulated link, with a clock that only counts. So the same commit gives the same numbers on every computer, and a busy one does no harm.

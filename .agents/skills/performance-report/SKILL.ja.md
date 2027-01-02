@@ -22,6 +22,7 @@ description: quiqedの性能レポート（https://yuki-uchida.github.io/quiqed/
 | ブランチ`performance-data` | CIの履歴。形式は[bench/README.ja.md](../../../bench/README.ja.md#ciの履歴) |
 
 - 開発用のPCの結果は、`bench/`の記録から取る。記録には、[tune-performance](../tune-performance/SKILL.ja.md)のとおり、対象の変更と一緒に手で足す。
+- 複数経路の節は、`bench/multipath.jsonl`のいちばん新しい行を示す。行は`python bench/multipath.py measure`で手で加える。測る内容は[docs/multipath.ja.md](../../../docs/multipath.ja.md)にある。
 - 測るジョブは、書き込みができない。リポジトリに書くのはジョブ`record`だけで、それも`main`でだけ動く。
 - 履歴には足すだけ。`performance-data`にforce pushをしない。`main`にマージもしない。
 

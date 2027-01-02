@@ -109,6 +109,7 @@ def check_pages(folder):
     page = check_page("no-history", [], folder)
     assert 'id="congestion"' not in page and report.TEXT[""]["ci_none"] in page
     assert "Quinn" in page and "<h3>Windows</h3>" in page and "<h3>macOS</h3>" in page
+    assert 'id="multipath"' in page and "picoquic" in page
 
     history = many()
     page = check_page("one-entry", history[-1:], folder)

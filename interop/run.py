@@ -1,13 +1,17 @@
 """Lets the programs `peer` of docs/endpoint.md talk to each other: every client with every server.
 
-python interop/run.py [--servers rattle,blood,quinn,noq] [--clients rattle,blood,quinn,noq] [--only CASE,...]
+python interop/run.py [--servers rattle,blood,quinn,noq] [--clients rattle,blood,quinn,noq] [--only CASE,...] [--json FILE]
 python interop/run.py --mutate    succeeds when programs that only pretend (interop/pretender.py) are found out
 
 Prints a table of the cases and ends with 1 if one failed. Between the two programs stands a relay. It counts
-what the server sends, and in some cases it loses, delays and reorders datagrams or cuts a line.
+what the server sends, and in some cases it loses, delays and reorders datagrams, cuts a line or gives it a new
+port. `picoquic` can be named too. It takes part only when named, because it needs a C compiler and, on Windows,
+10 minutes to build OpenSSL the first time (interop/picoquic/build.py).
 """
 import argparse
+import ctypes
 import heapq
+import json
 import random
 import selectors
 import shutil
@@ -22,7 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from toolchain import EXE, RATTLE_BUILD, ROOT, WORK, build_blood
+from toolchain import EXE, RATTLE_BUILD, ROOT, WINDOWS, WORK, build_blood
 
 TIMEOUT = 60
 START = 10
@@ -31,9 +35,14 @@ REFUSAL = 10
 # More than a handshake takes, so that the count of the relay shows whether the data came.
 SMALL = 100_000
 # Those that can use several paths. Quinn cannot.
-MULTIPLE = ["rattle", "blood", "noq"]
+MULTIPLE = ["rattle", "blood", "noq", "picoquic"]
+# Those whose client has one socket for all paths, so that only the address tells them apart.
+ONE_SOCKET = ["noq", "picoquic"]
 # Those with the TLS of rustls, whose suites and groups can be set.
 RUSTLS = ["quinn", "noq"]
+# Those whose client cannot claim that its ticket is older than it is, and whose server refuses early data only when
+# the ticket is not as old as the client says.
+HONEST = [*RUSTLS, "picoquic"]
 SUITES = ["AES_128_GCM", "AES_256_GCM", "CHACHA20"]
 GROUPS = ["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"]
 # Where the client's second and third line start.
@@ -45,7 +54,12 @@ QUEUE = 0.05
 def build(name, folder):
     """The command that starts the program."""
     exe = folder / f"{name}.exe"
-    if name == "blood":
+    if name == "picoquic":
+        done = subprocess.run([sys.executable, str(ROOT / "interop/picoquic/build.py")], capture_output=True,
+                              encoding="utf-8", errors="replace")
+        if done.returncode == 0:
+            shutil.copy(done.stdout.strip().splitlines()[-1], exe)
+    elif name == "blood":
         done = build_blood("quiqed.peer.main", exe)
     else:
         command, cwd = {"rattle": ([*RATTLE_BUILD, ROOT / "rattle/peer.rt", exe, "-O3"], ROOT),
@@ -119,8 +133,20 @@ def packets(data):
 class Relay:
     """Forwards datagrams between the clients and one server. Every client address is a line of its own."""
 
-    def __init__(self, server, loss=0.0, delay=0.0, jitter=0.0, cut_after=None, rate=None, mtu=None, mtu_after=0, spare=False):
+    def __init__(self, server, loss=0.0, delay=0.0, jitter=0.0, cut_after=None, rate=None, mtu=None, mtu_after=0, spare=False,
+                 shapes=(), cut_first=False, rebind_after=None):
         self.server, self.loss, self.delay, self.jitter = server, loss, delay, jitter
+        # What is different on the first line, the second and so on, in the order in which they appear.
+        self.shapes = shapes
+        for shape in shapes:
+            if not set(shape) <= {"loss", "rate", "delay"}:
+                raise ValueError(f"unknown key in the shape of a line: {shape}")
+        # Whether the line that is cut is the first one, on which the handshake ran, and not the busiest.
+        self.cut_first = cut_first
+        # After so many bytes, the busiest line reaches the server from another port, as behind a NAT that forgot
+        # it. What then comes from the server to the old port is lost. The bytes that came to the new one.
+        self.rebind_after, self.rebound, self.after_rebind = rebind_after, None, 0
+        self.old = []
         # Whether the datagrams of the server with an Initial packet all arrive.
         self.spare = spare
         # Bytes a second that a line takes in each direction, and when its queue is empty again.
@@ -132,7 +158,8 @@ class Relay:
         # others are longer than what fits everywhere.
         self.mtu, self.mtu_after = mtu, mtu_after
         self.too_long = self.long = 0
-        self.bytes = Counter()
+        # What the server sent on each line, and what of it since a client sent early data for the first time.
+        self.bytes, self.since_early = Counter(), Counter()
         # Datagrams of the server with a Retry packet, and of the clients with early data.
         self.retries = self.early = 0
         self.lines = {}
@@ -143,6 +170,9 @@ class Relay:
         self.front.bind(("127.0.0.1", 0))
         self.address = "127.0.0.1:%d" % self.front.getsockname()[1]
         self.running = True
+        if WINDOWS:
+            # Waits go in steps of 16 ms otherwise, and a line of 2 ms is one of up to 18.
+            ctypes.windll.winmm.timeBeginPeriod(1)
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
 
@@ -153,21 +183,24 @@ class Relay:
         self.selector.register(opened, selectors.EVENT_READ)
         return opened
 
-    def forward(self, via, to, data):
+    def forward(self, via, to, data, client):
         if self.mtu and sum(self.bytes.values()) >= self.mtu_after:
             if len(data) > self.mtu:
                 self.too_long += 1
                 return
             self.long += len(data) > 1200
-        if self.random.random() < self.loss and not (self.spare and via is self.front and "Initial" in packets(data)):
+        line = list(self.lines).index(client)
+        shape = self.shapes[line] if line < len(self.shapes) else {}
+        loss, rate = shape.get("loss", self.loss), shape.get("rate", self.rate)
+        if self.random.random() < loss and not (self.spare and via is self.front and "Initial" in packets(data)):
             return
         now = time.perf_counter()
-        if self.rate:
-            start = max(now, self.free.get((via, to), now))
+        if rate:
+            start = max(now, self.free.get((client, to), now))
             if start - now > QUEUE:
                 return
-            now = self.free[via, to] = start + len(data) / self.rate
-        at = now + self.delay + self.random.random() * self.jitter
+            now = self.free[client, to] = start + len(data) / rate
+        at = now + shape.get("delay", self.delay) + self.random.random() * self.jitter
         heapq.heappush(self.waiting, (at, self.random.random(), via, to, data))
 
     def receive(self, opened):
@@ -184,17 +217,25 @@ class Relay:
                     self.lines[source].bind(("127.0.0.1", 0))
                 self.early += "0-RTT" in packets(data)
                 if source != self.cut:
-                    self.forward(self.lines[source], self.server, data)
+                    self.forward(self.lines[source], self.server, data, source)
                 continue
-            client = next(address for address, line in self.lines.items() if line is opened)
-            if client == self.cut:
+            client = next((address for address, line in self.lines.items() if line is opened), None)
+            if client in (None, self.cut):
                 continue
             self.bytes[client] += len(data)
+            if self.early:
+                self.since_early[client] += len(data)
+            self.after_rebind += len(data) if client == self.rebound else 0
             self.retries += "Retry" in packets(data)
-            self.forward(self.front, client, data)
-            if self.cut is None and self.cut_after and sum(self.bytes.values()) >= self.cut_after:
-                self.cut = self.bytes.most_common(1)[0][0]
-                self.at_cut = Counter(self.bytes)
+            self.forward(self.front, client, data, client)
+            total = sum(self.bytes.values())
+            if self.cut is None and self.cut_after and total >= self.cut_after:
+                self.cut = next(iter(self.lines)) if self.cut_first else self.bytes.most_common(1)[0][0]
+            if self.rebound is None and self.rebind_after and total >= self.rebind_after:
+                self.rebound = self.bytes.most_common(1)[0][0]
+                self.old.append(self.lines[self.rebound])
+                self.lines[self.rebound] = self.open()
+                self.lines[self.rebound].bind(("127.0.0.1", 0))
 
     def run(self):
         while self.running:
@@ -212,9 +253,11 @@ class Relay:
     def close(self):
         self.running = False
         self.thread.join()
-        for opened in [self.front, *self.lines.values()]:
+        for opened in [self.front, *self.lines.values(), *self.old]:
             opened.close()
         self.selector.close()
+        if WINDOWS:
+            ctypes.windll.winmm.timeEndPeriod(1)
 
 
 class Server:
@@ -243,21 +286,30 @@ class Server:
             raise RuntimeError(f"the server ended with {self.process.returncode}: {errors[-500:]}")
 
 
-def client(program, line, *args, streams=1, size=SMALL, times=1, name="localhost", root="root.der", limit=TIMEOUT, folder):
-    before = sum(line.bytes.values())
-    try:
-        again = ["--times", str(times)] if times > 1 else []
-        done = subprocess.run([*program, "client", line.address, name, folder / root, str(streams), str(size), *again, *args],
-                              capture_output=True, text=True, timeout=limit)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError(f"the client is not done after {limit} s")
-    total = times * streams * size
+def client_command(program, line, *args, streams=1, size=SMALL, times=1, name="localhost", root="root.der", folder):
+    """The client's command, and how many bytes it has to receive."""
+    again = ["--times", str(times)] if times > 1 else []
+    return [*program, "client", line.address, name, folder / root, str(streams), str(size), *again, *args], times * streams * size
+
+
+def checked(done, line, total, before):
+    """Checks a finished client against what the relay counted."""
     if done.returncode == 0 and done.stdout.split()[:2] != ["ok", str(total)]:
         raise RuntimeError(f"the client printed {done.stdout!r}")
-    carried = sum(line.bytes.values()) - before
+    carried = sum(dict(line.bytes).values()) - before
     if done.returncode == 0 and carried <= total:
         raise RuntimeError(f"the client reports {total} bytes, but the server sent {carried}")
     return done
+
+
+def client(program, line, *args, streams=1, size=SMALL, times=1, name="localhost", root="root.der", limit=TIMEOUT, folder):
+    before = sum(dict(line.bytes).values())
+    command, total = client_command(program, line, *args, streams=streams, size=size, times=times, name=name, root=root, folder=folder)
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=limit)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"the client is not done after {limit} s")
+    return checked(done, line, total, before)
 
 
 def works(done):
@@ -319,8 +371,7 @@ def narrow(again):
 def asked_back(program, line, folder):
     """The server accepts only clients that have come back with the token of its Retry packet."""
     remark = works(client(program, line, folder=folder))
-    if not line.retries:
-        raise RuntimeError("the server sent no Retry packet")
+    retry_sent(line)
     return remark
 
 
@@ -328,8 +379,8 @@ def comes_back(option):
     """Three connections, the second and the third with the ticket of the one before."""
     def run(program, line, folder):
         remark = works(client(program, line, option, times=3, folder=folder))
-        if option != "--resume" and line.early < 2:
-            raise RuntimeError(f"{line.early} datagrams of the client had early data")
+        if option != "--resume":
+            early_sent(line)
         return remark
     return run
 
@@ -349,14 +400,67 @@ def has_addresses():
     return True
 
 
-def three_lines(program, line, folder):
+def further_lines():
+    """The options for the client's second and third line."""
     # Without other addresses the port alone tells the lines apart.
     second, third = (f"{address}:0" for address in (OTHER_ADDRESSES if has_addresses() else ["127.0.0.1"] * 2))
-    remark = works(client(program, line, "--local", second, "--local", third, size=6_000_000, folder=folder))
-    if len(line.bytes) < 3 or min(line.bytes.values()) < 50_000:
-        raise RuntimeError(f"not all lines were used: {dict(line.bytes)}")
+    return ["--local", second, "--local", third]
+
+
+def all_used(line, count=3):
+    # A copy, as everywhere: the thread of the relay may add a line while this reads.
+    carried = dict(line.bytes)
+    if sum(amount >= 50_000 for amount in carried.values()) < count:
+        raise RuntimeError(f"not all lines were used: {carried}")
+
+
+def retry_sent(line):
+    if not line.retries:
+        raise RuntimeError("the server sent no Retry packet")
+
+
+def early_sent(line):
+    if line.early < 2:
+        raise RuntimeError(f"{line.early} datagrams of the client had early data")
+
+
+def cut_done(line):
     if line.cut_after and line.cut is None:
         raise RuntimeError("the line was never cut")
+
+
+def three_lines(program, line, folder):
+    remark = works(client(program, line, *further_lines(), size=6_000_000, folder=folder))
+    all_used(line)
+    cut_done(line)
+    if line.rebind_after and line.after_rebind < 100_000:
+        raise RuntimeError(f"only {line.after_rebind} bytes came to the new port of a line")
+    return remark
+
+
+def asked_back_on_lines(program, line, folder):
+    remark = three_lines(program, line, folder)
+    retry_sent(line)
+    return remark
+
+
+def early_on_lines(program, line, folder):
+    remark = works(client(program, line, *further_lines(), "--early", size=2_000_000, times=3, folder=folder))
+    all_used(line)
+    early_sent(line)
+    # The first connection has no early data and fills all lines by itself, which says nothing about the others.
+    carried = dict(line.since_early)
+    if sum(amount >= 50_000 for amount in carried.values()) < 3:
+        raise RuntimeError(f"after early data, not all lines were used: {carried}")
+    return remark
+
+
+def one_line_only(program, line, folder):
+    """The client offers three paths to a server that has one. All comes over the first."""
+    remark = works(client(program, line, *further_lines(), size=2_000_000, folder=folder))
+    # Probes may go over the other lines, but not the data.
+    if sum(sorted(dict(line.bytes).values())[:-1]) > 50_000:
+        raise RuntimeError(f"the server used more than one path: {dict(line.bytes)}")
     return remark
 
 
@@ -382,9 +486,18 @@ CASES = {
 }
 # Lines of limited rate: over lines that take any amount, one of them alone may well carry everything.
 THREE = dict(delay=0.002, rate=3_000_000)
+PATHS = ["--paths", 4]
 MULTIPATH = {
-    "three paths": plain(three_lines, relay=THREE, server_args=["--paths", 4]),
-    "a path cut": plain(three_lines, relay=dict(THREE, cut_after=2_000_000), server_args=["--paths", 4]),
+    "three paths": plain(three_lines, relay=THREE, server_args=PATHS),
+    "a path cut": plain(three_lines, relay=dict(THREE, cut_after=2_000_000), server_args=PATHS),
+    "first path cut": plain(three_lines, relay=dict(THREE, cut_after=2_000_000, cut_first=True), server_args=PATHS),
+    "paths and losses": plain(three_lines, relay=dict(THREE, loss=0.03, jitter=0.002), server_args=PATHS),
+    "unequal paths": plain(three_lines, relay=dict(THREE, shapes=[{}, {"delay": 0.04}, {"rate": 1_000_000}]),
+                           server_args=PATHS),
+    "path rebinding": plain(three_lines, relay=dict(THREE, rebind_after=2_000_000), server_args=PATHS),
+    "paths and Retry": plain(asked_back_on_lines, relay=THREE, server_args=[*PATHS, "--retry"]),
+    "paths and 0-RTT": plain(early_on_lines, relay=THREE, server_args=[*PATHS, "--early"]),
+    "server with one path": plain(one_line_only, relay=THREE),
 }
 
 
@@ -401,17 +514,16 @@ def cases(server, client_):
         if name == "0-RTT and losses" and server in RUSTLS:
             case = early_and_lossy(spare=True)
         yield name, case
-    # A server with rustls refuses early data only with a ticket whose age is wrong, which a client with rustls
-    # does not send.
-    if server not in RUSTLS or client_ not in RUSTLS:
-        option = "--early" if server in RUSTLS else "--early-refused"
+    # A server in HONEST refuses early data only when the ticket is not as old as the client says, and a client
+    # in HONEST cannot claim that the ticket is older than it is.
+    if server not in HONEST or client_ not in HONEST:
+        option = "--early" if server in HONEST else "--early-refused"
         yield "0-RTT refused", plain(comes_back("--early-refused"), server_args=[option])
     if server in MULTIPLE and client_ in MULTIPLE:
-        # The client of noq has one socket for all lines, so that only the address tells them apart.
-        if client_ != "noq" or has_addresses():
+        if client_ not in ONE_SOCKET or has_addresses():
             yield from MULTIPATH.items()
         else:
-            print(f"skip  {client_:6} -> {server:6}  {', '.join(MULTIPATH)}: needs the addresses {' and '.join(OTHER_ADDRESSES)}")
+            print(f"skip  {client_:8} -> {server:8}  {', '.join(MULTIPATH)}: needs the addresses {' and '.join(OTHER_ADDRESSES)}")
     if "quinn" in (server, client_):
         for value in SUITES:
             yield value, forced(server, "--suite", value)
@@ -431,6 +543,11 @@ def pretend(folder):
             ("one-line", ["0-RTT"], "0 datagrams of the client had early data"),
             ("one-line", ["three paths"], "not all lines were used"),
             ("one-line", ["a path cut"], "but the server sent"),
+            ("three-lines", ["server with one path"], "used more than one path"),
+            ("three-lines", ["paths and Retry"], "sent no Retry packet"),
+            ("three-lines", ["paths and 0-RTT"], "datagrams of the client had early data"),
+            ("one-line-later", ["paths and 0-RTT"], "after early data, not all lines were used"),
+            ("three-lines", ["path rebinding"], "came to the new port"),
             ("crash", ["wrong name", "wrong root"], "instead of refusing")]
     # These are found out by a limit. Only for them it is short: on a busy computer, the others may need
     # longer to start.
@@ -465,13 +582,14 @@ def main():
     parser.add_argument("--clients", default=",".join(present))
     parser.add_argument("--only", help="names of cases")
     parser.add_argument("--mutate", action="store_true")
+    parser.add_argument("--json", help="also writes the results into this file")
     options = parser.parse_args()
     servers, clients = options.servers.split(","), options.clients.split(",")
     WORK.mkdir(exist_ok=True)
     if options.mutate:
         with tempfile.TemporaryDirectory(dir=WORK) as folder:
             sys.exit(pretend(Path(folder)))
-    failed = []
+    failed, results = [], []
     with tempfile.TemporaryDirectory(dir=WORK) as folder, ThreadPoolExecutor(4) as pool:
         folder = Path(folder)
         names = sorted({*servers, *clients})
@@ -482,14 +600,20 @@ def main():
                 for server in servers for client_ in clients for name, case in cases(server, client_)
                 if options.only is None or name in options.only.split(",")]
         for server, client_, name, job in jobs:
+            result = {"server": server, "client": client_, "case": name}
             try:
-                print(f"ok    {client_:6} -> {server:6}  {name:16} {job.result()}")
+                result["remark"] = job.result()
+                print(f"ok    {client_:8} -> {server:8}  {name:20} {result['remark']}")
             except Exception as error:
-                failed.append(f"FAIL  {client_:6} -> {server:6}  {name:16} {error}")
+                result["error"] = str(error)
+                failed.append(f"FAIL  {client_:8} -> {server:8}  {name:20} {error}")
+            results.append(result)
     if not jobs:
         sys.exit("no such case")
     # At the end, which is what verify.py shows of a long output.
     print(*failed, sep="\n", end="\n" * bool(failed))
+    if options.json:
+        Path(options.json).write_text(json.dumps(results, indent=1) + "\n", encoding="utf-8")
     sys.exit(bool(failed))
 
 
