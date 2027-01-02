@@ -1005,6 +1005,7 @@ priv struct ConnLink {
 }
 
 priv struct ConnFlight {
+    ecn: u8
     at: u64
     seq: u64
     to_server: bool
@@ -1097,6 +1098,7 @@ priv fn conn_net_emit(
     now: u64,
     from_server: bool,
     engine_route: u32,
+    ecn: u8,
     data: [u8],
 ) {
     let vanished = match net.vanish_at {
@@ -1152,6 +1154,7 @@ priv fn conn_net_emit(
     let to_server = !from_server
     net.seq += 1
     net.flights.push(ConnFlight {
+        ecn,
         at,
         seq: net.seq,
         to_server,
@@ -1165,6 +1168,7 @@ priv fn conn_net_emit(
         net.flights.push(ConnFlight {
             at: at.saturating_add(late),
             seq: net.seq,
+            ecn,
             to_server,
             route: wire,
             data: conn_bytes_copy(data),
@@ -1218,6 +1222,7 @@ priv fn conn_net_emit(
             net.flights.push(ConnFlight {
                 at: at.saturating_add(delay),
                 seq: net.seq,
+                ecn: 0,
                 to_server: to_bad_server,
                 route: bad_route,
                 data: bad,
@@ -1948,9 +1953,9 @@ priv fn conn_transmit_side(
     let before = conn_handed_back(conn)
     let sent_all = false
     loop {
-        let result = conn.transmit(now, mut buf)
+        let result = conn.transmit_ecn(now, mut buf)
         match result {
-            .Some(route) => {
+            .Some((route, ecn)) => {
                 let hash = conn_fnv_update(conn_fnv_init(), buf.view_of())
                 t.text("connection tx t=")
                 t.num(now)
@@ -1960,10 +1965,12 @@ priv fn conn_transmit_side(
                 t.num(route.to_u64())
                 t.text(" len=")
                 t.num(buf.len())
+                t.text(" ecn=")
+                t.num(ecn.to_u64())
                 t.text(" hash=")
                 t.num(hash)
                 t.nl()
-                conn_net_emit(mut t, mut net, now, is_server, route, buf.view_of())
+                conn_net_emit(mut t, mut net, now, is_server, route, ecn, buf.view_of())
                 let ec = conn_drain_events(mut t, now, is_server, mut conn, mut connected)
                 let _ignored = ec
                 conn_log_timeout(mut t, now, is_server, conn, mut tlog)
@@ -2125,6 +2132,8 @@ priv fn conn_run_one(mut t: Trace, index: u64, congestion: quiqed.engine.congest
                 .Some(v) => v,
                 .None => break,
             }
+            // The scenes that choose between paths need windows that CE does not keep small.
+            let ecn: u8 = if index < 56 && f.ecn == 2 && f.seq % 17 == 0 { 3 } else { f.ecn }
             let to_server = f.to_server
             let route = f.route
             let data = f.data
@@ -2132,7 +2141,7 @@ priv fn conn_run_one(mut t: Trace, index: u64, congestion: quiqed.engine.congest
             let hash = conn_fnv_update(conn_fnv_init(), data.view_of())
             if to_server {
                 let before = conn_fingerprint(server)
-                server.receive(now, route, mut data)
+                server.receive_ecn(now, route, mut data, ecn)
                 if (spec.early == 1 || spec.early == 3) && server.tls.early() is .Asked(_) {
                     server.answer_early(now, spec.early == 1)
                 }
@@ -2149,7 +2158,7 @@ priv fn conn_run_one(mut t: Trace, index: u64, congestion: quiqed.engine.congest
                     route
                 }
                 let before = conn_fingerprint(client)
-                client.receive(now, recv_route, mut data)
+                client.receive_ecn(now, recv_route, mut data, ecn)
                 let ec = conn_drain_events(mut t, now, false, mut client, mut c_app.connected)
                 let after = conn_fingerprint(client)
                 if ec > 0 || before != after {

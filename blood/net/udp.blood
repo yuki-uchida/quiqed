@@ -21,6 +21,7 @@ priv struct Bound {
     v4: bool
     address: quiqed.net.endpoint.Address
     cut: quiqed.net.segments.Cut
+    marks: quiqed.net.segments.Marks
     // Reading it failed. Nothing more comes from it.
     failed: bool
 }
@@ -34,9 +35,11 @@ pub struct Driver<C> {
     whole: bool
     poller: std.sys.Poller
     ready: Vec<std.sys.PollEvent>
-    incoming: std.bytes.Bytes
+    incoming: Vec<u8>
+    // Where the ordinary read puts a datagram, before it goes to `incoming`.
+    plain: std.bytes.Bytes
     outgoing: Vec<u8>
-    // Datagrams that go out together, all from one socket to one address.
+    // Datagrams that go out together, all from one socket to one address with one ECN codepoint.
     run: Vec<u8>
     // The clock reading at creation, in nanoseconds.
     start: u64
@@ -53,7 +56,8 @@ pub fn Driver.new<C: quiqed.engine.crypto.Crypto>(
         whole: true,
         poller,
         ready: Vec.new(),
-        incoming: std.bytes.Bytes.new(),
+        incoming: Vec.filled(DATAGRAM_MAX, 0u8),
+        plain: std.bytes.Bytes.new(),
         outgoing: Vec.new(),
         run: Vec.new(),
         start: std.sys.Clock.now(),
@@ -85,7 +89,8 @@ pub fn Driver.bind<C: quiqed.engine.crypto.Crypto>(
         std.sys.Interest.of(.Readable),
     )?
     d.sockets.push_linear(move fd)
-    d.bound.push(Bound { v4, address: local, cut: quiqed.net.segments.Cut.new(), failed: false })
+    let marks = quiqed.net.segments.Segments.marks(d.sockets[number], v4)
+    d.bound.push(Bound { v4, address: local, cut: quiqed.net.segments.Cut.new(), marks, failed: false })
     number.to_u32()
 }
 
@@ -162,10 +167,10 @@ priv fn Driver.flush<C: quiqed.engine.crypto.Crypto>(
     now: u64,
 ) -> bool needs { std.sys.Net, quiqed.net.segments.Segments } {
     // Where the run goes, and the size of all its datagrams but the last.
-    let goes: Option<(u32, quiqed.net.endpoint.Address)> = .None
+    let goes: Option<(u32, quiqed.net.endpoint.Address, u8)> = .None
     let size: u64 = 0
     for _ in 0..BURST {
-        let next = d.endpoint.transmit(now, mut d.outgoing)
+        let next = d.endpoint.transmit_ecn(now, mut d.outgoing)
         let len = d.outgoing.len()
         let joins = next.is_some() && next == goes && size >= LONG && len <= size
             && d.run.len() % size == 0 && d.run.len() + len <= RUN
@@ -185,11 +190,11 @@ priv fn Driver.flush<C: quiqed.engine.crypto.Crypto>(
 
 priv fn Driver.send_run<C: quiqed.engine.crypto.Crypto>(
     mut d: Driver<C>,
-    goes: Option<(u32, quiqed.net.endpoint.Address)>,
+    goes: Option<(u32, quiqed.net.endpoint.Address, u8)>,
     size: u64,
 ) needs { std.sys.Net, quiqed.net.segments.Segments } {
-    if goes is .Some((socket, peer)) {
-        d.send(socket.to_u64(), peer, size)
+    if goes is .Some((socket, peer, ecn)) {
+        d.send(socket.to_u64(), peer, ecn, size)
     }
     d.run.clear()
 }
@@ -198,6 +203,7 @@ priv fn Driver.send<C: quiqed.engine.crypto.Crypto>(
     mut d: Driver<C>,
     at: u64,
     peer: quiqed.net.endpoint.Address,
+    ecn: u8,
     size: u64,
 ) needs { std.sys.Net, quiqed.net.segments.Segments } {
     let .Some(bound) = d.bound.get_view(at) else { return }
@@ -207,7 +213,7 @@ priv fn Driver.send<C: quiqed.engine.crypto.Crypto>(
     let number: u64 = 0
     for fd in d.sockets {
         if number == at {
-            cut.send(fd, d.run.view_of(), size, to)
+            cut.send(fd, d.run.view_of(), size, to, bound.marks, ecn)
         }
         number += 1
     }
@@ -218,7 +224,7 @@ priv fn Driver.send<C: quiqed.engine.crypto.Crypto>(
 priv fn Driver.drain<C: quiqed.engine.crypto.Crypto>(
     mut d: Driver<C>,
     mut failed: Option<std.sys.IoError>,
-) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, quiqed.net.segments.Segments } {
     let any = false
     let broken: Vec<u64> = Vec.new()
     let number: u32 = 0
@@ -226,13 +232,14 @@ priv fn Driver.drain<C: quiqed.engine.crypto.Crypto>(
         let taken: u64 = 0
         while taken < BURST && !d.bound[number.to_u64()].failed {
             taken += 1
-            d.incoming.clear()
-            let got = try std.sys.Net.recv_from(fd, mut d.incoming, DATAGRAM_MAX)
+            let marks = d.bound[number.to_u64()].marks
+            let got = try read(fd, marks, mut d.incoming.items.slice_mut(0, DATAGRAM_MAX), mut d.plain)
             match got {
                 .Ok(info) => {
                     any = true
                     let now = d.now()
-                    d.endpoint.receive(now, number, from_socket(info.addr), mut d.incoming.slice_mut(0, info.len))
+                    let datagram = d.incoming.items.slice_mut(0, info.len)
+                    d.endpoint.receive_ecn(now, number, from_socket(info.from), mut datagram, info.ecn)
                 }
                 .Err(error) => {
                     if error.kind == .WouldBlock {
@@ -250,6 +257,24 @@ priv fn Driver.drain<C: quiqed.engine.crypto.Crypto>(
     }
     for at in broken { d.leave_out(at) }
     any
+}
+
+// One datagram into the front of `into`, with its mark where the system can read marks.
+priv fn read(
+    fd: std.os.Fd,
+    marks: quiqed.net.segments.Marks,
+    mut into: [u8],
+    mut plain: std.bytes.Bytes,
+) -> quiqed.net.segments.Datagram needs { std.sys.Net, quiqed.net.segments.Segments } fails { std.sys.IoError } {
+    if quiqed.net.segments.Segments.receive(fd, marks, mut into)? is .Some(got) {
+        return got
+    }
+    plain.clear()
+    let info = std.sys.Net.recv_from(fd, mut plain, into.len())?
+    for i in 0..info.len {
+        into[i] = plain.view_of()[i]
+    }
+    quiqed.net.segments.Datagram { len: info.len, from: info.addr, ecn: 0 }
 }
 
 // Nothing is read from this socket any more, so what arrives there must not end a wait.

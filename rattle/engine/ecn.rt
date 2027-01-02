@@ -1,0 +1,64 @@
+// Whether the packets of one path are marked (RFC 9000 section 13.4). What arrived is counted in acks.rt.
+use super::frames::EcnCounts;
+
+pub struct Ecn {
+    sent: u64,
+    largest: Option<u64>,
+    ect0: u64,
+    ce: u64,
+    stopped: bool,
+}
+
+impl Ecn {
+    pub fn new() -> Self {
+        Self {
+            sent: 0, largest: None, ect0: 0, ce: 0, stopped: false,
+        }
+    }
+
+    pub fn mark(&mut self) -> bool {
+        if self.stopped || (self.sent >= 10 && self.ect0 + self.ce == 0) {
+            return false;
+        }
+        self.sent += 1;
+        true
+    }
+
+    pub fn retire(&mut self) {
+        self.stopped = true;
+    }
+
+    pub fn timeout(&mut self) {
+        if self.sent > 0 && self.ect0 + self.ce == 0 {
+            self.retire();
+        }
+    }
+
+    // Only a new high ACK can advance the baseline. Counts may cover packets
+    // whose ACK was lost or whose sent record has already been discarded.
+    pub fn feedback(&mut self, largest: u64, counts: Option<EcnCounts>, marked: u64) -> bool {
+        if self.stopped || self.largest.map_or(false, |old| largest <= old) {
+            return false;
+        }
+        self.largest = Some(largest);
+        let c = match counts {
+            Some(c) => c,
+            None => {
+                if marked > 0 {
+                    self.retire();
+                }
+                return false;
+            }
+        };
+        if c.ect1 != 0 || c.ect0 < self.ect0 || c.ce < self.ce || c.ect0 + c.ce > self.sent
+            || (c.ect0 - self.ect0) + (c.ce - self.ce) < marked
+        {
+            self.retire();
+            return false;
+        }
+        let congestion = c.ce > self.ce;
+        self.ce = c.ce;
+        self.ect0 = c.ect0;
+        congestion
+    }
+}

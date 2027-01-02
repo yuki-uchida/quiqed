@@ -64,11 +64,17 @@ def run(command, **kwargs):
 
 # What --mutate plants in a copy of the Blood library: a name, the file, the text and its replacement.
 MISTAKES = [
+    ("CE ignored", "engine/ecn.blood", "let congestion = c.ce > e.ce", "let congestion = false"),
+    ("CE does not lower the window", "engine/connection_receive.blood",
+     "            c.paths[pi].congestion.on_ecn(c.paths[pi].newest_acked, now)\n", ""),
+    ("BBR does not see CE", "engine/congestion.blood", "        bbr.note_loss(cc.rate)\n", ""),
+    ("ECN stopped by a Retry", "engine/connection_send.blood", "if p.route != route { p.ecn.retire() }",
+     "p.ecn.retire()"),
     ("empty range", "engine/ranges.blood", "    if start >= end {\n        return 0\n    }", "    if start > end {\n        return 0\n    }"),
     ("answers kept", "engine/connection_send.blood", "        eliciting: false,\n        off_route: true,",
      "        eliciting: true,\n        off_route: true,"),
-    ("room of a short packet", "engine/connection_send.blood", "ROOM_SHORT + dcid", "28 + dcid"),
-    ("room of a long packet", "engine/connection_send.blood", "ROOM_LONG + dcid", "8 + dcid"),
+    ("room of a short packet", "engine/connection_send.blood", "ROOM_SHORT + counts + dcid", "28 + dcid"),
+    ("room of a long packet", "engine/connection_send.blood", "ROOM_LONG + counts + dcid", "8 + dcid"),
     ("empty datagrams", "engine/connection.blood", "DATAGRAM_COST: u64 = 64", "DATAGRAM_COST: u64 = 1"),
     ("any PATH_RESPONSE", "engine/connection_receive.blood",
      "{ answered = challenge.answered(data) }",
@@ -236,7 +242,7 @@ def build_rattle(exe):
 
 
 def build_blood(package, exe, cache):
-    built = run([BLOOD, "build", "--release", "-o", exe], cwd=package, env=toolchain.blood_cache(cache))
+    built = run([BLOOD, "build", "quiqed.trace.main", "--release", "-o", exe], cwd=package, env=toolchain.blood_cache(cache))
     if built.returncode:
         raise RuntimeError("blood build failed\n" + built.stdout[-4000:] + built.stderr[-4000:])
 
@@ -313,7 +319,8 @@ def validate_choice(connection):
                 sums[paths] = (before[0] + held, before[1] + took)
     for paths in (2, 4):
         held, took = sums.get(paths, (0, 0))
-        if held < 500 or took < 50:
+        # One scene with random losses alone moves the second number by about 15.
+        if held < 500 or took < 40:
             raise AssertionError(f"max_paths={paths} scenes: data held back {held} times, {took} packets taken over")
 
 

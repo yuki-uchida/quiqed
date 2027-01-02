@@ -96,6 +96,7 @@ priv struct Slot<C> {
 }
 
 priv struct Received {
+    ecn: u8
     socket: u32
     peer: Address
     data: Vec<u8>
@@ -268,12 +269,13 @@ pub fn Endpoint.refuse<C: quiqed.engine.crypto.Crypto>(
     conn.refusal = .Some(CONNECTION_REFUSED)
     // The peer's bytes allow the answer (RFC 9000 section 8.1).
     for d in move datagrams {
+        let ecn = d.ecn
         let data = move d.data
-        conn.receive(now, 0, mut data.slice_mut(0, data.len()))
+        conn.receive_ecn(now, 0, mut data.slice_mut(0, data.len()), ecn)
     }
     let out: Vec<u8> = Vec.new()
     if conn.transmit(now, mut out) is .Some(_) {
-        e.reply(Received { socket: attempt.socket, peer: attempt.peer, data: out })
+        e.reply(Received { ecn: 0, socket: attempt.socket, peer: attempt.peer, data: out })
     }
     conn.tls.wipe()
 }
@@ -293,7 +295,7 @@ pub fn Endpoint.retry<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, move a
     let bytes = quiqed.engine.retry.seal(token, attempt.local, { data => C.token_mac(key, data) })
     let packet = quiqed.engine.retry.write(attempt.original, attempt.scid, attempt.local, bytes, { data => C.retry_tag(data) })
     let _ = e.take_waiting(attempt.original.view_of())
-    e.reply(Received { socket: attempt.socket, peer: attempt.peer, data: packet })
+    e.reply(Received { ecn: 0, socket: attempt.socket, peer: attempt.peer, data: packet })
     .None
 }
 
@@ -337,20 +339,31 @@ pub fn Endpoint.receive<C: quiqed.engine.crypto.Crypto>(
     peer: Address,
     mut datagram: [u8],
 ) {
+    e.receive_ecn(now, socket, peer, mut datagram, 0)
+}
+
+pub fn Endpoint.receive_ecn<C: quiqed.engine.crypto.Crypto>(
+    mut e: Endpoint<C>,
+    now: u64,
+    socket: u32,
+    peer: Address,
+    mut datagram: [u8],
+    ecn: u8,
+) {
     let n = datagram.len()
     if n == 0 {
         return
     }
     if datagram[0] & 0x80 == 0 {
         if e.short_owner(datagram) is .Some(at) {
-            e.deliver(at, now, socket, peer, mut datagram)
+            e.deliver(at, now, socket, peer, mut datagram, ecn)
         } else {
             let _ = e.receive_reset(now, socket, peer, datagram)
         }
         return
     }
     if e.long_owner(datagram) is .Some(at) {
-        e.deliver(at, now, socket, peer, mut datagram)
+        e.deliver(at, now, socket, peer, mut datagram, ecn)
         return
     }
     if e.receive_reset(now, socket, peer, datagram) {
@@ -377,7 +390,7 @@ pub fn Endpoint.receive<C: quiqed.engine.crypto.Crypto>(
     if version != quiqed.engine.packet.VERSION_1 {
         if n >= MIN_OPENING {
             let data = negotiation(dcid, scid)
-            e.reply(Received { socket, peer, data })
+            e.reply(Received { ecn: 0, socket, peer, data })
         }
         return
     }
@@ -386,7 +399,7 @@ pub fn Endpoint.receive<C: quiqed.engine.crypto.Crypto>(
         if std.slice.eq(e.waiting[i].original.view_of(), dcid) {
             if e.waiting[i].datagrams.len() < MAX_ATTEMPT_DATAGRAMS && e.waiting[i].bytes + n <= MAX_ATTEMPT_BYTES {
                 e.waiting[i].bytes += n
-                e.waiting[i].datagrams.push(Received { socket, peer, data: std.slice.to_vec(datagram) })
+                e.waiting[i].datagrams.push(Received { ecn, socket, peer, data: std.slice.to_vec(datagram) })
             }
             return
         }
@@ -402,7 +415,7 @@ pub fn Endpoint.receive<C: quiqed.engine.crypto.Crypto>(
         return
     }
     let datagrams: Vec<Received> = Vec.new()
-    datagrams.push(Received { socket, peer, data: std.slice.to_vec(datagram) })
+    datagrams.push(Received { ecn, socket, peer, data: std.slice.to_vec(datagram) })
     e.waiting.push(Waiting {
         original: std.slice.to_vec(dcid),
         scid: std.slice.to_vec(scid),
@@ -416,17 +429,30 @@ pub fn Endpoint.receive<C: quiqed.engine.crypto.Crypto>(
 
 // One datagram to send: from which socket and to where.
 pub fn Endpoint.transmit<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, now: u64, mut out: Vec<u8>) -> Option<(u32, Address)> {
+    match e.next_datagram(now, mut out, false) {
+        .Some((socket, peer, _)) => .Some((socket, peer)),
+        .None => .None,
+    }
+}
+
+pub fn Endpoint.transmit_ecn<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, now: u64, mut out: Vec<u8>) -> Option<(u32, Address, u8)> {
+    e.next_datagram(now, mut out, true)
+}
+
+priv fn Endpoint.next_datagram<C: quiqed.engine.crypto.Crypto>(
+    mut e: Endpoint<C>, now: u64, mut out: Vec<u8>, mark: bool,
+) -> Option<(u32, Address, u8)> {
     if e.replies.pop_front() is .Some(r) {
         out.clear()
         out.push_bytes(r.data.view_of())
-        return .Some((r.socket, r.peer))
+        return .Some((r.socket, r.peer, 0))
     }
     while e.ready.pop_front() is .Some(handle) {
         let .Some(at) = e.index.lookup(handle) else { continue }
-        match e.slots[at].conn.transmit(now, mut out) {
-            .Some(route) => {
+        match e.slots[at].conn.transmit_packet(now, mut out, mark) {
+            .Some((route, ecn)) => {
                 let to = e.slots[at].routes[route.to_u64()]
-                let address = (to.socket, to.peer)
+                let address = (to.socket, to.peer, ecn)
                 // To the back, so that one connection does not hold up the others.
                 e.ready.push_back(handle)
                 e.settle(at)
@@ -663,9 +689,10 @@ priv fn Endpoint.deliver<C: quiqed.engine.crypto.Crypto>(
     socket: u32,
     peer: Address,
     mut datagram: [u8],
+    ecn: u8,
 ) {
     let route = e.route(at, socket, peer)
-    e.slots[at].conn.receive(now, route, mut datagram)
+    e.slots[at].conn.receive_ecn(now, route, mut datagram, ecn)
     e.answer_early(at, now)
     e.mark(at)
     e.settle(at)
@@ -683,8 +710,9 @@ priv fn Endpoint.answer_early<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>
 // A datagram that was kept until the connection was accepted.
 priv fn Endpoint.feed<C: quiqed.engine.crypto.Crypto>(mut e: Endpoint<C>, at: u64, move d: Received, now: u64) {
     let route = e.route(at, d.socket, d.peer)
+    let ecn = d.ecn
     let data = move d.data
-    e.slots[at].conn.receive(now, route, mut data.slice_mut(0, data.len()))
+    e.slots[at].conn.receive_ecn(now, route, mut data.slice_mut(0, data.len()), ecn)
     e.answer_early(at, now)
 }
 

@@ -1,0 +1,50 @@
+namespace quiqed.engine.connection
+
+// Whether the packets of one path are marked (RFC 9000 section 13.4). What arrived is counted in acks.blood.
+pub struct Ecn {
+    sent: u64
+    largest: Option<u64>
+    ect0: u64
+    ce: u64
+    stopped: bool
+}
+
+pub fn Ecn.new() -> Ecn {
+    Ecn {
+        sent: 0, largest: .None, ect0: 0, ce: 0, stopped: false,
+    }
+}
+
+pub fn Ecn.mark(mut e: Ecn) -> bool {
+    if e.stopped || (e.sent >= 10 && e.ect0 + e.ce == 0) { return false }
+    e.sent += 1
+    true
+}
+
+pub fn Ecn.retire(mut e: Ecn) {
+    e.stopped = true
+}
+
+pub fn Ecn.timeout(mut e: Ecn) {
+    if e.sent > 0 && e.ect0 + e.ce == 0 { e.retire() }
+}
+
+// A delayed ACK cannot roll back the cumulative baseline.
+pub fn Ecn.feedback(mut e: Ecn, largest: u64, counts: Option<quiqed.engine.frames.EcnCounts>, marked: u64) -> bool {
+    if e.stopped { return false }
+    if e.largest is .Some(old) && largest <= old { return false }
+    e.largest = .Some(largest)
+    if counts is .Some(c) {
+        if c.ect1 != 0 || c.ect0 < e.ect0 || c.ce < e.ce || c.ect0 + c.ce > e.sent ||
+            (c.ect0 - e.ect0) + (c.ce - e.ce) < marked {
+            e.retire()
+            return false
+        }
+        let congestion = c.ce > e.ce
+        e.ce = c.ce
+        e.ect0 = c.ect0
+        return congestion
+    }
+    if marked > 0 { e.retire() }
+    false
+}

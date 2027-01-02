@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::Instant;
 
 use super::endpoint::{Address, Endpoint};
-use super::segments::{keep_whole, widen, Cut};
+use super::segments::{keep_whole, widen, Cut, Ecn};
 use super::wait::wait;
 use crate::engine::crypto::Crypto;
 
@@ -22,6 +22,7 @@ pub(crate) struct Socket {
     pub(crate) udp: UdpSocket,
     ipv4: bool,
     cut: Cut,
+    ecn: Ecn,
     // Reading it failed. Nothing more comes from it.
     pub(crate) failed: bool,
 }
@@ -34,7 +35,7 @@ pub struct Driver<C: Crypto> {
     start: Instant,
     incoming: Vec<u8>,
     out: Vec<u8>,
-    // Datagrams that go out together, all from one socket to one address.
+    // Datagrams that go out together, all from one socket to one address with one ECN codepoint.
     run: Vec<u8>,
 }
 
@@ -55,6 +56,38 @@ fn socket_address(to: Address, ipv4: bool) -> SocketAddr {
     match ip.to_ipv4_mapped() {
         Some(mapped) if ipv4 => SocketAddr::new(IpAddr::V4(mapped), to.port),
         _ => SocketAddr::new(IpAddr::V6(ip), to.port),
+    }
+}
+
+// sockaddr_in and sockaddr_in6 have the same offsets on all three systems.
+// The caller supplies the two bytes for the address family (and length on macOS).
+pub(crate) fn destination(to: SocketAddr, family: [u8; 2]) -> ([u8; 28], u32) {
+    let mut raw = [0; 28];
+    raw[..2].copy_from_slice(&family);
+    raw[2..4].copy_from_slice(&to.port().to_be_bytes());
+    match to {
+        SocketAddr::V4(v4) => {
+            raw[4..8].copy_from_slice(&v4.ip().octets());
+            (raw, 16)
+        }
+        SocketAddr::V6(v6) => {
+            raw[8..24].copy_from_slice(&v6.ip().octets());
+            raw[24..].copy_from_slice(&v6.scope_id().to_ne_bytes());
+            (raw, 28)
+        }
+    }
+}
+
+pub(crate) fn source(raw: &[u8; 28], len: u32) -> io::Result<SocketAddr> {
+    let port = u16::from_be_bytes([raw[2], raw[3]]);
+    match len {
+        16 => Ok(SocketAddr::from(([raw[4], raw[5], raw[6], raw[7]], port))),
+        28 => {
+            let mut ip = [0; 16];
+            ip.copy_from_slice(&raw[8..24]);
+            Ok(SocketAddr::from((ip, port)))
+        }
+        _ => Err(io::Error::from(io::ErrorKind::InvalidData)),
     }
 }
 
@@ -82,6 +115,7 @@ impl<C: Crypto> Driver<C> {
         self.endpoint.max_mtu = if self.whole { LARGEST } else { 0 };
         let number = self.sockets.len() as u32;
         self.sockets.push(Socket {
+            ecn: Ecn::new(&udp, ipv4),
             udp,
             ipv4,
             cut: Cut::new(),
@@ -141,12 +175,13 @@ impl<C: Crypto> Driver<C> {
                 continue;
             }
             for _ in 0..BATCH {
-                match self.sockets[number].udp.recv_from(&mut self.incoming) {
-                    Ok((n, from)) => {
+                let socket = &self.sockets[number];
+                match socket.ecn.receive(&socket.udp, &mut self.incoming) {
+                    Ok((n, from, ecn)) => {
                         any = true;
                         let now = self.now();
                         self.endpoint
-                            .receive(now, number as u32, address(from), &mut self.incoming[..n]);
+                            .receive_ecn(now, number as u32, address(from), &mut self.incoming[..n], ecn);
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     // Windows tells what became of an earlier datagram: a closed port (WSAECONNRESET)
@@ -170,7 +205,7 @@ impl<C: Crypto> Driver<C> {
         let mut size = 0;
         for _ in 0..BATCH {
             let now = self.now();
-            let next = self.endpoint.transmit(now, &mut self.out);
+            let next = self.endpoint.transmit_ecn(now, &mut self.out);
             let joins = next.is_some()
                 && next == goes
                 && size >= LONG
@@ -191,11 +226,11 @@ impl<C: Crypto> Driver<C> {
         true
     }
 
-    fn send_run(&mut self, goes: Option<(u32, Address)>, size: usize) {
-        if let Some((socket, to)) = goes {
+    fn send_run(&mut self, goes: Option<(u32, Address, u8)>, size: usize) {
+        if let Some((socket, to, ecn)) = goes {
             if let Some(socket) = self.sockets.get_mut(socket as usize) {
                 let to = socket_address(to, socket.ipv4);
-                socket.cut.send(&socket.udp, &self.run, size, to);
+                socket.cut.send_ecn(&socket.udp, &self.run, size, to, ecn);
             }
         }
         self.run.clear();

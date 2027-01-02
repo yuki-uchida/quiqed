@@ -955,6 +955,7 @@ struct Link {
 }
 
 struct Flight {
+    ecn: u8,
     at: u64,
     seq: u64,
     to_server: bool,
@@ -1048,6 +1049,7 @@ impl Net {
         now: u64,
         from_server: bool,
         engine_route: u32,
+        ecn: u8,
         data: &[u8],
     ) {
         if let Some(v) = self.vanish_at {
@@ -1100,6 +1102,7 @@ impl Net {
         let to_server = !from_server;
         self.seq += 1;
         self.flights.push(Flight {
+            ecn,
             at,
             seq: self.seq,
             to_server,
@@ -1113,6 +1116,7 @@ impl Net {
             self.flights.push(Flight {
                 at: at.saturating_add(late),
                 seq: self.seq,
+                ecn,
                 to_server,
                 route: wire,
                 data: data.to_vec(),
@@ -1167,6 +1171,7 @@ impl Net {
                 self.flights.push(Flight {
                     at: at.saturating_add(1 + lcg.next(25_000)),
                     seq: self.seq,
+                    ecn: 0,
                     to_server: to_bad_server,
                     route: bad_route,
                     data: bad,
@@ -1776,9 +1781,9 @@ fn transmit_side(
     let before = handed_back(conn);
     let mut sent_all = false;
     loop {
-        let result = conn.transmit(now, &mut buf);
+        let result = conn.transmit_ecn(now, &mut buf);
         match result {
-            Some(route) => {
+            Some((route, ecn)) => {
                 let hash = fnv_update(fnv_init(), &buf);
                 out.push_str("connection tx t=");
                 put_u64(out, now);
@@ -1788,10 +1793,12 @@ fn transmit_side(
                 put_u64(out, route as u64);
                 out.push_str(" len=");
                 put_u64(out, buf.len() as u64);
+                out.push_str(" ecn=");
+                put_u64(out, ecn as u64);
                 out.push_str(" hash=");
                 put_u64(out, hash);
                 out.push('\n');
-                net.emit(lcg, now, is_server, route, &buf);
+                net.emit(lcg, now, is_server, route, ecn, &buf);
                 let ec = drain_events(out, now, is_server, conn, connected);
                 let _ = ec;
                 log_timeout(out, now, is_server, conn, tlog);
@@ -1951,13 +1958,15 @@ fn run_one(out: &mut String, lcg: &mut Lcg, index: u64, congestion: Algorithm) {
                 Some(f) => f,
                 None => break,
             };
+            // The scenes that choose between paths need windows that CE does not keep small.
+            let ecn = if index < 56 && f.ecn == 2 && f.seq % 17 == 0 { 3 } else { f.ecn };
             if f.to_server {
                 let before = fingerprint(&server);
                 let mut data = f.data;
                 let len = data.len();
                 let hash = fnv_update(fnv_init(), &data);
                 let route = f.route;
-                server.receive(now, route, &mut data);
+                server.receive_ecn(now, route, &mut data, ecn);
                 if let (1 | 3, Early::Asked(_)) = (spec.early, server.tls.early()) {
                     server.answer_early(now, spec.early == 1);
                 }
@@ -1985,7 +1994,7 @@ fn run_one(out: &mut String, lcg: &mut Lcg, index: u64, congestion: Algorithm) {
                 let mut data = f.data;
                 let len = data.len();
                 let hash = fnv_update(fnv_init(), &data);
-                client.receive(now, recv_route, &mut data);
+                client.receive_ecn(now, recv_route, &mut data, ecn);
                 let ec = drain_events(out, now, false, &mut client, &mut c_app.connected);
                 let after = fingerprint(&client);
                 if ec > 0 || before != after {

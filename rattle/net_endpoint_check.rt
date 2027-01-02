@@ -14,6 +14,7 @@ mod engine {
     pub mod core;
     pub mod crypto;
     pub mod early;
+    pub mod ecn;
     pub mod encode;
     pub mod fake_crypto;
     pub mod frames;
@@ -705,11 +706,13 @@ fn turns() {
     }
     let mut out = Vec::new();
     let mut to = Vec::new();
-    while let Some((_, peer)) = sim.nodes[SERVER].endpoint.transmit(sim.now, &mut out) {
+    let mut marked = false;
+    while let Some((_, peer, ecn)) = sim.nodes[SERVER].endpoint.transmit_ecn(sim.now, &mut out) {
+        marked |= ecn == 2;
         to.push(node_of(peer));
         assert!(to.len() < 1000);
     }
-    assert!(to.len() >= 16);
+    assert!(marked && to.len() >= 16);
     for i in 1..16 {
         assert!(to[i] != to[i - 1], "turns: {:?}", &to[..16]);
     }
@@ -947,7 +950,7 @@ fn limits() {
         (&small, 1200 + (MAX_ATTEMPT_DATAGRAMS as u64 - 1) * 40),
     ] {
         let mut server: Endpoint<FakeCrypto> = Endpoint::new(Some(config()));
-        server.receive(0, 0, peer, &mut initial.clone());
+        server.receive_ecn(0, 0, peer, &mut initial.clone(), 3);
         for _ in 0..100 {
             server.receive(0, 0, peer, &mut more.clone());
         }
@@ -956,7 +959,10 @@ fn limits() {
         assert!(server.incoming(vec![2; 8]).is_none());
         let crypto = FakeCrypto::new(Side::Server, attempt.params.clone(), &attempt.original, 1);
         let handle = server.accept(attempt, crypto, 0);
-        let received = server.connection(handle).unwrap().stats().received_bytes;
+        let conn = server.connection(handle).unwrap();
+        let counts = conn.initial.as_ref().unwrap().received.counts().unwrap();
+        assert!(counts.ce == 1);
+        let received = conn.stats().received_bytes;
         assert!(received == held, "{} held, {} expected", received, held);
     }
 }
@@ -1003,9 +1009,9 @@ fn versions() {
     let peer = address(1, 3);
     let mut server: Endpoint<FakeCrypto> = Endpoint::new(Some(config()));
     let mut out = Vec::new();
-    server.receive(0, 2, peer, &mut unknown_version(0x1a2a_3a4a, 1200));
+    server.receive_ecn(0, 2, peer, &mut unknown_version(0x1a2a_3a4a, 1200), 3);
     assert!(server.timeout() == Some(0));
-    assert!(server.transmit(0, &mut out) == Some((2, peer)));
+    assert!(server.transmit_ecn(0, &mut out) == Some((2, peer, 0)));
     let mut expected = vec![0xc0, 0, 0, 0, 0, 25];
     expected.extend_from_slice(&[0x51; 25]);
     expected.push(30);
