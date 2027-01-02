@@ -1,6 +1,7 @@
-"""Asks the programs of both languages the questions of spec/README.md.
+"""Asks the programs of the languages the questions of spec/README.md.
 
 python spec/check.py [rattle] [blood] [--only GROUP,...]     compare with the answers of the specifications
+python spec/check.py rattle blood lyren --only numbers       the same with Lyren, which has only this group so far
 python spec/check.py rattle blood --random COUNT [--seed N]  compare the languages with each other
 python spec/check.py rattle blood --random-x509 COUNT [--seed N]  compare them on certificate chains
 python spec/check.py rattle blood --random-handshake COUNT [--seed N]  compare them on changed handshakes
@@ -25,7 +26,7 @@ import handshake
 import random_x509
 import tls
 import x509
-from toolchain import RATTLE_BUILD, TOOLS, WORK, build_blood
+from toolchain import RATTLE_BUILD, TOOLS, WORK, build_blood, lyren
 
 HASHES = {"SHA-256": "sha256", "SHA-384": "sha384", "SHA-512": "sha512"}
 GROUPS = {"tls": tls.questions, "x509": x509.questions, "handshake": handshake.questions}
@@ -173,6 +174,78 @@ def mlkem():
     yield from wrong_lengths("mlkem768-decaps", ["11" * 64], ["33" * 1088])
 
 
+@group
+def numbers():
+    """Variable-length integers and packet numbers. Here Python calculates the answers, in another way than the RFC does it."""
+    limit = 2 ** 62
+    r = random.Random(1)
+    some = lambda: r.getrandbits(r.choice([6, 8, 14, 16, 24, 30, 32, 48, 62]))
+
+    def varint(n, size):
+        return (n + ({1: 0, 2: 1, 4: 2, 8: 3}[size] << 8 * size - 2)).to_bytes(size, "big").hex()
+
+    edges = {n + d for bits in [0, 6, 14, 30, 62] for n in [2 ** bits] for d in [-1, 0, 1]}
+    for n in sorted(edges) + [2 ** 64 - 1] + [some() for _ in range(1000)]:
+        sizes = [size for size in [1, 2, 4, 8] if n < 2 ** (8 * size - 2)]
+        yield f"write {n}", ("varint-write", n), varint(n, sizes[0]) if sizes else "no"
+        for size in sizes:
+            # The bytes behind the number are not part of it, and every byte of it has to be there.
+            yield f"read {n} from {size} bytes", ("varint-read", varint(n, size) + "ff" * r.randrange(3)), f"{n} {size}"
+            yield f"read {n} without its end", ("varint-read", varint(n, size)[:2 * r.randrange(size)]), "no"
+    # RFC 9000, A.1.
+    for data, n in [("c2197c5eff14e88c", 151288809941952652), ("9d7f3e7d", 494878333), ("7bbd", 15293), ("25", 37), ("4025", 37)]:
+        yield "RFC 9000, A.1", ("varint-read", data), f"{n} {len(data) // 2}"
+
+    def window(pn, acked):
+        """17.1: the packet number has a window of more than twice the distance to the acknowledged one. A.2 is content
+        with exactly twice, so these distances are left out."""
+        distance = pn - acked if acked is not None else pn + 1
+        return next((size for size in [1, 2, 3, 4] if 256 ** size > 2 * distance), None)
+
+    ties = [256 ** size // 2 for size in [1, 2, 3, 4]]
+
+    def write(pn, acked):
+        size = window(pn, acked) if pn < limit else None
+        question = ("pn-write", pn, "-" if acked is None else acked)
+        return f"write {pn} after {acked}", question, (pn % 256 ** size).to_bytes(size, "big").hex() if size else "no"
+
+    # RFC 9000, A.2.
+    yield "RFC 9000, A.2, 16 bits", ("pn-write", 0xac5c02, 0xabe8b3), "5c02"
+    yield "RFC 9000, A.2, 24 bits", ("pn-write", 0xace8fe, 0xabe8b3), "ace8fe"
+    for distance in sorted(2 ** bits + d for bits in [0, 7, 8, 15, 16, 23, 24, 31, 32] for d in [-1, 0, 1]):
+        if distance and distance not in ties:
+            yield write(distance - 1, None)
+            for acked in [0, some() % (limit - distance), limit - 1 - distance]:
+                yield write(acked + distance, acked)
+    yield write(limit, limit - 1)
+    yield write(limit, None)
+    for _ in range(1000):
+        acked = some()
+        pn = min(acked + 1 + r.getrandbits(r.choice([6, 8, 16, 24, 32])), limit)
+        if pn - acked not in ties:
+            yield write(pn, acked)
+
+    def read(largest, data):
+        """A.3: of the numbers with these low bytes the nearest to the expected one, and of two the higher one."""
+        expected, size = 0 if largest is None else largest + 1, 256 ** len(data)
+        low = expected - expected % size + int.from_bytes(data, "big")
+        pn = min((pn for pn in [low - size, low, low + size] if 0 <= pn < limit), key=lambda pn: (abs(pn - expected), -pn))
+        return f"read {data.hex()} after {largest}", ("pn-read", "-" if largest is None else largest, data.hex()), str(pn)
+
+    # RFC 9000, A.3.
+    yield "RFC 9000, A.3", ("pn-read", 0xa82f30ea, "9b32"), str(0xa82f9b32)
+    for size in [1, 2, 3, 4]:
+        half = 256 ** size // 2
+        for largest in [None, 0, half - 2, half - 1, half, 2 * half - 1, 2 * half, some(), limit - 2 * half, limit - half - 1, limit - 2]:
+            expected = 0 if largest is None else largest + 1
+            for pn in [0, 2 * half - 1, limit - 1, *(expected + d for d in [-half - 1, -half, 1 - half, -1, 0, 1, half - 1, half, half + 1])]:
+                yield read(largest, (pn % (2 * half)).to_bytes(size, "big"))
+        for _ in range(500):
+            yield read(some() % (limit - 1), r.randbytes(size))
+    for data in ["-", "0000000000"]:
+        yield "no packet number has these bytes", ("pn-read", 0, data), "no"
+
+
 def random_questions(count, seed):
     """Questions without a published answer; most of them have an answer other than `no`."""
     r = random.Random(seed)
@@ -232,7 +305,13 @@ class Blood(Rattle):
         return build_blood("quiqed.answer.main", exe), exe
 
 
-LANGUAGES = {"rattle": Rattle(), "blood": Blood()}
+class Lyren(Rattle):
+    def build(self, folder):
+        exe = folder / "lyren.exe"
+        return self.run([lyren(), "build", "answer.lyr", "--out", exe], ROOT / "lyren"), exe
+
+
+LANGUAGES = {"rattle": Rattle(), "blood": Blood(), "lyren": Lyren()}
 
 
 def line(question):
@@ -392,10 +471,12 @@ def main():
     parser.add_argument("--random-handshake", type=int, default=0)
     parser.add_argument("--seed", type=int, default=1)
     options = parser.parse_args()
-    languages = options.languages or list(LANGUAGES)
+    languages = options.languages or ["rattle", "blood"]
     compares = options.random or options.random_x509 or options.random_handshake
     if compares and len(languages) != 2:
         sys.exit("--random, --random-x509 and --random-handshake compare two languages")
+    if "lyren" in languages and (compares or options.only != "numbers"):
+        sys.exit("lyren has only the questions of --only numbers")
     WORK.mkdir(exist_ok=True)
     failed = False
     with tempfile.TemporaryDirectory(dir=WORK) as folder, ThreadPoolExecutor(2) as pool, ExitStack() as running:

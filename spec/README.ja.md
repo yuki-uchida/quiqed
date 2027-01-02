@@ -9,6 +9,7 @@ python spec/wycheproof.py            # 公開の試験データを.tools/wychepr
 python spec/limbo.py                 # 公開の証明書の列を.tools/x509-limboに置く
 python spec/check.py rattle blood    # 仕様の答えと比べる
 python spec/check.py rattle --only aead,hash
+python spec/check.py rattle blood lyren --only numbers   # Lyrenにあるのは、まだこの組だけ
 python spec/check.py rattle blood --random 2000   # でたらめな入力で、2つの答えを互いに比べる
 python spec/check.py rattle blood --random-x509 3000 --seed 5   # でたらめな証明書の列で比べる
 python spec/check.py rattle blood --random-handshake 8000 --seed 5   # ハンドシェイクを1か所変えて比べる
@@ -20,7 +21,7 @@ python spec/check.py rattle blood --random-handshake 8000 --seed 5   # ハンド
 
 こちら側が書くバイト列も、問題だけからPythonで求めて比べる: ClientHello、HelloRetryRequestへの2つ目、クライアントのFinished、サーバーのHelloRetryRequest、ServerHello、EncryptedExtensions、Certificate、CertificateVerify、Finished。根拠はRFC 8446とRFC 9001で、そこで決まらない所は[TLSの設計](../docs/tls.ja.md)、ハイブリッドの鍵交換はdraft-ietf-tls-ecdhe-mlkem。拡張の順のように決まっていない所は項目ごとに比べ、署名が毎回同じにならない鍵（ECDSA、RSA-PSS）は検証する。食い違いは`written:`の行で表示する。ML-KEM-768は`fips203.py`にあり、`python spec/fips203.py`でWycheproofの試験データと比べる。
 
-言語ごとに「答えるプログラム」を1つ書く（`rattle/answer.rt`、`blood/answer/`）。標準入力の1行が1つの問題で、標準出力に1行ずつ答える。3つ目の言語を足すときも、このプログラムを書けば同じ問題で確かめられる。
+言語ごとに「答えるプログラム」を1つ書く（`rattle/answer.rt`、`blood/answer/`、`lyren/answer.lyr`）。標準入力の1行が1つの問題で、標準出力に1行ずつ答える。ほかの言語を足すときも、このプログラムを書けば同じ問題で確かめられる。
 
 - 行は空白で区切った語。最初の語が問題の種類、残りが引数。
 - バイト列は小文字の16進。空のバイト列は`-`。数は10進。
@@ -32,6 +33,11 @@ python spec/check.py rattle blood --random-handshake 8000 --seed 5   # ハンド
 | `hash` | `sha256`か`sha384`か`sha512`、データ | ハッシュ |
 | `hmac` | ハッシュ、鍵、データ | 認証コード |
 | `hkdf` | ハッシュ、鍵の素、ソルト、情報、長さ | 鍵 |
+| **numbers** | | |
+| `varint-read` | バイト列 | 先頭の可変長整数とその長さの2語。途中で終わっていれば`no` |
+| `varint-write` | 数 | いちばん短い形。2^62以上は`no` |
+| `pn-read` | 届いた最大のパケット番号（なければ`-`）、パケット番号の1〜4バイト | 元のパケット番号（RFC 9000 付録A.3）。バイト数がそれ以外なら`no` |
+| `pn-write` | パケット番号、確認済みの最大の番号（なければ`-`） | パケットに入れるバイト列。RFC 9000 17.1が許すいちばん短いもの。4バイトで足りないか、番号が2^62以上なら`no`。[RFCの中で食い違う所](../lyren/README.ja.md#見つけたこと)は出さない |
 | **aead** | | |
 | `seal` | `aes128gcm`か`aes256gcm`か`chacha20poly1305`、鍵、nonce、追加データ、平文 | 暗号文とタグ |
 | `open` | 暗号の種類（`seal`と同じ）、鍵、nonce、追加データ、暗号文とタグ | 平文か`no` |

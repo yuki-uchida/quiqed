@@ -1,0 +1,104 @@
+// Packet numbers in packets (RFC 9000, section 17.1 and appendix A).
+let env.core.(
+  array.(slice, vec),
+  bool.(bool, false, true),
+  effect.(fail, state),
+  failure.(oom),
+  mem.(alloc, mut, ref),
+  num.(u8, u32, u64),
+  option.(none, option, some),
+  proof.(refine),
+)
+let env.package.big_endian
+
+// A distance and half of the window for it. The compiler proves that the window is more than
+// twice the distance, as section 17.1 demands, and that no window of fewer bytes would be.
+let room := refine (u64, u64) (
+  | (distance, half) -> (distance < half) ∧ ((half = 0x80) ∨ (half ≤ 256 * distance))
+)
+
+let room_for : u64 -> option room :=
+  | d when d < 0x80       -> some (d, 0x80)
+  | d when d < 0x8000     -> some (d, 0x8000)
+  | d when d < 0x800000   -> some (d, 0x800000)
+  | d when d < 0x80000000 -> some (d, 0x80000000)
+  | _                     -> none
+
+// Puts the low bytes of a packet number behind the others, as many as the receiver needs if the
+// second number is the largest that it has acknowledged. False if 4 bytes are too few, or if
+// the number is not above the acknowledged one or not below 2^62.
+let {pub} write : u64 -> option u64 -> mut (vec u8) -> bool / alloc, fail oom, state :=
+  | pn none out when pn < 0x4000000000000000 -> write_for pn (pn + 1) out
+  | pn (some acked) out when acked < pn ∧ pn < 0x4000000000000000 ->
+    write_for pn (pn - acked) out
+  | _ _ _ -> false
+
+let write_for : u64 -> u64 -> mut (vec u8) -> bool / alloc, fail oom, state :=
+  | pn distance out -> match room_for distance with
+    | some (_, 0x80)     -> put 1 pn out
+    | some (_, 0x8000)   -> put 2 pn out
+    | some (_, 0x800000) -> put 3 pn out
+    | some _             -> put 4 pn out
+    | none               -> false
+
+let put : u32 -> u64 -> mut (vec u8) -> bool / alloc, fail oom, state :=
+  | size pn out -> (
+    big_endian.write size pn out;
+    true
+  )
+
+// The expected number, half of the window, a number with the low bits of the packet, and the
+// answer. The compiler proves that the answer has the same low bits and that it lies in the
+// window around the expected number, except where that would leave the range from 0 to 2^62.
+let placed := refine (u64, u64, u64, u64) (
+  | (e, h, c, r) ->
+    ((r = c) ∨ (r = c + 2 * h) ∨ (c = r + 2 * h))
+      ∧ ((e < r + h) ∨ (0x4000000000000000 ≤ r + 2 * h))
+      ∧ ((r ≤ e + h) ∨ (r < 2 * h))
+)
+
+let place : u64 -> u64 -> u64 -> option placed :=
+  | e h c
+    when (h ≤ 0x80000000)
+      ∧ (e ≤ 0x4000000000000000)
+      ∧ (c < e + 2 * h)
+      ∧ (e < c + 2 * h) -> match c with
+        | x when (x + h ≤ e) ∧ (x + 2 * h < 0x4000000000000000) ->
+          some (e, h, x, x + 2 * h)
+        | x when (e + h < x) ∧ (2 * h ≤ x) -> some (e, h, x, x - 2 * h)
+        | x -> some (e, h, x, x)
+  | _ _ _ -> none
+
+// The packet number that the 1 to 4 bytes of a packet stand for, if the first input is the
+// largest that came so far. None if there are no such bytes, or if it would be 2^62 or more.
+let {pub} read : option u64 -> ref (slice u8) -> option u64 :=
+  | none xs -> near 0 xs
+  | (some largest) xs when largest < 0x4000000000000000 -> near (largest + 1) xs
+  | _ _ -> none
+
+let near : u64 -> ref (slice u8) -> option u64 :=
+  | e xs when slice.len xs = 1 -> full (place e 0x80 (e - (e & 0xff) + u64 xs[0]))
+  | e xs when slice.len xs = 2 ->
+    full (place e 0x8000 (e - (e & 0xffff) + (u64 xs[0] << 8) + u64 xs[1]))
+  | e xs when slice.len xs = 3 ->
+    full (
+      place e 0x800000 (
+        e - (e & 0xffffff) + (u64 xs[0] << 16) + (u64 xs[1] << 8) + u64 xs[2]
+      )
+    )
+  | e xs when slice.len xs = 4 ->
+    full (
+      place e 0x80000000 (
+        e
+          - (e & 0xffffffff)
+          + (u64 xs[0] << 24)
+          + (u64 xs[1] << 16)
+          + (u64 xs[2] << 8)
+          + u64 xs[3]
+      )
+    )
+  | _ _ -> none
+
+let full : option placed -> option u64 :=
+  | some (_, _, _, r) when r < 0x4000000000000000 -> some r
+  | _                                             -> none

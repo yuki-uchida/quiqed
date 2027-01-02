@@ -28,8 +28,9 @@ CHECKS = {
     "Blood comparison finds planted mistakes": lambda: run(sys.executable, "interop/compare_engines.py", "--mutate"),
     "Rattle modules": lambda: run(sys.executable, "rattle/check.py"),
     "contracts of the Rattle code": lambda: run(sys.executable, "rattle/prove.py", skipped=3),
-    "Rattle answers of the specifications": lambda: run(sys.executable, "spec/check.py", "rattle", "--only", "hash,aead,curve,rsa,mlkem,tls,x509,handshake"),
-    "Blood answers of the specifications": lambda: run(sys.executable, "spec/check.py", "blood", "--only", "hash,aead,curve,rsa,mlkem,tls,x509,handshake"),
+    "Rattle answers of the specifications": lambda: run(sys.executable, "spec/check.py", "rattle", "--only", "hash,numbers,aead,curve,rsa,mlkem,tls,x509,handshake"),
+    "Blood answers of the specifications": lambda: run(sys.executable, "spec/check.py", "blood", "--only", "hash,numbers,aead,curve,rsa,mlkem,tls,x509,handshake"),
+    "Lyren proofs and answers of the specifications": lambda: run(sys.executable, "lyren/check.py", skipped=3),
     "ML-KEM of the handshake questions": lambda: run(sys.executable, "spec/fips203.py"),
     "Rattle and Blood answer changed handshakes alike": lambda: run(
         sys.executable, "spec/check.py", "rattle", "blood", "--random-handshake", "8000"),

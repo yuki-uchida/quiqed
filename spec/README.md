@@ -9,6 +9,7 @@ python spec/wycheproof.py            # puts the public test data into .tools/wyc
 python spec/limbo.py                 # puts the public certificate chains into .tools/x509-limbo
 python spec/check.py rattle blood    # compares with the answers of the specifications
 python spec/check.py rattle --only aead,hash
+python spec/check.py rattle blood lyren --only numbers   # Lyren has only this group so far
 python spec/check.py rattle blood --random 2000   # compares the two answers to random input with each other
 python spec/check.py rattle blood --random-x509 3000 --seed 5   # the same with random certificate chains
 python spec/check.py rattle blood --random-handshake 8000 --seed 5   # the same with handshakes changed in one place
@@ -20,7 +21,7 @@ python spec/check.py rattle blood --random-handshake 8000 --seed 5   # the same 
 
 The bytes that our side writes are also worked out in Python from the question alone, and compared: ClientHello, the second one after HelloRetryRequest, Finished of the client, and HelloRetryRequest, ServerHello, EncryptedExtensions, Certificate, CertificateVerify and Finished of the server. They follow RFC 8446 and RFC 9001, the [design of TLS](../docs/tls.md) for what those leave open, and draft-ietf-tls-ecdhe-mlkem for the hybrid key exchange. What has no fixed order, such as the extensions, is compared item by item. Signatures of keys that sign differently each time (ECDSA, RSA-PSS) are verified. Differences are shown in lines that start with `written:`. ML-KEM-768 is in `fips203.py`, and `python spec/fips203.py` compares it with the test data of Wycheproof.
 
-Each language has one answering program (`rattle/answer.rt`, `blood/answer/`). One line of its standard input is one question, and it answers with one line of standard output. A third language can be checked with the same questions once it has such a program.
+Each language has one answering program (`rattle/answer.rt`, `blood/answer/`, `lyren/answer.lyr`). One line of its standard input is one question, and it answers with one line of standard output. Another language can be checked with the same questions once it has such a program.
 
 - A line is words with spaces between them. The first word is the kind of question, the others are its arguments.
 - Bytes are lower-case hex, and an empty sequence is written `-`. Numbers are decimal.
@@ -32,6 +33,11 @@ Each language has one answering program (`rattle/answer.rt`, `blood/answer/`). O
 | `hash` | `sha256`, `sha384` or `sha512`, data | the hash |
 | `hmac` | hash, key, data | the authentication code |
 | `hkdf` | hash, input key material, salt, info, length | the key |
+| **numbers** | | |
+| `varint-read` | bytes | the variable-length integer at their start and its length, as two words, or `no` if the bytes end before it does |
+| `varint-write` | number | its shortest form, `no` from 2^62 on |
+| `pn-read` | largest packet number that arrived (`-` if none), the 1 to 4 bytes of a packet number | the whole packet number (RFC 9000 appendix A.3). `no` for any other count of bytes |
+| `pn-write` | packet number, largest acknowledged one (`-` if none) | the bytes for the packet, as few as RFC 9000 section 17.1 allows. `no` if 4 are too few or the number is 2^62 or more. Not asked where [the RFC contradicts itself](../lyren/README.md#what-it-found) |
 | **aead** | | |
 | `seal` | `aes128gcm`, `aes256gcm` or `chacha20poly1305`, key, nonce, additional data, plaintext | ciphertext and tag |
 | `open` | cipher (as for `seal`), key, nonce, additional data, ciphertext and tag | the plaintext or `no` |
