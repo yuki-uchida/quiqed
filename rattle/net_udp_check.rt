@@ -484,7 +484,9 @@ fn random_bytes_differ() {
 
 // A run and its short tail carry the same marking. The next run may change or clear it.
 fn ecn_on_loopback() {
-    for bind in ["127.0.0.1:0", "[::1]:0"] {
+    // An IPv4-mapped address makes a dual-stack socket. Windows gives none unasked, and macOS reports no marks on one.
+    let mapped = (std::env::consts::OS == "linux").then_some("[::ffff:127.0.0.1]:0");
+    for bind in ["127.0.0.1:0", "[::1]:0"].into_iter().chain(mapped) {
         let from = UdpSocket::bind(bind).unwrap();
         let to = UdpSocket::bind(bind).unwrap();
         to.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
@@ -529,7 +531,11 @@ fn main() {
     let mut client = Client::connect(&direct, 1);
     let took = fetch(&mut client, &direct, &data, None);
     println!("one path: {:.1} MB/s", SIZE as f64 / 1e6 / took);
-    let packets = client.driver.endpoint().connection(client.handle).unwrap().stats().received_packets as usize;
+    let conn = client.driver.endpoint().connection(client.handle).unwrap();
+    // More than the ten packets of the test phase: the feedback was right and marking went on.
+    let marked = conn.paths[&0].space.ecn.counts().map_or(0, |counts| counts.ect0);
+    assert!(marked > 10, "{} packets arrived marked", marked);
+    let packets = conn.stats().received_packets as usize;
     assert!(packets < SIZE / 1400 + 500, "{} packets are too many for large ones", packets);
     idle(&mut client, &direct, &data);
     close(&mut client);

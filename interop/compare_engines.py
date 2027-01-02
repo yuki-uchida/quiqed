@@ -65,6 +65,8 @@ def run(command, **kwargs):
 # What --mutate plants in a copy of the Blood library: a name, the file, the text and its replacement.
 MISTAKES = [
     ("CE ignored", "engine/ecn.blood", "let congestion = c.ce > e.ce", "let congestion = false"),
+    ("ECN stopped by a Retry", "engine/connection_send.blood", "if p.route != route { p.space.ecn.retire() }",
+     "p.space.ecn.retire()"),
     ("empty range", "engine/ranges.blood", "    if start >= end {\n        return 0\n    }", "    if start > end {\n        return 0\n    }"),
     ("answers kept", "engine/connection_send.blood", "        eliciting: false,\n        off_route: true,",
      "        eliciting: true,\n        off_route: true,"),
@@ -314,7 +316,8 @@ def validate_choice(connection):
                 sums[paths] = (before[0] + held, before[1] + took)
     for paths in (2, 4):
         held, took = sums.get(paths, (0, 0))
-        if held < 500 or took < 50:
+        # One scene with random losses alone moves the second number by about 15.
+        if held < 500 or took < 40:
             raise AssertionError(f"max_paths={paths} scenes: data held back {held} times, {took} packets taken over")
 
 
