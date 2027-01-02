@@ -52,28 +52,26 @@ impl Cut {
         Cut { size: Some(0), send: None }
     }
 
+    /// Sends datagrams of `size` bytes, where only the last may be shorter, all with the ECN codepoint `ecn`.
+    /// One that cannot be sent is a lost one. True when the system took all of them with one call.
     pub fn send_ecn(&mut self, udp: &UdpSocket, datagrams: &[u8], size: usize, to: SocketAddr, ecn: u8) -> bool {
         // One datagram alone must only not be cut.
         let fits = |now| size == now || datagrams.len() == size && (now == 0 || size < now);
         if self.size.is_some_and(|now| !fits(now)) {
             self.size = set(udp, IPPROTO_UDP, UDP_SEND_MSG_SIZE, size as u32).then_some(size);
         }
-        if ecn != 0 && self.send.is_none() {
-            let id = [0xa441e712u32, 0x43ca754f, 0xee0da784, 0x6d60cf44];
-            let mut found = None;
-            extension(udp, &id, &mut found);
-            self.send = Some(found);
-        }
-        let send = match self.send {
-            Some(send) => send,
-            None => None,
+        let send = if ecn == 0 {
+            None
+        } else {
+            *self.send.get_or_insert_with(|| {
+                let mut found = None;
+                extension(udp, &[0xa441e712u32, 0x43ca754f, 0xee0da784, 0x6d60cf44], &mut found);
+                found
+            })
         };
         send_run(datagrams, size, self.size.is_some(), |part| {
             // A stack that refuses ECN can still carry ordinary QUIC. A full send buffer is a lost datagram.
-            match if ecn != 0 { send.map_or(None, |send| marked(send, udp, part, to, ecn)) } else { None } {
-                Some(sent) => sent,
-                None => udp.send_to(part, to).is_ok(),
-            }
+            send.and_then(|send| marked(send, udp, part, to, ecn)).unwrap_or_else(|| udp.send_to(part, to).is_ok())
         })
     }
 }

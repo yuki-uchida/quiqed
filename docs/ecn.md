@@ -57,4 +57,4 @@ A checked ACK that raises the CE count tells the congestion control of the path 
 
 `segments` in `net/` reads and sets the codepoints ([design of the endpoint](endpoint.md)). A datagram goes without its mark only if the system refuses the mark. If the send buffer is full, the datagram is lost like any other. Windows does not let a program send CE. On macOS a socket for both IPv4 and IPv6 reports no marks for IPv4 traffic.
 
-The tests send every codepoint over loopback with IPv4 and IPv6, and check in a transfer that marking goes on after the first 10 packets. They pass on Windows and on macOS 27 with Apple silicon. WSL 1 removes the marks, so they fail there.
+The tests send every codepoint over loopback with IPv4 and IPv6, and check in a transfer that marking goes on after the first 10 packets. They pass on Windows, on Ubuntu 24.04 and on macOS 27 with Apple silicon. WSL 1 removes the marks, so they fail there.
