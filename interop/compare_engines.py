@@ -64,6 +64,7 @@ def run(command, **kwargs):
 
 # What --mutate plants in a copy of the Blood library: a name, the file, the text and its replacement.
 MISTAKES = [
+    ("CE ignored", "engine/ecn.blood", "let congestion = c.ce > e.ce", "let congestion = false"),
     ("empty range", "engine/ranges.blood", "    if start >= end {\n        return 0\n    }", "    if start > end {\n        return 0\n    }"),
     ("answers kept", "engine/connection_send.blood", "        eliciting: false,\n        off_route: true,",
      "        eliciting: true,\n        off_route: true,"),

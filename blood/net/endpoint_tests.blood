@@ -726,15 +726,17 @@ test "connections with something to send take turns" {
         let out: Vec<u8> = Vec.new()
         let first: u64 = 0
         let second: u64 = 0
+        let marked = false
         for _ in 0..8 {
-            let .Some((_, to)) = w.ends[0].transmit(w.now, mut out) else { break }
+            let .Some((_, to, ecn)) = w.ends[0].transmit_ecn(w.now, mut out) else { break }
+            if ecn == 2 { marked = true }
             if to == address(1, 0) {
                 first += 1
             } else {
                 second += 1
             }
         }
-        first >= 3 && second >= 3
+        marked && first >= 3 && second >= 3
     }
 }
 
@@ -803,7 +805,7 @@ test "one attempt keeps only so much" {
 test "a new attempt is handed out once, with what arrived later" {
     let w = World.new(false)
     let first = first_datagram(mut w)
-    feed(mut w.ends[0], 0, first.view_of())
+    w.ends[0].receive_ecn(0, 0, address(1, 0), mut first.slice_mut(0, first.len()), 3)
     let .Some(attempt) = w.ends[0].incoming(fresh_id(mut w.seed)) else { assert false; return }
     feed(mut w.ends[0], 1, first.view_of())
     assert w.ends[0].incoming(fresh_id(mut w.seed)).is_none()
@@ -812,6 +814,13 @@ test "a new attempt is handed out once, with what arrived later" {
     let handle = w.ends[0].accept(move attempt, move crypto, 2)
     assert w.ends[0].waiting.len() == 0
     assert w.ends[0].len() == 1
+    let ce = w.ends[0].connection(handle) { (mut c: quiqed.engine.connection.Connection<quiqed.engine.fake_crypto.FakeCrypto>) -> u64 =>
+        match c.initial.ecn.counts() {
+            .Some(counts) => counts.ce,
+            .None => 0,
+        }
+    }
+    assert ce == .Some(1)
     assert received(mut w.ends[0], handle) == 2 * first.len()
     // A late copy still finds the connection under the client's first ID.
     feed(mut w.ends[0], 3, first.view_of())
@@ -900,9 +909,9 @@ test "an unknown version is answered, a negotiation never" {
     let out: Vec<u8> = Vec.new()
     feed(mut w.ends[0], 0, long_header(0x1a2a3a4a, dcid.view_of(), scid.view_of(), 1199).view_of())
     assert w.ends[0].transmit(0, mut out).is_none()
-    feed(mut w.ends[0], 0, long_header(0x1a2a3a4a, dcid.view_of(), scid.view_of(), 1200).view_of())
-    let .Some((socket, to)) = w.ends[0].transmit(0, mut out) else { assert false; return }
-    assert socket == 0 && to == address(1, 0)
+    let unknown = long_header(0x1a2a3a4a, dcid.view_of(), scid.view_of(), 1200)
+    w.ends[0].receive_ecn(0, 0, address(1, 0), mut unknown.slice_mut(0, unknown.len()), 3)
+    assert w.ends[0].transmit_ecn(0, mut out) == .Some((0, address(1, 0), 0))
     // Version 0, the IDs swapped, and version 1 alone.
     let want: Vec<u8> = Vec.new()
     want.push(0xc0)

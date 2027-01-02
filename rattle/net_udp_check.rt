@@ -36,7 +36,7 @@ use crate::engine::crypto::Side;
 use crate::engine::fake_crypto::FakeCrypto;
 use crate::engine::streams::{Dir, Read, StreamEvent};
 use crate::net::endpoint::{Address, Endpoint, Handle};
-use crate::net::segments::{keep_whole, send_run, widen, Cut};
+use crate::net::segments::{keep_whole, send_run, widen, Cut, Ecn};
 use crate::net::udp::Driver;
 use crate::net_udp_system::{break_socket, processor_time, CUTS, QUEUED_RUNS};
 use std::net::{SocketAddr, UdpSocket};
@@ -482,7 +482,32 @@ fn random_bytes_differ() {
     assert!(seen.iter().all(|byte| *byte != 0));
 }
 
+// A run and its short tail carry the same marking. The next run may change or clear it.
+fn ecn_on_loopback() {
+    for bind in ["127.0.0.1:0", "[::1]:0"] {
+        let from = UdpSocket::bind(bind).unwrap();
+        let to = UdpSocket::bind(bind).unwrap();
+        to.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let reader = Ecn::new(&to, to.local_addr().unwrap().is_ipv4());
+        let mut cut = Cut::new();
+        for mark in [2, 0, 1, 3, 0] {
+            let taken = cut.send_ecn(&from, &[7; 1300], 1200, to.local_addr().unwrap(), mark);
+            assert_eq!(taken, CUTS);
+            for len in [1200, 100] {
+                let mut data = [0; 1500];
+                let (n, peer, ecn) = reader.receive(&to, &mut data).unwrap();
+                assert_eq!(peer, from.local_addr().unwrap());
+                assert_eq!(n, len);
+                // Winsock refuses outgoing CE. The ordinary send must still deliver both datagrams.
+                let expected = if mark == 3 && std::env::consts::OS == "windows" { 0 } else { mark };
+                assert_eq!(ecn, expected, "ECN on {}", bind);
+            }
+        }
+    }
+}
+
 fn main() {
+    ecn_on_loopback();
     told_at_once();
     a_failed_socket_is_left_out();
     a_closed_port_ends_no_wait();

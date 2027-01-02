@@ -1,6 +1,8 @@
 // Sends several datagrams with one call, which the system then cuts, lets a socket hold several such runs, and
 // keeps each datagram whole on its way. This file is for Windows: Rattle has no conditions for the system, so another one needs a file of its
 // own in this place, where `set` may always return false.
+use super::udp::{destination, source};
+use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::os::windows::io::AsRawSocket;
 
@@ -39,22 +41,33 @@ pub fn keep_whole(udp: &UdpSocket, ipv4: bool) -> bool {
 
 /// The size of the datagrams into which the system cuts all that a socket sends, where only the last may be
 /// shorter. 0 at first, `None` if it cannot.
-pub struct Cut(pub Option<usize>);
+pub struct Cut(pub Option<usize>, Option<SendMsg>);
 
 impl Cut {
     pub fn new() -> Cut {
-        Cut(Some(0))
+        Cut(Some(0), None)
     }
 
     /// Sends datagrams of `size` bytes, where only the last may be shorter. One that cannot be sent is a lost
     /// one. True when the system took all of them with one call.
     pub fn send(&mut self, udp: &UdpSocket, datagrams: &[u8], size: usize, to: SocketAddr) -> bool {
+        self.send_ecn(udp, datagrams, size, to, 0)
+    }
+
+    pub fn send_ecn(&mut self, udp: &UdpSocket, datagrams: &[u8], size: usize, to: SocketAddr, ecn: u8) -> bool {
         // One datagram alone must only not be cut.
         let fits = |now| size == now || datagrams.len() == size && (now == 0 || size < now);
         if self.0.is_some_and(|now| !fits(now)) {
             self.0 = set(udp, IPPROTO_UDP, UDP_SEND_MSG_SIZE, size as u32).then_some(size);
         }
-        send_run(datagrams, size, self.0.is_some(), |part| udp.send_to(part, to).is_ok())
+        if ecn != 0 && self.1.is_none() {
+            let id = [0xa441e712u32, 0x43ca754f, 0xee0da784, 0x6d60cf44];
+            extension(udp, &id, &mut self.1);
+        }
+        send_run(datagrams, size, self.0.is_some(), |part| {
+            // A stack that refuses ECN can still carry ordinary QUIC.
+            (ecn != 0 && self.1.is_some_and(|send| marked(send, udp, part, to, ecn))) || udp.send_to(part, to).is_ok()
+        })
     }
 }
 
@@ -68,4 +81,121 @@ pub fn send_run(run: &[u8], size: usize, at_once: bool, mut send: impl FnMut(&[u
         }
     }
     taken
+}
+
+// Winsock uses 50 for IP_RECVECN, IPV6_RECVECN and both ECN control messages.
+const ECN: i32 = 50;
+
+#[repr(C)]
+struct Buffer {
+    len: u32,
+    data: *mut u8,
+}
+
+#[repr(C)]
+struct Message {
+    name: *mut u8,
+    name_len: i32,
+    buffers: *mut Buffer,
+    count: u32,
+    control: Buffer,
+    flags: u32,
+}
+
+// WSACMSGHDR followed by an INT and padding to a word boundary on Win64.
+#[repr(C)]
+struct Control {
+    len: usize,
+    level: i32,
+    kind: i32,
+    value: i32,
+    padding: i32,
+}
+
+impl Control {
+    fn buffer(&mut self) -> Buffer {
+        Buffer { len: 24, data: self as *mut Control as *mut u8 }
+    }
+}
+
+type SendMsg = unsafe extern "system" fn(usize, *mut Message, u32, *mut u32, usize, usize) -> i32;
+type Receive = unsafe extern "system" fn(usize, *mut Message, *mut u32, usize, usize) -> i32;
+
+#[link(name = "ws2_32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn WSAIoctl(socket: usize, code: u32, id: *const u32, len: u32, out: *mut u8,
+        size: u32, written: *mut u32, overlapped: usize, completion: usize) -> i32;
+    fn WSAGetLastError() -> i32;
+}
+
+fn extension<T>(udp: &UdpSocket, id: &[u32; 4], out: &mut Option<T>) {
+    let mut written = 0;
+    let status = unsafe {
+        WSAIoctl(udp.as_raw_socket() as usize, 0xc8000006, id.as_ptr(), 16,
+            out as *mut Option<T> as *mut u8, 8, &mut written, 0, 0)
+    };
+    if status != 0 || written != 8 {
+        *out = None;
+    }
+}
+
+pub struct Ecn(Option<Receive>);
+
+impl Ecn {
+    pub fn new(udp: &UdpSocket, ipv4: bool) -> Ecn {
+        // WSARecvMsg is an extension of the provider of this socket.
+        let id = [0xf689d7c8u32, 0x436b6f1f, 0x4fe5538a, 0x22c351e3];
+        let mut receive = None;
+        extension(udp, &id, &mut receive);
+        if receive.is_none() {
+            return Ecn(None);
+        }
+        let v4 = set(udp, IPPROTO_IP, ECN, 1);
+        let v6 = !ipv4 && set(udp, IPPROTO_IPV6, ECN, 1);
+        if v4 || v6 { Ecn(receive) } else { Ecn(None) }
+    }
+
+    pub fn receive(&self, udp: &UdpSocket, bytes: &mut [u8]) -> io::Result<(usize, SocketAddr, u8)> {
+        let Some(receive) = self.0 else {
+            return udp.recv_from(bytes).map(|(n, from)| (n, from, 0));
+        };
+        let mut raw = [0; 28];
+        let mut data = Buffer { len: bytes.len() as u32, data: bytes.as_mut_ptr() };
+        let mut control = Control { len: 0, level: 0, kind: 0, value: 0, padding: 0 };
+        let mut msg = Message {
+            name: raw.as_mut_ptr(), name_len: 28, buffers: &mut data, count: 1,
+            control: control.buffer(), flags: 0,
+        };
+        let mut n = 0;
+        if unsafe { receive(udp.as_raw_socket() as usize, &mut msg, &mut n, 0, 0) } != 0 {
+            // Rattle's from_raw_os_error leaves Winsock errors uncategorized.
+            return Err(match unsafe { WSAGetLastError() } {
+                10035 => io::ErrorKind::WouldBlock.into(),
+                10054 => io::ErrorKind::ConnectionReset.into(),
+                code => io::Error::from_raw_os_error(code),
+            });
+        }
+        let ecn = if msg.control.len >= 20 && control.len == 20 && control.kind == ECN {
+            control.value as u8 & 3
+        } else {
+            0
+        };
+        Ok((n as usize, source(&raw, msg.name_len as u32)?, ecn))
+    }
+}
+
+fn marked(send: SendMsg, udp: &UdpSocket, bytes: &[u8], to: SocketAddr, ecn: u8) -> bool {
+    let (mut raw, len) = destination(to, if to.is_ipv4() { [2, 0] } else { [23, 0] });
+    let v4 = to.is_ipv4() || matches!(to.ip(), std::net::IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some());
+    let mut control = Control {
+        len: 20, level: if v4 { IPPROTO_IP } else { IPPROTO_IPV6 },
+        kind: ECN, value: (ecn & 3) as i32, padding: 0,
+    };
+    let mut data = Buffer { len: bytes.len() as u32, data: bytes.as_ptr() as *mut u8 };
+    let mut msg = Message {
+        name: raw.as_mut_ptr(), name_len: len as i32, buffers: &mut data, count: 1,
+        control: control.buffer(), flags: 0,
+    };
+    let mut sent = 0;
+    unsafe { send(udp.as_raw_socket() as usize, &mut msg, 0, &mut sent, 0, 0) == 0 }
 }

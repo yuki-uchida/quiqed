@@ -42,11 +42,19 @@ struct PacketStart {
 
 impl<C: Crypto> Connection<C> {
     pub fn transmit(&mut self, now: u64, out: &mut Vec<u8>) -> Option<u32> {
+        self.transmit_inner(now, out, false).map(|(route, _)| route)
+    }
+
+    pub fn transmit_ecn(&mut self, now: u64, out: &mut Vec<u8>) -> Option<(u32, u8)> {
+        self.transmit_inner(now, out, true)
+    }
+
+    fn transmit_inner(&mut self, now: u64, out: &mut Vec<u8>, ecn: bool) -> Option<(u32, u8)> {
         self.answer_early(now, false);
         out.clear();
         match &self.state {
             State::Closed | State::Draining { .. } => return None,
-            State::Closing { .. } => return self.transmit_close(out),
+            State::Closing { .. } => return self.transmit_close(out).map(|route| (route, 0)),
             _ => {}
         }
         self.keep_alive(now);
@@ -54,10 +62,10 @@ impl<C: Crypto> Connection<C> {
             p.paced_until = None;
         }
         if let Some(route) = self.transmit_off_route(now, out) {
-            return Some(route);
+            return Some((route, 0));
         }
         if let Some(route) = self.transmit_question(now, out) {
-            return Some(route);
+            return Some((route, 0));
         }
         let handshake_alive = self.handshake.is_some() && self.tls.ready(Level::Handshake);
         // A client discards Initial keys when it first sends a Handshake packet.
@@ -74,7 +82,7 @@ impl<C: Crypto> Connection<C> {
                     continue;
                 }
                 let sent =
-                    self.try_send_space(id, now, out, coalesce_handshake, &mut initial_elicited);
+                    self.try_send_space(id, now, out, coalesce_handshake, &mut initial_elicited, ecn);
                 route = route.or(sent);
             }
         }
@@ -90,7 +98,7 @@ impl<C: Crypto> Connection<C> {
             order.sort_unstable();
             for (_, id) in order {
                 let id = SpaceId::Path(id);
-                route = self.try_send_space(id, now, out, false, &mut initial_elicited);
+                route = self.try_send_space(id, now, out, false, &mut initial_elicited, ecn);
                 if route.is_some() {
                     break;
                 }
@@ -162,7 +170,7 @@ impl<C: Crypto> Connection<C> {
             asks: false,
             records: Vec::new(),
         };
-        self.record_sent(id, now, built);
+        self.record_sent(id, now, built, false);
         Some(route)
     }
 
@@ -203,7 +211,7 @@ impl<C: Crypto> Connection<C> {
             asks: true,
             records: Vec::new(),
         };
-        self.record_sent(id, now, built);
+        self.record_sent(id, now, built, false);
         self.route(path)
     }
 
@@ -219,7 +227,8 @@ impl<C: Crypto> Connection<C> {
         out: &mut Vec<u8>,
         coalesce_handshake: bool,
         initial_elicited: &mut bool,
-    ) -> Option<u32> {
+        ecn: bool,
+    ) -> Option<(u32, u8)> {
         let level = self.packet_level(id);
         if !self.tls.ready(level) {
             return None;
@@ -273,11 +282,13 @@ impl<C: Crypto> Connection<C> {
             *initial_elicited = true;
         }
         let route = self.path_of(id).map(|p| p.route);
-        self.record_sent(id, now, built);
+        let marked = ecn && start == 0 && level == Level::OneRtt && built.eliciting
+            && self.space_mut(id).map_or(false, |s| s.ecn.mark());
+        self.record_sent(id, now, built, marked);
         if id == SpaceId::Handshake && self.side == Side::Client {
             self.discard(Level::Initial);
         }
-        route
+        route.map(|r| (r, if marked { 2 } else { 0 }))
     }
 
     // Until a client that offers early data can send 1-RTT packets, those of path 0 bring early data.
@@ -543,7 +554,7 @@ impl<C: Crypto> Connection<C> {
         self.window_open(id, 1, now) && (self.other_content(id) || self.ping_due(id))
     }
 
-    fn record_sent(&mut self, id: SpaceId, now: u64, b: Built) {
+    fn record_sent(&mut self, id: SpaceId, now: u64, b: Built, marked: bool) {
         if b.eliciting && !self.sent_since_recv {
             self.last_activity = now;
             self.sent_since_recv = true;
@@ -571,6 +582,7 @@ impl<C: Crypto> Connection<C> {
                     stamp,
                     payload: Payload {
                         records: b.records,
+                        marked,
                         requeued: false,
                         order: s.tracked,
                     },
@@ -785,7 +797,7 @@ impl<C: Crypto> Connection<C> {
             if space.received.pending()
                 && (sending_other || space.received.deadline().map_or(false, |d| d <= now))
             {
-                space.received.write(out, limit, ack_path, now, exp)
+                space.received.write_ecn(out, limit, ack_path, now, exp, space.ecn.counts())
             } else {
                 None
             }
@@ -811,7 +823,8 @@ impl<C: Crypto> Connection<C> {
                 if *other == path || !Self::acks_elsewhere(p) {
                     continue;
                 }
-                if let Some(largest) = p.space.received.write(out, limit, Some(*other), now, exp) {
+                let counts = p.space.ecn.counts();
+                if let Some(largest) = p.space.received.write_ecn(out, limit, Some(*other), now, exp, counts) {
                     p.ack_again = false;
                     records.push(Record::Ack {
                         space: SpaceId::Path(*other),
@@ -1246,6 +1259,7 @@ impl<C: Crypto> Connection<C> {
             }
         }
         if let Some(s) = self.space_mut(id) {
+            s.ecn.timeout();
             s.probes = 2;
         }
         if let SpaceId::Path(path) = id {
@@ -1967,6 +1981,7 @@ impl<C: Crypto> Connection<C> {
 // Moves a path to another route, whose congestion control and RTT start afresh. Packets
 // already sent on the old route no longer count (RFC 9000 section 9.4).
 pub fn reset_route(p: &mut Path, route: u32, config: &Config) {
+    p.space.ecn.retire();
     p.route = route;
     p.bytes_received = 0;
     p.bytes_sent = 0;

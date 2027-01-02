@@ -3188,7 +3188,41 @@ fn a_long_server_hello_costs_no_packet() {
     assert!(p.server.stats().lost_packets == 0);
 }
 
+fn ecn_feedback() {
+    let mut p = pair(31);
+    let mut now = 0;
+    let mut buf = Vec::new();
+    assert!(p.client.transmit_ecn(now, &mut buf) == Some((0, 0)));
+    p.server.receive(now, 0, &mut buf);
+    run_lossless(&mut p, &mut now, 40);
+    now += 100_000;
+    run_lossless(&mut p, &mut now, 40);
+    let window = p.client.paths[&0].congestion.window;
+    p.client.paths.get_mut(&0).unwrap().ping_due = true;
+    assert!(p.client.transmit_ecn(now, &mut buf) == Some((0, 2)));
+    let mut duplicate = buf.clone();
+    p.server.receive_ecn(now, 0, &mut buf, 3);
+    p.server.receive_ecn(now, 0, &mut duplicate, 3);
+    assert!(p.server.paths[&0].space.ecn.counts().unwrap().ce == 1);
+    assert!(p.server.transmit_ecn(now, &mut buf) == Some((0, 0)));
+    p.client.receive(now + 1, 0, &mut buf);
+    assert!(p.client.paths[&0].congestion.window == window / 2);
+
+    // The next marked packet loses its mark. The unchanged counts stop further marking.
+    now += 100_000;
+    p.client.paths.get_mut(&0).unwrap().ping_due = true;
+    assert!(p.client.transmit_ecn(now, &mut buf) == Some((0, 2)));
+    p.server.receive(now, 0, &mut buf);
+    now += 100_000;
+    assert!(p.server.transmit(now, &mut buf) == Some(0));
+    p.client.receive(now, 0, &mut buf);
+    assert!(p.client.paths[&0].congestion.events == 1);
+    p.client.paths.get_mut(&0).unwrap().ping_due = true;
+    assert!(p.client.transmit_ecn(now, &mut buf) == Some((0, 0)));
+}
+
 fn main() {
+    ecn_feedback();
     a_long_server_hello_costs_no_packet();
     a_repeated_ack_keeps_the_loss_timer();
     a_full_window_does_not_stop_the_handshake();

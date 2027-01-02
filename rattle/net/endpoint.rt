@@ -65,6 +65,7 @@ enum Proof {
 }
 
 struct Datagram {
+    ecn: u8,
     socket: u32,
     peer: Address,
     data: Vec<u8>,
@@ -351,6 +352,7 @@ impl<C: Crypto> Endpoint<C> {
                     datagram.socket,
                     datagram.peer,
                     &mut datagram.data,
+                    datagram.ecn,
                 );
             }
         }
@@ -376,7 +378,7 @@ impl<C: Crypto> Endpoint<C> {
         conn.refusal = Some(CONNECTION_REFUSED);
         // RFC 9000 section 8.1: the client's bytes pay for the answer.
         for mut datagram in pending.into_iter().flat_map(|p| p.datagrams) {
-            conn.receive(now, 0, &mut datagram.data);
+            conn.receive_ecn(now, 0, &mut datagram.data, datagram.ecn);
         }
         let mut data = Vec::new();
         if conn.transmit(now, &mut data).is_some() {
@@ -408,24 +410,36 @@ impl<C: Crypto> Endpoint<C> {
     }
 
     pub fn receive(&mut self, now: u64, socket: u32, peer: Address, datagram: &mut [u8]) {
+        self.receive_ecn(now, socket, peer, datagram, 0);
+    }
+
+    pub fn receive_ecn(&mut self, now: u64, socket: u32, peer: Address, datagram: &mut [u8], ecn: u8) {
         if datagram.is_empty() {
             return;
         }
         match self.table.find(datagram) {
-            Some(handle) => self.deliver(handle, now, socket, peer, datagram),
+            Some(handle) => self.deliver(handle, now, socket, peer, datagram, ecn),
             None => {
                 if !self.receive_reset(now, socket, peer, datagram) {
-                    self.receive_unknown(now, socket, peer, datagram);
+                    self.receive_unknown(now, socket, peer, datagram, ecn);
                 }
             }
         }
     }
 
     pub fn transmit(&mut self, now: u64, out: &mut Vec<u8>) -> Option<(u32, Address)> {
+        self.next_datagram(now, out, false).map(|(socket, peer, _)| (socket, peer))
+    }
+
+    pub fn transmit_ecn(&mut self, now: u64, out: &mut Vec<u8>) -> Option<(u32, Address, u8)> {
+        self.next_datagram(now, out, true)
+    }
+
+    fn next_datagram(&mut self, now: u64, out: &mut Vec<u8>, mark: bool) -> Option<(u32, Address, u8)> {
         out.clear();
         if let Some(reply) = self.replies.pop_front() {
             out.extend_from_slice(&reply.data);
-            return Some((reply.socket, reply.peer));
+            return Some((reply.socket, reply.peer, 0));
         }
         self.look_at_touched();
         while let Some(handle) = self.ready.pop_front() {
@@ -434,8 +448,15 @@ impl<C: Crypto> Endpoint<C> {
                 None => continue,
             };
             entry.queued = false;
-            let sent = entry.conn.transmit(now, out);
-            let to = sent.and_then(|route| entry.routes.get(route as usize).copied());
+            let sent = if mark {
+                entry.conn.transmit_ecn(now, out)
+            } else {
+                entry.conn.transmit(now, out).map(|route| (route, 0))
+            };
+            let to = sent.and_then(|(route, ecn)| {
+                let (socket, peer) = entry.routes.get(route as usize).copied()?;
+                Some((socket, peer, ecn))
+            });
             self.collect(handle);
             if to.is_some() {
                 // One datagram a turn, so that no connection makes the others wait.
@@ -585,10 +606,10 @@ impl<C: Crypto> Endpoint<C> {
         handle
     }
 
-    fn deliver(&mut self, handle: u64, now: u64, socket: u32, peer: Address, datagram: &mut [u8]) {
+    fn deliver(&mut self, handle: u64, now: u64, socket: u32, peer: Address, datagram: &mut [u8], ecn: u8) {
         if let Some(entry) = self.connections.get_mut(&handle) {
             let route = entry.route(socket, peer);
-            entry.conn.receive(now, route, datagram);
+            entry.conn.receive_ecn(now, route, datagram, ecn);
             if let Early::Asked(id) = entry.conn.tls.early() {
                 let first = self.seen.first(&id, now);
                 entry.conn.answer_early(now, first);
@@ -619,7 +640,7 @@ impl<C: Crypto> Endpoint<C> {
         true
     }
 
-    fn receive_unknown(&mut self, now: u64, socket: u32, peer: Address, datagram: &[u8]) {
+    fn receive_unknown(&mut self, now: u64, socket: u32, peer: Address, datagram: &[u8], ecn: u8) {
         let config = match &self.server {
             Some(config) => config,
             None => return,
@@ -645,6 +666,7 @@ impl<C: Crypto> Endpoint<C> {
             return;
         }
         let copy = Datagram {
+            ecn,
             socket,
             peer,
             data: datagram.to_vec(),
@@ -704,7 +726,7 @@ impl<C: Crypto> Endpoint<C> {
 
     fn reply(&mut self, socket: u32, peer: Address, data: Vec<u8>) {
         if self.replies.len() < MAX_REPLIES {
-            self.replies.push_back(Datagram { socket, peer, data });
+            self.replies.push_back(Datagram { socket, peer, data, ecn: 0 });
         }
     }
 
