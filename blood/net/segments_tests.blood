@@ -157,3 +157,66 @@ test "ECN marks arrive as sent on loopback" {
         }
     }
 }
+
+// Marks that the system reports as sent, while its send buffer is full.
+priv layer FullBuffer: Segments needs { Segments } {
+    fn send_marked(
+        _fd: std.os.Fd,
+        _marks: Marks,
+        _datagrams: [u8],
+        _to: std.sys.SocketAddr,
+        _ecn: u8,
+    ) -> Option<bool> {
+        .Some(false)
+    }
+    ..
+}
+
+// Marks that the system refuses to send.
+priv layer RefusesMarks: Segments needs { Segments } {
+    fn send_marked(
+        _fd: std.os.Fd,
+        _marks: Marks,
+        _datagrams: [u8],
+        _to: std.sys.SocketAddr,
+        _ecn: u8,
+    ) -> Option<bool> {
+        .None
+    }
+    ..
+}
+
+priv fn marked_send_delivered() -> bool needs { std.sys.Net, Segments } fails { std.sys.IoError } {
+    let from = std.sys.bind_udp(std.sys.SocketAddr.V4 { ip: LOOPBACK, port: 0 })?
+    defer std.sys.Net.close_quiet(move from)
+    let to = std.sys.bind_udp(std.sys.SocketAddr.V4 { ip: LOOPBACK, port: 0 })?
+    defer std.sys.Net.close_quiet(move to)
+    std.sys.Net.set_nonblocking(to, true)?
+    let address = std.sys.SocketAddr.V4 { ip: LOOPBACK, port: std.sys.Net.local_port(to)? }
+    let cut = Cut.new()
+    let datagram: Vec<u8> = Vec.filled(40, 7u8)
+    let _ = cut.send(from, datagram.view_of(), 64, address, Marks.none(), 2)
+    let got = std.bytes.Bytes.new()
+    try {
+        let info = std.sys.Net.recv_from(to, mut got, 100)?
+        info.len == 40
+    } catch {
+        _ => false
+    }
+}
+
+test "a full send buffer loses a marked datagram" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Segments.System, FullBuffer } {
+            assert !marked_send_delivered()?
+        }
+    }
+}
+
+test "a refused mark sends a datagram the ordinary way" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Segments.System, RefusesMarks } {
+            assert marked_send_delivered()?
+        }
+    }
+}
