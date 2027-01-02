@@ -26,7 +26,7 @@ The codepoints are the two low bits of the IP traffic class: Not-ECT, ECT(0), EC
 Marking is tried and checked for each path by itself.
 
 - Until the peer reports an ECT(0) or CE, at most 10 packets are marked.
-- A probe timeout before any such report stops marking. A path that drops marked packets can then make progress.
+- If packets were marked and a probe timer expires before any such report, marking stops. A path that drops marked packets can then make progress.
 - A change of the route of a path stops marking, so that reports about the old route are not applied to the new one.
 - Only an ACK that raises the largest acknowledged number is checked. Reordered and repeated ACKs are ignored.
 - Marking stops if such an ACK has no counts although it acknowledges marked packets for the first time.
@@ -36,9 +36,9 @@ Stopping does not close the connection.
 
 ## What a CE does
 
-A checked ACK that raises the CE count tells the congestion control of the path once for each rise. It passes the time at which the newest packet of the ACK was sent. No packet counts as lost. For `newreno`, `cubic`, `scream` and `bbr1`, the call is the same as the first loss of a recovery, and a rise for packets that were sent before the last reduction changes nothing. `bbr2` and `bbr3` also start or mark a loss round on every rise, as the first lost packet of a round does, even when the packet was sent before the last reduction.
+A checked ACK that raises the CE count tells the congestion control of the path once for each rise. It passes the time at which the newest packet that the peer has acknowledged on this path was sent. That packet can come from an earlier ACK, because an ACK-only packet is not recorded. No packet counts as lost. For `newreno`, `cubic`, `scream` and `bbr1`, the call is the same as the first loss of a recovery, and a rise for packets that were sent before the last reduction changes nothing. `bbr2` and `bbr3` also start or mark a loss round on every rise, as the first lost packet of a round does, even when the packet was sent before the last reduction.
 
-`bbr3` lowers nothing for a round that ends in Startup, Refill or Up. There a CE alone does not slow it down, as one lost packet alone does not.
+Neither lowers its short-term rate and limit for a round that ends in Startup, Refill or Up. There a CE alone does not slow `bbr3` down, as one lost packet alone does not. `bbr2` still holds the window down for a while, as `bbr1` does.
 
 | Algorithm | Reaction |
 |---|---|
@@ -47,7 +47,7 @@ A checked ACK that raises the CE count tells the congestion control of the path 
 | `scream` | Reduces as after a loss |
 | `bbr1` | For a while, sends about as much as arrives, as after a loss |
 | `bbr2` | Like `bbr1`, and starts or marks the loss round as the first lost packet does |
-| `bbr3` | Starts or marks the loss round as the first lost packet does; at its end, lowers the short-term rate and limit as after a loss |
+| `bbr3` | Starts or marks the loss round as the first lost packet does; at its end, outside the states above, lowers the short-term rate and limit as after a loss |
 
 ## What is left out
 

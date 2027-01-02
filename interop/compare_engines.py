@@ -65,6 +65,8 @@ def run(command, **kwargs):
 # What --mutate plants in a copy of the Blood library: a name, the file, the text and its replacement.
 MISTAKES = [
     ("CE ignored", "engine/ecn.blood", "let congestion = c.ce > e.ce", "let congestion = false"),
+    ("CE does not lower the window", "engine/connection_receive.blood",
+     "            c.paths[pi].congestion.on_ecn(c.paths[pi].newest_acked, now)\n", ""),
     ("BBR does not see CE", "engine/congestion.blood", "        bbr.note_loss(cc.rate)\n", ""),
     ("ECN stopped by a Retry", "engine/connection_send.blood", "if p.route != route { p.ecn.retire() }",
      "p.ecn.retire()"),

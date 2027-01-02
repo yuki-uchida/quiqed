@@ -3235,8 +3235,68 @@ fn ecn_feedback() {
     assert!(p.server.transmit(now, &mut buf) == Some(0));
     p.client.receive(now, 0, &mut buf);
     assert!(p.client.paths[&0].congestion.events == 1);
+    assert!(p.client.stats().congestion_events == 1);
     p.client.paths.get_mut(&0).unwrap().ping_due = true;
     assert!(p.client.transmit_ecn(now, &mut buf) == Some((0, 0)));
+}
+
+fn ecn_feedback_without_record() {
+    let mut p = pair(33);
+    let mut now = 0;
+    let mut buf = Vec::new();
+    assert!(p.client.transmit_ecn(now, &mut buf) == Some((0, 0)));
+    p.server.receive(now, 0, &mut buf);
+    run_lossless(&mut p, &mut now, 40);
+    now += 100_000;
+    run_lossless(&mut p, &mut now, 40);
+
+    let id = p.client.streams().open(streams::Dir::Uni).unwrap();
+    assert!(p.client.streams().write(id, &pattern(33, 1_500)).is_ok());
+    let earlier = p.client.paths[&0].space.sent.next_pn().unwrap();
+    assert!(p.client.transmit_ecn(now, &mut buf) == Some((0, 2)));
+    let later = p.client.paths[&0].space.sent.next_pn().unwrap();
+    assert!(later == earlier + 1);
+    assert!(p.client.transmit_ecn(now, &mut buf) == Some((0, 2)));
+    assert!(p.client.transmit(now, &mut buf).is_none());
+
+    let mut payload = Vec::new();
+    assert!(encode::numbers(&mut payload, 100, &[0x03, later, 0, 0, 0, 1, 0, 0]));
+    let mut later_ack = crafted(&mut p.server, crypto::Level::OneRtt, &[], &payload);
+    p.client.receive(now, 0, &mut later_ack);
+    let window = p.client.paths[&0].congestion.window;
+    assert!(p.client.stats().congestion_events == 0);
+
+    let mut payload = Vec::new();
+    assert!(encode::numbers(&mut payload, 100, &[0x03, earlier, 0, 0, 0, 1, 0, 1]));
+    let mut earlier_ack = crafted(&mut p.server, crypto::Level::OneRtt, &[], &payload);
+    p.client.receive(now, 0, &mut earlier_ack);
+    assert!(p.client.paths[&0].congestion.window == window);
+    assert!(p.client.stats().congestion_events == 0);
+
+    // The server's PING makes the client send an ACK-only packet, which has no record.
+    let mut ping = crafted(&mut p.server, crypto::Level::OneRtt, &[], &[1]);
+    p.client.receive_ecn(now, 0, &mut ping, 3);
+    let ack_only = p.client.paths[&0].space.sent.next_pn().unwrap();
+    assert!(p.client.transmit(now, &mut buf) == Some(0));
+    assert!(p.client.paths[&0].space.sent.next_pn().unwrap() == ack_only + 1);
+    let mut payload = Vec::new();
+    assert!(encode::numbers(&mut payload, 100, &[0x03, ack_only, 0, 0, 0, 1, 0, 1]));
+    let mut ce_ack = crafted(&mut p.server, crypto::Level::OneRtt, &[], &payload);
+    p.client.receive(now, 0, &mut ce_ack);
+    assert!(p.client.paths[&0].congestion.window == window / 2);
+    assert!(p.client.stats().congestion_events == 1);
+
+    // The same counts again, with another ACK-only packet raising the largest.
+    let mut ping = crafted(&mut p.server, crypto::Level::OneRtt, &[], &[1]);
+    p.client.receive_ecn(now, 0, &mut ping, 3);
+    let next_ack_only = p.client.paths[&0].space.sent.next_pn().unwrap();
+    assert!(p.client.transmit(now, &mut buf) == Some(0));
+    let mut payload = Vec::new();
+    assert!(encode::numbers(&mut payload, 100, &[0x03, next_ack_only, 0, 0, 0, 1, 0, 1]));
+    let mut repeat = crafted(&mut p.server, crypto::Level::OneRtt, &[], &payload);
+    p.client.receive(now, 0, &mut repeat);
+    assert!(p.client.paths[&0].congestion.window == window / 2);
+    assert!(p.client.stats().congestion_events == 1);
 }
 
 // The rules of marking by themselves: marked packets, reports as (largest, (ECT(0), ECT(1), CE), newly
@@ -3301,6 +3361,7 @@ fn ecn_rules() {
 
 fn main() {
     ecn_feedback();
+    ecn_feedback_without_record();
     ecn_rules();
     a_long_server_hello_costs_no_packet();
     a_repeated_ack_keeps_the_loss_timer();

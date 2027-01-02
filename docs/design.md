@@ -303,7 +303,7 @@ What CUBIC does where RFC 9438 leaves a choice or needs one in integers:
 - Time counts only up to an ACK that finds the window in use, and not while nothing is in flight (section 5.8). For the same reason the reduction starts from the window and not from the bytes in flight (section 4.6).
 - Fast convergence is always on, because an endpoint cannot know whether it is alone on the path (section 4.7).
 - After persistent congestion the threshold of the last loss stays. The curve then starts at its plateau (section 4.8).
-- Left out: HyStart++ (RFC 9406), which section 4.10 recommends, so slow start ends only with a loss, as with NewReno. It would have to follow the rounds and the lowest RTT of each, and all algorithms could use it. Also left out is restoring the window after a loss that was none (section 4.9, optional). A CE mark reduces the window as a loss does ([ECN](ecn.md)).
+- Left out: HyStart++ (RFC 9406), which section 4.10 recommends, so slow start ends only with a loss or a CE mark, as with NewReno. It would have to follow the rounds and the lowest RTT of each, and all algorithms could use it. Also left out is restoring the window after a loss that was none (section 4.9, optional). A CE mark reduces the window as a loss does ([ECN](ecn.md)).
 
 To add an algorithm, extend `Algorithm` and `Control` in both languages. The comparison of the two versions and `--congestion` of the test programs then cover it as well.
 
@@ -368,7 +368,7 @@ Both versions are one module, `bbr.rt` and `bbr.blood`, which follows the drafts
 
 Left out:
 
-- **A model of ECN and L4S.** A CE mark is handled like the first loss of a recovery, with no lost packet ([ECN](ecn.md)). `bbr2` then holds the window down for a while; `bbr2` and `bbr3` also start or mark a loss round, which lowers their short-term rate and limit at its end. `bbr3` does not do that in Startup, Refill and Up, so there a CE alone does not slow it down.
+- **A model of ECN and L4S.** A CE mark is handled like the first loss of a recovery, with no lost packet ([ECN](ecn.md)). `bbr2` then holds the window down for a while; `bbr2` and `bbr3` also start or mark a loss round, which lowers their short-term rate and limit at its end. Neither does that in Startup, Refill and Up, so there a CE alone does not slow `bbr3` down.
 - **The size of a burst** (`send_quantum`, `offload_budget`). The `Pacer` decides that for all algorithms. It saves up as much as 20 ms of the rate, at least 10 datagrams, because Windows wakes a program only every 15.6 ms. The drafts want about 1 ms. A buffer smaller than such a burst loses packets.
 - **Taking a reaction back after a loss that was none.** The engine forgets a lost packet, so it does not notice when that packet is acknowledged after all.
 
