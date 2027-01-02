@@ -1,7 +1,60 @@
 # Explicit congestion notification
 
-RFC 9000 §13.4 and Appendix A.4, RFC 9002 §7.1. A socket reports the two low bits of the IP traffic class for each datagram. Count ECT(0), ECT(1) and CE once per accepted QUIC packet in its packet number space, including coalesced packets. Keep reporting cumulative counts even when local marking stops.
+[日本語](ecn.ja.md)
 
-Send ECT(0) only on standalone, ack-eliciting 1-RTT packets on the current route. Test at most ten before positive feedback. Other packets and the original transmit API use Not-ECT. A probe timeout with no feedback stops testing, so a path dropping marked packets can make progress. Stop marking on route change to avoid attributing old feedback to a new route.
+With ECN (RFC 9000 13.4) a router that is congested can mark a packet instead of dropping it. The receiver counts the marks and reports the counts in its ACKs. This page says what quiqed does with them. Rattle and Blood follow the same rules. The other sources are RFC 9000 Appendix A.4 and RFC 9002 7.1.
 
-Only an ACK advancing the largest acknowledged number validates feedback. Its ECT(0) and CE increments together must cover newly acknowledged marked packets. Counts must not decrease, exceed what was sent, or report ECT(1). Missing feedback for newly acknowledged marked packets or invalid counts stop marking without closing the connection. A validated CE increase signals congestion once. Duplicate or reordered ACKs must never repeat that signal.
+The codepoints are the two low bits of the IP traffic class: Not-ECT, ECT(0), ECT(1) and CE (congestion experienced).
+
+## What is sent
+
+- The library marks with ECT(0) only. It never sends ECT(1) or CE itself.
+- Marks are set only by a program that calls `transmit_ecn`. `transmit` sends everything as Not-ECT.
+- Only 1-RTT packets that ask for an ACK are marked, and only when they are not coalesced behind another packet.
+- Some packets are never marked: probes of the datagram size, path validation on a route that the path does not use, and CONNECTION_CLOSE.
+
+## What is counted and reported
+
+- The socket gives the codepoint of each datagram, and the program passes it to `receive_ecn`. `receive` treats a datagram as not marked.
+- The engine counts ECT(0), ECT(1) and CE once for each packet that it accepts, in the packet number space of the packet. Coalesced packets count one by one. A repeated packet does not count again.
+- Once a count is above zero, the ACK and PATH_ACK frames of that space carry the counts. An ACK with counts that does not fit in the packet goes without them.
+- A packet that arrived with CE is acknowledged without delay.
+- The engine goes on counting and reporting after it has stopped marking what it sends.
+
+## When marking stops
+
+Marking is tried and checked for each packet number space by itself, so each path has its own state.
+
+- Until the peer reports an ECT(0) or CE, at most 10 packets are marked.
+- A probe timeout before any such report stops marking. A path that drops marked packets can then make progress.
+- A change of the route of a path stops marking, so that reports about the old route are not applied to the new one.
+- Only an ACK that raises the largest acknowledged number is checked. Reordered and repeated ACKs are ignored.
+- Marking stops if such an ACK has no counts although it acknowledges marked packets for the first time.
+- Marking stops if the counts are wrong: ECT(0) or CE went down, ECT(1) is above zero, ECT(0) plus CE is more than the packets that were marked, or the two grew by less than the number of marked packets that are now acknowledged.
+
+Stopping does not close the connection.
+
+## What a CE does
+
+A checked ACK that raises the CE count tells the congestion control of the path once for each rise. It passes the time at which the newest packet of the ACK was sent. No packet counts as lost. For `newreno`, `cubic`, `scream` and `bbr1`, the call is the same as the first loss of a recovery, and a rise for packets that were sent before the last reduction changes nothing. `bbr2` and `bbr3` also start or mark a loss round on every rise, as the first lost packet of a round does, even when the packet was sent before the last reduction.
+
+| Algorithm | Reaction |
+|---|---|
+| `newreno` | Halves the window |
+| `cubic` | Reduces the window to 7/10 |
+| `scream` | Reduces as after a loss |
+| `bbr1` | For a while, sends about as much as arrives, as after a loss |
+| `bbr2` | Like `bbr1`, and starts or marks the loss round as the first lost packet does |
+| `bbr3` | Starts or marks the loss round as the first lost packet does; at its end, lowers the short-term rate and limit as after a loss |
+
+## What is left out
+
+- Marking does not start again after it has stopped, also not on the new route after a change of the route.
+- There is no L4S and no use of ECT(1).
+- The algorithms have no reaction of their own to ECN. A CE is handled as above.
+
+## Sockets
+
+`segments` in `net/` reads and sets the codepoints ([design of the endpoint](endpoint.md)). If the system refuses to send a datagram with a mark, the datagram goes without it. Windows does not let a program send CE.
+
+The tests send every codepoint over loopback with IPv4 and IPv6, and check in a transfer that marking goes on after the first 10 packets. They pass on Windows. WSL 1 removes the marks, so they fail there.

@@ -44,7 +44,7 @@ def build(language, folder, cache):
     if language == "rattle":
         command, env = [*RATTLE_BUILD, "trace.rt", exe], None
     else:
-        command, env = [BLOOD, "build", "--dev", "-o", exe], blood_cache(cache)
+        command, env = [BLOOD, "build", "quiqed.trace.main", "--dev", "-o", exe], blood_cache(cache)
     start = time.perf_counter()
     built = run(command, cwd=folder, env=env)
     ms = (time.perf_counter() - start) * 1000

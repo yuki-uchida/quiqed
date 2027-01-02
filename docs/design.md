@@ -283,6 +283,7 @@ These are the rules where RFC 9001 and 9002 leave the choice to the implementati
 | `on_sent` | A packet leaves. The packet keeps the `Stamp` that comes back until it is acknowledged or lost |
 | `on_acked`, then `on_ack` | For each packet of an ACK, then once for the whole ACK, after the losses that it shows |
 | `on_lost`, `on_congestion` | For each lost packet. A lost question for the datagram size is not reported |
+| `on_ecn` | A checked rise of the CE count that the peer reports. It works as the first `on_congestion` of a recovery, with no lost packet, and `bbr2` or `bbr3` starts or marks its loss round on every rise ([ECN](ecn.md#what-a-ce-does)) |
 | `on_persistent` | Persistent congestion (RFC 9002 7.6) |
 | `idle` | The window of the path is open, but there is nothing to send. When the peer's flow control or the send window holds data back, this counts only for a path with nothing on its way ([the reason](#bbr-version-1)) |
 
@@ -301,7 +302,7 @@ What CUBIC does where RFC 9438 leaves a choice or needs one in integers:
 - Time counts only up to an ACK that finds the window in use, and not while nothing is in flight (section 5.8). For the same reason the reduction starts from the window and not from the bytes in flight (section 4.6).
 - Fast convergence is always on, because an endpoint cannot know whether it is alone on the path (section 4.7).
 - After persistent congestion the threshold of the last loss stays. The curve then starts at its plateau (section 4.8).
-- Left out: HyStart++ (RFC 9406), which section 4.10 recommends, so slow start ends only with a loss, as with NewReno. It would have to follow the rounds and the lowest RTT of each, and all algorithms could use it. Also left out are restoring the window after a loss that was none (section 4.9, optional) and ECN, which quiqed does not have.
+- Left out: HyStart++ (RFC 9406), which section 4.10 recommends, so slow start ends only with a loss, as with NewReno. It would have to follow the rounds and the lowest RTT of each, and all algorithms could use it. Also left out is restoring the window after a loss that was none (section 4.9, optional). A CE mark reduces the window as a loss does ([ECN](ecn.md)).
 
 To add an algorithm, extend `Algorithm` and `Control` in both languages. The comparison of the two versions and `--congestion` of the test programs then cover it as well.
 
@@ -329,7 +330,7 @@ Where the draft leaves a choice or contradicts itself, and where we differ:
 | After half the window | The rate comes back, not the window: with the shorter RTT the old window would fill the queue at once |
 | Pacing | 1.25 times the window per round trip, which is the same as 1.5 times the target of the draft, and at least 75 kbit/s. It is not relaxed near the highest rate of the encoder, which the library does not know |
 
-Left out: ECN and L4S, because quiqed has no ECN yet; the target delay that rises beside other flows (section 4.5.4), so that SCReAM gets little of a link whose buffer a loss-based transfer keeps full; ignoring rare losses (4.5.2), so that losses that have nothing to do with congestion slow it down; and the smaller reductions when the target is already low (4.5.3), which would cancel nearly every reduction of a transfer that always has data.
+Left out: L4S and SCReAM's own reaction to ECN, as a CE mark reduces the window like a loss ([ECN](ecn.md)); the target delay that rises beside other flows (section 4.5.4), so that SCReAM gets little of a link whose buffer a loss-based transfer keeps full; ignoring rare losses (4.5.2), so that losses that have nothing to do with congestion slow it down; and the smaller reductions when the target is already low (4.5.3), which would cancel nearly every reduction of a transfer that always has data.
 
 ### BBR version 1
 
@@ -366,7 +367,7 @@ Both versions are one module, `bbr.rt` and `bbr.blood`, which follows the drafts
 
 Left out:
 
-- **ECN.** The engine does not read the marks.
+- **A model of ECN and L4S.** A CE mark is handled like the first loss of a recovery, with no lost packet ([ECN](ecn.md)). `bbr2` then holds the window down for a while; `bbr2` and `bbr3` also start or mark a loss round, which lowers their short-term rate and limit at its end.
 - **The size of a burst** (`send_quantum`, `offload_budget`). The `Pacer` decides that for all algorithms. It saves up as much as 20 ms of the rate, at least 10 datagrams, because Windows wakes a program only every 15.6 ms. The drafts want about 1 ms. A buffer smaller than such a burst loses packets.
 - **Taking a reaction back after a loss that was none.** The engine forgets a lost packet, so it does not notice when that packet is acknowledged after all.
 

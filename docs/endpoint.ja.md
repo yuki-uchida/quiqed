@@ -8,7 +8,7 @@
 |---|---|
 | `endpoint` | 届いたデータグラムを接続IDで接続に振り分け、送るものと次の時刻をまとめる。I/O、時計、乱数を持たない |
 | `udp` | ソケットと時計を`endpoint`につなぐ。1つのスレッドで全部の接続を動かす |
-| `segments` | 同じ大きさのデータグラムの並びを1回の呼び出しで送り、OSに切り分けさせる（Windowsの`UDP_SEND_MSG_SIZE`）。ソケットのバッファーも広げる。ほかのOSでは1つずつ送る。Bloodは1つのファイルにWindows、Linux、macOSの設定を持ち、RattleはWindowsとUnixでこのファイルを差し替える |
+| `segments` | 同じ大きさのデータグラムの並びを1回の呼び出しで送り、OSに切り分けさせる（Windowsの`UDP_SEND_MSG_SIZE`）。ソケットのバッファーも広げ、データグラムの[ECN](ecn.ja.md)の印を読み、設定する。ほかのOSでは1つずつ送る。Bloodは1つのファイルにWindows、Linux、macOSの設定を持ち、RattleはWindowsとUnixでこのファイルを差し替える |
 | `wait` | 複数のソケットのどれかに届くまで待つ（`WSAPoll`、LinuxとmacOSでは`poll`）。Rattleだけにある。Bloodは標準の`std.sys.Poll`を使う |
 | `random` | OSの乱数を渡す。鍵と接続IDに使う。Rattleだけにある（`ProcessPrng`、LinuxとmacOSでは`getentropy`）。RattleにはOSごとに分ける書き方がないので、ほかのOSではこのファイルを差し替える。LinuxとmacOS用は`rattle/for_unix/`にある。Bloodは標準の`std.sys.Random`を使う |
 
@@ -37,6 +37,8 @@ impl<C: Crypto> Endpoint<C> {
 
     pub fn receive(&mut self, now: u64, socket: u32, peer: Address, datagram: &mut [u8]);
     pub fn transmit(&mut self, now: u64, out: &mut Vec<u8>) -> Option<(u32, Address)>;  // どのソケットから、どこへ
+    pub fn receive_ecn(&mut self, now: u64, socket: u32, peer: Address, datagram: &mut [u8], ecn: u8);  // ecnはECNの2ビット
+    pub fn transmit_ecn(&mut self, now: u64, out: &mut Vec<u8>) -> Option<(u32, Address, u8)>;        // 付けて送るビットも返す
     pub fn timeout(&self) -> Option<u64>;
     pub fn on_timeout(&mut self, now: u64);
     pub fn event(&mut self) -> Option<(Handle, Event)>;          // Eventはengineのもの
@@ -50,6 +52,7 @@ pub struct Start { pub params: Vec<u8>, pub original: Vec<u8>, /* ... */ }
 pub struct Attempt { pub params: Vec<u8>, pub original: Vec<u8>, pub peer: Address, pub validated: bool, /* ... */ }
 ```
 
+- `receive`と`transmit`は、[ECN](ecn.ja.md)を使わない同じ呼び出し。届いたものは印なしとして扱い、印を付けて送らない。`udp`は`receive_ecn`と`transmit_ecn`を使う。
 - `params`は、TLSに渡す自分のトランスポートパラメーター。`original`は、Initialの鍵の元になる接続ID。Retryの後に戻ってきた申し込みでは、Retryで名乗った接続IDになる。
 - 振り分けは宛先の接続IDだけで行い、送信元アドレスでは行わない。接続ごとに、最初の`local`と、サーバーではクライアントが選んだ`original`も宛先になる。クライアントは返事を聞くまで`original`に送り続けるため。その後の接続IDは`Event::CidIssued`と`CidRetired`で増減する。この2つは`event`から外に出さない。
 - 短いヘッダーでは`original`を探さない。`original`は知らない相手が選ぶ値なので、のぞき見たほかの接続のIDに続きを足したものを選べる。それを探すと、その接続のパケットを横取りできてしまう。
@@ -101,7 +104,7 @@ impl<C: Crypto> Driver<C> {
 
 - 複数のソケットを1つのスレッドで待つ。待っている間はCPUを使わない。`step`は、送れるものを送ってから全部のソケットを読み、何も届いていないときだけOSに待たせる。届いたかを尋ねるほうが、読むより時間がかかるため。
 - Windowsでは、待ちが時計の刻み（15.6 ms）でしか終わらず、`until`や期限より平均12 ms遅れる（両言語で同じ。実測）。早く終わることもまれにあり（最大3.8 ms）、そのときは`step`が残りを待つ。送る間隔はそれを見込んで20 ms分ずつまとめて送るようにしてあり（刻みより短いと、ウィンドウを使い切れない）、短い眠りを挟んで時間どおりに起きる書き方と比べても、100 Mbps・往復20 msの回線での速さに差はなかった。手間が増えるだけなので、このままにする。
-- `transmit`が続けて返した、同じソケットから同じ宛先への同じ大きさ（1200バイト以上）のデータグラムは、65,507バイトまでまとめて`segments`に渡す。最後の1つだけは短くてよい。順番は変えず、短い確認応答だけのデータグラムは待たせずに送る。
+- `transmit_ecn`が続けて返した、ECNのビットが同じで、同じソケットから同じ宛先への同じ大きさ（1200バイト以上）のデータグラムは、65,507バイトまでまとめて`segments`に渡す。最後の1つだけは短くてよい。順番は変えず、短い確認応答だけのデータグラムは待たせずに送る。
 - ソケットの送受信のバッファーには、それぞれ4 MiBを要求する。Linuxでは`net.core.wmem_max`と`net.core.rmem_max`が要求値の上限になる。Windowsの既定の64 KiBでは、まとめて送られた1回分しか入らず、読む前に次が届くと捨てられる。
 - どのソケットでも、データグラムを途中で分割させない設定（DF）ができたら、`bind`が`max_mtu`を1452にし、接続は経路の運べる大きさを探す。1452は、イーサネットの1フレームにIPv6で入る大きさ。1つでもできなければ探さない。あとから足したソケットでできなかったときは、それからの接続だけが探さない。
 - まとめて渡したものをOSが断ったら、1つずつ送り直す。その回線に入らない大きさを尋ねるデータグラムが先頭にあると、続くものも一緒に断られるため。

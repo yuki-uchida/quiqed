@@ -30,7 +30,7 @@ Z|zerortt|tested|The requests go out as 0-RTT data.|要求を0-RTTデータで�
 3|http3|missing|Files are downloaded in parallel over HTTP/3.|HTTP/3で複数のファイルを並行して取得する。|quiqed has no HTTP/3 and no QPACK.|quiqedにはHTTP/3とQPACKがない。
 B|blackhole|partial|The network is dead for 2 s again and again.|2秒間の完全な不通を繰り返す。|The simulation cuts lines; over UDP only one of 3 paths is cut.|切断はシミュレーションで試す。UDPでは3経路のうち1本を切るだけ。
 U|keyupdate|partial|New keys are in use within the first MB.|最初の1 MBのうちに鍵を更新する。|The engines update keys, tested in models and in the comparison of both engines. The test program would have to set a low threshold.|鍵の更新はモデルと2版の比較で試験済み。試験用プログラムで更新の間隔を短くする必要がある。
-E|ecn|missing|Datagrams carry ECN marks and ACKs report them.|datagramにECNの印を付け、ACKで報告する。|quiqed has no ECN.|quiqedにはECNがない。
+E|ecn|tested|Datagrams carry ECN marks and ACKs report them.|datagramにECNの印を付け、ACKで報告する。|A transfer over loopback: marking goes on past the 10 test packets, so the ACKs reported the counts.|loopbackでの転送。試行の10パケットを超えて印が付き続けるので、ACKが数を報告している。
 A|amplificationlimit|partial|A server with a long chain of certificates sends at most 3 times what it got.|長い証明書チェーンを持つサーバーが、受け取った量の3倍を超えて送らない。|A check of the engine; no long chain over UDP.|エンジンの検査はある。長いチェーンをUDPで送る試験はない。
 L1|handshakeloss|partial|50 connections while 30% of the datagrams are lost.|30%の損失の下で50回接続する。|The simulation loses up to 30%; over UDP only 3%.|30%までの損失はシミュレーションだけ。UDPでは3%。
 L2|transferloss|tested|A transfer while 2% are lost.|2%の損失の下での転送。|A transfer with 3% lost.|3%の損失の下での転送。
@@ -62,7 +62,7 @@ TEXT = {"": {
     "join": "What it takes to run quiqed there",
     "join_items": ["A Docker image on the network simulator of the runner, registered with the runner.", "A server that serves files from /www and a client that saves them to /downloads over HTTP/0.9. The test program sends made-up data by size today.",
                    "The test case from TESTCASE, and exit status 127 for those that are not supported.", "Writing the TLS secrets to SSLKEYLOGFILE. 9 of the checks cannot judge a run without them.",
-                   "IPv6 in the test program. Then HTTP/3, ECN, version 2 and the preferred address for the 4 cases that are blocked."],
+                   "IPv6 in the test program. Then HTTP/3, version 2 and the preferred address for the 3 cases that are blocked."],
     "list": "Case by case", "case": "Case", "checks": "What it checks", "stands": "quiqed", "here": "Closest test here", "passing": "Servers that do it",
     "passing_note": "“Servers that do it” counts the servers that passed the case with at least one client. The table below shows with how many.",
     "tested": "has it, close test", "partial": "has it, no close test", "missing": "missing",
@@ -88,7 +88,7 @@ TEXT = {"": {
     "join": "runnerに載せるために必要なもの",
     "join_items": ["runnerのネットワークシミュレータで動くDockerイメージと、runnerへの登録。", "/wwwのファイルをHTTP/0.9で返すサーバーと、/downloadsに保存するクライアント。今の試験用プログラムは、大きさを指定して作りもののデータを送る。",
                    "TESTCASEで指定されるケースの読み取りと、未対応のケースでの終了コード127。", "TLSの秘密をSSLKEYLOGFILEに書き出すこと。これがないと9個の判定ができない。",
-                   "試験用プログラムのIPv6対応。そのうえで、通らない4ケースのためのHTTP/3、ECN、v2、優先アドレス。"],
+                   "試験用プログラムのIPv6対応。そのうえで、通らない3ケースのためのHTTP/3、v2、優先アドレス。"],
     "list": "ケースごとの状況", "case": "ケース", "checks": "何を確かめるか", "stands": "quiqed", "here": "このリポジトリの近い試験", "passing": "対応するサーバー",
     "passing_note": "「対応するサーバー」は、1つ以上のクライアントに対して成功したサーバー実装の数。何組で成功したかは下の表にある。",
     "tested": "実装あり・近い試験あり", "partial": "実装あり・近い試験なし", "missing": "機能なし",
