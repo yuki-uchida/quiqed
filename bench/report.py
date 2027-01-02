@@ -21,6 +21,7 @@ from statistics import median
 
 import chart
 import compare
+import multipath
 from chart import ENGLISH, JAPANESE, NAMES, OWN, PANELS, Point
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -137,11 +138,16 @@ TEXT = {"": {
     "lead": f'<a href="{REPOSITORY}">quiqed</a> is QUIC written twice, in Rattle and in Blood. This page shows how fast both are beside '
             "Quinn, noq and s2n-quic, how that developed, and what the congestion control does. CI makes it again by itself.",
     "made": "Made on {when} from commit {commit}{run}.", "by": " by <a href=\"{}\">this run</a>",
-    "development": "On the development computers", "releases": "Releases of the other libraries", "ci": "In CI, over time",
+    "development": "On the development computers", "multipath": "Several paths", "releases": "Releases of the other libraries", "ci": "In CI, over time",
     "congestion": "Congestion control", "about": "About this page",
     "development_text": "Both ends are the same library and talk over UDP inside one computer, so this is not the speed over a real network. "
                         "Each library keeps its default cipher. Compare the libraries within one system, not the two systems. "
                         f'<a href="{REPOSITORY}/blob/main/bench/README.md">How it is measured, and where the differences come from.</a>',
+    "multipath_text": "Multipath QUIC over lines that a relay simulates on one computer: 24 Mbit/s and 20 ms of round trip each, "
+                      "unless said otherwise. The server sends. Both ends are the same library, each with its own congestion control "
+                      "(NewReno in Rattle, Blood and picoquic, CUBIC in noq), and Rattle and Blood with CUBIC as well. "
+                      "The median of the transfers that finished, and ✗ for how many of the five did not. "
+                      f'<a href="{REPOSITORY}/blob/main/docs/multipath.md">How it is measured, and what was tested with other libraries.</a>',
     "newest": "Newest measurement", "numbers": "The numbers", "developed": "Over time, with Quinn in the same rounds as 100%",
     "changes": "Changes, the newest first", "earlier": "{} earlier changes",
     "releases_text": "All releases of a system were measured in the same rounds. In brackets is the difference from the release before, "
@@ -180,11 +186,15 @@ TEXT = {"": {
     "lead": f'<a href="{REPOSITORY}">quiqed</a>は、QUICをRattleとBloodで1つずつ書いたもの。このページは、両方の速さをQuinn、noq、s2n-quicと並べ、'
             "その移り変わりと、輻輳制御の動きを示す。CIが自動で作り直す。",
     "made": "{when}に、コミット{commit}から{run}作った。", "by": "<a href=\"{}\">この実行</a>で",
-    "development": "開発用のPCでの速さ", "releases": "ほかのライブラリの版ごとの速さ", "ci": "CIでの移り変わり",
+    "development": "開発用のPCでの速さ", "multipath": "複数の経路", "releases": "ほかのライブラリの版ごとの速さ", "ci": "CIでの移り変わり",
     "congestion": "輻輳制御", "about": "このページについて",
     "development_text": "両端は同じライブラリで、1台のPCの中でUDPを通して話す。実際のネットワークでの速さではない。"
                         "暗号は、それぞれの既定のものを使う。比べてよいのは1つのOSの中のライブラリどうしで、2つのOSの値ではない。"
                         f'<a href="{REPOSITORY}/blob/main/bench/README.ja.md">測り方と、差の理由。</a>',
+    "multipath_text": "1台のPCの中で中継が模した回線の上の、マルチパスQUIC。回線は、断りがなければ1本ごとに24 Mbit/秒、往復20ミリ秒。"
+                      "送るのはサーバー。両端は同じライブラリで、輻輳制御はそれぞれの既定（Rattle、Blood、picoquicはNewReno、noqはCUBIC）。"
+                      "RattleとBloodはCUBICでも測る。値は最後まで届いた転送の中央値で、✗は5回のうち届かなかった回数。"
+                      f'<a href="{REPOSITORY}/blob/main/docs/multipath.ja.md">測り方と、ほかのライブラリと試したこと。</a>',
     "newest": "いちばん新しい測定", "numbers": "数値", "developed": "移り変わり（同じ回のQuinnを100%とする）",
     "changes": "変更（新しい順）", "earlier": "それより前の{}件",
     "releases_text": "1つのOSのすべての版を、同じ回の中で測った。かっこの中は前の版との差で、範囲が重ならないときだけ書く。"
@@ -309,6 +319,37 @@ def development(words, text):
 
         out.append(chart.history_table(entries, words, changes))
     return out
+
+
+def several_paths(words, text):
+    entries = chart.lines(multipath.LOG)
+    if not entries:
+        return []
+    entry, said = entries[-1], multipath.WORDS[words.mark]
+    most = max(sum(line["rate"] for line in lines) for lines, _, _ in entry["networks"].values()) / 1e6
+    pictures = []
+    for network, runs in entry["samples"].items():
+        title = said["networks"][network]
+        parts = [chart.text(10, 20, title, "head")]
+        for row, (name, samples) in enumerate(runs.items()):
+            y = 30 + row * 24
+            parts.append(chart.text(106, y + 13, multipath.SHOWN[name], "", "end"))
+            failed = len(entry["failures"][network][name])
+            if failed:
+                parts.append(chart.text(424, y + 13, f"✗ {failed}/{failed + len(samples)}", "soft", "end"))
+            if not samples:
+                continue
+            found = [multipath.speed(run) for run in samples]
+            middle = median(found)
+            long = middle / most * 216
+            own = name.split()[0]
+            note = f"{multipath.SHOWN[name]} {middle:.2f}{words.about.format(words.span.format(f'{min(found):.2f}', f'{max(found):.2f}'))} MB/s"
+            parts += [chart.bar(114, y, long, own if own in OWN else "other", note), chart.text(122 + long, y + 13, f"{middle:.2f}", "soft")]
+        pictures.append(picture(title, 36 + len(runs) * 24, parts))
+    numbers = [line for title, head, rows in multipath.found(entry, words.mark)
+               for line in (f"<h4>{html(title)}</h4>", table(head, rows, range(1, len(head)), "wide"))]
+    return [f"<p>{text['multipath_text']}</p>", f'<p class="note">{html(multipath.where(entry, words.mark))}</p>',
+            f"<p>{html(said['speed'])}</p>", charts(*pictures), details(text["numbers"], *numbers)]
 
 
 def releases(words, text):
@@ -503,7 +544,7 @@ def congestion(entries, words, text):
 def page(words, entries, made):
     """The whole page in one language. `made` says when, from which commit and by which run."""
     text = TEXT[words.mark]
-    sections = {"development": development(words, text), "releases": releases(words, text), "ci": ci(entries, words, text),
+    sections = {"development": development(words, text), "multipath": several_paths(words, text), "releases": releases(words, text), "ci": ci(entries, words, text),
                 "congestion": congestion(entries, words, text),
                 "about": [f"<p>{text['about_text']}</p>", "<ul>", *(f"<li>{link(f'{REPOSITORY}/{path}', name)}</li>" for name, path in text["links"]), "</ul>"]}
     sections = {name: inside for name, inside in sections.items() if inside}

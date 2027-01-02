@@ -14,7 +14,7 @@ The goal is to maintain two QUIC libraries with Multipath and the same features,
 | Deterministic simulation | Blood | What happens when both whole ends run over a network with delay, loss and failures. The same number always replays the same run | The results of numbers that were not tried |
 | Property-based testing | Blood | Random input that breaks a property, made small | Input that was not tried |
 | Questions from the specifications (`spec/`) | both | The answers agree with the specifications and with public data | Cases that the data does not have |
-| Interoperability (`interop/`) | both | The two versions, and Quinn and noq by other people, can talk to each other. Multiple paths only with noq | Mistakes that all of them make |
+| Interoperability (`interop/`) | both | The two versions, and Quinn and noq by other people, can talk to each other. Multiple paths with noq, and on demand with picoquic | Mistakes that all of them make |
 
 A mistake found in one version is fixed in both, and the input is added to `spec/` or to the interoperability tests. A port copies mistakes too, so the result of one version is never the right answer for the other. TLS is written twice from the specifications, without looking at the other version.
 

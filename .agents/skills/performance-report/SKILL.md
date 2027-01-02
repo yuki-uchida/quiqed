@@ -22,6 +22,7 @@ Publishing performance reports all the time is one of the things this project is
 | The branch `performance-data` | The history of CI. [bench/README.md](../../../bench/README.md#the-history-of-ci) has the format |
 
 - The development computers come from the logs in `bench/`. They are added by hand with the change that they are about, as [tune-performance](../tune-performance/SKILL.md) says.
+- The section on several paths shows the newest line of `bench/multipath.jsonl`. `python bench/multipath.py measure` adds one by hand, and [docs/multipath.md](../../../docs/multipath.md) says what it measures.
 - The jobs that measure cannot write. Only the job `record` writes to the repository, and only on `main`.
 - The history is only added to. Never force a push to `performance-data`, and do not merge it into `main`.
 

@@ -106,9 +106,19 @@ def check_page(name, entries, folder):
 
 
 def check_pages(folder):
+    entry = report.chart.lines(report.multipath.LOG)[-1]
+    for network, variants in entry["samples"].items():
+        lines, size, _ = entry["networks"][network]
+        for name, runs in variants.items():
+            assert runs or entry["failures"][network][name]
+            for run in runs:
+                assert run[0] == size and run[1] > 0 and len(run[4]) == len(lines)
+                assert sum(run[4]) > size and min(run[4]) > 0
+                assert size / run[1] <= sum(line["rate"] for line in lines)
     page = check_page("no-history", [], folder)
     assert 'id="congestion"' not in page and report.TEXT[""]["ci_none"] in page
     assert "Quinn" in page and "<h3>Windows</h3>" in page and "<h3>macOS</h3>" in page
+    assert 'id="multipath"' in page and "picoquic" in page
 
     history = many()
     page = check_page("one-entry", history[-1:], folder)
