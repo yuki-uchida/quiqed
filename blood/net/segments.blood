@@ -36,6 +36,10 @@ const MACOS_IPV6_TCLASS: i32 = 36
 const WINDOWS_ECN: i32 = 50
 const SIO_GET_EXTENSION_FUNCTION_POINTER: u32 = 0xc800_0006
 const WSAEWOULDBLOCK: i32 = 10035
+const LINUX_EAGAIN: i32 = 11
+// EAGAIN and EWOULDBLOCK have the same number on macOS.
+const MACOS_EAGAIN: i32 = 35
+const MACOS_ENOBUFS: i32 = 55
 
 // A message is built in one array of words, which has the same places on all three systems: msghdr (WSAMSG)
 // at 0, iovec (WSABUF) at IOVEC, cmsghdr at CONTROL and the socket address at NAME.
@@ -60,8 +64,10 @@ pub service Segments default Segments.System {
     /// Asks for the marks of what arrives, and gives what `send_marked` and `receive` need for this socket.
     fn marks(fd: std.os.Fd, v4: bool) -> Marks
 
-    /// Sends one datagram, or one run of the socket's size, with an ECN codepoint. False if that failed.
-    fn send_marked(fd: std.os.Fd, marks: Marks, datagrams: [u8], to: std.sys.SocketAddr, ecn: u8) -> bool
+    /// Sends one datagram, or one run of the socket's size, with an ECN codepoint. Some(true) if it went,
+    /// Some(false) if the send buffer was full and the datagram is lost, None if the system refuses the mark
+    /// or cannot send marks.
+    fn send_marked(fd: std.os.Fd, marks: Marks, datagrams: [u8], to: std.sys.SocketAddr, ecn: u8) -> Option<bool>
 
     /// Takes one datagram with its ECN codepoint. None if the system cannot read marks: then it is read the
     /// ordinary way.
@@ -102,7 +108,7 @@ priv extern service Winsock {
 priv extern service Posix {
     fn words_at(@ptr mut words: [u64], byte: i32, len: u64) -> u64 = "memset"
     fn bytes_at(@ptr bytes: [u8], byte: i32, len: u64) -> u64 = "memset"
-    fn sendmsg(socket: i32, @ptr message: [u64], flags: i32) -> i64 = "sendmsg"
+    fn sendmsg(socket: i32, @ptr message: [u64], flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
     fn recvmsg(socket: i32, @ptr mut message: [u64], flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
 }
 
@@ -291,9 +297,9 @@ pub layer Segments.System: Segments needs { Winsock, Posix, Extension, std.Unsaf
         found
     }
 
-    fn send_marked(fd: std.os.Fd, marks: Marks, datagrams: [u8], to: std.sys.SocketAddr, ecn: u8) -> bool {
+    fn send_marked(fd: std.os.Fd, marks: Marks, datagrams: [u8], to: std.sys.SocketAddr, ecn: u8) -> Option<bool> {
         if marks.send == 0 {
-            return false
+            return .None
         }
         let mapped = match to {
             .V4 { .. } => true,
@@ -314,12 +320,31 @@ pub layer Segments.System: Segments needs { Winsock, Posix, Extension, std.Unsaf
         let control_len = put_control(mut words, level, kind, ecn & 3)
         message(mut words, Posix.bytes_at(datagrams, 0, 0), datagrams.len(), name_len, control_len)
         if !(std.os.target() is .Windows) {
-            return Posix.sendmsg(fd.borrow().raw_fd(), words, 0) >= 0
+            let sent = try {
+                Posix.sendmsg(fd.borrow().raw_fd(), words, 0)?
+            } catch {
+                std.os.Errno { code } => {
+                    let blocked = if std.os.target() is .MacOs {
+                        code == MACOS_EAGAIN || code == MACOS_ENOBUFS
+                    } else {
+                        code == LINUX_EAGAIN
+                    }
+                    return if blocked { .Some(false) } else { .None }
+                }
+            }
+            return if sent >= 0 { .Some(true) } else { .None }
         }
         std.os.with_win32_socket(fd.borrow()) { socket =>
             let sent = Number { value: 0 }
-            Extension.send_msg(marks.send, socket, words, 0, mut sent, 0, 0) == 0
-        } ?? false
+            let result: Option<bool> = if Extension.send_msg(marks.send, socket, words, 0, mut sent, 0, 0) == 0 {
+                .Some(true)
+            } else if Winsock.WSAGetLastError() == WSAEWOULDBLOCK {
+                .Some(false)
+            } else {
+                .None
+            }
+            result
+        } ?? .None
     }
 
     fn receive(fd: std.os.Fd, marks: Marks, mut into: [u8]) -> Option<Datagram> fails { std.sys.IoError } {
@@ -380,8 +405,8 @@ pub layer Segments.Simulated: Segments {
         Marks.none()
     }
 
-    fn send_marked(_fd: std.os.Fd, _marks: Marks, _datagrams: [u8], _to: std.sys.SocketAddr, _ecn: u8) -> bool {
-        false
+    fn send_marked(_fd: std.os.Fd, _marks: Marks, _datagrams: [u8], _to: std.sys.SocketAddr, _ecn: u8) -> Option<bool> {
+        .None
     }
 
     fn receive(_fd: std.os.Fd, _marks: Marks, mut _into: [u8]) -> Option<Datagram> fails { std.sys.IoError } {
@@ -418,9 +443,16 @@ pub fn Cut.send(
         }
     }
     send_run(datagrams, size, c.size.is_some()) { part =>
-        // A stack that refuses ECN can still carry ordinary QUIC.
-        (ecn != 0 && Segments.send_marked(fd, marks, part, to, ecn))
-            || try { let _ = std.sys.Net.send_to(fd, to, part)?; true } catch { _ => false }
+        // A stack that refuses ECN can still carry ordinary QUIC. A full send buffer is a lost datagram.
+        let marked: Option<bool> = if ecn != 0 {
+            Segments.send_marked(fd, marks, part, to, ecn)
+        } else {
+            .None
+        }
+        match marked {
+            .Some(sent) => sent,
+            .None => try { let _ = std.sys.Net.send_to(fd, to, part)?; true } catch { _ => false },
+        }
     }
 }
 

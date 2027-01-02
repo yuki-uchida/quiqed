@@ -122,16 +122,13 @@ impl Cut {
         Cut
     }
 
-    /// Sends datagrams of `size` bytes, where only the last may be shorter. One that cannot be sent is a lost
-    /// one. Always false, because the system never takes all of them with one call.
-    pub fn send(&mut self, udp: &UdpSocket, datagrams: &[u8], size: usize, to: SocketAddr) -> bool {
-        self.send_ecn(udp, datagrams, size, to, 0)
-    }
-
     pub fn send_ecn(&mut self, udp: &UdpSocket, datagrams: &[u8], size: usize, to: SocketAddr, ecn: u8) -> bool {
         send_run(datagrams, size, false, |part| {
-            // A stack that refuses ECN can still carry ordinary QUIC.
-            (ecn != 0 && marked(udp, part, to, ecn)) || udp.send_to(part, to).is_ok()
+            // A stack that refuses ECN can still carry ordinary QUIC. A full send buffer is a lost datagram.
+            match if ecn != 0 { marked(udp, part, to, ecn) } else { None } {
+                Some(sent) => sent,
+                None => udp.send_to(part, to).is_ok(),
+            }
         })
     }
 }
@@ -186,7 +183,8 @@ impl Ecn {
     }
 }
 
-fn marked(udp: &UdpSocket, bytes: &[u8], to: SocketAddr, ecn: u8) -> bool {
+// `None` when the system refuses the mark, `Some(false)` when the buffer is full.
+fn marked(udp: &UdpSocket, bytes: &[u8], to: SocketAddr, ecn: u8) -> Option<bool> {
     let (mut raw, name_len) = destination(to, if to.is_ipv4() { FAMILY } else { FAMILY_IPV6 });
     let v4 = to.is_ipv4() || matches!(to.ip(), std::net::IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some());
     let (level, kind) = if v4 { (IPPROTO_IP, IP_TOS) } else { (IPPROTO_IPV6, IPV6_TCLASS) };
@@ -201,5 +199,14 @@ fn marked(udp: &UdpSocket, bytes: &[u8], to: SocketAddr, ecn: u8) -> bool {
         control_len: size_of::<Control>() as Len,
         flags: 0,
     };
-    unsafe { sendmsg(udp.as_raw_fd(), &message, 0) >= 0 }
+    if unsafe { sendmsg(udp.as_raw_fd(), &message, 0) } >= 0 {
+        Some(true)
+    } else {
+        let code = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        #[cfg(target_os = "linux")]
+        let full = code == 11; // EAGAIN and EWOULDBLOCK
+        #[cfg(target_os = "macos")]
+        let full = code == 35 || code == 55; // EAGAIN/EWOULDBLOCK, ENOBUFS
+        if full { Some(false) } else { None }
+    }
 }

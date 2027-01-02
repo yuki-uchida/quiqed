@@ -41,32 +41,39 @@ pub fn keep_whole(udp: &UdpSocket, ipv4: bool) -> bool {
 
 /// The size of the datagrams into which the system cuts all that a socket sends, where only the last may be
 /// shorter. 0 at first, `None` if it cannot.
-pub struct Cut(pub Option<usize>, Option<SendMsg>);
+pub struct Cut {
+    pub size: Option<usize>,
+    // `None` until looked up, then `Some(None)` if the provider has none.
+    send: Option<Option<SendMsg>>,
+}
 
 impl Cut {
     pub fn new() -> Cut {
-        Cut(Some(0), None)
-    }
-
-    /// Sends datagrams of `size` bytes, where only the last may be shorter. One that cannot be sent is a lost
-    /// one. True when the system took all of them with one call.
-    pub fn send(&mut self, udp: &UdpSocket, datagrams: &[u8], size: usize, to: SocketAddr) -> bool {
-        self.send_ecn(udp, datagrams, size, to, 0)
+        Cut { size: Some(0), send: None }
     }
 
     pub fn send_ecn(&mut self, udp: &UdpSocket, datagrams: &[u8], size: usize, to: SocketAddr, ecn: u8) -> bool {
         // One datagram alone must only not be cut.
         let fits = |now| size == now || datagrams.len() == size && (now == 0 || size < now);
-        if self.0.is_some_and(|now| !fits(now)) {
-            self.0 = set(udp, IPPROTO_UDP, UDP_SEND_MSG_SIZE, size as u32).then_some(size);
+        if self.size.is_some_and(|now| !fits(now)) {
+            self.size = set(udp, IPPROTO_UDP, UDP_SEND_MSG_SIZE, size as u32).then_some(size);
         }
-        if ecn != 0 && self.1.is_none() {
+        if ecn != 0 && self.send.is_none() {
             let id = [0xa441e712u32, 0x43ca754f, 0xee0da784, 0x6d60cf44];
-            extension(udp, &id, &mut self.1);
+            let mut found = None;
+            extension(udp, &id, &mut found);
+            self.send = Some(found);
         }
-        send_run(datagrams, size, self.0.is_some(), |part| {
-            // A stack that refuses ECN can still carry ordinary QUIC.
-            (ecn != 0 && self.1.is_some_and(|send| marked(send, udp, part, to, ecn))) || udp.send_to(part, to).is_ok()
+        let send = match self.send {
+            Some(send) => send,
+            None => None,
+        };
+        send_run(datagrams, size, self.size.is_some(), |part| {
+            // A stack that refuses ECN can still carry ordinary QUIC. A full send buffer is a lost datagram.
+            match if ecn != 0 { send.map_or(None, |send| marked(send, udp, part, to, ecn)) } else { None } {
+                Some(sent) => sent,
+                None => udp.send_to(part, to).is_ok(),
+            }
         })
     }
 }
@@ -85,6 +92,7 @@ pub fn send_run(run: &[u8], size: usize, at_once: bool, mut send: impl FnMut(&[u
 
 // Winsock uses 50 for IP_RECVECN, IPV6_RECVECN and both ECN control messages.
 const ECN: i32 = 50;
+const WSAEWOULDBLOCK: i32 = 10035;
 
 #[repr(C)]
 struct Buffer {
@@ -184,7 +192,8 @@ impl Ecn {
     }
 }
 
-fn marked(send: SendMsg, udp: &UdpSocket, bytes: &[u8], to: SocketAddr, ecn: u8) -> bool {
+// `None` when the system refuses the mark, `Some(false)` when the buffer is full.
+fn marked(send: SendMsg, udp: &UdpSocket, bytes: &[u8], to: SocketAddr, ecn: u8) -> Option<bool> {
     let (mut raw, len) = destination(to, if to.is_ipv4() { [2, 0] } else { [23, 0] });
     let v4 = to.is_ipv4() || matches!(to.ip(), std::net::IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some());
     let mut control = Control {
@@ -197,5 +206,11 @@ fn marked(send: SendMsg, udp: &UdpSocket, bytes: &[u8], to: SocketAddr, ecn: u8)
         control: control.buffer(), flags: 0,
     };
     let mut sent = 0;
-    unsafe { send(udp.as_raw_socket() as usize, &mut msg, 0, &mut sent, 0, 0) == 0 }
+    if unsafe { send(udp.as_raw_socket() as usize, &mut msg, 0, &mut sent, 0, 0) } == 0 {
+        Some(true)
+    } else if unsafe { WSAGetLastError() } == WSAEWOULDBLOCK {
+        Some(false)
+    } else {
+        None
+    }
 }
