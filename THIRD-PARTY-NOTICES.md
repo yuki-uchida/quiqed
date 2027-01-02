@@ -53,4 +53,4 @@ names its document.
 ## Names
 
 `interop/` and `bench/` build Quinn, noq, s2n-quic and rustls from crates.io to test and measure against them. No source of theirs is in
-this repository. quiqed is not affiliated with those projects, nor with the projects of Rattle and Blood.
+this repository. quiqed is not affiliated with those projects, nor with the projects of Rattle, Blood and Lyren.

@@ -1,0 +1,56 @@
+// Variable-length integers (RFC 9000, section 16).
+let env.core.(
+  array.(slice, vec),
+  bool.(bool, false, true),
+  effect.(fail, state),
+  failure.(oom),
+  mem.(alloc, mut, ref),
+  num.(u8, u32, u64),
+  option.(none, option, some),
+  proof.(refine),
+)
+let env.package.big_endian
+
+// The compiler proves for every result that it is below 2^62 and took 1 to 8 bytes.
+let {pub} sized := refine (u64, u32) (
+  | (n, size) -> (n < 0x4000000000000000) ∧ (0 < size) ∧ (size < 9)
+)
+
+// The number at the start of the bytes and its size, or none if the bytes end before it does.
+let {pub} read : ref (slice u8) -> option sized :=
+  | xs when 1 ≤ slice.len xs ∧ xs[0] < 0x40 -> some (u64 xs[0], 1)
+  | xs when 2 ≤ slice.len xs ∧ xs[0] < 0x80 ->
+    some ((u64 (xs[0] & 63) << 8) + u64 xs[1], 2)
+  | xs when 4 ≤ slice.len xs ∧ 0x80 ≤ xs[0] ∧ xs[0] < 0xc0 ->
+    some (
+      (u64 (xs[0] & 63) << 24) + (u64 xs[1] << 16) + (u64 xs[2] << 8) + u64 xs[3],
+      4,
+    )
+  | xs when 8 ≤ slice.len xs ∧ 0xc0 ≤ xs[0] ->
+    some (
+      (u64 (xs[0] & 63) << 56)
+        + (u64 xs[1] << 48)
+        + (u64 xs[2] << 40)
+        + (u64 xs[3] << 32)
+        + (u64 xs[4] << 24)
+        + (u64 xs[5] << 16)
+        + (u64 xs[6] << 8)
+        + u64 xs[7],
+      8,
+    )
+  | _                                       -> none
+
+// Puts the number behind the bytes in the shortest form. False if it is 2^62 or more.
+let {pub} write : u64 -> mut (vec u8) -> bool / alloc, fail oom, state :=
+  | n out -> match n with
+    | n when n < 0x40               -> put 1 n out
+    | n when n < 0x4000             -> put 2 (n + 0x4000)     out
+    | n when n < 0x40000000         -> put 4 (n + 0x80000000) out
+    | n when n < 0x4000000000000000 -> put 8 (n + 0xc000000000000000) out
+    | _                             -> false
+
+let put : u32 -> u64 -> mut (vec u8) -> bool / alloc, fail oom, state :=
+  | size n out -> (
+    big_endian.write size n out;
+    true
+  )

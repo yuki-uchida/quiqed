@@ -17,6 +17,8 @@ EXE = ".exe" if WINDOWS else ""
 BLOOD = TOOLS / "bin" / f"blood{EXE}"
 # setup.sh links the Unix release here for proof/antt-project.json.
 ANTT = TOOLS / "antt-x86_64-windows" / f"antt{EXE}"
+# The checkout that setup.sh builds. Lyren has no compiler that runs on Windows.
+LYREN = TOOLS / "lyren"
 LIBS = "core,os,access,heap,global,alloc,std"
 WORK = ROOT / ".work"
 if not WINDOWS:
@@ -61,6 +63,14 @@ def build_blood(entry, exe, root=ROOT):
     with alone("blood-build"):
         return subprocess.run([str(BLOOD), "build", entry, "--release", "-o", str(exe)], cwd=root / "blood",
                               capture_output=True, encoding="utf-8", errors="replace")
+
+
+def lyren():
+    """The command of Lyren. Its build writes down where it is."""
+    try:
+        return (LYREN / ".work/boot-path").read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        sys.exit("Lyren is not installed: run ./setup.sh")
 
 
 def copy_for_rustc(source, folder, mutation=None):

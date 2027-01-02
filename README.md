@@ -21,7 +21,7 @@ quiqed (QUIC + Q.E.D.) is a pair of QUIC libraries with the same features, one i
 - **Sans-I/O**: the connection, TLS and cryptography own no socket, no clock and no source of random numbers. The caller passes these in. A small UDP driver is included.
 - **Proofs in Rattle**: contracts on running code are proved by the compiler, and models of the protocol are proved in AnTT.
 - **Model checking in Blood**: small models are searched through every order of events, and both ends run in a deterministic simulation that replays any failure from its number.
-- **One set of questions for every language**: [`spec/`](spec/README.md) asks both libraries the same questions, with answers taken from the specifications. A third language needs one program to join.
+- **One set of questions for every language**: [`spec/`](spec/README.md) asks both libraries the same questions, with answers taken from the specifications. A third language needs one program to join, and [`lyren/`](lyren/README.md) has started to do so.
 
 ## Why two?
 
@@ -171,6 +171,7 @@ Rattle has no compiler for macOS yet, so rustc builds the Rattle version there (
 ```text
 rattle/    the Rattle library: engine/ connections, tls/, crypto/, net/ UDP, proved/ sources with contracts
 blood/     the Blood library: the same folders, plus model/ model checking and simulation/ both ends
+lyren/     the start of a Lyren version: only variable-length integers and packet numbers
 spec/      questions made from the specifications, asked of both
 proof/     proofs in AnTT, and their comparison with the running code
 interop/   the libraries against each other, Quinn and noq, and the two engines line by line

@@ -43,6 +43,15 @@ get "https://github.com/rattle-foundation/rattle/releases/download/v0.1.0-previe
 ln -sfn "$antt" .tools/antt-x86_64-windows
 get "https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-$blood.tar.gz" "$blood_sha" .tools/bin
 
+# Lyren has no release that runs on both systems. The name of the commit is the SHA-256 of all its files, so git checks them.
+lyren=c6255d93025d3e89d4e695f3a510e60c7818fce687951639a4a0dbde9137506b
+if [[ "$(git -C .tools/lyren rev-parse HEAD 2> /dev/null)" != "$lyren" || ! -f .tools/lyren/.work/boot-path ]]; then
+    git init --quiet --object-format=sha256 .tools/lyren
+    git -C .tools/lyren fetch --quiet --depth 1 https://github.com/lyren-lang/lyren "$lyren"
+    git -C .tools/lyren checkout --quiet --detach "$lyren"
+    (cd .tools/lyren && ./x boot) > .work/lyren.log 2>&1 || { tail -20 .work/lyren.log >&2; exit 1; }
+fi
+
 rust=1.101.0
 recent() { # PROGRAM. Whether it runs, which that of a rustup without a toolchain does not, and is at least as new.
     local version

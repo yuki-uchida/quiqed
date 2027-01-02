@@ -1,0 +1,104 @@
+// Answers the questions of spec/README.md, one line for each line of the standard input.
+let env.core.(
+  array.(vec),
+  bool.(bool, false, true),
+  effect.(attempt, diverge, fail, state),
+  failure.(oom),
+  mem.(alloc, arena, mut),
+  num.(u8, u64),
+  option.(none, option, some),
+  result.(err, ok),
+  text.(str, string),
+)
+let env.package.packet_number
+let env.package.varint
+let env.std.(
+  encoding.hex, encoding.utf8,
+  host.(exit, failure, gather_input, print, success),
+  parse, text, vec,
+)
+
+let input := arena 67108864
+
+let main : () -> exit / alloc, diverge, fail oom, io, state :=
+  | () -> (
+    let data := mut (vec.empty_in input ());
+    match gather_input data with
+      | err _ -> failure 1
+      | ok _  -> match utf8.decode (vec.view data) with
+        | err _ -> failure 1
+        | ok written -> match text.lines line true written with
+          | true  -> success
+          | false -> failure 1
+  )
+
+// At once, so that after a trap the last answer tells which question it was.
+let line : bool -> str -> bool / alloc, diverge, fail oom, io, state :=
+  | good words -> match print "${answer (text.trim words)}\n" with
+    | ok _  -> good
+    | err _ -> false
+
+let answer : str -> string / alloc, diverge, fail oom, state :=
+  | words -> match text.cut " " words with
+    | some ("varint-read",  data) -> varint_read data
+    | some ("varint-write", n)    -> varint_write n
+    | some ("pn-read",      rest) -> pn_read  rest
+    | some ("pn-write",     rest) -> pn_write rest
+    | _                           -> "?"
+
+let varint_read : str -> string / alloc, fail oom, state :=
+  | data -> (
+    let xs := mut (vec.empty ());
+    match bytes data xs with
+      | false -> "no"
+      | true  -> match varint.read (vec.view xs) with
+        | some (n, size) -> "${n} ${size}"
+        | none           -> "no"
+  )
+
+let varint_write : str -> string / alloc, fail oom, state :=
+  | text -> match number text with
+    | none   -> "no"
+    | some n -> (
+      let out := mut (vec.empty ());
+      match varint.write n out with
+        | true  -> hex.encode hex.lower (vec.view out)
+        | false -> "no"
+    )
+
+let pn_read : str -> string / alloc, fail oom, state :=
+  | rest -> match text.cut " " rest with
+    | none -> "no"
+    | some (largest, data) -> (
+      let xs := mut (vec.empty ());
+      match bytes data xs with
+        | false -> "no"
+        | true  -> match packet_number.read (number largest) (vec.view xs) with
+          | some pn -> "${pn}"
+          | none    -> "no"
+    )
+
+let pn_write : str -> string / alloc, fail oom, state :=
+  | rest -> match text.cut " " rest with
+    | none -> "no"
+    | some (pn, acked) -> match number pn with
+      | none    -> "no"
+      | some pn -> (
+        let out := mut (vec.empty ());
+        match packet_number.write pn (number acked) out with
+          | true  -> hex.encode hex.lower (vec.view out)
+          | false -> "no"
+      )
+
+// None for the `-` that stands for no number.
+let number : str -> option u64 :=
+  | digits -> match parse.natural 0xffffffffffffffff digits with
+    | ok n  -> some n
+    | err _ -> none
+
+// False if it is not hex.
+let bytes : str -> mut (vec u8) -> bool / alloc, state :=
+  | "-" _ -> true
+  | digits data -> match with (attempt hex.problem) (hex.into data digits) with
+    | ok _  -> true
+    | err _ -> false
